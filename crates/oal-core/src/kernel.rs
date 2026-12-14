@@ -7,7 +7,7 @@ use crate::cycle::CycleCheck;
 use crate::event::{Event, EventKey, Owner, Phase, Queue, Scheduled};
 use crate::ids::{LinkIx, NodeIx};
 use crate::knowledge::Obs;
-use crate::ledger::{Ledger, Record};
+use crate::ledger::{Ledger, Record, RecordKind, Subject};
 use crate::scenario::{NodeKind, Scenario};
 use crate::world::World;
 use crate::EngineError;
@@ -65,8 +65,8 @@ pub struct Kernel {
     pub(crate) stats: Stats,
     pub(crate) finished: bool,
     pub(crate) cycle: CycleCheck,
-    /// Neighbours beyond the record's peer bound, per node, logged at episode start.
-    pub(crate) overflow: Vec<(NodeIx, usize)>,
+    /// Neighbours beyond the record's peer bound and the alias space, logged at episode start.
+    pub(crate) overflow: Vec<crate::world::PeerOverflow>,
 }
 
 impl Kernel {
@@ -123,14 +123,19 @@ impl Kernel {
     }
 
     /// Marks node `n` for a decision at the next barrier. The first trigger since the node's
-    /// previous decision is the one the record reports.
+    /// previous decision is the one the record reports, and the record that caused it is the
+    /// cause of the decision.
     pub(crate) fn trigger(&mut self, n: NodeIx, t: Trigger) {
         if self.kind(n) == NodeKind::Ground {
             return;
         }
+        let cause = self.cause;
         let d = &mut self.w.nodes[n].decide;
         d.dirty = true;
-        d.trigger.get_or_insert(t);
+        if d.trigger.is_none() {
+            d.trigger = Some(t);
+            d.trigger_cause = cause;
+        }
     }
 
     fn node_owner(&mut self, n: NodeIx) -> (Owner, u64) {
@@ -147,9 +152,16 @@ impl Kernel {
 
     /// Schedules an event. A consequence at the current instant in a phase not yet reached
     /// joins this round; one in a phase already processed joins the next round.
+    ///
+    /// An event due before the current instant is an engine fault in every build: validation
+    /// refuses negative durations, so no scenario can cause one.
     pub(crate) fn schedule(&mut self, at: Time, event: Event) {
-        debug_assert!(at >= self.cur.time, "event scheduled in the past");
-        let at = at.max(self.cur.time);
+        assert!(
+            at >= self.cur.time,
+            "{} scheduled at {at}, before the current instant {}",
+            event.name(),
+            self.cur.time
+        );
         let phase = event.phase();
         let round = if at > self.cur.time {
             0
@@ -186,6 +198,7 @@ impl Kernel {
                 (self.node_owner(*node), 0)
             }
             Event::Dwell { node, latch, .. } => (self.node_owner(*node), *latch as u64),
+            Event::Forecast { node, station } => (self.node_owner(*node), station.0 as u64),
         };
         let key = EventKey {
             time: at,
@@ -224,7 +237,44 @@ impl Kernel {
             Event::PowerEdge { node, gen } => self.on_power_edge(node, gen),
             Event::HeatEdge { node, gen } => self.on_heat_edge(node, gen),
             Event::Dwell { node, latch, gen } => self.on_dwell(node, latch, gen),
+            Event::Forecast { node, station } => self.on_forecast(node, station),
         }
+    }
+
+    /// Delivers the forecast issue for `station` that ground issues now to node `n`. The node's
+    /// route and advertisement may change, and a result waiting for a route may now have one.
+    fn on_forecast(&mut self, n: NodeIx, station: AssetId) {
+        let now = self.now();
+        let asset = self.asset(n);
+        let Some(issue) = crate::world::forecast_issues(&self.sc, asset)
+            .into_iter()
+            .find(|i| i[0].station == station && i[0].issued == now)
+        else {
+            return self.stale();
+        };
+        let mut rec = Record::new(RecordKind::ForecastReceived, Subject::None);
+        rec.actor = Some(asset);
+        rec.peer = Some(station);
+        rec.sampled = Some(now);
+        rec.received = Some(now);
+        rec.bytes = issue.len() as u64;
+        rec.observers = vec![asset];
+        let seq = self.log(rec);
+        let prev = self.cause.replace(seq);
+        let closes: Vec<Time> = issue.iter().map(|f| f.closes).collect();
+        self.observe(n, Obs::Forecast { issue });
+        for c in closes {
+            // The forecast stops counting just after its close.
+            self.set_timer(
+                n,
+                c.saturating_add(oal_contract::Dur(1)),
+                crate::timers::TimerKind::ForecastClosed,
+            );
+        }
+        // The forecast set changed, as when one closes: advertise the route and send any result
+        // that was waiting for one.
+        self.protocol_on_timer(n, crate::timers::TimerKind::ForecastClosed);
+        self.cause = prev;
     }
 
     /// The node index of an asset.

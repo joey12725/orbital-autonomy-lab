@@ -181,6 +181,39 @@ impl Proto {
     }
 }
 
+/// The attempts a node issued for one job, by a range query on the attempt key (job first), so
+/// per-job questions cost `O(log n)` rather than a scan of every attempt.
+fn attempts_of(p: &Proto, job: JobId) -> impl Iterator<Item = &OutAttempt> {
+    let first = AttemptId {
+        job,
+        issuer: AssetId(0),
+        ordinal: 0,
+    };
+    p.out
+        .iter_from(&first)
+        .take_while(move |(id, _)| id.job == job)
+        .map(|(_, a)| a)
+}
+
+/// The open jobs a node holds, in job order, as [`Kernel::is_open`] defines them, found in one
+/// merged pass over its held jobs and its attempts (both keyed by job first).
+fn open_held(p: &Proto) -> impl Iterator<Item = (&JobId, &Held)> {
+    let mut out = p.out.iter().peekable();
+    p.held.iter().filter(move |(id, h)| {
+        let mut open = h.has_input && !h.completed;
+        while let Some((a, o)) = out.peek() {
+            if a.job > **id {
+                break;
+            }
+            if a.job == **id && !o.stage.leaves_open() {
+                open = false;
+            }
+            out.next();
+        }
+        open
+    })
+}
+
 /// The checksum of a correct result: deterministic in job and model version.
 pub fn expected_checksum(job: JobId, model_version: u32) -> u64 {
     let mut b = Vec::with_capacity(12);
@@ -248,39 +281,23 @@ impl Kernel {
         let Some(h) = p.held.get(&job) else {
             return false;
         };
-        h.has_input
-            && !h.completed
-            && p.out
-                .values()
-                .filter(|a| a.id.job == job)
-                .all(|a| a.stage.leaves_open())
+        h.has_input && !h.completed && attempts_of(p, job).all(|a| a.stage.leaves_open())
     }
 
     /// The open job that gets the next decision.
     pub(crate) fn head_open(&self, n: NodeIx) -> Option<JobId> {
-        let p = &self.w.nodes[n].proto;
-        p.held
-            .iter()
-            .filter(|(id, _)| self.is_open(n, **id))
+        open_held(&self.w.nodes[n].proto)
             .min_by_key(|(id, h)| (h.job.deadline, h.release, **id))
             .map(|(id, _)| *id)
     }
 
     pub(crate) fn open_count(&self, n: NodeIx) -> usize {
-        self.w.nodes[n]
-            .proto
-            .held
-            .keys()
-            .filter(|id| self.is_open(n, **id))
-            .count()
+        open_held(&self.w.nodes[n].proto).count()
     }
 
     pub(crate) fn copies_outstanding(&self, n: NodeIx, job: JobId) -> u8 {
-        self.w.nodes[n]
-            .proto
-            .out
-            .values()
-            .filter(|a| a.id.job == job && a.stage.is_live())
+        attempts_of(&self.w.nodes[n].proto, job)
+            .filter(|a| a.stage.is_live())
             .count() as u8
     }
 

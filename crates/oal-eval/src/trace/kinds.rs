@@ -21,7 +21,7 @@ pub struct KindInfo {
 }
 
 /// Every kind this exporter describes, in canonical code order.
-const KNOWN: [RecordKind; 85] = [
+const KNOWN: [RecordKind; 87] = [
     RecordKind::EpisodeStart,
     RecordKind::EpisodeEnd,
     RecordKind::JobReleased,
@@ -107,6 +107,8 @@ const KNOWN: [RecordKind; 85] = [
     RecordKind::ThermalRecovered,
     RecordKind::ThermalTripped,
     RecordKind::ThermalTripCleared,
+    RecordKind::ForecastReceived,
+    RecordKind::PeerUnaliased,
 ];
 
 /// The snake-case name of a kind.
@@ -209,6 +211,8 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::ThermalRecovered => ("temperature, mK", "none", "The thermal throttle released."),
         K::ThermalTripped => ("temperature, mK", "none", "The thermal trip engaged and the payload stopped."),
         K::ThermalTripCleared => ("temperature, mK", "none", "The thermal trip was reset."),
+        K::ForecastReceived => ("contacts in the issue, contacts", "none", "Ground's forecast issue for one station (peer) reached the node at its issue time. It replaces the node's earlier forecasts of that station."),
+        K::PeerUnaliased => ("neighbours beyond the alias space, nodes", "none", "A node has more neighbours than peer aliases can name. They get no alias and are never named by another peer's."),
     };
     KindInfo {
         name: kind_name(k),
@@ -246,7 +250,7 @@ mod tests {
         }
         assert_eq!(
             KNOWN.last().copied(),
-            Some(RecordKind::ThermalTripCleared),
+            Some(RecordKind::PeerUnaliased),
             "a kind was appended to RecordKind; describe it here"
         );
         let table = kind_table(&BTreeSet::new());

@@ -3,11 +3,19 @@
 //! Everything here reads the finished engine: its ledger, its ground credits, its byte counters
 //! and the scenario's scoring block. Nothing feeds back into a run.
 //!
-//! - Cohort **J**: jobs held on the isolated side (holder in `scoring.island`), released by the
-//!   end of the cut, with no finished result at the cut start.
+//! - Cohort **J** is frozen at the cut start from the ledger (docs/network-split.md): every job
+//!   with a complete input on the isolated side and no finished result at that instant, plus
+//!   every job scheduled for release on the isolated side during the cut. An input is on the
+//!   isolated side when an island node holds a committed, recoverable copy: its release there,
+//!   or an input committed there, not since given up (`CustodyReleased`). Records at the cut
+//!   start itself count as before it. Inputs staged onto the island before the cut are in J;
+//!   inputs moved off it are not.
 //! - A result **qualifies** when its attempt started and finished on an island node inside the
 //!   cut, is valid, and was credited at ground by the deadline.
 //! - **Split delivery share** is the value of qualifying distinct job IDs over the value of J.
+//! - Recovery and cost diagnostics count only J's on-time credits: the time to first receipt is
+//!   that of the first one at or after the cut end, and control bytes are divided by their
+//!   number. Both report their populations.
 
 pub mod trace;
 
@@ -29,6 +37,8 @@ pub struct Summary {
     pub scenario: String,
     pub seed: u64,
     pub digest: String,
+    /// The frozen cohort J, ascending by job ID.
+    pub cohort: Vec<JobId>,
     pub cohort_jobs: usize,
     pub cohort_value: u64,
     /// Qualifying distinct job IDs from J.
@@ -55,10 +65,15 @@ pub struct Summary {
     pub wasted_compute_s: f64,
     pub control_bytes: u64,
     pub bulk_bytes: u64,
-    /// Control bytes per on-time result; `None` when nothing was delivered.
+    /// Control bytes per useful result: all control bytes over `on_time_cohort`, the on-time
+    /// credits of J. `None` when there are none; `control_bytes` is the raw total.
     pub control_bytes_per_useful_result: Option<f64>,
-    /// First ground credit at or after the cut end, seconds after the cut end.
+    /// The first on-time credit of a job in J at or after the cut end, seconds after the cut
+    /// end. `None` is a nonrecovery.
     pub time_to_first_receipt_s: Option<f64>,
+    /// How many on-time credits of J came at or after the cut end: the population of
+    /// `time_to_first_receipt_s`.
+    pub cohort_receipts_after_cut: usize,
     pub duplicate_receipts: u64,
     pub decisions: u64,
     pub fallbacks: u64,
@@ -68,6 +83,59 @@ pub struct Summary {
 
 fn secs(t: oal_contract::Dur) -> f64 {
     t.0 as f64 / 1e6
+}
+
+/// The cohort J, frozen at the cut start from the ledger, ascending by job ID.
+///
+/// Replays the records up to and including the cut start, tracking which island nodes hold a
+/// committed, recoverable copy of each job's input: its release at the holder, or an input
+/// committed by a worker, until that node records `CustodyReleased` for the job. A job with a
+/// `WorkFinished` by then has a finished result and is out. Jobs released after the cut start
+/// are added by their scheduled release on the isolated side during the cut.
+pub fn frozen_cohort(e: &Engine) -> Vec<JobId> {
+    let sc = e.scenario();
+    let s = &sc.scoring;
+    let island: BTreeSet<_> = s.island.iter().copied().collect();
+    let mut copies: BTreeMap<JobId, BTreeSet<oal_contract::AssetId>> = BTreeMap::new();
+    let mut finished: BTreeSet<JobId> = BTreeSet::new();
+    for r in e.ledger().records() {
+        if r.time > s.cut_start {
+            break;
+        }
+        let Some(actor) = r.actor else { continue };
+        let job = match r.subject {
+            Subject::Job(j) => j,
+            Subject::Attempt(a) => a.job,
+            _ => continue,
+        };
+        match (r.kind, r.subject) {
+            (RecordKind::JobReleased, _) | (RecordKind::InputCommitted, _) => {
+                copies.entry(job).or_default().insert(actor);
+            }
+            (RecordKind::CustodyReleased, Subject::Job(_)) => {
+                if let Some(c) = copies.get_mut(&job) {
+                    c.remove(&actor);
+                }
+            }
+            (RecordKind::WorkFinished, _) => {
+                finished.insert(job);
+            }
+            _ => {}
+        }
+    }
+    let mut cohort: BTreeSet<JobId> = copies
+        .iter()
+        .filter(|(j, at)| !finished.contains(j) && at.iter().any(|a| island.contains(a)))
+        .map(|(j, _)| *j)
+        .collect();
+    cohort.extend(
+        sc.jobs
+            .iter()
+            .filter(|j| j.release > s.cut_start && j.release <= s.cut_end)
+            .filter(|j| island.contains(&j.holder))
+            .map(|j| j.id),
+    );
+    cohort.into_iter().collect()
 }
 
 /// Scores a finished episode.
@@ -111,20 +179,9 @@ pub fn summarize(e: &Engine) -> Summary {
                 .get(a)
                 .is_some_and(|(t, who)| *t >= s.cut_start && *who == actor)
     };
-    let finished_before_cut: BTreeSet<JobId> = finished
-        .iter()
-        .filter(|(_, t, _)| *t < s.cut_start)
-        .map(|(a, _, _)| a.job)
-        .collect();
-    let cohort: BTreeMap<JobId, u32> = sc
-        .jobs
-        .iter()
-        .filter(|j| {
-            island.contains(&j.holder)
-                && j.release <= s.cut_end
-                && !finished_before_cut.contains(&j.id)
-        })
-        .map(|j| (j.id, j.value))
+    let cohort: BTreeMap<JobId, u32> = frozen_cohort(e)
+        .into_iter()
+        .filter_map(|j| sc.job(j).map(|spec| (j, spec.value)))
         .collect();
     let cohort_value: u64 = cohort.values().map(|v| *v as u64).sum();
 
@@ -186,16 +243,18 @@ pub fn summarize(e: &Engine) -> Summary {
     let on_time_all = credits.values().filter(|c| c.on_time).count();
     let late_all = credits.values().filter(|c| !c.on_time).count();
     let bytes = e.bytes();
-    let first = credits
+    let after_cut: Vec<Time> = credits
         .values()
-        .filter(|c| c.at >= s.cut_end)
+        .filter(|c| c.on_time && c.at >= s.cut_end && cohort.contains_key(&c.job))
         .map(|c| c.at)
-        .min();
+        .collect();
+    let first = after_cut.iter().min().copied();
     let st = e.stats();
     Summary {
         scenario: sc.name.clone(),
         seed: e.seed(),
         digest: e.digest().to_string(),
+        cohort: cohort.keys().copied().collect(),
         cohort_jobs: cohort.len(),
         cohort_value,
         split_delivered,
@@ -216,9 +275,10 @@ pub fn summarize(e: &Engine) -> Summary {
         wasted_compute_s: wasted,
         control_bytes: bytes.control_sent,
         bulk_bytes: bytes.bulk_sent,
-        control_bytes_per_useful_result: (on_time_all > 0)
-            .then(|| bytes.control_sent as f64 / on_time_all as f64),
+        control_bytes_per_useful_result: (on_time_cohort > 0)
+            .then(|| bytes.control_sent as f64 / on_time_cohort as f64),
         time_to_first_receipt_s: first.map(|t| secs(t.saturating_since(s.cut_end))),
+        cohort_receipts_after_cut: after_cut.len(),
         duplicate_receipts: e.duplicate_receipts(),
         decisions: st.decisions,
         fallbacks: st.fallbacks,

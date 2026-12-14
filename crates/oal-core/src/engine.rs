@@ -44,6 +44,8 @@ pub enum EngineError {
     Unanswered(usize),
     /// A response names no outstanding request.
     UnknownKey(DecisionKey),
+    /// One batch answers the same request twice.
+    DuplicateKey(DecisionKey),
     /// A snapshot could not be read.
     Snapshot(String),
 }
@@ -65,6 +67,11 @@ impl fmt::Display for EngineError {
                 "no outstanding request {}/{}/{}",
                 k.episode, k.node, k.seq
             ),
+            EngineError::DuplicateKey(k) => write!(
+                f,
+                "request {}/{}/{} is answered twice in one batch",
+                k.episode, k.node, k.seq
+            ),
             EngineError::Snapshot(s) => write!(f, "bad snapshot: {s}"),
         }
     }
@@ -84,7 +91,7 @@ pub struct NodeInfo {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot(pub Vec<u8>);
 
-/// One simulation episode. `Clone` forks it; the fork has no sink.
+/// One simulation episode. `Clone` forks it; the fork keeps the capture level and has no sink.
 #[derive(Clone, Debug)]
 pub struct Engine {
     k: Kernel,
@@ -105,7 +112,7 @@ impl Engine {
         seed: u64,
         capture: Capture,
     ) -> Result<Engine, EngineError> {
-        let (w, overflow) = World::build(sc, contacts).map_err(EngineError::Scenario)?;
+        let (w, overflow) = World::build(sc, contacts, seed).map_err(EngineError::Scenario)?;
         let mut k = Kernel {
             sc: Arc::new(sc.clone()),
             seed,
@@ -137,7 +144,9 @@ impl Engine {
         self.k.episode = episode;
     }
 
-    /// Attaches a passive sink at the capture level given at construction.
+    /// Attaches a passive sink at the engine's capture level: the one given at construction,
+    /// which snapshots and forks keep. At [`Capture::Off`] the sink receives nothing; use
+    /// [`Engine::set_sink_with`] to choose a level.
     pub fn set_sink(&mut self, sink: Box<dyn Sink>) {
         let c = self.k.ledger.capture();
         self.k.ledger.set_sink(Some(sink), c);
@@ -154,11 +163,17 @@ impl Engine {
         let mut rec = Record::new(RecordKind::EpisodeStart, Subject::None);
         rec.bytes = k.w.nodes.len() as u64;
         k.log(rec);
-        for (n, extra) in std::mem::take(&mut k.overflow) {
+        for o in std::mem::take(&mut k.overflow) {
             let mut rec = Record::new(RecordKind::PeerOverflow, Subject::None);
-            rec.actor = Some(k.asset(n));
-            rec.bytes = extra as u64;
+            rec.actor = Some(k.asset(o.node));
+            rec.bytes = o.beyond_record as u64;
             k.log(rec);
+            if o.unaliased > 0 {
+                let mut rec = Record::new(RecordKind::PeerUnaliased, Subject::None);
+                rec.actor = Some(k.asset(o.node));
+                rec.bytes = o.unaliased as u64;
+                k.log(rec);
+            }
         }
         for n in 0..k.w.nodes.len() {
             k.loads_changed(n);
@@ -198,6 +213,15 @@ impl Engine {
                         Time::ZERO.saturating_add(refresh),
                         TimerKind::AdvertRefresh,
                     );
+                }
+            }
+        }
+        // Forecasts issued after the epoch reach their node when issued.
+        for n in 0..k.w.nodes.len() {
+            for issue in crate::world::forecast_issues(&k.sc, k.asset(n)) {
+                let (issued, station) = (issue[0].issued, issue[0].station);
+                if issued > Time::ZERO {
+                    k.schedule(issued, crate::event::Event::Forecast { node: n, station });
                 }
             }
         }
@@ -280,7 +304,7 @@ impl Engine {
             if key.time != k.cur.time {
                 k.cycle_new_instant(key.time);
             }
-            if key.round >= k.sc.limits.round_ceiling {
+            if k.rounds_without_progress(key.round) >= k.sc.limits.round_ceiling {
                 return Err(EngineError::RoundCeiling {
                     time: key.time,
                     round: key.round,
@@ -303,9 +327,22 @@ impl Engine {
     }
 
     /// Answers requests from the last barrier. Each is applied after the decision delay.
+    ///
+    /// The batch is atomic: every key must name a distinct request still awaiting an answer,
+    /// or the call fails and changes nothing. A batch may answer part of the barrier; the rest
+    /// stay pending.
     pub fn submit(&mut self, responses: &[(DecisionKey, Choice)]) -> Result<(), EngineError> {
+        let mut seen = BTreeSet::new();
+        for (key, _) in responses {
+            self.k.check_response(*key)?;
+            if !seen.insert(*key) {
+                return Err(EngineError::DuplicateKey(*key));
+            }
+        }
         for (key, choice) in responses {
-            self.k.accept_response(*key, *choice)?;
+            self.k
+                .accept_response(*key, *choice)
+                .expect("validated above");
         }
         Ok(())
     }

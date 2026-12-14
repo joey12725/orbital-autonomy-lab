@@ -131,6 +131,12 @@ impl<K: Ord, V> SortedMap<K, V> {
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
         self.items.iter_mut().map(|(k, v)| (&*k, v))
     }
+    /// Entries with keys at or after `k`, in key order. With a key that sorts first among a
+    /// group (for example the lowest attempt of one job), this is a range query in `O(log n)`.
+    pub fn iter_from(&self, k: &K) -> impl Iterator<Item = (&K, &V)> {
+        let i = self.items.partition_point(|(x, _)| x < k);
+        self.items[i..].iter().map(|(k, v)| (k, v))
+    }
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.items.iter().map(|(_, v)| v)
     }
