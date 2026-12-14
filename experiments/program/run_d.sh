@@ -20,7 +20,13 @@
 #   a reduced tier of the drop order (3101-3102 or 3101; smaller tiers are incomplete pilots).
 #   --cap-min is the wall-clock cap for the training blocks: a run still training at the cap is
 #   checkpointed, marked incomplete and never evaluated. Rerunning the same command resumes
-#   every run from its checkpoint after checking its fingerprint.
+#   every run from its checkpoint after checking its fingerprint. The checkpoint restart check
+#   runs first; one that is not equivalent blocks the pilot (exit 3) before R* or any trainer
+#   seed touches the 256 parents. R* rows and the restart check are reused only from the same
+#   build (commit, native module, oal binary, families) and recomputed otherwise. The analysis
+#   labels a directory a harness check, without the section 5 caption, unless the restart check
+#   is equivalent, the tree was clean and every run is a pilot run at 1,000,000 decisions, and
+#   refuses mixed provenance across the plan, R* rows, restart check and runs.
 #
 # dev and eval are the arguments every runner takes (run_all.sh calls them): dev is calibrate
 # (the development measurement the run plan sizes D from), eval is pilot, at the tier

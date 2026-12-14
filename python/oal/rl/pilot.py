@@ -32,7 +32,10 @@ A run directory is resumable: rerunning the same command continues from
 ``checkpoints/latest.pt`` after checking the run's fingerprint (commit, native module, `oal`
 binary, families, layout, resolved configuration and seeds). A run stopped by its wall-clock
 cap is checkpointed and marked ``incomplete``; an incomplete run is never evaluated on the
-evaluation parents.
+evaluation parents. A pilot-mode run trains to the registered 1,000,000 decisions and no
+other budget. The pilot's R* rows, plan and restart check carry the build fields BUILD_KEYS
+and are recomputed when they do not match the current build; a restart check that is not
+equivalent blocks the pilot before anything touches the 256 evaluation parents.
 """
 
 from __future__ import annotations
@@ -75,6 +78,20 @@ CHECKPOINT_EVERY = 50  # waves
 # torch threads idle while the engines step, so a trainer stays near two busy cores.
 STEP_WORKERS = 2
 EVAL_NAMESPACE = "rl_eval_pilot"
+# The build every pilot artifact is bound to (amendment 1: "Bind rows, manifests and invocation
+# histories to frozen inputs. Only matching rows usable."). R* rows carry these fields, the
+# plan and the restart check carry them, and every run's fingerprint contains them.
+BUILD_KEYS = (
+    "git_commit",
+    "oal_engine_sha256",
+    "schema_digest",
+    "oal_bin_sha256",
+    "families_sha256",
+)
+
+
+class PilotBlocked(RuntimeError):
+    """The registered pilot may not train (D row: a restart mismatch blocks the pilot)."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -120,6 +137,16 @@ def integration_stream(wave: int, n: int) -> np.ndarray:
     lo, hi = INTEGRATION_TRAIN
     span = hi - lo
     return np.array([lo + (wave * n + i) % span for i in range(n)], np.uint64)
+
+
+def check_budget(mode: str, budget: int) -> None:
+    """A pilot-mode run trains to the registered budget and no other (drop order 3: never run a
+    shortened demonstration on the registered trainer seeds or the 256 evaluation parents)."""
+    if mode == "pilot" and int(budget) != BUDGET:
+        raise ValueError(
+            f"a pilot run trains to the registered {BUDGET:,} submitted decisions, not "
+            f"{int(budget):,}; a shortened run is a harness check (use harness mode)"
+        )
 
 
 def check_seeds(mode: str, trainer_seed: int, eval_parents: list[int]) -> None:
@@ -187,6 +214,23 @@ def module_fingerprint() -> dict[str, Any]:
         "oal_engine_sha256": file_sha256(so[0]) if so else None,
         "schema_digest": str(oal_engine.schema_digest()),
     }
+
+
+def build_fingerprint(source) -> dict[str, Any]:
+    """The build fields (BUILD_KEYS) of this process and `source`'s binary and families."""
+    mod = module_fingerprint()
+    return {
+        "git_commit": git_state()["git_commit"],
+        "oal_engine_sha256": mod["oal_engine_sha256"],
+        "schema_digest": mod["schema_digest"],
+        "oal_bin_sha256": source.binary_sha256,
+        "families_sha256": source.families_sha256,
+    }
+
+
+def bound_to(record: dict | None, build: dict[str, Any]) -> bool:
+    """Whether `record` (an R* row, a plan, a restart check's `build`) carries exactly `build`."""
+    return record is not None and all(record.get(k) == build[k] for k in BUILD_KEYS)
 
 
 def git_state() -> dict[str, Any]:
@@ -375,6 +419,7 @@ def train_run(
     from oal.rl.mixture import ManifestSource, mixture_factory
 
     torch.set_num_threads(TORCH_THREADS)
+    check_budget(mode, budget)
     check_seeds(mode, trainer_seed, eval_parents)
     out = Path(out)
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -810,8 +855,13 @@ def print_calibration(report: dict) -> None:
 
 
 def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
-    """The registered pilot: R* on the 256 parents, then the tier's matched blocks in seed
-    order, three runs at a time. A run stopped by the cap is checkpointed and incomplete."""
+    """The registered pilot: the checkpoint restart check, R* on the 256 parents, then the
+    tier's matched blocks in seed order, three runs at a time. A run stopped by the cap is
+    checkpointed and incomplete.
+
+    R* rows and the restart check are reused only when they carry this build's fingerprint
+    (BUILD_KEYS) and the frozen R*; otherwise they are recomputed. A restart check that is not
+    equivalent blocks the pilot (PilotBlocked) before any registered trainer seed is used."""
     from oal.rl.mixture import ManifestSource
 
     if tier not in TIERS:
@@ -822,6 +872,8 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     cache = root / "manifests"
     parents = evaluation_parents("pilot")
     deadline = time.time() + 60 * cap_min if cap_min else None
+    src = ManifestSource(oal_bin, workers=2, cache_dir=cache)
+    build = build_fingerprint(src)
     plan = {
         "protocol": "OAL-CPU-01",
         "experiment": "D",
@@ -836,20 +888,33 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
         "rstar": rstar_spec(),
         **git_state(),
         **module_fingerprint(),
+        **build,
     }
     write_json(root / "plan.json", plan)
-    if len(read_jsonl(root / "rstar.jsonl")) != len(parents):
-        src = ManifestSource(oal_bin, workers=2, cache_dir=cache)
+    path = root / "restart_check" / "restart_check.json"
+    rc = json.loads(path.read_text()) if path.is_file() else None
+    if rc is None or not bound_to(rc.get("build"), build) or rc.get("rstar") != plan["rstar"]:
+        rc = restart_check(root / "restart_check", oal_bin)
+    if rc.get("equivalent") is not True:
+        src.close()
+        raise PilotBlocked(
+            f"{path}: checkpoint restart equivalence failed on this build; the pilot is "
+            "blocked before R* or any registered trainer seed touched the 256 evaluation "
+            "parents (D row: a restart mismatch makes the results harness checks)"
+        )
+    old = read_jsonl(root / "rstar.jsonl")
+    if [r.get("seed") for r in old] != parents or not all(
+        bound_to(r, build) and r.get("rule") == plan["rstar"] for r in old
+    ):
         rows = label_rows(
             evaluate_rule(plan["rstar"], parents, src),
             policy="rstar",
             rule=plan["rstar"],
             **run_labels("pilot", True),
+            **build,
         )
-        src.close()
         write_jsonl(root / "rstar.jsonl", rows)
-    if not (root / "restart_check" / "restart_check.json").is_file():
-        restart_check(root / "restart_check", oal_bin)
+    src.close()
     results = []
     for seed in TIERS[tier]:
         results += run_block(seed, "pilot", root, BUDGET, None, deadline, oal_bin, cache)
@@ -892,7 +957,6 @@ def restart_check(
         )
         out[algo] = {"waves": waves, "metrics_equal": ma == mb, "parameters_equal": same_params}
         path.unlink()
-    src.close()
     res = {
         "trainer_seed": trainer_seed,
         "parents": "integration",
@@ -900,7 +964,10 @@ def restart_check(
         "equivalent": all(v["metrics_equal"] and v["parameters_equal"] for v in out.values()),
         "study_status": STUDY_STATUS,
         "evidence": "harness check",
+        "rstar": rstar,
+        "build": build_fingerprint(src),
     }
+    src.close()
     write_json(root / "restart_check.json", res)
     return res
 
@@ -989,11 +1056,13 @@ def main(argv: list[str] | None = None) -> int:
         from oal.rl.mixture import ManifestSource
 
         src = ManifestSource(args.oal_bin, workers=1, cache_dir=root / "manifests")
+        build = build_fingerprint(src)
         rows = label_rows(
             evaluate_rule(rstar_spec(), src_parents, src),
             policy="rstar",
             rule=rstar_spec(),
             **run_labels("harness", False),
+            **build,
         )
         src.close()
         write_jsonl(root / "rstar.jsonl", rows)
@@ -1011,13 +1080,19 @@ def main(argv: list[str] | None = None) -> int:
                 "eval_parents": len(src_parents),
                 "rstar": rstar_spec(),
                 **git_state(),
+                **module_fingerprint(),
+                **build,
             },
         )
         restart_check(root, args.oal_bin, args.trainer_seed)
         print(json.dumps([{k: s.get(k) for k in ("algo", "status", "transitions")} for s in res]))
         return 0 if all(s.get("status") == "complete" for s in res) else 1
     if args.cmd == "pilot":
-        res = pilot(Path(args.out), args.tier, args.cap_min, args.oal_bin)
+        try:
+            res = pilot(Path(args.out), args.tier, args.cap_min, args.oal_bin)
+        except PilotBlocked as e:
+            print(f"blocked: {e}", file=sys.stderr)
+            return 3
         print(
             json.dumps(
                 [{k: s.get(k) for k in ("algo", "trainer_seed", "status")} for s in res["runs"]]

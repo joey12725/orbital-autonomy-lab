@@ -114,13 +114,18 @@ def test_run_d_uses_the_common_layer_and_its_modes():
     assert 'program_init d "calibrate harness pilot"' in text
     assert "program_require_clean" in text and "PROGRAM_SPLIT=eval" in text
     assert "program/d/$PROGRAM_SPLIT/$mode" in text
-    for bad in (["dev"], ["eval"], ["pilot", "--parents", "3"]):
+    # dev and eval are the unified arguments (dev = calibrate, eval = pilot at OAL_D_SEEDS).
+    for bad, extra in (
+        (["bogus"], {}),
+        (["pilot", "--parents", "3"], {}),
+        (["eval"], {"OAL_D_SEEDS": "3102"}),
+    ):
         r = subprocess.run(
             ["bash", str(RUN_D), *bad],
             check=False,
             capture_output=True,
             text=True,
-            env={"PATH": "/usr/bin:/bin", "OAL_PYTHON": "/bin/true"},
+            env={"PATH": "/usr/bin:/bin", "OAL_PYTHON": "/bin/true", **extra},
         )
         assert r.returncode == 2, (bad, r.stderr)
 
@@ -132,6 +137,9 @@ def test_run_d_uses_the_common_layer_and_its_modes():
 
 def _write_jsonl(path: Path, rows):
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+BUILD = {k: f"{k}-1" for k in P.BUILD_KEYS}
 
 
 def make_pilot(
@@ -150,7 +158,14 @@ def make_pilot(
     (root / "runs").mkdir(parents=True)
     (root / "plan.json").write_text(
         json.dumps(
-            {"tier": tier, "trainer_seeds": list(seeds), "budget": budget, "rstar": "edf_pull"}
+            {
+                "tier": tier,
+                "trainer_seeds": list(seeds),
+                "budget": budget,
+                "rstar": "edf_pull",
+                "git_dirty": False,
+                **BUILD,
+            }
         )
     )
     _write_jsonl(
@@ -164,19 +179,23 @@ def make_pilot(
                 "stale_choices": 0,
                 "hard_violations": 0,
                 "backend": "native",
+                "rule": "edf_pull",
+                **BUILD,
             }
             for s, c in zip(parents, conds)
         ],
     )
-    (root / "restart_check.json").write_text(json.dumps({"equivalent": True}))
+    (root / "restart_check.json").write_text(
+        json.dumps({"equivalent": True, "rstar": "edf_pull", "build": BUILD})
+    )
     scores = scores or {"ddqn": 0.3, "ippo": 0.5, "rippo": 0.7}
     for algo in P.METHODS:
         for seed in seeds:
             d = root / "runs" / f"{algo}-{seed}"
             d.mkdir()
             done = (algo, seed) not in incomplete
-            fp = {"git_commit": "abc", "oal_engine_sha256": "x"}
-            (d / "config.json").write_text(json.dumps({"fingerprint": fp}))
+            fp = {**BUILD, "mode": "pilot", "budget": budget, "uncontrolled_rule": "edf_pull"}
+            (d / "config.json").write_text(json.dumps({"fingerprint": fp, "git_dirty": False}))
             _write_jsonl(
                 d / "metrics.jsonl",
                 [
@@ -190,6 +209,7 @@ def make_pilot(
                 ],
             )
             summary = {
+                "mode": "pilot",
                 "status": "complete" if done else "incomplete",
                 "transitions": budget + 37 if done else budget // 2,
                 "budget_transitions": budget,
@@ -307,3 +327,292 @@ def test_the_pilot_refuses_a_dirty_tree_before_touching_anything(tmp_path, monke
     assert not (tmp_path / "p").exists()
     with pytest.raises(ValueError, match="tier"):
         P.pilot(tmp_path / "p", "3102", 60.0, None)
+
+
+# ---------------------------------------------------------------------------------------------
+# The registered caption needs an equivalent restart check, a clean tree and pilot-mode runs
+# at the registered budget (review rl-1, rl-4; D row: restart mismatch and shortened training
+# are harness checks)
+# ---------------------------------------------------------------------------------------------
+
+
+def _edit_json(path: Path, **changes):
+    d = json.loads(path.read_text())
+    d.update(changes)
+    path.write_text(json.dumps(d))
+
+
+def _restart_missing(root):
+    (root / "restart_check.json").unlink()
+
+
+def _restart_failed(root):
+    _edit_json(root / "restart_check.json", equivalent=False)
+
+
+def _plan_dirty(root):
+    _edit_json(root / "plan.json", git_dirty=True)
+
+
+def _plan_dirty_unknown(root):
+    d = json.loads((root / "plan.json").read_text())
+    del d["git_dirty"]
+    (root / "plan.json").write_text(json.dumps(d))
+
+
+def _run_dirty(root):
+    _edit_json(root / "runs" / "rippo-3102" / "config.json", git_dirty=True)
+
+
+def _harness_mode_run(root):
+    _edit_json(root / "runs" / "ippo-3101" / "summary.json", mode="harness")
+
+
+def _shortened_run(root):
+    path = root / "runs" / "ddqn-3103" / "config.json"
+    d = json.loads(path.read_text())
+    d["fingerprint"]["budget"] = 1000
+    path.write_text(json.dumps(d))
+
+
+@pytest.mark.parametrize(
+    ("breakage", "reason"),
+    [
+        (_restart_missing, "checkpoint restart check missing"),
+        (_restart_failed, "checkpoint restart check failed"),
+        (_plan_dirty, "clean work tree"),
+        (_plan_dirty_unknown, "clean work tree"),
+        (_run_dirty, "clean work tree"),
+        (_harness_mode_run, "not in pilot mode"),
+        (_shortened_run, "shortened training"),
+    ],
+)
+def test_a_complete_matrix_is_a_harness_check_unless_restart_tree_and_modes_hold(
+    tmp_path, breakage, reason
+):
+    root = make_pilot(tmp_path / "p")
+    breakage(root)
+    rep = d_rl.analyze(root, resamples=200)
+    assert not rep["state"]["full_pilot"]
+    assert any(reason in r for r in rep["state"]["harness_check"])
+    assert rep["caption"] != d_rl.CAPTION
+    assert "harness check" in rep["caption"] and reason in rep["caption"]
+    assert rep["evidence"].startswith("harness check") and reason in rep["evidence"]
+    for table in ("runs", "evaluation", "seeds"):
+        assert all(r["evidence"] == rep["evidence"] for r in rep[table]), table
+    assert "native-engine RL pilot)" not in rep["text"]
+    assert d_rl.CAPTION not in (root / "report" / "training_curves.svg").read_text()
+
+
+def test_the_complete_matrix_with_every_condition_met_is_pilot_evidence(tmp_path):
+    rep = d_rl.analyze(make_pilot(tmp_path / "p"), resamples=200)
+    assert rep["state"]["harness_check"] == []
+    assert rep["evidence"] == "simulated (native-engine RL pilot)"
+
+
+def test_the_report_shim_calls_a_harness_check_a_harness_check(tmp_path):
+    from oal.program import report
+
+    run_dir = tmp_path / "eval"
+    root = make_pilot(run_dir / "pilot")
+    _restart_failed(root)
+    d_rl.analyze(root, resamples=200)
+    st = report.DStudy().status(run_dir)
+    assert st.state == "incomplete" and "harness check" in st.reason
+    assert st.qualifiers == ("harness check",)
+    frags = report.DStudy().tables(run_dir) + report.DStudy().figures(run_dir)
+    assert frags and all(f.evidence != "pilot" for f in frags)
+
+
+# ---------------------------------------------------------------------------------------------
+# Provenance: plan, R* rows, restart check and runs from one build (review rl-2; amendment 1)
+# ---------------------------------------------------------------------------------------------
+
+
+def _rstar_rows(root):
+    return [json.loads(x) for x in (root / "rstar.jsonl").read_text().splitlines()]
+
+
+def _rstar_other_build(root):
+    rows = _rstar_rows(root)
+    rows[7]["oal_bin_sha256"] = "old-binary"
+    _write_jsonl(root / "rstar.jsonl", rows)
+
+
+def _rstar_unbound(root):
+    rows = [{k: v for k, v in r.items() if k not in P.BUILD_KEYS} for r in _rstar_rows(root)]
+    _write_jsonl(root / "rstar.jsonl", rows)
+
+
+def _restart_other_build(root):
+    _edit_json(root / "restart_check.json", build={**BUILD, "git_commit": "old"})
+
+
+def _restart_unbound(root):
+    _edit_json(root / "restart_check.json", build=None)
+
+
+def _plan_other_build(root):
+    _edit_json(root / "plan.json", oal_engine_sha256="new-module")
+
+
+def _run_other_build(root):
+    path = root / "runs" / "ippo-3102" / "config.json"
+    d = json.loads(path.read_text())
+    d["fingerprint"]["families_sha256"] = "old-families"
+    path.write_text(json.dumps(d))
+
+
+@pytest.mark.parametrize(
+    "breakage",
+    [
+        _rstar_other_build,
+        _rstar_unbound,
+        _restart_other_build,
+        _restart_unbound,
+        _plan_other_build,
+        _run_other_build,
+    ],
+)
+def test_the_analysis_refuses_mixed_provenance_across_plan_rstar_restart_and_runs(
+    tmp_path, breakage
+):
+    root = make_pilot(tmp_path / "p")
+    breakage(root)
+    with pytest.raises(d_rl.AnalysisRefused, match="mixed provenance"):
+        d_rl.analyze(root, resamples=200)
+    assert d_rl.BUILD_KEYS == P.BUILD_KEYS
+
+
+# ---------------------------------------------------------------------------------------------
+# pilot(): build-bound reuse of R* and the restart check; a failed restart check blocks
+# (review rl-1, rl-2). Nothing is simulated: the engine-facing calls are stubs.
+# ---------------------------------------------------------------------------------------------
+
+
+class _Source:
+    binary = "bin-1"
+
+    def __init__(self, *_a, **_k):
+        self.binary_sha256 = _Source.binary
+        self.families_sha256 = "families"
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def stubbed_pilot(monkeypatch):
+    import oal.rl.mixture as M
+
+    calls = []
+    monkeypatch.setattr(M, "ManifestSource", _Source)
+    monkeypatch.setattr(_Source, "binary", "bin-1")
+    monkeypatch.setattr(P, "git_state", lambda: {"git_commit": "c1", "git_dirty": False})
+    monkeypatch.setattr(
+        P,
+        "module_fingerprint",
+        lambda: {"oal_engine": "x", "oal_engine_sha256": "m", "schema_digest": "s"},
+    )
+
+    def fake_restart(root, oal_bin, *a, **k):
+        calls.append("restart_check")
+        res = {
+            "equivalent": fake_restart.equivalent,
+            "rstar": P.rstar_spec(),
+            "build": P.build_fingerprint(_Source()),
+        }
+        root.mkdir(parents=True, exist_ok=True)
+        P.write_json(root / "restart_check.json", res)
+        return res
+
+    fake_restart.equivalent = True
+
+    def fake_rule(rule, parents, src, *a, **k):
+        calls.append("evaluate_rule")
+        return [{"seed": s, "split_share": 0.5, "condition": "x"} for s in parents]
+
+    monkeypatch.setattr(P, "restart_check", fake_restart)
+    monkeypatch.setattr(P, "evaluate_rule", fake_rule)
+    monkeypatch.setattr(P, "run_block", lambda *a, **k: calls.append("run_block") or [])
+    return calls, fake_restart
+
+
+def test_the_pilot_reuses_rstar_and_the_restart_check_only_from_the_same_build(
+    tmp_path, stubbed_pilot
+):
+    calls, _ = stubbed_pilot
+    root = tmp_path / "p"
+    P.pilot(root, "3101", 60.0, None)
+    assert calls == ["restart_check", "evaluate_rule", "run_block"]
+    build = P.build_fingerprint(_Source())
+    rows = P.read_jsonl(root / "rstar.jsonl")
+    assert len(rows) == 256 and all(P.bound_to(r, build) for r in rows)
+    assert P.bound_to(json.loads((root / "plan.json").read_text()), build)
+    calls.clear()
+    P.pilot(root, "3101", 60.0, None)
+    assert calls == ["run_block"]  # the same build: both reused
+    # Another `oal` binary: both are recomputed and bound to the new build.
+    _Source.binary = "bin-2"
+    calls.clear()
+    P.pilot(root, "3101", 60.0, None)
+    assert calls == ["restart_check", "evaluate_rule", "run_block"]
+    assert all(r["oal_bin_sha256"] == "bin-2" for r in P.read_jsonl(root / "rstar.jsonl"))
+    rc = json.loads((root / "restart_check" / "restart_check.json").read_text())
+    assert P.bound_to(rc["build"], P.build_fingerprint(_Source()))
+
+
+def test_the_pilot_recomputes_rows_and_checks_that_carry_no_build(tmp_path, stubbed_pilot):
+    calls, _ = stubbed_pilot
+    root = tmp_path / "p"
+    (root / "restart_check").mkdir(parents=True)
+    rule = P.rstar_spec()
+    P.write_jsonl(
+        root / "rstar.jsonl",
+        [{"seed": s, "split_share": 0.5, "rule": rule} for s in P.evaluation_parents("pilot")],
+    )
+    P.write_json(root / "restart_check" / "restart_check.json", {"equivalent": True})
+    P.pilot(root, "3101", 60.0, None)
+    assert calls == ["restart_check", "evaluate_rule", "run_block"]
+
+
+def test_a_failed_restart_check_blocks_the_pilot_before_the_evaluation_parents(
+    tmp_path, stubbed_pilot
+):
+    calls, fake_restart = stubbed_pilot
+    fake_restart.equivalent = False
+    root = tmp_path / "p"
+    with pytest.raises(P.PilotBlocked, match="restart"):
+        P.pilot(root, "full", 60.0, None)
+    assert calls == ["restart_check"]
+    assert not (root / "rstar.jsonl").exists()
+    # A stored failed check from this build blocks again without being rerun.
+    calls.clear()
+    assert P.main(["pilot", "--out", str(root), "--tier", "3101"]) == 3
+    assert calls == []
+
+
+# ---------------------------------------------------------------------------------------------
+# A pilot-mode run trains to the registered budget only (review rl-4; drop order 3)
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("budget", [1000, 20_000, 999_999, 1_000_001])
+def test_a_pilot_mode_run_refuses_any_budget_but_the_registered_one(tmp_path, budget, monkeypatch):
+    import oal.rl.mixture as M
+
+    def never(*_a, **_k):  # past the guards nothing may generate, train or evaluate
+        raise AssertionError("a shortened pilot-mode run passed the guards")
+
+    monkeypatch.setattr(M, "ManifestSource", never)
+    parents = P.evaluation_parents("pilot")
+    with pytest.raises(ValueError, match="registered 1,000,000"):
+        P.train_run("ddqn", 3101, "pilot", tmp_path / "short", budget, parents)
+    assert not (tmp_path / "short").exists()
+    argv = ["train", "--algo", "ippo", "--trainer-seed", "3101", "--mode", "pilot"]
+    with pytest.raises(ValueError, match="registered 1,000,000"):
+        P.main([*argv, "--decisions", str(budget), "--out", str(tmp_path / "cli")])
+    assert not (tmp_path / "cli").exists()
+    P.check_budget("pilot", P.BUDGET)
+    P.check_budget("harness", budget)
+    P.check_budget("calibrate", budget)

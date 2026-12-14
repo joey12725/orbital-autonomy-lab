@@ -1020,6 +1020,12 @@ class DStudy(_Base):
     def _report(self, run_dir: Path) -> dict | None:
         return _json(self._root(run_dir) / "report" / "report.json")
 
+    @staticmethod
+    def _evidence(run_dir: Path, rep: dict) -> str:
+        """'pilot' only for a pilot directory that d_rl found no harness reason in."""
+        harness = (rep.get("state") or {}).get("harness_check")
+        return "pilot" if run_dir.name == "eval" and not harness else "simulated"
+
     def status(self, run_dir: Path) -> Status:
         from . import d_rl
 
@@ -1034,7 +1040,10 @@ class DStudy(_Base):
         except d_rl.AnalysisRefused as e:
             return Status("incomplete", {}, f"analysis refused: {e}")
         state = d_rl.completeness(data)
-        problems = d_rl.check_inputs(data)
+        try:
+            problems = d_rl.check_inputs(data)
+        except d_rl.AnalysisRefused as e:
+            problems = [f"analysis refused: {e}"]
         counts = {
             "runs_planned": int(state["runs_planned"]),
             "runs_complete": int(state["runs_complete"]),
@@ -1051,6 +1060,9 @@ class DStudy(_Base):
             return Status("incomplete", counts, "; ".join(problems), ("pilot",))
         if state["full_pilot"]:
             return Status("complete", counts, "full nine-run pilot", ("pilot",))
+        if state.get("harness_check"):
+            why = "; ".join(state["harness_check"])
+            return Status("incomplete", counts, f"harness check: {why}", ("harness check",))
         return Status(
             "incomplete", counts, f"tier {state['tier']}: incomplete pilot", ("pilot", "incomplete")
         )
@@ -1060,7 +1072,7 @@ class DStudy(_Base):
         rep = self._report(run_dir)
         if not rep:
             return []
-        ev = "pilot" if run_dir.name == "eval" else "simulated"
+        ev = self._evidence(run_dir, rep)
         rows = rep.get("evaluation") or []
         keys = [
             k
@@ -1095,7 +1107,7 @@ class DStudy(_Base):
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         rep = self._report(run_dir) or {}
-        ev = "pilot" if run_dir.name == "eval" else "simulated"
+        ev = self._evidence(run_dir, rep)
         f = _svg_fragment(
             self._root(run_dir) / "report" / "training_curves.svg",
             str(rep.get("caption", "Training curves against submitted decisions.")),
