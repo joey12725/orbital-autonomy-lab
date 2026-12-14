@@ -113,7 +113,9 @@ pub struct Diagnostics {
     pub min_reserve_margin_ppm: i64,
     /// Highest heat-store temperature seen at decisions, mK; zero when unsensed.
     pub peak_temp_mk: i32,
-    /// Island node-seconds spent below nominal compute speed.
+    /// Island node-seconds spent below nominal compute speed, for any cause: the sum of the
+    /// power-latch, thermal and other spans below (`reserve_s`, `thermal_throttle_s`,
+    /// `derate_s`) where they do not overlap.
     pub throttle_s: f64,
     pub decisions: u64,
     pub fallbacks: u64,
@@ -134,6 +136,18 @@ pub struct Diagnostics {
     /// Island node-seconds thermally throttled, to the end of the run. Unlike `throttle_s`
     /// this excludes derating faults.
     pub thermal_throttle_s: f64,
+    /// Island node-seconds at an energy reserve: a power latch holds the payload off (payload
+    /// shed, bus safe, or discharge cap at level 1 or 2), counted once per node however many
+    /// latches hold, to the end of the run. Thermal throttling and faults are not included.
+    #[serde(default)]
+    pub reserve_s: f64,
+    /// Island node-seconds below nominal compute speed with no power latch and no thermal
+    /// latch (throttle or trip) holding: derating faults and operating modes.
+    #[serde(default)]
+    pub derate_s: f64,
+    /// Island entries into bus safe (the bus reserve), counted apart from `reserve_crossings`.
+    #[serde(default)]
+    pub bus_safe_entries: u64,
 }
 
 fn secs(d: oal_contract::Dur) -> f64 {
@@ -279,6 +293,13 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         thermal_throttle_s += secs(end.saturating_since(*t0));
     }
 
+    // Time at reserve and other derating, per island node, from the latch and scale records.
+    let (reserve_s, derate_s) = split_derating(ledger, &island, end);
+    let bus_safe_entries = ledger
+        .of_kind(RecordKind::BusSafeEntered)
+        .filter(on_island)
+        .count() as u64;
+
     let st = e.stats();
     let on_time_value = base.value_accepted;
     let other_on_time = credits
@@ -333,7 +354,86 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         reserve_crossings,
         thermal_throttles,
         thermal_throttle_s,
+        reserve_s,
+        derate_s,
+        bus_safe_entries,
     }
+}
+
+/// The state of one node that the derating split follows.
+#[derive(Clone, Copy)]
+struct Derating {
+    since: Time,
+    scale: u32,
+    shed: bool,
+    bus_safe: bool,
+    cap: bool,
+    hot: bool,
+    tripped: bool,
+}
+
+/// Island node-seconds at an energy reserve (any power latch holding the payload off) and
+/// below nominal speed with no power or thermal latch holding, to `end`.
+fn split_derating(ledger: &oal_core::Ledger, island: &BTreeSet<AssetId>, end: Time) -> (f64, f64) {
+    use RecordKind::*;
+    let mut recs: Vec<&oal_core::ledger::Record> = [
+        ScaleChanged,
+        PayloadShed,
+        PayloadRestored,
+        BusSafeEntered,
+        BusSafeCleared,
+        DischargeCapped,
+        ThermalThrottled,
+        ThermalRecovered,
+        ThermalTripped,
+        ThermalTripCleared,
+    ]
+    .into_iter()
+    .flat_map(|k| ledger.of_kind(k))
+    .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
+    .collect();
+    recs.sort_by_key(|r| r.seq);
+    let mut state: BTreeMap<AssetId, Derating> = BTreeMap::new();
+    let (mut reserve, mut derate) = (0f64, 0f64);
+    let mut close = |d: &Derating, to: Time| {
+        let dt = secs(to.saturating_since(d.since));
+        if d.shed || d.bus_safe || d.cap {
+            reserve += dt;
+        } else if d.scale < PPM && !d.hot && !d.tripped {
+            derate += dt;
+        }
+    };
+    for r in recs {
+        let a = r.actor.expect("island actor");
+        let d = state.entry(a).or_insert(Derating {
+            since: Time::ZERO,
+            scale: PPM,
+            shed: false,
+            bus_safe: false,
+            cap: false,
+            hot: false,
+            tripped: false,
+        });
+        close(d, r.time);
+        d.since = r.time;
+        match r.kind {
+            ScaleChanged => d.scale = r.bytes.min(u32::MAX as u64) as u32,
+            PayloadShed => d.shed = true,
+            PayloadRestored => d.shed = false,
+            BusSafeEntered => d.bus_safe = true,
+            BusSafeCleared => d.bus_safe = false,
+            DischargeCapped => d.cap = r.bytes >= 1,
+            ThermalThrottled => d.hot = true,
+            ThermalRecovered => d.hot = false,
+            ThermalTripped => d.tripped = true,
+            ThermalTripCleared => d.tripped = false,
+            _ => {}
+        }
+    }
+    for d in state.values() {
+        close(d, end);
+    }
+    (reserve, derate)
 }
 
 /// Paired comparisons of one scenario across policies and against its uncut twin.
