@@ -1,0 +1,74 @@
+# Experiment A policy manifest (protocol OAL-CPU-01, docs/preregistration.md, section 2).
+#
+# Fixed before any development run of the A families. The protocol's six policy descriptions
+# map once onto the rule registry (crates/oal-policy/src/rules.rs, revision "rules/1"). The
+# first five run with their registry defaults and no tuning search. Only the resource-aware
+# rule is tuned, on development parents, over the nine-point grid below.
+
+schema = 1
+protocol = "OAL-CPU-01"
+rules_revision = "rules/1"
+
+# Protocol order. Exact ties in the R* selection break in this order.
+[[policy]]
+protocol_name = "local_only"
+spec = "local_only"
+control = "local"
+
+[[policy]]
+protocol_name = "static_split"
+spec = "static_split"
+control = "static"
+
+[[policy]]
+protocol_name = "greedy_pull"
+spec = "greedy_pull"
+
+[[policy]]
+protocol_name = "EDF pull"
+spec = "edf_pull"
+# The engine fixes job ordering (the open job with the earliest deadline is always the one in
+# hand) and every A-family island job shares one deadline, so edf_pull changes worker choice
+# only. It is not a composite scheduling intervention here.
+
+[[policy]]
+protocol_name = "Earliest predicted delivery"
+spec = "earliest_delivery"
+
+[[policy]]
+protocol_name = "Resource-aware earliest delivery"
+spec = "resource_aware"
+tuned = true
+
+# The resource-aware grid. A unit penalty is one reference-job service time (60 s) times the
+# normalized shortfall below the declared safety margin: for energy the margin is 10% of
+# capacity above the payload reserve (knob soc_guard = 0.1), for heat 5 K below the hot limit
+# (temp_guard = 5000 mK); the shortfall is (guard - margin) / guard in [0, 1]. A multiplier m
+# sets the penalty at the limit to m x 60 s (knobs soc_pen and temp_pen). Every other knob is
+# the registry default, the same as earliest_delivery, so the (0, 0) point is the unpenalized
+# delivery score except for the rule's fixed exclusion of local work at or below the reserve
+# or hot limit (recorded in the deviation log).
+[resource_aware]
+reference_service_s = 60
+soc_guard = 0.1
+temp_guard_mk = 5000
+energy_multipliers = [0, 1, 4]
+thermal_multipliers = [0, 1, 4]
+spec_template = "resource_aware[soc_guard=0.1,soc_pen={soc_pen},temp_guard=5000,temp_pen={temp_pen}]"
+
+# Selection on development parents (protocol section 2, "Development and tuning").
+[selection]
+# Primary aggregate: equal weight 1/9 over the nine ample stressed conditions.
+primary_return = "ample"
+# Resource-aware: highest mean split share subject to zero hard violations; ties by lower
+# total penalty (energy + thermal multiplier), then lexicographic (energy, thermal).
+# R*: highest mean among the six frozen contenders; exact ties in the order above.
+
+[analysis]
+bootstrap_resamples = 50000
+bootstrap_seed = 20261214
+familywise_alpha = 0.05
+pairwise_comparisons = 15
+improvement_pp = 5.0
+noninferiority_pp = 2.0
+descriptive_confidence = 0.95

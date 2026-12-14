@@ -1,0 +1,134 @@
+# Parent seed registry for protocol OAL-CPU-01 (docs/preregistration.md, section 1.3).
+#
+# The one place where every experiment's parent seeds are declared. Ranges are half-open
+# [start, stop). `python -m oal.program.seeds --check` expands every namespace below,
+# including the keyed demonstration and RL streams, and fails if any two intersect.
+# Runners read their seed lists from here (`python -m oal.program.seeds --list NAME`).
+#
+# Mapping onto the split generator. The generator draws every value from
+# (parent seed, parameter name, index) and nothing else (crates/oal-scenario/src/families.rs),
+# so a protocol parent seed is passed to it unchanged: protocol parent 10000 is generator seed
+# 10000. The generator's own convenience lists (`dev:N` = 1,000,000 + k, `test:N` =
+# 9,000,000 + k) are NOT protocol namespaces; they are listed under [[legacy]] only so the check
+# proves no protocol namespace reuses a seed already seen in the exploratory sweeps run on them.
+# `oal tune` accepts only the generator's dev list, so the program tunes through `oal sweep`
+# plus python/oal/program/a_rules.py instead.
+
+schema = 1
+protocol = "OAL-CPU-01"
+
+[mapping]
+split_generator = "identity"
+
+[[namespace]]
+name = "integration"
+purpose = "Integration and throughput"
+experiment = "all"
+held_out = false
+start = 1000
+stop = 2000
+
+[[namespace]]
+name = "split_dev"
+purpose = "Split rule development"
+experiment = "A"
+held_out = false
+start = 10000
+stop = 10030
+
+[[namespace]]
+name = "split_eval"
+purpose = "Split rule evaluation"
+experiment = "A"
+held_out = true
+start = 100000
+stop = 101024
+
+[[namespace]]
+name = "incident_dev"
+purpose = "Incident development"
+experiment = "B"
+held_out = false
+start = 200000
+stop = 200030
+
+[[namespace]]
+name = "incident_eval"
+purpose = "Incident evaluation"
+experiment = "B"
+held_out = true
+start = 210000
+stop = 210640
+
+[[namespace]]
+name = "judgment_dev"
+purpose = "Judgment development"
+experiment = "C"
+held_out = false
+start = 300000
+stop = 300128
+
+[[namespace]]
+name = "judgment_eval"
+purpose = "Judgment evaluation"
+experiment = "C"
+held_out = true
+start = 310000
+stop = 311024
+
+[[namespace]]
+name = "rl_eval_pilot"
+purpose = "RL evaluation pilot"
+experiment = "D"
+held_out = true
+start = 400000
+stop = 400256
+
+[[namespace]]
+name = "mission_dev"
+purpose = "Mission development"
+experiment = "E"
+held_out = false
+start = 500000
+stop = 500008
+
+[[namespace]]
+name = "mission_eval"
+purpose = "Mission evaluation"
+experiment = "E"
+held_out = true
+start = 510000
+stop = 510064
+
+# Keyed streams (python/oal/env.py). Both set the top bit, so they are checked against each
+# other by full expansion, not by the bit.
+[[stream]]
+name = "demonstrations"
+purpose = "Shared demonstration dataset: demo_seeds(0:100000)"
+experiment = "C,F"
+function = "demo_seeds"
+start = 0
+stop = 100000
+
+[[stream]]
+name = "rl_interactions"
+purpose = "RL interactions: derive_seeds(trainer_seed, wave, slot)"
+experiment = "D"
+function = "derive_seeds"
+trainer_seeds = [3101, 3102, 3103]
+episodes_per_wave = 16
+# Upper bound on waves: 1,000,000 submitted decisions per run at no fewer than one decision
+# per episode and 16 episodes per wave.
+max_waves = 62500
+
+[[legacy]]
+name = "generator_dev"
+purpose = "oal sweep --seeds dev:N (exploratory sweeps before the protocol)"
+start = 1000000
+stop = 2000000
+
+[[legacy]]
+name = "generator_test"
+purpose = "oal sweep --seeds test:N"
+start = 9000000
+stop = 10000000

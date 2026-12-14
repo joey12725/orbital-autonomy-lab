@@ -98,7 +98,52 @@ pub const PARAMS: &[(&str, &str)] = &[
     ("power", "\"unconstrained\""),
     ("thermal", "\"unconstrained\""),
     ("radio_mw", "0"),
+    // ----- Experiment A of protocol OAL-CPU-01 (docs/preregistration.md, section 2) -----
+    // Every default below leaves an existing family's manifest unchanged.
+    // Per island role, an independent multiplier on its service time, in ppm.
+    ("service_jitter_ppm", "1000000"),
+    // Derating time in whole seconds from the start of the cut; negative uses derate_at_ppm.
+    ("derate_at_s", "-1"),
+    // A private fault takes one usable island link down for the middle third of the cut and
+    // restores it. `interrupt_from` picks which endpoint's terminal fails (0 or 1).
+    ("interrupt", "false"),
+    ("interrupt_index", "{ min = 0, max = 1000000 }"),
+    ("interrupt_from", "{ min = 0, max = 1 }"),
+    // Delay every island node's adverts by `stale_age_s`, not only the stale role's.
+    ("stale_all", "false"),
+    // A return window of fixed length; the return rate is sized to carry the capacity.
+    // Zero sizes the window from `return_rate_milli` instead.
+    ("return_window_s", "0"),
+    // Relay mode only: connected-side traffic takes this share of the gross return capacity,
+    // and `return_capacity_ppm` then sizes the net capacity left for the island.
+    ("competing_ppm", "0"),
+    // Relay mode only: the returner-relay link is up from the start and the relay's gateway
+    // to ground is what the cut closes, so the island can stage results in the relay's
+    // finite store during the cut (a forecast can only describe a direct ground contact).
+    ("relay_staging", "false"),
+    // The test-only combined configuration: `off`, `on`, or `quarter` (exactly one parent
+    // in every aligned block of four seeds, chosen by an independent keyed draw).
+    ("combined", "\"off\""),
+    // `none`, or `eclipse_cut`: the island is eclipsed for the cut, starts `soc_margin_ppm`
+    // of the nominal cut drain above the payload reserve and `temp_headroom_mk` below the hot
+    // limit, with sampled cooling scaled by `cooling_ppm`.
+    ("energy", "\"none\""),
+    ("soc_margin_ppm", "1000000"),
+    ("temp_headroom_mk", "36850"),
+    ("cooling_ppm", "1000000"),
+    // Per island role, when its eclipse ends, in ppm of the cut (`eclipse_cut` only).
+    ("eclipse_end_ppm", "1000000"),
+    // Simulated decision latency charged to every choice, ms (the manifest's policy delay).
+    ("decision_delay_ms", "0"),
 ];
+
+/// The mixed fleet's compute reserve fraction, nominal full-load draw (bus plus reference
+/// payload, kW) and mean battery (kWh): the scale of `soc_margin_ppm`. Synthetic.
+const NOMINAL_RESERVE: f64 = 0.2;
+const NOMINAL_DRAW_KW: f64 = 135.0;
+const NOMINAL_BATTERY_KWH: f64 = 99.0;
+/// The compute hot limit, K.
+const HOT_K: f64 = 330.0;
 
 /// The default parameter distributions.
 pub fn defaults() -> BTreeMap<String, crate::families::Dist> {
@@ -145,6 +190,11 @@ pub struct RoleMap {
     pub rejoining: Option<String>,
     /// Island links with no windows, as `X-Y`.
     pub broken: Vec<String>,
+    /// The island link interrupted for the middle third of the cut, as `X>Y` where X is the
+    /// endpoint whose terminal fails.
+    pub interrupted: Option<String>,
+    /// Whether the test-only combined configuration applies.
+    pub combined: bool,
     /// Parent asset ID of each island role.
     pub assets: BTreeMap<String, u32>,
 }
@@ -229,7 +279,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     // ----- roles -------------------------------------------------------------------------
     let holder = d.str("holder_role");
     let bridge = d.str("bridge_role");
-    let returner = d.str("returner_role");
+    let mut returner = d.str("returner_role");
     let bottleneck = d.str("bottleneck_role");
     for r in [&holder, &bridge, &returner, &bottleneck] {
         if !ISLAND.contains(&r.as_str()) {
@@ -249,6 +299,19 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         return Err(reject("outage_s must be positive".into()));
     }
     let outage_ms = outage_s * 1000;
+    // The test-only combined configuration (D-side return, broken E-F link, mixed-size
+    // release batches) overrides the drawn returner, topology and releases.
+    let combined = match d.str("combined").as_str() {
+        "off" => false,
+        "on" => true,
+        "quarter" => {
+            crate::families::uniform(seed / 4, "combined_slot", 0, 0, 3) as u64 == seed % 4
+        }
+        x => return Err(reject(format!("combined `{x}` is not off, on or quarter"))),
+    };
+    if combined {
+        returner = "D".into();
+    }
 
     // ----- hardware and service rates ---------------------------------------------------
     let hardware = d.str("hardware");
@@ -307,6 +370,14 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             )))
         }
     }
+    for (k, r) in ISLAND.iter().enumerate() {
+        let j = d.int_at("service_jitter_ppm", k as u64);
+        if j <= 0 {
+            return Err(reject("service_jitter_ppm must be positive".into()));
+        }
+        let s = svc.get_mut(*r).expect("island role");
+        *s = ppm_of(*s, j).max(1);
+    }
     let bmult = d.int("bottleneck_ppm");
     if bmult <= 0 {
         return Err(reject("bottleneck_ppm must be positive".into()));
@@ -358,8 +429,32 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         return Err(reject("the return rate must be positive".into()));
     }
     let results = (ceil_div_i128(n as i128 * cap_ppm as i128, 1_000_000) as i64).max(1);
-    let window_s = (ceil_div_i128(results as i128 * 1000, rate_milli as i128) as i64).max(1);
-    let mut return_rate = (result_bytes as i128 * rate_milli as i128 / 1000) as i64;
+    // With competing traffic the capacity above is net; the window carries the gross.
+    let competing = d.int("competing_ppm").clamp(0, 999_999);
+    if competing > 0 && relay != "relay" {
+        return Err(reject(
+            "competing_ppm needs relay mode: the traffic competes at the gateway".into(),
+        ));
+    }
+    let gross = if competing > 0 {
+        ceil_div_i128(results as i128 * 1_000_000, 1_000_000 - competing as i128) as i64
+    } else {
+        results
+    };
+    let fixed_window = d.int("return_window_s");
+    let (window_s, mut return_rate) = if fixed_window > 0 {
+        (
+            fixed_window,
+            ceil_div_i128(gross as i128 * result_bytes as i128, fixed_window as i128) as i64,
+        )
+    } else {
+        (
+            (ceil_div_i128(gross as i128 * 1000, rate_milli as i128) as i64).max(1),
+            (result_bytes as i128 * rate_milli as i128 / 1000) as i64,
+        )
+    };
+    let gross_rate = return_rate;
+    let staging = relay == "relay" && d.flag("relay_staging");
     if cut == "impossible" {
         // The window exists but cannot carry one complete result.
         return_rate = result_bytes / (window_s + 1);
@@ -385,10 +480,14 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         (bridge.clone(), others[0].to_string()),
         (bridge.clone(), others[1].to_string()),
     ];
-    if d.flag("triangle") {
+    if d.flag("triangle") || combined {
         pairs.push((others[0].to_string(), others[1].to_string()));
     }
-    let broken = if d.flag("broken_link") {
+    let broken = if combined {
+        pairs
+            .iter()
+            .position(|(a, b)| (a == "E" && b == "F") || (a == "F" && b == "E"))
+    } else if d.flag("broken_link") {
         Some(d.int("broken_index").rem_euclid(pairs.len() as i64) as usize)
     } else {
         None
@@ -406,6 +505,22 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         (Some(z), leave, back)
     } else {
         (None, 0, 0)
+    };
+    let interrupted = if d.flag("interrupt") {
+        let usable: Vec<usize> = (0..pairs.len()).filter(|i| broken != Some(*i)).collect();
+        if usable.is_empty() {
+            None
+        } else {
+            let i = usable[d.int("interrupt_index").rem_euclid(usable.len() as i64) as usize];
+            let (a, b) = &pairs[i];
+            Some(if d.int("interrupt_from").rem_euclid(2) == 0 {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), a.clone())
+            })
+        }
+    } else {
+        None
     };
     let mut links: Vec<LinkOut> = Vec::new();
     let mut broken_names = Vec::new();
@@ -439,7 +554,12 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
 
     // ----- return path -------------------------------------------------------------------
     let mut forecasts: Vec<(String, i64, i64, i64)> = Vec::new();
-    let gateway_rate = (result_bytes as i128 * d.int("gateway_rate_milli") as i128 / 1000) as i64;
+    let mut gateway_rate =
+        (result_bytes as i128 * d.int("gateway_rate_milli") as i128 / 1000) as i64;
+    if competing > 0 {
+        // The gateway's gross capacity over the window equals the island link's.
+        gateway_rate = return_rate;
+    }
     if gateway_rate <= 0 {
         return Err(reject("the gateway rate must be positive".into()));
     }
@@ -456,12 +576,17 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     } else {
         // The returner reaches ground only through the relay, and learns the route when the
         // relay's advert arrives after the link comes up.
+        let (rate, from) = if staging {
+            (gross_rate, 0)
+        } else {
+            (return_rate, open)
+        };
         links.push(LinkOut {
             a: returner.clone(),
             b: "R".into(),
-            rate: return_rate as u64,
-            rate_ba: return_rate as u64,
-            windows: vec![(open, cut_end + window_s)],
+            rate: rate as u64,
+            rate_ba: rate as u64,
+            windows: vec![(from, cut_end + window_s)],
         });
     }
     let second_returner = if second {
@@ -509,15 +634,22 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         ("A", "R", 1_000_000),
         ("R", "G", gateway_rate),
     ] {
+        // With relay staging the cut closes the relay's gateway instead.
+        let from = if staging && b == "G" { open } else { 0 };
         links.push(LinkOut {
             a: a.into(),
             b: b.into(),
             rate: rate as u64,
             rate_ba: rate as u64,
-            windows: vec![(0, horizon)],
+            windows: vec![(from, horizon)],
         });
     }
-    forecasts.push(("R".into(), 0, horizon, gateway_rate));
+    forecasts.push((
+        "R".into(),
+        if staging { open } else { 0 },
+        horizon,
+        gateway_rate,
+    ));
 
     // ----- jobs --------------------------------------------------------------------------
     struct JobOut {
@@ -534,7 +666,12 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         .map(|(j, h)| JobOut {
             holder: h.clone(),
             id: 1 + j as u64,
-            release: 0,
+            // Mixed-size batches at the start, a third and two thirds of the cut.
+            release: if combined {
+                crate::families::uniform(seed, "release_batch", j as u64, 0, 2) * outage_s / 3
+            } else {
+                0
+            },
             deadline,
             input: input_bytes,
             result: result_bytes,
@@ -579,7 +716,18 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         "return" => (cut_end - service_ms / 1000).max(0),
         x => return Err(reject(format!("far_release `{x}` is not start or return"))),
     };
-    let far_result = result_bytes * d.int("far_result_ratio").max(1);
+    let mut far_result = result_bytes * d.int("far_result_ratio").max(1);
+    if competing > 0 {
+        let count = far_holders.len() as i128 * far_jobs as i128;
+        if count == 0 {
+            return Err(reject("competing_ppm needs far-side jobs".into()));
+        }
+        let bytes = ceil_div_i128(
+            competing as i128 * gross as i128 * result_bytes as i128,
+            1_000_000,
+        );
+        far_result = ceil_div_i128(bytes, count).max(1) as i64;
+    }
     let mut far_id = 10_001u64;
     for h in &far_holders {
         for _ in 0..far_jobs {
@@ -599,7 +747,12 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     let mut faults = String::new();
     let derated = if d.flag("derate") {
         let r = d.str("derate_role");
-        let at = ppm_of(outage_s, d.int("derate_at_ppm"));
+        let at_s = d.int("derate_at_s");
+        let at = if at_s >= 0 {
+            at_s
+        } else {
+            ppm_of(outage_s, d.int("derate_at_ppm"))
+        };
         let ppm = d.int("derate_ppm").clamp(0, 1_000_000);
         writeln!(
             faults,
@@ -610,6 +763,16 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     } else {
         None
     };
+    if let Some((x, y)) = &interrupted {
+        let (down, up) = (outage_s / 3, 2 * outage_s / 3);
+        for (at, on) in [(down, false), (up, true)] {
+            writeln!(
+                faults,
+                "[[scenario.private.faults]]\nat_s = {at}\nnode = \"{x}\"\nlink_peer = \"{y}\"\nlink_enabled = {on}\n"
+            )
+            .expect("write");
+        }
+    }
     let mut inj = String::new();
     let neighbours = |r: &str| -> Vec<String> {
         links
@@ -627,7 +790,12 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             .filter(|x| ISLAND.contains(&x.as_str()))
             .collect()
     };
-    if let Some(s) = &stale_role {
+    let stale_senders: Vec<String> = match &stale_role {
+        Some(_) if d.flag("stale_all") => ISLAND.iter().map(|r| r.to_string()).collect(),
+        Some(s) => vec![s.clone()],
+        None => Vec::new(),
+    };
+    for s in &stale_senders {
         for nb in neighbours(s) {
             for nth in 0..ADVERT_INJECTIONS {
                 writeln!(
@@ -676,6 +844,40 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     // a thermal treatment changes one factor only. (Binding a modelled thermal treatment fills a
     // missing hot limit from the kind table, which would otherwise differ between regimes.)
     let hot_limit = 330_000;
+    let energy = match d.str("energy").as_str() {
+        "none" => String::new(),
+        "eclipse_cut" => {
+            let margin = d.int("soc_margin_ppm").max(0) as f64 / 1e6;
+            let drain = NOMINAL_DRAW_KW * outage_s as f64 / 3600.0 / NOMINAL_BATTERY_KWH;
+            let soc = (NOMINAL_RESERVE + margin * drain).min(1.0);
+            let headroom = d.int("temp_headroom_mk").max(0) as f64 / 1000.0;
+            let cooling = d.int("cooling_ppm");
+            if cooling <= 0 {
+                return Err(reject("cooling_ppm must be positive".into()));
+            }
+            let mut text = format!(
+                "[scenario.energy]\ninitial_fraction = {soc:.6}\ncooling_factor = {:.6}\n\n[scenario.energy.kinds.compute]\nhot_k = {HOT_K:.1}\ninitial_k = {:.3}\n",
+                cooling as f64 / 1e6,
+                HOT_K - headroom
+            );
+            for (k, r) in ISLAND.iter().enumerate() {
+                let end_ms = ppm_of(
+                    outage_ms,
+                    d.int_at("eclipse_end_ppm", k as u64).clamp(0, 1_000_000),
+                );
+                if end_ms > 0 {
+                    writeln!(
+                        text,
+                        "\n[[scenario.energy.eclipses]]\nnodes = [\"{r}\"]\nfrom_s = 0.0\nto_s = {}\n",
+                        secs_ms(end_ms)
+                    )
+                    .expect("write");
+                }
+            }
+            text
+        }
+        x => return Err(reject(format!("energy `{x}` is not none or eclipse_cut"))),
+    };
 
     // ----- manifest text -----------------------------------------------------------------
     let mut t = String::new();
@@ -691,6 +893,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         "[scenario.treatments]\npower = \"{power}\"\nthermal = \"{thermal}\"\n"
     )
     .expect("write");
+    w.push_str(&energy);
     writeln!(
         w,
         "[scenario.protocol]\ncontrol_bytes = 64\nadvert_ttl_s = 600\nadvert_refresh_s = 300\nreceipt_timeout_s = 60\nquery_timeout_s = 60\nlease = 2\nresume = true\nretry_margin_s = 60\n"
@@ -761,9 +964,15 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         "[[population.roles]]\nrole = \"R\"\nasset = {RELAY_ASSET}\nkind = \"relay\"\nstorage_bytes = {relay_storage}\n\n[[population.roles]]\nrole = \"G\"\nasset = {GROUND_ASSET}\nkind = \"ground\"\nterminals = 8\n"
     )
     .expect("write");
+    let delay_ms = d.int("decision_delay_ms").max(0);
+    let delay = if delay_ms == 0 {
+        "0".to_string()
+    } else {
+        secs_ms(delay_ms)
+    };
     writeln!(
         w,
-        "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"greedy_pull\"\nfallback = \"defer\"\ndelay_s = 0\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n"
+        "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"greedy_pull\"\nfallback = \"defer\"\ndelay_s = {delay}\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n"
     )
     .expect("write");
 
@@ -785,6 +994,8 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         stale: stale_role,
         rejoining: rejoiner,
         broken: broken_names,
+        interrupted: interrupted.map(|(x, y)| format!("{x}>{y}")),
+        combined,
         assets,
     };
     Ok(Episode {

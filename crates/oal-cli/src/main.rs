@@ -4,6 +4,7 @@
 //! oal run <manifest> [--policy NAME] [--seed N] [--set key=value]... [--trace DIR]
 //! oal trace verify|window|bundle DIR ...
 //! oal sweep|tune|episode ...
+//! oal parents ...
 //! ```
 //!
 //! `run` resolves the manifest, runs one episode with the manifest's rule policies (or `NAME`
@@ -19,6 +20,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod parents;
 mod sweep;
 
 const USAGE: &str =
@@ -139,6 +141,9 @@ fn main() -> ExitCode {
         Some((cmd, rest)) if cmd == "trace" => trace_cmd::run(rest),
         Some((cmd, rest)) if sweep::COMMANDS.contains(&cmd.as_str()) => {
             sweep::cli(cmd, rest.iter().cloned())
+        }
+        Some((cmd, rest)) if parents::COMMANDS.contains(&cmd.as_str()) => {
+            parents::cli(rest.iter().cloned())
         }
         _ => parse(args.into_iter()).and_then(run),
     };
