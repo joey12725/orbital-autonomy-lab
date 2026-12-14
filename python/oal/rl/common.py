@@ -20,6 +20,7 @@ from oal.env import (
     backend_name,
     collect_episodes,
     derive_seeds,
+    obs_shapes,
 )
 from oal.rl.networks import CandidateScorer, build_net, masked_argmax, to_tensors
 
@@ -124,7 +125,12 @@ class Trainer:
     def build_net(self) -> CandidateScorer:
         c = self.config
         return build_net(
-            self.seed, c.hidden, c.recurrent, c.gru_hidden, feature_names=self.env.feature_names
+            self.seed,
+            c.hidden,
+            c.recurrent,
+            c.gru_hidden,
+            feature_names=self.env.feature_names,
+            shapes=obs_shapes(self.env),
         )
 
     # -- budget -------------------------------------------------------------
@@ -164,6 +170,7 @@ class Trainer:
             "episodes": self.episodes,
             "transitions": self.transitions,
             "updates": self.updates,
+            "shapes": {k: list(v) for k, v in self.net.shapes.items()},
             "model": self.net.state_dict(),
             "optimizer": self.opt.state_dict(),
             "np_rng": rng_state(self.rng),
@@ -174,6 +181,11 @@ class Trainer:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if state["algo"] != self.algo:
             raise ValueError(f"checkpoint is {state['algo']}, trainer is {self.algo}")
+        saved = state.get("shapes")
+        if saved is None or obs_shapes(saved) != self.net.shapes:
+            raise ValueError(
+                f"checkpoint layout {saved} does not match the environment's {self.net.shapes}"
+            )
         mine = getattr(self.net, "presence_col", None)
         if mine is not None and not torch.equal(state["model"]["presence_col"], mine):
             raise ValueError("checkpoint was trained with a different history presence column")
@@ -206,6 +218,8 @@ def load_policy(path: str | Path, greedy: bool = True) -> RLPolicy:
     """Build an evaluation policy from any RL checkpoint."""
     state = torch.load(path, map_location="cpu", weights_only=False)
     c = state["config"]
+    if "shapes" not in state:
+        raise ValueError(f"{path} records no observation shapes; it predates env.shapes")
     col = state["model"].get("presence_col")
     net = build_net(
         0,
@@ -213,6 +227,7 @@ def load_policy(path: str | Path, greedy: bool = True) -> RLPolicy:
         c["recurrent"],
         c["gru_hidden"],
         presence_col=None if col is None else int(col),
+        shapes=obs_shapes(state["shapes"]),
     )
     net.load_state_dict(state["model"])
     return RLPolicy(net, state["algo"], greedy=greedy)

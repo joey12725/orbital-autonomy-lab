@@ -21,7 +21,14 @@ import json
 import sys
 from dataclasses import asdict, fields
 
-from oal.env import AbstainPolicy, RandomValidPolicy, backend_label, backend_name, env_factory
+from oal.env import (
+    AbstainPolicy,
+    RandomValidPolicy,
+    backend_label,
+    backend_name,
+    env_factory,
+    obs_shapes,
+)
 from oal.rl import TRAINERS, run_training
 from oal.train.common import (
     DEFAULT_EVAL_SEEDS,
@@ -125,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_sha256": file_digest(args.manifest),
         "schema_digest": trainer.env.schema_digest,
         "feature_names": trainer.env.feature_names,
+        "shapes": {k: list(v) for k, v in obs_shapes(trainer.env).items()},
         "controlled": controlled,
         "eval_seeds": args.eval_seeds,
         "resume": args.resume,

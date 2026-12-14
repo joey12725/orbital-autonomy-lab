@@ -1,16 +1,576 @@
-//! Batched Python environment over the engine (build with maturin).
-use numpy::{IntoPyArray, PyArray2};
-use pyo3::prelude::*;
+//! `oal_engine`: the batched Python environment over the engine (build with maturin).
+//!
+//! A thin binding over [`oal_batch::BatchEnv`]. Every call that advances episodes or fills a
+//! batch runs with the GIL released, on the environment's own rayon pool. Batch arrays are
+//! handed to numpy without a copy: the core fills flat buffers once from `to_tensors`, and the
+//! buffers become the arrays' memory. Every block shape comes from `oal_batch::layout::shapes`,
+//! which reads the contract's tensor constants.
 
-/// Smoke test for the build path: a zeroed `[rows, 32]` float32 array.
+use numpy::ndarray::{ArrayD, IxDyn};
+use numpy::{Element, IntoPyArray, PyReadonlyArray1};
+use oal_batch::{layout, Batch, BatchEnv, BatchError, Controlled, EpisodeOutcome};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::time::Instant;
+
+fn to_py(e: BatchError) -> PyErr {
+    match e {
+        BatchError::Invalid(m) => PyValueError::new_err(m),
+        BatchError::State(m) => PyRuntimeError::new_err(m),
+        e @ BatchError::Episodes(_) => PyRuntimeError::new_err(format!(
+            "{e}. The failed slots are done and have no outcome; the other episodes advanced. \
+             Call observe() for the current batch and reset_episodes() to reuse a failed slot."
+        )),
+    }
+}
+
+fn shape_of(name: &str) -> Vec<usize> {
+    layout::shapes()
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, s)| s)
+        .expect("known block")
+}
+
+fn array<T: Element>(py: Python<'_>, v: Vec<T>, shape: Vec<usize>) -> PyResult<Py<PyAny>> {
+    let a = ArrayD::from_shape_vec(IxDyn(&shape), v)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(a.into_pyarray(py).into_any().unbind())
+}
+
+fn block<T: Element>(py: Python<'_>, rows: usize, name: &str, v: Vec<T>) -> PyResult<Py<PyAny>> {
+    let mut shape = vec![rows];
+    shape.extend(shape_of(name));
+    array(py, v, shape)
+}
+
+/// One decision batch in `oal.obs/1` layout, plus `time_us`, the node-local observation time
+/// of each row in microseconds (harness metadata, not a model input).
+#[pyclass(module = "oal_engine", name = "Batch", frozen)]
+struct PyBatch {
+    rows: usize,
+    #[pyo3(get)]
+    keys: Py<PyAny>,
+    #[pyo3(get)]
+    self_job: Py<PyAny>,
+    #[pyo3(get)]
+    peers: Py<PyAny>,
+    #[pyo3(get)]
+    history: Py<PyAny>,
+    #[pyo3(get)]
+    candidates: Py<PyAny>,
+    #[pyo3(get)]
+    valid: Py<PyAny>,
+    #[pyo3(get)]
+    time_us: Py<PyAny>,
+}
+
+#[pymethods]
+impl PyBatch {
+    fn __len__(&self) -> usize {
+        self.rows
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Batch(rows={})", self.rows)
+    }
+}
+
+fn wrap(py: Python<'_>, b: Batch) -> PyResult<PyBatch> {
+    let n = b.rows;
+    Ok(PyBatch {
+        rows: n,
+        keys: block(py, n, "keys", b.keys)?,
+        self_job: block(py, n, "self_job", b.self_job)?,
+        peers: block(py, n, "peers", b.peers)?,
+        history: block(py, n, "history", b.history)?,
+        candidates: block(py, n, "candidates", b.candidates)?,
+        valid: block(py, n, "valid", b.valid)?,
+        time_us: array(py, b.time_us, vec![n])?,
+    })
+}
+
+/// A one-dimensional integer array from any array-like, as `i64`.
+fn int_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<i64>> {
+    let np = py.import("numpy")?;
+    let a = np.call_method1("asarray", (obj,))?;
+    let ndim: usize = a.getattr("ndim")?.extract()?;
+    let size: usize = a.getattr("size")?.extract()?;
+    if ndim != 1 {
+        return Err(PyValueError::new_err(format!(
+            "{what} must be one-dimensional, got {ndim} dimensions"
+        )));
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let kind: String = a.getattr("dtype")?.getattr("kind")?.extract()?;
+    if kind != "i" && kind != "u" {
+        return Err(PyValueError::new_err(format!(
+            "{what} must be integers, got dtype kind {kind:?}"
+        )));
+    }
+    if kind == "u" {
+        let max: u64 = a.call_method0("max")?.extract()?;
+        if max > i64::MAX as u64 {
+            return Err(PyValueError::new_err(format!(
+                "{what} holds a value above 2**63"
+            )));
+        }
+    }
+    let a = a.call_method1("astype", ("int64",))?;
+    let ro: PyReadonlyArray1<'_, i64> = a.extract()?;
+    Ok(ro.as_array().to_vec())
+}
+
+fn seed_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let np = py.import("numpy")?;
+    let a = np.call_method1("asarray", (obj,))?;
+    let size: usize = a.getattr("size")?.extract()?;
+    let ndim: usize = a.getattr("ndim")?.extract()?;
+    if ndim != 1 && size != 0 {
+        return Err(PyValueError::new_err("seeds must be one-dimensional"));
+    }
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    let kind: String = a.getattr("dtype")?.getattr("kind")?.extract()?;
+    match kind.as_str() {
+        "u" => {}
+        "i" => {
+            let min: i64 = a.call_method0("min")?.extract()?;
+            if min < 0 {
+                return Err(PyValueError::new_err("seeds must be non-negative"));
+            }
+        }
+        // Python ints above 2**63 arrive as an object array.
+        "O" => {
+            let v: Vec<u64> = obj.extract()?;
+            return Ok(v);
+        }
+        k => {
+            return Err(PyValueError::new_err(format!(
+                "seeds must be integers, got dtype kind {k:?}"
+            )))
+        }
+    }
+    let a = a.call_method1("astype", ("uint64",))?;
+    let ro: PyReadonlyArray1<'_, u64> = a.extract()?;
+    Ok(ro.as_array().to_vec())
+}
+
+fn choice_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<i16>> {
+    int_vector(py, obj, "choices")?
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            i16::try_from(c).map_err(|_| {
+                PyValueError::new_err(format!("row {i}: choice {c} is not -1 or a menu index"))
+            })
+        })
+        .collect()
+}
+
+fn index_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<usize>> {
+    int_vector(py, obj, what)?
+        .into_iter()
+        .map(|i| {
+            usize::try_from(i)
+                .map_err(|_| PyValueError::new_err(format!("{what}: {i} is negative")))
+        })
+        .collect()
+}
+
+fn controlled_of(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Controlled> {
+    let Some(obj) = obj else {
+        return Ok(Controlled::All);
+    };
+    if obj.is_none() {
+        return Ok(Controlled::All);
+    }
+    if let Ok(s) = obj.cast::<PyString>() {
+        let s = s.to_str()?;
+        return if s == "all" {
+            Ok(Controlled::All)
+        } else {
+            Err(PyValueError::new_err(format!(
+                "controlled must be \"all\" or a list of roles, got {s:?}"
+            )))
+        };
+    }
+    let roles: Vec<String> = obj
+        .extract()
+        .map_err(|_| PyValueError::new_err("controlled must be \"all\" or a list of role names"))?;
+    Ok(Controlled::Roles(
+        roles.into_iter().collect::<BTreeSet<_>>(),
+    ))
+}
+
+fn overrides_of(obj: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+    let mut out = Vec::new();
+    if let Some(d) = obj {
+        for (k, v) in d.iter() {
+            let key: String = k.extract()?;
+            let value = if v.is_instance_of::<PyBool>() {
+                if v.extract::<bool>()? {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_string()
+            } else {
+                v.str()?.to_str()?.to_string()
+            };
+            out.push(format!("{key}={value}"));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Many independent episodes of one manifest behind one decision batch.
+///
+/// `BatchEnv(manifest, num_episodes, controlled="all", workers=0, overrides=None)`.
+/// `manifest` is a path or TOML text; `controlled` is "all" or a list of roles (an empty list
+/// leaves every node to the manifest's rule policy); `workers=0` uses every logical CPU;
+/// `overrides` maps dotted manifest keys to values, for example
+/// `{"scenario.params.return_window_s": 12, "policy.default": "local_only"}`.
+#[pyclass(module = "oal_engine", name = "BatchEnv")]
+struct PyBatchEnv {
+    inner: Mutex<BatchEnv>,
+    rust_ns: Mutex<u128>,
+    num_episodes: usize,
+    workers: usize,
+    physics_digest: String,
+    scenario: String,
+}
+
+impl PyBatchEnv {
+    /// Runs `f` on the core with the GIL released and adds its time to `rust_seconds`.
+    fn detached<T: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut BatchEnv) -> T + Send,
+    ) -> PyResult<T> {
+        let mut guard = self
+            .inner
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("this BatchEnv is in use by another thread"))?;
+        let env: &mut BatchEnv = &mut guard;
+        let (out, ns) = py.detach(move || {
+            let t = Instant::now();
+            let out = f(env);
+            (out, t.elapsed().as_nanos())
+        });
+        if let Ok(mut total) = self.rust_ns.lock() {
+            *total += ns;
+        }
+        Ok(out)
+    }
+
+    fn held<T>(&self, f: impl FnOnce(&mut BatchEnv) -> T) -> PyResult<T> {
+        let mut guard = self
+            .inner
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("this BatchEnv is in use by another thread"))?;
+        Ok(f(&mut guard))
+    }
+}
+
+#[pymethods]
+impl PyBatchEnv {
+    #[new]
+    #[pyo3(signature = (manifest, num_episodes, controlled = None, workers = 0, overrides = None))]
+    fn new(
+        manifest: &str,
+        num_episodes: usize,
+        controlled: Option<&Bound<'_, PyAny>>,
+        workers: usize,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let sets = overrides_of(overrides)?;
+        let loaded = oal_batch::load_manifest(manifest, &sets).map_err(PyValueError::new_err)?;
+        let physics_digest = format!("{}", loaded.digests.physics);
+        let scenario = loaded.scenario.name.clone();
+        let env = BatchEnv::new(loaded, num_episodes, controlled_of(controlled)?, workers)
+            .map_err(to_py)?;
+        Ok(PyBatchEnv {
+            workers: env.workers(),
+            num_episodes,
+            inner: Mutex::new(env),
+            rust_ns: Mutex::new(0),
+            physics_digest,
+            scenario,
+        })
+    }
+
+    /// Starts every slot from `seeds` (u64[E]) and advances each to its first barrier.
+    fn reset(&self, py: Python<'_>, seeds: &Bound<'_, PyAny>) -> PyResult<PyBatch> {
+        let seeds = seed_vector(py, seeds)?;
+        let b = self
+            .detached(py, move |e| e.reset(&seeds))?
+            .map_err(to_py)?;
+        wrap(py, b)
+    }
+
+    /// Restarts the listed slots from new seeds and returns the whole current batch.
+    fn reset_episodes(
+        &self,
+        py: Python<'_>,
+        indices: &Bound<'_, PyAny>,
+        seeds: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBatch> {
+        let idx = index_vector(py, indices, "indices")?;
+        let seeds = seed_vector(py, seeds)?;
+        let b = self
+            .detached(py, move |e| e.reset_episodes(&idx, &seeds))?
+            .map_err(to_py)?;
+        wrap(py, b)
+    }
+
+    /// Applies one choice (i16, -1 to abstain) per row of the previous batch, then advances
+    /// every unfinished episode to its next barrier or its end.
+    fn step(&self, py: Python<'_>, choices: &Bound<'_, PyAny>) -> PyResult<PyBatch> {
+        let choices = choice_vector(py, choices)?;
+        let b = self
+            .detached(py, move |e| e.step(&choices))?
+            .map_err(to_py)?;
+        wrap(py, b)
+    }
+
+    /// The current batch without advancing. Required after `restore`.
+    fn observe(&self, py: Python<'_>) -> PyResult<PyBatch> {
+        let b = self.detached(py, |e| e.observe())?;
+        wrap(py, b)
+    }
+
+    /// Outcomes of the episodes that ended since the last call, as numpy arrays by key.
+    fn outcomes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let out = self.detached(py, |e| e.outcomes())?;
+        outcome_dict(py, &out)
+    }
+
+    /// Canonical JSON of the local records of the current batch, one string per row.
+    #[pyo3(signature = (rows = None))]
+    fn records_json(
+        &self,
+        py: Python<'_>,
+        rows: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<String>> {
+        let rows = match rows {
+            Some(r) if !r.is_none() => Some(index_vector(py, r, "rows")?),
+            _ => None,
+        };
+        self.held(|e| e.records_json(rows.as_deref()))?
+            .map_err(to_py)
+    }
+
+    /// What a rule policy chooses on each row of the current batch (i16), `name` or, when
+    /// omitted, the manifest's policy for the row's role.
+    #[pyo3(signature = (name = None))]
+    fn rule_choices(&self, py: Python<'_>, name: Option<&str>) -> PyResult<Py<PyAny>> {
+        let v = self.held(|e| e.rule_choices(name))?.map_err(to_py)?;
+        let n = v.len();
+        array(py, v, vec![n])
+    }
+
+    /// The serialized engine of one slot.
+    fn snapshot<'py>(&self, py: Python<'py>, episode: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let blob = self.held(|e| e.snapshot(episode))?.map_err(to_py)?;
+        Ok(PyBytes::new(py, &blob))
+    }
+
+    /// Replaces one slot by a snapshot. Call `observe()` before the next `step`.
+    fn restore(&self, py: Python<'_>, episode: usize, blob: &Bound<'_, PyBytes>) -> PyResult<()> {
+        let blob = blob.as_bytes().to_vec();
+        self.detached(py, move |e| e.restore(episode, &blob))?
+            .map_err(to_py)
+    }
+
+    /// Re-keys every exogenous random draw one slot makes from now on. Salt 0 is the episode's
+    /// own future; the same salt gives the same future.
+    fn reseed_future(&self, episode: usize, salt: u64) -> PyResult<()> {
+        self.held(|e| e.reseed_future(episode, salt))?
+            .map_err(to_py)
+    }
+
+    /// bool[E]: the slot has ended, failed, or was never reset.
+    #[getter]
+    fn done(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let v = self.held(|e| e.done())?;
+        let n = v.len();
+        array(py, v, vec![n])
+    }
+
+    /// i16 per row of the batch passed to the last `step`: the menu index actually applied
+    /// after revalidation and fallback, or -1 when no menu entry was applied.
+    #[getter]
+    fn last_applied(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let v = self.held(|e| e.last_applied().to_vec())?;
+        let n = v.len();
+        array(py, v, vec![n])
+    }
+
+    #[getter]
+    fn num_episodes(&self) -> usize {
+        self.num_episodes
+    }
+
+    /// Worker threads in this environment's pool.
+    #[getter]
+    fn workers(&self) -> usize {
+        self.workers
+    }
+
+    /// Wall seconds spent inside the Rust core with the GIL released, summed over calls.
+    #[getter]
+    fn rust_seconds(&self) -> f64 {
+        self.rust_ns.lock().map_or(0.0, |t| *t as f64 / 1e9)
+    }
+
+    #[getter]
+    fn scenario(&self) -> &str {
+        &self.scenario
+    }
+
+    /// Digest of the manifest's scenario, population, fidelity and policy blocks.
+    #[getter]
+    fn physics_digest(&self) -> &str {
+        &self.physics_digest
+    }
+
+    #[getter]
+    fn schema_digest(&self) -> String {
+        oal_contract::schema_digest()
+    }
+
+    /// Column names per float block: `{"self_job": [...], "peers": [...], ...}`.
+    #[getter]
+    fn feature_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        feature_dict(py)
+    }
+
+    /// Shape of one row of each block, without the batch axis.
+    #[getter]
+    fn shapes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        shape_dict(py)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "BatchEnv(scenario={:?}, num_episodes={}, workers={})",
+            self.scenario, self.num_episodes, self.workers
+        )
+    }
+}
+
+fn feature_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    for (block, cols) in layout::feature_names() {
+        d.set_item(block, PyList::new(py, cols)?)?;
+    }
+    Ok(d)
+}
+
+fn shape_dict(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    for (block, shape) in layout::shapes() {
+        d.set_item(block, PyTuple::new(py, shape)?)?;
+    }
+    Ok(d)
+}
+
+/// Reads one integer column of an episode outcome.
+type CountOf = fn(&EpisodeOutcome) -> i64;
+
+fn outcome_dict<'py>(py: Python<'py>, out: &[EpisodeOutcome]) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    let n = out.len();
+    let i64s = |f: fn(&EpisodeOutcome) -> i64| out.iter().map(f).collect::<Vec<i64>>();
+    let f64s = |f: fn(&EpisodeOutcome) -> f64| out.iter().map(f).collect::<Vec<f64>>();
+    d.set_item("episode", array(py, i64s(|o| o.episode as i64), vec![n])?)?;
+    d.set_item(
+        "seed",
+        array(
+            py,
+            out.iter().map(|o| o.seed).collect::<Vec<u64>>(),
+            vec![n],
+        )?,
+    )?;
+    d.set_item("split_share", array(py, f64s(|o| o.split_share), vec![n])?)?;
+    d.set_item(
+        "on_time_share",
+        array(py, f64s(|o| o.on_time_share), vec![n])?,
+    )?;
+    d.set_item(
+        "offered_value",
+        array(py, f64s(|o| o.offered_value), vec![n])?,
+    )?;
+    let counts: [(&str, CountOf); 11] = [
+        ("decisions", |o| o.decisions as i64),
+        ("fallbacks", |o| o.fallbacks as i64),
+        ("hard_violations", |o| o.hard_violations as i64),
+        ("abstentions", |o| o.abstentions as i64),
+        ("stale_choices", |o| o.stale_choices as i64),
+        ("timed_out", |o| o.timed_out as i64),
+        ("end_time_us", |o| o.end_time_us),
+        ("split_delivered", |o| o.split_delivered as i64),
+        ("on_time_cohort", |o| o.on_time_cohort as i64),
+        ("cohort_jobs", |o| o.cohort_jobs as i64),
+        ("duplicate_receipts", |o| o.duplicate_receipts as i64),
+    ];
+    for (k, f) in counts {
+        d.set_item(k, array(py, i64s(f), vec![n])?)?;
+    }
+    let np = py.import("numpy")?;
+    let digests: Vec<&str> = out.iter().map(|o| o.digest.as_str()).collect();
+    let kw = PyDict::new(py);
+    kw.set_item("dtype", "U64")?;
+    d.set_item("digest", np.call_method("array", (digests,), Some(&kw))?)?;
+    let kw = PyDict::new(py);
+    kw.set_item("dtype", "O")?;
+    let labels = np.call_method("empty", (n,), Some(&kw))?;
+    for (i, o) in out.iter().enumerate() {
+        let m = PyDict::new(py);
+        for ((node, seq), (qualifying, crossed)) in o.decision_map() {
+            m.set_item((node.0, seq), (qualifying, crossed))?;
+        }
+        labels.set_item(i, m)?;
+    }
+    d.set_item("decision_outcomes", labels)?;
+    Ok(d)
+}
+
+/// Rule policy names a manifest may give.
 #[pyfunction]
-fn probe<'py>(py: Python<'py>, rows: usize) -> Bound<'py, PyArray2<f32>> {
-    numpy::ndarray::Array2::<f32>::zeros((rows, 32)).into_pyarray(py)
+fn rule_policies() -> Vec<&'static str> {
+    oal_batch::rule_policies().to_vec()
+}
+
+/// Column names per float block of `oal.obs/1`.
+#[pyfunction]
+fn feature_names(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    feature_dict(py)
+}
+
+/// Shape of one row of each block of `oal.obs/1`, without the batch axis.
+#[pyfunction]
+fn shapes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    shape_dict(py)
 }
 
 #[pymodule]
 fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(probe, m)?)?;
+    m.add_class::<PyBatchEnv>()?;
+    m.add_class::<PyBatch>()?;
+    m.add_function(wrap_pyfunction!(rule_policies, m)?)?;
+    m.add_function(wrap_pyfunction!(feature_names, m)?)?;
+    m.add_function(wrap_pyfunction!(shapes, m)?)?;
+    m.add("OBS_SCHEMA", oal_contract::tensor::OBS_SCHEMA)?;
+    m.add("ABSTAIN", oal_batch::ABSTAIN)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

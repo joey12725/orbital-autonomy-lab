@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod bound;
 pub mod diagnostics;
 pub mod incident;
+pub mod labels;
 
 pub use bound::{feasibility_bound, Bound};
 pub use diagnostics::{diagnose, run_observed, Diagnostics, Observed, Paired};

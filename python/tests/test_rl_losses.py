@@ -12,16 +12,8 @@ import torch.nn.functional as F
 
 import oal.rl.ddqn as ddqn_mod
 import oal.rl.ippo as ippo_mod
-from oal.env import (
-    CAND_DIM,
-    HIST_DIM,
-    HIST_LEN,
-    MAX_CANDIDATES,
-    MAX_PEERS,
-    PEER_DIM,
-    SELF_DIM,
-    env_factory,
-)
+from oal.env import env_factory
+from oal.mock_env import CAND_DIM, HIST_DIM, HIST_LEN, MAX_CANDIDATES, MAX_PEERS, PEER_DIM, SELF_DIM
 from oal.rl import DDQNConfig, DDQNTrainer, IPPOConfig, IPPOTrainer
 from oal.rl.ddqn import double_dqn_target
 from oal.rl.ippo import advantages, ppo_loss

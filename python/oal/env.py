@@ -5,7 +5,11 @@ This module fixes how learners talk to `oal_engine.BatchEnv` (crates/README.md,
 
 - `DecisionBatch`: one row per pending decision, with the six `oal.obs/1` arrays.
 - `BatchEnv`: the Protocol both the native module and `MockSplitEnv` satisfy.
+- `obs_shapes`: the per-row block shapes an environment exposes as `env.shapes`.
+  Learners size themselves from these, never from fixed widths, so a wider
+  layout in the engine needs no edit here.
 - `make_env`: the native environment when `oal_engine` imports, otherwise the mock.
+- `rule_outcomes`: episodes decided entirely by one of the engine's rule policies.
 - `collect_episodes`: turns event-driven decisions into per-node semi-Markov
   transitions with the episode return attached only after the episode ends.
 
@@ -34,24 +38,22 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 OBS_SCHEMA = "oal.obs/1"
-SELF_DIM = 32
-MAX_PEERS = 4
-PEER_DIM = 12
-HIST_LEN = 8
-HIST_DIM = 8
-MAX_CANDIDATES = 8
-CAND_DIM = 12
 ABSTAIN = -1
 
+# Block names in layout order and their dtypes. Shapes are not fixed here: every
+# environment exposes `env.shapes` (block -> shape of one row, without the batch
+# axis), and learners size themselves from it, so a wider layout needs no edit.
+BLOCKS = ("keys", "self_job", "peers", "history", "candidates", "valid")
 OBS_FIELDS = ("self_job", "peers", "history", "candidates", "valid")
-OBS_SHAPES = {
-    "keys": ((3,), np.uint64),
-    "self_job": ((SELF_DIM,), np.float32),
-    "peers": ((MAX_PEERS, PEER_DIM), np.float32),
-    "history": ((HIST_LEN, HIST_DIM), np.float32),
-    "candidates": ((MAX_CANDIDATES, CAND_DIM), np.float32),
-    "valid": ((MAX_CANDIDATES,), np.bool_),
+OBS_DTYPES = {
+    "keys": np.uint64,
+    "self_job": np.float32,
+    "peers": np.float32,
+    "history": np.float32,
+    "candidates": np.float32,
+    "valid": np.bool_,
 }
+KEY_WIDTH = 3  # episode slot, node asset ID, node-local decision sequence
 REQUIRED_OUTCOME_KEYS = (
     "episode",
     "seed",
@@ -64,6 +66,57 @@ REQUIRED_OUTCOME_KEYS = (
     "digest",
 )
 
+Shapes = dict[str, tuple[int, ...]]
+
+
+def obs_shapes(source: Any) -> Shapes:
+    """The per-row block shapes of an environment (its `shapes` attribute) or of a
+    shapes mapping, checked for the structure `oal.obs/1` fixes: `keys` has three
+    columns, `peers`, `history` and `candidates` are two-dimensional, and `valid`
+    has one flag per candidate row."""
+    raw = getattr(source, "shapes", source)
+    if raw is None:
+        raise ValueError("the environment exposes no `shapes`")
+    shapes = {k: tuple(int(x) for x in raw[k]) for k in BLOCKS}
+    if shapes["keys"] != (KEY_WIDTH,):
+        raise ValueError(f"keys must have shape ({KEY_WIDTH},), got {shapes['keys']}")
+    for k in ("peers", "history", "candidates"):
+        if len(shapes[k]) != 2:
+            raise ValueError(f"{k} must be two-dimensional per row, got {shapes[k]}")
+    if len(shapes["self_job"]) != 1:
+        raise ValueError(f"self_job must be one-dimensional per row, got {shapes['self_job']}")
+    if shapes["valid"] != shapes["candidates"][:1]:
+        raise ValueError("valid must have one flag per candidate row")
+    return shapes
+
+
+def context_dim(shapes: Shapes, history_out: int | None = None) -> int:
+    """Width of [self_job, flattened peers, history encoding]; the history encoding
+    is the flattened window unless `history_out` gives an encoder width."""
+    s = obs_shapes(shapes)
+    hist = history_out if history_out is not None else int(np.prod(s["history"]))
+    return int(np.prod(s["self_job"])) + int(np.prod(s["peers"])) + hist
+
+
+def candidate_dim(shapes: Shapes) -> int:
+    """Features per menu entry."""
+    return obs_shapes(shapes)["candidates"][1]
+
+
+def menu_size(shapes: Shapes) -> int:
+    """Menu entries per row."""
+    return obs_shapes(shapes)["candidates"][0]
+
+
+def flat_feature_names(names: Any) -> list[str]:
+    """`array.column` names in layout order, from either form an environment may
+    give: a mapping of block -> column list, or the flat list itself."""
+    if names is None:
+        return []
+    if isinstance(names, dict):
+        return [f"{block}.{col}" for block, cols in names.items() for col in cols]
+    return [str(n) for n in names]
+
 
 # ----------------------------------------------------------------------------
 # Batches
@@ -74,8 +127,9 @@ REQUIRED_OUTCOME_KEYS = (
 class DecisionBatch:
     """Rows of pending decisions in `oal.obs/1` layout, sorted by episode, time, node, sequence.
 
-    `time_us` is an extension: the decision time of each row in microseconds,
-    or None when the backend does not expose it.
+    `time_us` is an extension: the node-local observation time of each row in
+    microseconds (harness metadata, not a model input), or None when the backend
+    does not expose it.
     """
 
     keys: np.ndarray
@@ -90,8 +144,9 @@ class DecisionBatch:
         return int(self.keys.shape[0])
 
     @classmethod
-    def empty(cls) -> DecisionBatch:
-        arrays = {k: np.zeros((0, *shape), dt) for k, (shape, dt) in OBS_SHAPES.items()}
+    def empty(cls, shapes: Shapes) -> DecisionBatch:
+        s = obs_shapes(shapes)
+        arrays = {k: np.zeros((0, *s[k]), OBS_DTYPES[k]) for k in BLOCKS}
         return cls(**arrays, time_us=np.zeros(0, np.int64))
 
     @classmethod
@@ -100,27 +155,36 @@ class DecisionBatch:
         if isinstance(obj, DecisionBatch):
             return obj
         arrays = {}
-        for name, (_, dt) in OBS_SHAPES.items():
-            arrays[name] = np.ascontiguousarray(np.asarray(getattr(obj, name)), dtype=dt)
+        for name in BLOCKS:
+            arrays[name] = np.ascontiguousarray(
+                np.asarray(getattr(obj, name)), dtype=OBS_DTYPES[name]
+            )
         t = getattr(obj, "time_us", None)
         return cls(**arrays, time_us=None if t is None else np.asarray(t, np.int64))
 
     def select(self, idx) -> DecisionBatch:
         return DecisionBatch(
-            **{k: getattr(self, k)[idx] for k in OBS_SHAPES},
+            **{k: getattr(self, k)[idx] for k in BLOCKS},
             time_us=None if self.time_us is None else self.time_us[idx],
         )
 
     def obs(self) -> dict[str, np.ndarray]:
         return {k: getattr(self, k) for k in OBS_FIELDS}
 
-    def validate(self) -> None:
-        """Check shapes, dtypes and finiteness against `oal.obs/1`. Raise ValueError."""
+    def shapes(self) -> Shapes:
+        """The per-row shapes this batch carries."""
+        return {k: tuple(getattr(self, k).shape[1:]) for k in BLOCKS}
+
+    def validate(self, shapes: Shapes | None = None) -> None:
+        """Check shapes, dtypes and finiteness against `oal.obs/1`, and against
+        `shapes` (usually `env.shapes`) when given. Raise ValueError."""
         b = len(self)
-        for name, (shape, dt) in OBS_SHAPES.items():
+        expected = obs_shapes(self.shapes() if shapes is None else shapes)
+        for name in BLOCKS:
             arr = getattr(self, name)
-            if arr.shape != (b, *shape):
-                raise ValueError(f"{name}: shape {arr.shape}, expected {(b, *shape)}")
+            dt = OBS_DTYPES[name]
+            if arr.shape != (b, *expected[name]):
+                raise ValueError(f"{name}: shape {arr.shape}, expected {(b, *expected[name])}")
             if arr.dtype != dt:
                 raise ValueError(f"{name}: dtype {arr.dtype}, expected {np.dtype(dt)}")
             if arr.dtype == np.float32 and not np.isfinite(arr).all():
@@ -141,6 +205,7 @@ class BatchEnv(Protocol):
     num_episodes: int
     feature_names: Any
     schema_digest: str
+    shapes: Any
 
     @property
     def done(self) -> np.ndarray: ...
@@ -175,11 +240,20 @@ class NativeEnv:
         self._inner = inner
 
     def __getattr__(self, name: str) -> Any:
-        # Optional extensions (observe, last_applied, reseed_future) pass through
-        # only when the native module provides them; otherwise AttributeError.
+        # Optional extensions (observe, last_applied, reseed_future, reset_episodes,
+        # rule_choices, ...) pass through only when the native module provides
+        # them; otherwise AttributeError.
+        if name.startswith("_"):
+            raise AttributeError(name)
         attr = getattr(self._inner, name)
         if name == "observe":
             return lambda: DecisionBatch.coerce(attr())
+        if name == "reset_episodes":
+            return lambda indices, seeds: DecisionBatch.coerce(
+                attr(np.asarray(indices, np.int64), np.asarray(seeds, np.uint64))
+            )
+        if name == "last_applied":
+            return np.asarray(attr, np.int16)
         return attr
 
     @property
@@ -204,6 +278,10 @@ class NativeEnv:
         return self._inner.feature_names
 
     @property
+    def shapes(self) -> Shapes:
+        return obs_shapes(self._inner)
+
+    @property
     def schema_digest(self) -> str:
         return str(self._inner.schema_digest)
 
@@ -214,7 +292,7 @@ class NativeEnv:
         return bytes(self._inner.snapshot(episode))
 
     def restore(self, episode: int, blob: bytes) -> None:
-        self._inner.restore(episode, blob)
+        self._inner.restore(episode, bytes(blob))
 
 
 EnvFactory = Callable[[int], BatchEnv]
@@ -227,12 +305,15 @@ def make_env(
     workers: int = 0,
     backend: str = "auto",
     mock_config=None,
+    overrides: dict[str, Any] | None = None,
 ) -> BatchEnv:
     """Create a batched environment.
 
     backend="auto" returns the native engine when `oal_engine` is importable and
     otherwise `MockSplitEnv`, with a warning. "native" and "mock" force a choice.
-    The mock reads only an optional `[mock]` table from the manifest.
+    The mock reads only an optional `[mock]` table from the manifest. `overrides`
+    maps dotted manifest keys to values (for example
+    `{"scenario.params.return_window_s": 12}`) and applies to the native engine only.
     """
     if backend not in ("auto", "native", "mock"):
         raise ValueError(f"unknown backend {backend!r}")
@@ -243,12 +324,15 @@ def make_env(
 
         if manifest is None:
             raise ValueError("the native engine needs a manifest")
-        inner = oal_engine.BatchEnv(
-            str(manifest), num_episodes, controlled=controlled, workers=workers
-        )
+        kwargs: dict[str, Any] = {"controlled": controlled, "workers": workers}
+        if overrides:
+            kwargs["overrides"] = dict(overrides)
+        inner = oal_engine.BatchEnv(str(manifest), num_episodes, **kwargs)
         return NativeEnv(inner)
     from oal.mock_env import MockConfig, MockSplitEnv
 
+    if overrides:
+        raise ValueError("manifest overrides apply to the native engine only")
     if backend == "auto":
         warnings.warn(
             "oal_engine is not importable; using MockSplitEnv. Mock numbers are not results.",
@@ -258,7 +342,14 @@ def make_env(
     return MockSplitEnv(num_episodes, controlled=controlled, workers=workers, config=cfg)
 
 
-def env_factory(manifest=None, backend="auto", controlled="all", mock_config=None) -> EnvFactory:
+def env_factory(
+    manifest=None,
+    backend="auto",
+    controlled="all",
+    mock_config=None,
+    workers: int = 0,
+    overrides: dict[str, Any] | None = None,
+) -> EnvFactory:
     """A factory `f(num_episodes) -> BatchEnv` with the other arguments fixed."""
 
     def f(num_episodes: int) -> BatchEnv:
@@ -268,11 +359,54 @@ def env_factory(manifest=None, backend="auto", controlled="all", mock_config=Non
                 manifest,
                 num_episodes,
                 controlled=controlled,
+                workers=workers,
                 backend=backend,
                 mock_config=mock_config,
+                overrides=overrides,
             )
 
     return f
+
+
+def rule_policies() -> tuple[str, ...]:
+    """Rule policies the native engine can run for uncontrolled nodes."""
+    import oal_engine
+
+    return tuple(oal_engine.rule_policies())
+
+
+def rule_outcomes(
+    manifest: str | Path,
+    policy: str,
+    seeds: Sequence[int],
+    overrides: dict[str, Any] | None = None,
+    workers: int = 0,
+) -> list[dict[str, Any]]:
+    """Run episodes in which every node is decided inside the engine by the rule
+    `policy` (no node is controlled from Python) and return one outcome row per
+    seed, in the order of `seeds`, shaped like `oal.train.evaluate.evaluate` rows
+    so rules pair seed by seed with learned policies."""
+    seeds = [int(s) for s in seeds]
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("seeds must be distinct")
+    env = make_env(
+        manifest,
+        len(seeds),
+        controlled=[],
+        workers=workers,
+        backend="native",
+        overrides={**(overrides or {}), "policy.default": policy},
+    )
+    batch = env.reset(np.array(seeds, np.uint64))
+    if len(batch):
+        raise RuntimeError("a rule-only environment exposed decision rows")
+    rows = {int(r["episode"]): r for r in outcome_rows(env.outcomes())}
+    out = []
+    for slot, seed in enumerate(seeds):
+        row = {k: v for k, v in rows[slot].items() if k not in ("episode", "decision_outcomes")}
+        row.update(seed=seed, policy=policy, transitions=0, policy_fallbacks=0)
+        out.append(row)
+    return out
 
 
 def backend_name(env: Any) -> str:

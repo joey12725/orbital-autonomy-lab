@@ -10,11 +10,11 @@ from oal.ranker.calibration import (
 )
 from oal.ranker.demonstrations import DemoConfig, DemoDataset, generate_demonstrations
 from oal.ranker.model import (
-    FEATURE_DIM,
     RankerConfig,
     RankerEnsemble,
     RankerPolicy,
     candidate_features,
+    feature_dim,
     load_ranker,
     predict_dataset,
     ranking_quality,
@@ -23,7 +23,6 @@ from oal.ranker.model import (
 )
 
 __all__ = [
-    "FEATURE_DIM",
     "DemoConfig",
     "DemoDataset",
     "RankerConfig",
@@ -34,6 +33,7 @@ __all__ = [
     "calibration_report",
     "candidate_features",
     "expected_calibration_error",
+    "feature_dim",
     "generate_demonstrations",
     "load_ranker",
     "predict_dataset",

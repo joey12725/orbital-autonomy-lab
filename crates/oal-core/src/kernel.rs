@@ -67,11 +67,27 @@ pub struct Kernel {
     pub(crate) cycle: CycleCheck,
     /// Neighbours beyond the record's peer bound and the alias space, logged at episode start.
     pub(crate) overflow: Vec<crate::world::PeerOverflow>,
+    /// Salt that re-keys exogenous random draws made from now on (`Engine::reseed_future`).
+    /// Zero keeps the episode's own draws.
+    #[serde(default)]
+    pub(crate) future_salt: u64,
 }
 
 impl Kernel {
     pub(crate) fn now(&self) -> Time {
         self.cur.time
+    }
+
+    /// The seed every exogenous random draw is keyed by. It is the episode seed until
+    /// `Engine::reseed_future` sets a nonzero salt; from then on draws come from a stream keyed
+    /// by the seed and the salt, so forks of one snapshot can differ in their hidden future
+    /// while every draw already made stays as it was.
+    pub(crate) fn draw_seed(&self) -> u64 {
+        if self.future_salt == 0 {
+            self.seed
+        } else {
+            crate::rng::draw(self.seed, "future-salt", self.future_salt, 0, 0)
+        }
     }
 
     pub(crate) fn asset(&self, n: NodeIx) -> AssetId {

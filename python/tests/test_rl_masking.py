@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from oal.env import DecisionBatch, env_factory
+from oal.env import DecisionBatch, env_factory, flat_feature_names
 from oal.mock_env import MockSplitEnv
 from oal.rl import DDQNConfig, DDQNTrainer, IPPOConfig, IPPOTrainer, RLPolicy
 from oal.rl.common import sample_rows
@@ -17,7 +17,9 @@ from oal.rl.networks import (
 )
 
 torch.set_num_threads(2)
-NAMES = MockSplitEnv(1).feature_names
+NAMES = flat_feature_names(MockSplitEnv(1).feature_names)
+SHAPES = MockSplitEnv(1).shapes
+HIST = SHAPES["history"]
 
 
 def random_masks(rng, n):
@@ -77,7 +79,7 @@ def test_policies_choose_valid_slots_on_mock():
 
 def test_rows_are_independent_of_batch_composition():
     for recurrent in (False, True):
-        net = build_net(0, 64, recurrent, 32, feature_names=NAMES)
+        net = build_net(0, 64, recurrent, 32, feature_names=NAMES, shapes=SHAPES)
         b = DecisionBatch.coerce(collect_batches(1)[0])
         obs = to_tensors(b.obs())
         with torch.no_grad():
@@ -90,9 +92,9 @@ def test_rows_are_independent_of_batch_composition():
 
 
 def test_gru_ignores_absent_history_slots():
-    net = build_net(0, 64, True, 32, feature_names=NAMES)
+    net = build_net(0, 64, True, 32, feature_names=NAMES, shapes=SHAPES)
     rng = np.random.default_rng(2)
-    h = rng.normal(size=(1, 8, 8)).astype(np.float32)
+    h = rng.normal(size=(1, *HIST)).astype(np.float32)
     h[0, :, 0] = 1.0
     h[0, :3] = 0.0  # three absent (padding) slots, then five events
     full = net.encode_history(torch.from_numpy(h))
@@ -104,14 +106,17 @@ def test_gru_presence_column_is_found_by_name():
     """The GRU gate follows `history.present` wherever the engine puts it."""
     hist = [n for n in NAMES if n.startswith("history.")]
     assert history_presence_column(NAMES) == hist.index("history.present")
+    assert history_presence_column(MockSplitEnv(1).feature_names, SHAPES) == hist.index(
+        "history.present"
+    )
     # Move the presence column to position 5 of the history block.
     moved = [n for n in hist if n != "history.present"]
     moved.insert(5, "history.present")
     names = [n for n in NAMES if not n.startswith("history.")] + moved
     assert history_presence_column(names) == 5
-    net = build_net(0, 64, True, 32, feature_names=names)
+    net = build_net(0, 64, True, 32, feature_names=names, shapes=SHAPES)
     rng = np.random.default_rng(2)
-    h = rng.normal(size=(1, 8, 8)).astype(np.float32)
+    h = rng.normal(size=(1, *HIST)).astype(np.float32)
     h[0, :, 5] = 1.0
     h[0, :3] = 0.0
     h[0, :3, 0] = 1.0  # column 0 is no longer the presence flag
@@ -121,7 +126,7 @@ def test_gru_presence_column_is_found_by_name():
     with pytest.raises(ValueError):
         history_presence_column([n for n in NAMES if n != "history.present"] + ["history.x"])
     with pytest.raises(ValueError):
-        build_net(0, 64, True, 32)  # no feature names: refuse rather than guess
+        build_net(0, 64, True, 32, shapes=SHAPES)  # no feature names: refuse rather than guess
 
 
 def test_recurrent_checkpoint_keeps_presence_column(tmp_path):

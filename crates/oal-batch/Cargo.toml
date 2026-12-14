@@ -1,0 +1,18 @@
+[package]
+name = "oal-batch"
+description = "Many episodes advanced in parallel behind one decision batch: the Rust core of oal_engine.BatchEnv."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true
+oal-core.workspace = true
+oal-scenario.workspace = true
+oal-policy.workspace = true
+oal-eval.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+oal-conformance = { path = "../oal-conformance" }

@@ -4,12 +4,13 @@ import numpy as np
 import pytest
 
 from oal.env import (
-    OBS_SHAPES,
+    OBS_DTYPES,
     DecisionBatch,
     collect_episodes,
     nstep_targets,
     returns_to_go,
 )
+from oal.mock_env import MOCK_SHAPES
 
 S = 1_000_000
 
@@ -26,7 +27,7 @@ ENDS = {2: [(1, 0.25, 20)], 3: [(0, 0.75, 30)]}
 
 def make_batch(rows):
     b = len(rows)
-    arrays = {k: np.zeros((b, *shape), dt) for k, (shape, dt) in OBS_SHAPES.items()}
+    arrays = {k: np.zeros((b, *shape), OBS_DTYPES[k]) for k, shape in MOCK_SHAPES.items()}
     arrays["valid"][:, :3] = True
     for i, (slot, node, seq, _, rid) in enumerate(rows):
         arrays["keys"][i] = (slot, node, seq)
@@ -40,6 +41,7 @@ class ScriptedEnv:
     num_episodes = 2
     feature_names: tuple = ()
     schema_digest = "scripted"
+    shapes = MOCK_SHAPES
 
     def __init__(self):
         self.step_no = 0
