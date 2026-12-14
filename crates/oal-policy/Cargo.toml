@@ -1,0 +1,10 @@
+[package]
+name = "oal-policy"
+description = "Rule policies. Depends on the policy contract only, never on the engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true

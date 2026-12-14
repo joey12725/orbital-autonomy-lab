@@ -1,0 +1,15 @@
+[package]
+name = "oal-conformance"
+description = "Golden fixtures, digests and cross-crate invariants for the shared engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true
+oal-core.workspace = true
+oal-orbit.workspace = true
+oal-scenario.workspace = true
+oal-policy.workspace = true
+oal-eval.workspace = true

@@ -1,0 +1,59 @@
+# Orbital Autonomy Lab: one headless engine from six spacecraft to a fleet.
+# experiments/fleet stays a standalone package with its own lockfile so the
+# documented `--manifest-path experiments/fleet/Cargo.toml --locked` commands
+# keep working unchanged. The engine uses it as a path dependency.
+[workspace]
+resolver = "2"
+members = [
+    "crates/oal-contract",
+    "crates/oal-core",
+    "crates/oal-orbit",
+    "crates/oal-scenario",
+    "crates/oal-policy",
+    "crates/oal-eval",
+    "crates/oal-conformance",
+    "crates/oal-cli",
+    "crates/oal-py",
+]
+# oal-py links against a Python interpreter; build it with maturin.
+default-members = [
+    "crates/oal-contract",
+    "crates/oal-core",
+    "crates/oal-orbit",
+    "crates/oal-scenario",
+    "crates/oal-policy",
+    "crates/oal-eval",
+    "crates/oal-conformance",
+    "crates/oal-cli",
+]
+exclude = ["experiments/fleet"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+oal-contract = { path = "crates/oal-contract" }
+oal-core = { path = "crates/oal-core" }
+oal-orbit = { path = "crates/oal-orbit" }
+oal-scenario = { path = "crates/oal-scenario" }
+oal-policy = { path = "crates/oal-policy" }
+oal-eval = { path = "crates/oal-eval" }
+fleet-sample = { path = "experiments/fleet" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+blake3 = "1"
+libm = "0.2"
+rayon = "1"
+proptest = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = 1
+
+[profile.test]
+opt-level = 1

@@ -1,0 +1,13 @@
+[package]
+name = "oal-core"
+description = "Engine kernel: one event loop for motion, communications, power, heat, compute and operations."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true
+serde.workspace = true
+blake3.workspace = true
+libm.workspace = true

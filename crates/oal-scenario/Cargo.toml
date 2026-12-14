@@ -1,0 +1,15 @@
+[package]
+name = "oal-scenario"
+description = "Scenario manifests, population binding, fixtures and randomized families."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true
+oal-core.workspace = true
+oal-orbit.workspace = true
+fleet-sample.workspace = true
+serde.workspace = true
+toml.workspace = true

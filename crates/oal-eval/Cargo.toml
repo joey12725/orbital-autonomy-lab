@@ -1,0 +1,12 @@
+[package]
+name = "oal-eval"
+description = "Scoring from the ledger: split delivery share, diagnostics and incident scores."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+oal-contract.workspace = true
+oal-core.workspace = true
+serde.workspace = true

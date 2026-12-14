@@ -1,0 +1,43 @@
+# Experiment design, training, inference and analysis around the Rust engine.
+# The engine itself is the native module `oal_engine`, built from
+# crates/oal-py with `maturin develop` (see python/README.md).
+[project]
+name = "oal"
+version = "0.1.0"
+description = "Orbital Autonomy Lab: training, evaluation and analysis around the shared Rust engine"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "numpy>=2.0",
+    "torch>=2.6",
+]
+
+[project.optional-dependencies]
+# Language-model fine-tuning and its CPU dry run. The GPU job on rented
+# hardware installs its own CUDA build of torch plus unsloth.
+qwen = ["transformers>=5", "peft>=0.20", "datasets>=4", "accelerate>=1", "safetensors"]
+# Hosted reference models. Never used by an onboard policy.
+hosted = ["openai>=2"]
+dev = ["pytest>=8", "ruff>=0.9", "maturin>=1.9"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["oal*"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

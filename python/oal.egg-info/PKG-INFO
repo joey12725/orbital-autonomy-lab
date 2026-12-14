@@ -1,0 +1,19 @@
+Metadata-Version: 2.4
+Name: oal
+Version: 0.1.0
+Summary: Orbital Autonomy Lab: training, evaluation and analysis around the shared Rust engine
+Requires-Python: <3.15,>=3.12
+Requires-Dist: numpy>=2.0
+Requires-Dist: torch>=2.6
+Provides-Extra: qwen
+Requires-Dist: transformers>=5; extra == "qwen"
+Requires-Dist: peft>=0.20; extra == "qwen"
+Requires-Dist: datasets>=4; extra == "qwen"
+Requires-Dist: accelerate>=1; extra == "qwen"
+Requires-Dist: safetensors; extra == "qwen"
+Provides-Extra: hosted
+Requires-Dist: openai>=2; extra == "hosted"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: ruff>=0.9; extra == "dev"
+Requires-Dist: maturin>=1.9; extra == "dev"

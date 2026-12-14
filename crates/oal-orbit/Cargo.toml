@@ -1,0 +1,11 @@
+[package]
+name = "oal-orbit"
+description = "Geometry: circular J2 orbits, eclipse, ground visibility and inter-satellite contact generation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libm.workspace = true
+serde.workspace = true

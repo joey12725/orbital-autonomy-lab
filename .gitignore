@@ -1,0 +1,10 @@
+/target/
+/target-*/
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+.pytest_cache/
+/python/.venv/
+/runs/
+*.so

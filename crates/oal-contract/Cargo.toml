@@ -1,0 +1,10 @@
+[package]
+name = "oal-contract"
+description = "Policy contract: time, identifiers, the local decision record and its codecs. No dependency on the engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
