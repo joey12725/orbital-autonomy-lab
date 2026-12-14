@@ -10,15 +10,29 @@
 #   3. arm the watchdog, BEFORE launch   7. pull artifacts early and every export_every_seconds
 #   4. launch one instance by name       8. final export, terminate, confirm, report
 #
-# Any failure after step 4 still runs the final export (bounded) and terminate-confirm
-# from the EXIT trap. The watchdog is a separate session (setsid) on this machine and
-# terminates the instance at the plan's deadline even if this script, the instance or
-# the training process hangs or dies. Keep this machine awake and online until the
-# summary prints "termination confirmed".
+# Any failure after step 4, and SIGHUP, SIGINT or SIGTERM to this script or its whole
+# process group (terminal closed, ^C, logout), still runs the final export (bounded)
+# and terminate-confirm from the EXIT trap. The trap ignores further signals, and the
+# log tee runs in its own session so a hangup cannot take the log pipe down with it.
+# SIGKILL, power loss or a sleeping machine skip the trap; the watchdog covers those.
+#
+# The watchdog is a separate session (setsid) on this machine and terminates the
+# instance at the plan's deadline even if this script, the instance or the training
+# process hangs or dies. It targets the run name and the instance id once known. This
+# script stops it only after the API has confirmed the termination of an instance it
+# actually returned. If the launch request failed and no instance appears within the
+# grace period, the watchdog stays armed until its deadline, because the provider can
+# still create the instance late. Keep this machine awake and online until the summary
+# prints "termination confirmed".
+#
+# Every run appends its planned and its estimated final cost to EXPORT_DIR/ledger.jsonl;
+# the preflight adds runs not yet reconciled in rental.json's prior spend.
 #
 # --rehearsal runs the identical sequence against the local mock API (mock_lambda.py),
 # with a local directory standing in for the instance and the CPU venv instead of a
-# GPU environment. Used by python/tests/test_qwen_launch_rehearsal.py.
+# GPU environment, and refuses any API base that is not on loopback. Used by
+# python/tests/test_qwen_launch_rehearsal.py. Rehearsal-only knobs for the failure
+# tests: OAL_REHEARSAL_API_TIMEOUT, OAL_REHEARSAL_GRACE_S, OAL_REHEARSAL_WATCHDOG_FIRE_S.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,17 +71,33 @@ SEEDS="$(python3 -c 'import json,sys; print(" ".join(map(str, json.load(open(sys
 RUN_NAME="oal-${CONFIG_NAME}-$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="$EXPORT_ROOT/$RUN_NAME"
 mkdir -p "$RUN_DIR/export" "$RUN_DIR/watchdog"
-exec > >(tee -a "$RUN_DIR/launch.log") 2>&1
+# tee in its own session: a hangup or ^C to this process group must not kill the log
+# pipe, or the first log line in finish() would die of SIGPIPE before terminate-confirm.
+exec > >(exec setsid tee -p -a "$RUN_DIR/launch.log") 2>&1
+TEE_PID=$!
 log "run $RUN_NAME mode=$MODE"
+LEDGER="$EXPORT_ROOT/ledger.jsonl"
 
 PF_FLAGS=(--online)
 FZ_FLAGS=()
+LEDGER_FLAGS=()
 WD_POLL=30
+REQUEST_TIMEOUT=20
+GRACE_S=300
+API_POLL=5
+WAIT_POLL=10
+WD_EXIT_WAIT=60   # seconds the watchdog gets to see a confirmed termination itself
 if [[ $MODE == rehearsal ]]; then
-  PF_FLAGS+=(--rehearsal); FZ_FLAGS+=(--rehearsal); WD_POLL=1
+  PF_FLAGS+=(--rehearsal); FZ_FLAGS+=(--rehearsal); LEDGER_FLAGS+=(--rehearsal); WD_POLL=1
   EXPORT_EVERY="${OAL_REHEARSAL_EXPORT_EVERY:-2}"
+  REQUEST_TIMEOUT="${OAL_REHEARSAL_API_TIMEOUT:-20}"
+  GRACE_S="${OAL_REHEARSAL_GRACE_S:-10}"
+  API_POLL=0.2; WAIT_POLL=0.2; WD_EXIT_WAIT=5
 fi
-API=(python3 "$HERE/lambda_api.py" --api-base "$API_BASE" --auth "$API_AUTH")
+API=(python3 "$HERE/lambda_api.py" --api-base "$API_BASE" --auth "$API_AUTH"
+     --request-timeout "$REQUEST_TIMEOUT")
+[[ $MODE == rehearsal ]] && API+=(--require-loopback)
+"${API[@]}" check-base >/dev/null || { log "refusing API base $API_BASE (https only; a rehearsal needs a loopback host)"; exit 2; }
 
 log "1/8 verify frozen manifest"
 python3 "$HERE/freeze.py" verify --manifest "$MANIFEST" "${FZ_FLAGS[@]}"
@@ -76,10 +106,18 @@ cp "$MANIFEST" "$RUN_DIR/manifest.json"
 log "2/8 preflight checklist and budget plan"
 python3 "$HERE/preflight.py" --rental "$RENTAL" --manifest "$MANIFEST" --run-dir "$RUN_DIR" "${PF_FLAGS[@]}"
 PLAN="$RUN_DIR/plan.json"
+# Recorded before anything is armed or launched, at the plan's maximum, so a run that
+# dies without a summary still counts against the month's limits.
+python3 "$HERE/budget.py" ledger-append --ledger "$LEDGER" --run "$RUN_NAME" --event planned \
+  --plan "$PLAN" --minutes "$(jget "$PLAN" max_billable_minutes)" "${LEDGER_FLAGS[@]}"
 
 log "3/8 arm watchdog before launch"
 T0="$(now)"   # taken before the launch request, so every deadline is early, never late
-FIRE_AT="$(add "$T0" "$(jget "$PLAN" offsets_s.watchdog_fire)")"
+WD_FIRE_OFFSET="$(jget "$PLAN" offsets_s.watchdog_fire)"
+if [[ $MODE == rehearsal && -n "${OAL_REHEARSAL_WATCHDOG_FIRE_S:-}" ]]; then
+  WD_FIRE_OFFSET="$OAL_REHEARSAL_WATCHDOG_FIRE_S"
+fi
+FIRE_AT="$(add "$T0" "$WD_FIRE_OFFSET")"
 TRAIN_DEADLINE="$(add "$T0" "$(jget "$PLAN" offsets_s.training_deadline)")"
 setsid nohup python3 "$HERE/watchdog.py" arm --api-base "$API_BASE" --auth "$API_AUTH" \
   --instance-name "$RUN_NAME" --deadline-unix "$FIRE_AT" --state-dir "$RUN_DIR/watchdog" \
@@ -118,33 +156,46 @@ pull() {  # copy job outputs off the instance; tolerate files vanishing mid-copy
 
 finish() {
   local rc=$?
+  trap '' HUP INT TERM PIPE   # a second hangup or ^C must not cut the teardown short
   set +e
   trap - EXIT
+  kill -0 "$TEE_PID" 2>/dev/null || exec >>"$RUN_DIR/launch.log" 2>&1
   if [[ $JOB_STARTED == 1 ]]; then log "8/8 final export"; pull; fi
   log "8/8 terminate and confirm"
   "${API[@]}" terminate-confirm --name "$RUN_NAME" ${INSTANCE_ID:+--id "$INSTANCE_ID"} \
-    --timeout-seconds 900 --poll-seconds "$([[ $MODE == rehearsal ]] && echo 0.2 || echo 5)" \
+    --timeout-seconds 900 --grace-seconds "$GRACE_S" --poll-seconds "$API_POLL" \
     >"$RUN_DIR/termination.json"
   local trc=$?
   T_END="$(now)"
-  for _ in $(seq 1 60); do kill -0 "$WD_PID" 2>/dev/null || break; sleep 1; done
-  if [[ $trc == 0 ]] && kill -0 "$WD_PID" 2>/dev/null; then
-    log "termination confirmed by API; stopping the watchdog deliberately (SIGKILL)"
-    kill -KILL "$WD_PID" 2>/dev/null
+  local wd_armed=0
+  if [[ $trc == 0 ]]; then
+    # Confirmed for instances the API actually returned: the watchdog normally sees
+    # them gone and exits by itself; stop it deliberately if it has not.
+    for _ in $(seq 1 "$WD_EXIT_WAIT"); do kill -0 "$WD_PID" 2>/dev/null || break; sleep 1; done
+    if kill -0 "$WD_PID" 2>/dev/null; then
+      log "termination confirmed by API; stopping the watchdog deliberately (SIGKILL)"
+      kill -KILL "$WD_PID" 2>/dev/null
+    fi
+  elif kill -0 "$WD_PID" 2>/dev/null; then
+    wd_armed=1
+    log "watchdog stays armed (pid $WD_PID) until $(date -u -d "@${FIRE_AT%.*}" +%FT%TZ); do not stop it"
   fi
-  python3 - "$RUN_DIR" "$T0" "$T_END" "$trc" "$rc" <<'PY'
+  python3 - "$RUN_DIR" "$T0" "$T_END" "$trc" "$rc" "$wd_armed" <<'PY'
 import json, math, sys
 from pathlib import Path
-run, t0, t_end, trc, rc = Path(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+run, t0, t_end = Path(sys.argv[1]), float(sys.argv[2]), float(sys.argv[3])
+trc, rc, wd_armed = int(sys.argv[4]), int(sys.argv[5]), sys.argv[6] == "1"
 plan = json.loads((run / "plan.json").read_text())
 term = json.loads((run / "termination.json").read_text() or "{}")
 wd = json.loads((run / "watchdog" / "watchdog.json").read_text())
 minutes = math.ceil((t_end - t0) / 60)
 rate = float(plan["rate_usd_per_hour"])
 summary = {
-    "termination_confirmed": bool(term.get("confirmed")),
+    "termination_confirmed": bool(term.get("confirmed")) and trc == 0,
+    "nothing_observed": bool(term.get("nothing_observed")),
     "instances": term.get("instances"),
     "watchdog_phase": wd.get("phase"),
+    "watchdog_left_armed": wd_armed,
     "launch_exit_code": rc,
     "estimated_billed_minutes_upper_bound": minutes,
     "estimated_compute_usd": round(minutes * rate / 60, 2),
@@ -154,8 +205,18 @@ summary = {
 (run / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 print(json.dumps(summary, indent=2))
 PY
-  if [[ $trc == 0 ]]; then log "termination confirmed"; else
-    log "TERMINATION NOT CONFIRMED: terminate $RUN_NAME in the Lambda dashboard now"; rc=1; fi
+  python3 "$HERE/budget.py" ledger-append --ledger "$LEDGER" --run "$RUN_NAME" --event finished \
+    --plan "$PLAN" --minutes "$(jget "$RUN_DIR/summary.json" estimated_billed_minutes_upper_bound)" \
+    --termination-confirmed "$([[ $trc == 0 ]] && echo true || echo false)" "${LEDGER_FLAGS[@]}" \
+    || log "LEDGER NOT UPDATED: add this run to $LEDGER by hand before the next rental"
+  if [[ $trc == 0 ]]; then log "termination confirmed"
+  elif [[ $trc == 3 ]]; then
+    log "NO INSTANCE OBSERVED for $RUN_NAME${INSTANCE_ID:+ (id $INSTANCE_ID)}: termination is NOT confirmed."
+    log "The launch request may still have created one. The watchdog stays armed; check the Lambda dashboard now."
+    rc=1
+  else
+    log "TERMINATION NOT CONFIRMED: terminate $RUN_NAME in the Lambda dashboard now"; rc=1
+  fi
   exit "$rc"
 }
 trap finish EXIT
@@ -164,12 +225,13 @@ log "4/8 launch $(jget "$RENTAL" instance_type) as $RUN_NAME"
 LAUNCH_JSON="$("${API[@]}" launch --name "$RUN_NAME" --region "$(jget "$RENTAL" region)" \
   --instance-type "$(jget "$RENTAL" instance_type)" --ssh-key-name "$(jget "$RENTAL" ssh_key_name)")"
 INSTANCE_ID="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["instance_ids"][0])' "$LAUNCH_JSON")"
+printf '%s\n' "$INSTANCE_ID" >>"$RUN_DIR/watchdog/instance_ids"   # the watchdog targets it too
 log "instance $INSTANCE_ID"
 
 log "5/8 wait for active and ship the frozen tree"
 STARTUP_S="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["minutes"]["startup"] * 60)' "$PLAN")"
-ACTIVE_JSON="$("${API[@]}" wait-active --id "$INSTANCE_ID" --timeout-seconds "$STARTUP_S" \
-  --poll-seconds "$([[ $MODE == rehearsal ]] && echo 0.2 || echo 10)")"
+ACTIVE_JSON="$("${API[@]}" wait-active --id "$INSTANCE_ID" --expect-name "$RUN_NAME" \
+  --timeout-seconds "$STARTUP_S" --poll-seconds "$WAIT_POLL")"
 IP="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["ip"])' "$ACTIVE_JSON")"
 REVISION="$(jget "$MANIFEST" git.revision)"
 DATA_DIR="$(jget "$MANIFEST" dataset.path)"

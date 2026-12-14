@@ -40,9 +40,55 @@ class IPPOConfig(TrainConfig):
 
 @dataclass
 class RecurrentIPPOConfig(IPPOConfig):
+    """Identical to IPPOConfig except for the history encoder, so neither
+    variant gets more updates per transition by default."""
+
     recurrent: bool = True
     gru_hidden: int = 32
-    epochs: int = 8
+
+
+def advantages(ret: np.ndarray, old_value: np.ndarray, normalize: bool) -> np.ndarray:
+    """Monte Carlo advantage A = R - V(o), optionally standardized over the wave."""
+    adv = np.asarray(ret, np.float64) - np.asarray(old_value, np.float64)
+    if normalize and adv.size > 1:
+        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    return adv.astype(np.float32)
+
+
+def ppo_loss(
+    scores: torch.Tensor,
+    value: torch.Tensor,
+    valid: torch.Tensor,
+    action: torch.Tensor,
+    old_logp: torch.Tensor,
+    adv: torch.Tensor,
+    ret: torch.Tensor,
+    clip: float,
+    value_coef: float,
+    entropy_coef: float,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Clipped-surrogate PPO loss with a value term and an entropy bonus:
+
+        L = -mean(min(r A, clip(r, 1-e, 1+e) A)) + c_v mean((V - R)^2) - c_e mean(H)
+
+    with r = pi(a|o) / pi_old(a|o) and H the entropy over valid slots. Returns the
+    loss and its terms (policy loss, value loss, entropy, clipped fraction).
+    """
+    logp_all = masked_log_softmax(scores, valid)
+    logp = logp_all.gather(1, action[:, None]).squeeze(1)
+    ratio = torch.exp(logp - old_logp)
+    surr = torch.minimum(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
+    pol_loss = -surr.mean()
+    v_loss = ((value - ret) ** 2).mean()
+    ent = masked_entropy(logp_all, valid).mean()
+    loss = pol_loss + value_coef * v_loss - entropy_coef * ent
+    clip_frac = ((ratio - 1).abs() > clip).float().mean()
+    return loss, {
+        "policy_loss": pol_loss,
+        "value_loss": v_loss,
+        "entropy": ent,
+        "clip_frac": clip_frac,
+    }
 
 
 class IPPOTrainer(Trainer):
@@ -67,9 +113,7 @@ class IPPOTrainer(Trainer):
         ret = returns_to_go(tr, 1.0)[keep].astype(np.float32)
         old_logp = tr.extras["logp"][keep]
         old_v = tr.extras["value"][keep]
-        adv = ret - old_v
-        if c.normalize_advantage and adv.size > 1:
-            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        adv = advantages(ret, old_v, c.normalize_advantage)
         obs_all = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
         act_all = tr.proposed[keep].astype(np.int64)
         n = int(keep.sum())
@@ -79,26 +123,26 @@ class IPPOTrainer(Trainer):
             for s in range(0, n, c.minibatch_size):
                 mb = perm[s : s + c.minibatch_size]
                 obs = to_tensors({k: v[mb] for k, v in obs_all.items()})
-                a = torch.from_numpy(act_all[mb])
                 scores, value = self.net.forward_obs(obs)
-                logp_all = masked_log_softmax(scores, obs["valid"])
-                logp = logp_all.gather(1, a[:, None]).squeeze(1)
-                ratio = torch.exp(logp - torch.from_numpy(old_logp[mb]))
-                adv_t = torch.from_numpy(adv[mb].astype(np.float32))
-                surr = torch.minimum(ratio * adv_t, ratio.clamp(1 - c.clip, 1 + c.clip) * adv_t)
-                pol_loss = -surr.mean()
-                v_loss = ((value - torch.from_numpy(ret[mb])) ** 2).mean()
-                ent = masked_entropy(logp_all, obs["valid"]).mean()
-                loss = pol_loss + c.value_coef * v_loss - c.entropy_coef * ent
+                loss, terms = ppo_loss(
+                    scores,
+                    value,
+                    obs["valid"],
+                    torch.from_numpy(act_all[mb]),
+                    torch.from_numpy(old_logp[mb]),
+                    torch.from_numpy(adv[mb]),
+                    torch.from_numpy(ret[mb]),
+                    c.clip,
+                    c.value_coef,
+                    c.entropy_coef,
+                )
                 self.opt.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), c.max_grad_norm)
                 self.opt.step()
                 self.updates += 1
-                stats["policy_loss"].append(float(pol_loss.detach()))
-                stats["value_loss"].append(float(v_loss.detach()))
-                stats["entropy"].append(float(ent.detach()))
-                stats["clip_frac"].append(float(((ratio - 1).abs() > c.clip).float().mean()))
+                for k, v in terms.items():
+                    stats[k].append(float(v.detach()))
         shares = [o["split_share"] for o in ro.outcomes]
         m = {
             "wave": self.wave,

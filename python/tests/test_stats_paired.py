@@ -195,3 +195,68 @@ def test_worst_tails_per_policy_in_points():
     tails = worst_tails(t)
     assert tails["a"].percentile == pytest.approx(5.0)
     assert tails["b"].bottom_mean == pytest.approx(50.0)
+
+
+def shared_seed_table(da, db, regimes=("a", "b"), seeds_b=None):
+    """Two regimes; regime b runs ``seeds_b`` (default: the same seeds as regime a)."""
+    seeds_b = range(len(db)) if seeds_b is None else seeds_b
+    rows = []
+    for reg, dd, seeds in ((regimes[0], da, range(len(da))), (regimes[1], db, seeds_b)):
+        for s, v in zip(seeds, dd, strict=True):
+            rows.append(
+                {"policy": "base", "scenario_family": "f", "regime": reg, "seed": s, "v": 0.0}
+            )
+            rows.append(
+                {"policy": "cand", "scenario_family": "f", "regime": reg, "seed": s, "v": v / 100}
+            )
+    return paired_table(tidy(rows), "v")
+
+
+def test_shared_seeds_across_regimes_are_resampled_together():
+    # The same 40 seeds swept across two regimes with identical differences: the
+    # aggregate carries no more information than one regime, so its interval must be as
+    # wide as one regime's, and n counts 40 independent scenarios, not 80.
+    d = np.random.default_rng(4).normal(3.0, 10.0, size=40)
+    t = shared_seed_table(d, d)
+    agg = regime_weighted_difference(t, "cand", "base", {"a": 0.5, "b": 0.5})
+    one = by_regime(t, "cand", "base")["a"]
+    assert agg.n == 40
+    assert agg.estimate == pytest.approx(one.estimate)
+    assert agg.upper - agg.lower == pytest.approx(one.upper - one.lower, rel=0.08)
+    # Distinct seeds per regime keep the stratified bootstrap and its count.
+    distinct = shared_seed_table(d, d, seeds_b=range(100, 140))
+    agg2 = regime_weighted_difference(distinct, "cand", "base", {"a": 0.5, "b": 0.5})
+    assert agg2.n == 80
+    assert agg2.upper - agg2.lower < 0.8 * (agg.upper - agg.lower)
+
+
+def test_shared_seed_aggregate_coverage():
+    # Correlated differences (0.64) on 30 shared seeds; nominal 95%.
+    rng = np.random.default_rng(3)
+    reps, covered = 300, 0
+    for r in range(reps):
+        z, e1, e2 = rng.normal(size=(3, 30))
+        da, db = 10 * (0.8 * z + 0.6 * e1), 10 * (0.8 * z + 0.6 * e2)
+        agg = regime_weighted_difference(
+            shared_seed_table(da, db),
+            "cand",
+            "base",
+            {"a": 0.5, "b": 0.5},
+            n_resamples=2000,
+            seed=r,
+        )
+        covered += agg.lower <= 0 <= agg.upper
+    assert covered / reps >= 0.91
+
+
+def test_partially_shared_seeds_keep_every_regime_in_every_resample():
+    rng = np.random.default_rng(6)
+    da, db = rng.normal(2, 5, size=30), rng.normal(6, 5, size=20)
+    t = shared_seed_table(da, db, seeds_b=range(10, 30))  # seeds 10..29 in both
+    agg = regime_weighted_difference(t, "cand", "base", {"a": 0.25, "b": 0.75})
+    assert agg.n == 30
+    assert agg.estimate == pytest.approx(0.25 * da.mean() + 0.75 * db.mean())
+    assert np.isfinite(agg.lower) and agg.lower < agg.estimate < agg.upper
+    # A zero-weight regime does not create clusters.
+    zero = regime_weighted_difference(t, "cand", "base", {"a": 1.0, "b": 0.0})
+    assert zero.n == t.n and zero.estimate == pytest.approx(da.mean())

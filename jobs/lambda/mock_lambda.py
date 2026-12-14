@@ -6,7 +6,13 @@ the watchdog, preflight and the launch rehearsal can be tested without
 contacting the real service. Status advances on reads: an instance becomes
 active after `boot_polls` reads and disappears `terminate_polls` reads after a
 terminate request. `fail_terminate` makes the next N terminate calls return
-HTTP 500, to test retries.
+HTTP 500, to test retries. Faults the real service can show, for the failure
+tests: `empty_listings` (the next N `GET /instances` return an empty list),
+`dataless_listings` (the next N return a 200 body without `data`),
+`launch_delay_s` (the launch request is answered, and the instance created,
+only after this delay, so a client with a shorter timeout gives up first) and
+`ghost_launch_after_s` (the launch request fails with HTTP 504 at once, but the
+instance is created this many seconds later).
 
     python3 mock_lambda.py serve --port-file PATH [--state-file PATH]
 
@@ -38,6 +44,10 @@ class MockState:
         self.fail_terminate = 0
         self.boot_polls = 1
         self.terminate_polls = 1
+        self.empty_listings = 0
+        self.dataless_listings = 0
+        self.launch_delay_s = 0.0
+        self.ghost_launch_after_s: float | None = None
         self.lock = threading.Lock()
         self.state_file: Path | None = None
         self._next = 0
@@ -130,10 +140,31 @@ def _make_handler(state: MockState):
             except ValueError:
                 self._send(400, {"error": {"code": "global/invalid-parameters"}})
                 return
+            path = self.path.split("?", 1)[0].rstrip("/").removeprefix("/api/v1")
+            if method == "POST" and path == "/instance-operations/launch":
+                if state.ghost_launch_after_s is not None:
+                    timer = threading.Timer(state.ghost_launch_after_s, self._ghost, (body,))
+                    timer.daemon = True
+                    timer.start()
+                    self._send(504, {"error": {"code": "mock/gateway-timeout"}})
+                    return
+                if state.launch_delay_s:
+                    time.sleep(state.launch_delay_s)  # outside the lock: other calls proceed
             with state.lock:
                 code, obj = self._route(method, body)
             state.dump()
             self._send(code, obj)
+
+        @staticmethod
+        def _ghost(body: dict) -> None:
+            with state.lock:
+                state._create(
+                    body.get("name", ""),
+                    body.get("instance_type_name", ""),
+                    body.get("region_name", ""),
+                    "booting",
+                )
+            state.dump()
 
         def _route(self, method: str, body: dict) -> tuple[int, dict]:
             path = self.path.split("?", 1)[0].rstrip("/")
@@ -150,6 +181,12 @@ def _make_handler(state: MockState):
                     }
                 }
             if method == "GET" and path == "/instances":
+                if state.dataless_listings > 0:
+                    state.dataless_listings -= 1
+                    return 200, {"note": "mock body without data"}
+                if state.empty_listings > 0:
+                    state.empty_listings -= 1
+                    return 200, {"data": []}
                 out = []
                 for inst in state.instances.values():
                     state._advance(inst)

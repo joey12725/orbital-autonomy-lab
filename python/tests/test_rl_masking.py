@@ -1,14 +1,23 @@
 """Masked action selection and the shared network's per-row independence."""
 
 import numpy as np
+import pytest
 import torch
 
 from oal.env import DecisionBatch, env_factory
+from oal.mock_env import MockSplitEnv
 from oal.rl import DDQNConfig, DDQNTrainer, IPPOConfig, IPPOTrainer, RLPolicy
 from oal.rl.common import sample_rows
-from oal.rl.networks import build_net, masked_argmax, masked_log_softmax, to_tensors
+from oal.rl.networks import (
+    build_net,
+    history_presence_column,
+    masked_argmax,
+    masked_log_softmax,
+    to_tensors,
+)
 
 torch.set_num_threads(2)
+NAMES = MockSplitEnv(1).feature_names
 
 
 def random_masks(rng, n):
@@ -68,7 +77,7 @@ def test_policies_choose_valid_slots_on_mock():
 
 def test_rows_are_independent_of_batch_composition():
     for recurrent in (False, True):
-        net = build_net(0, 64, recurrent, 32)
+        net = build_net(0, 64, recurrent, 32, feature_names=NAMES)
         b = DecisionBatch.coerce(collect_batches(1)[0])
         obs = to_tensors(b.obs())
         with torch.no_grad():
@@ -81,7 +90,7 @@ def test_rows_are_independent_of_batch_composition():
 
 
 def test_gru_ignores_absent_history_slots():
-    net = build_net(0, 64, True, 32)
+    net = build_net(0, 64, True, 32, feature_names=NAMES)
     rng = np.random.default_rng(2)
     h = rng.normal(size=(1, 8, 8)).astype(np.float32)
     h[0, :, 0] = 1.0
@@ -89,3 +98,38 @@ def test_gru_ignores_absent_history_slots():
     full = net.encode_history(torch.from_numpy(h))
     short = net.encode_history(torch.from_numpy(h[:, 3:]))
     torch.testing.assert_close(full, short)
+
+
+def test_gru_presence_column_is_found_by_name():
+    """The GRU gate follows `history.present` wherever the engine puts it."""
+    hist = [n for n in NAMES if n.startswith("history.")]
+    assert history_presence_column(NAMES) == hist.index("history.present")
+    # Move the presence column to position 5 of the history block.
+    moved = [n for n in hist if n != "history.present"]
+    moved.insert(5, "history.present")
+    names = [n for n in NAMES if not n.startswith("history.")] + moved
+    assert history_presence_column(names) == 5
+    net = build_net(0, 64, True, 32, feature_names=names)
+    rng = np.random.default_rng(2)
+    h = rng.normal(size=(1, 8, 8)).astype(np.float32)
+    h[0, :, 5] = 1.0
+    h[0, :3] = 0.0
+    h[0, :3, 0] = 1.0  # column 0 is no longer the presence flag
+    full = net.encode_history(torch.from_numpy(h))
+    short = net.encode_history(torch.from_numpy(h[:, 3:]))
+    torch.testing.assert_close(full, short)
+    with pytest.raises(ValueError):
+        history_presence_column([n for n in NAMES if n != "history.present"] + ["history.x"])
+    with pytest.raises(ValueError):
+        build_net(0, 64, True, 32)  # no feature names: refuse rather than guess
+
+
+def test_recurrent_checkpoint_keeps_presence_column(tmp_path):
+    from oal.rl import RecurrentIPPOConfig, RecurrentIPPOTrainer, load_policy
+
+    t = RecurrentIPPOTrainer(
+        env_factory(backend="mock"), RecurrentIPPOConfig(episodes_per_wave=2), 0
+    )
+    t.save(tmp_path / "r.pt")
+    pol = load_policy(tmp_path / "r.pt")
+    assert int(pol.net.presence_col) == history_presence_column(NAMES)

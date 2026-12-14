@@ -213,7 +213,9 @@ class RankerPolicy:
         self.std_max = std_max
         self.margin_min = margin_min
         self.trouble_max = trouble_max
-        self.fallback = as_act_fn(fallback or AbstainPolicy())
+        fallback = fallback or AbstainPolicy()
+        self.deterministic = bool(getattr(fallback, "deterministic", False))
+        self.fallback = as_act_fn(fallback)
         self.counts = {
             "decisions": 0,
             "fallbacks": 0,

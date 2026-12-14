@@ -1,15 +1,25 @@
 """Generate forked demonstrations, train the numerical ranker, check calibration
 and evaluate it against the rule on a fixed seed list.
 
-    python -m oal.train.ranker --manifest PATH --demo-seeds 0:200 --seed S --out DIR \
+    python -m oal.train.ranker --manifest PATH --demo-episodes 0:200 --seed S --out DIR \
         [--k 4] [--sample-prob 0.25] [--behaviour rule|random] [--val-fraction 0.2] \
         [--dataset demos.npz] [--epochs 60] [--std-max 0.05] [--margin-min 0.0] \
         [--trouble-max 1.0] [--eval-seeds 0:64] [--threads 2] [--backend auto|native|mock]
 
+Seeds: --demo-episodes are demonstration indices, mapped by `oal.env.demo_seeds`
+to episode seeds in the training namespace (top bit set), like RL training
+seeds. --eval-seeds are literal held-out seeds; the default 0:64 is the set the
+RL CLI evaluates on, so the families pair seed by seed. A run refuses to start
+when a demonstration seed, generated or loaded with --dataset, is an evaluation
+seed.
+
 Writes config.json, demos.npz (unless --dataset is given), metrics.jsonl (per
 member and epoch), calibration.json, checkpoints/ranker.pt, eval.jsonl and
-summary.json under DIR. Demonstration and fork transitions are reported as
-labeling cost, separately from evaluation.
+summary.json under DIR. Every JSONL row carries the backend (and the notice on
+the mock). Demonstration and fork transitions are reported as labeling cost,
+separately from evaluation. Calibration Brier scores are over the individual
+continuation outcomes; the error against the averaged targets is reported as
+`brier_vs_soft_target`.
 """
 
 from __future__ import annotations
@@ -21,7 +31,7 @@ from dataclasses import asdict
 
 import numpy as np
 
-from oal.env import AbstainPolicy, backend_name, env_factory
+from oal.env import AbstainPolicy, backend_label, backend_name, demo_seeds, env_factory
 from oal.ranker import (
     DemoConfig,
     DemoDataset,
@@ -34,7 +44,15 @@ from oal.ranker import (
     save_ranker,
     train_ranker,
 )
-from oal.train.common import MOCK_NOTICE, RunDir, file_digest, git_commit, parse_seeds, set_threads
+from oal.train.common import (
+    DEFAULT_EVAL_SEEDS,
+    MOCK_NOTICE,
+    RunDir,
+    file_digest,
+    git_commit,
+    parse_seeds,
+    set_threads,
+)
 from oal.train.evaluate import evaluate, paired_differences, summarize
 
 
@@ -47,14 +65,18 @@ def split_by_seed(ds: DemoDataset, val_fraction: float) -> tuple[DemoDataset, De
     return ds.subset(~is_val), ds.subset(is_val)
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="python -m oal.train.ranker",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--manifest", default=None)
-    ap.add_argument("--demo-seeds", default="0:200")
+    ap.add_argument(
+        "--demo-episodes",
+        default="0:200",
+        help="demonstration indices; seeds come from oal.env.demo_seeds (training namespace)",
+    )
     ap.add_argument("--dataset", default=None, help="reuse an existing demos.npz")
     ap.add_argument("--k", type=int, default=4, help="matched continuations per candidate")
     ap.add_argument("--sample-prob", type=float, default=0.25)
@@ -67,17 +89,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--std-max", type=float, default=0.05)
     ap.add_argument("--margin-min", type=float, default=0.0)
     ap.add_argument("--trouble-max", type=float, default=1.0)
-    ap.add_argument("--eval-seeds", default="10000:10064")
+    ap.add_argument(
+        "--eval-seeds",
+        default=DEFAULT_EVAL_SEEDS,
+        help="held-out evaluation seeds, shared by all families",
+    )
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--backend", default="auto", choices=["auto", "native", "mock"])
     ap.add_argument("--quiet", action="store_true")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     set_threads(args.threads)
     factory = env_factory(args.manifest, backend=args.backend)
     probe = factory(1)
     backend = backend_name(probe)
-    run = RunDir(args.out)
     demo_cfg = DemoConfig(
         k_continuations=args.k,
         sample_prob=args.sample_prob,
@@ -92,11 +121,17 @@ def main(argv: list[str] | None = None) -> int:
         margin_min=args.margin_min,
         trouble_max=args.trouble_max,
     )
-    demo_seeds = parse_seeds(args.demo_seeds)
     eval_seeds = parse_seeds(args.eval_seeds)
-    overlap = set(demo_seeds) & set(eval_seeds)
-    if overlap and args.dataset is None:
+    if args.dataset:
+        ds = DemoDataset.load(args.dataset)
+        episode_seeds = [int(x) for x in np.unique(ds.seed)]
+    else:
+        ds = None
+        episode_seeds = [int(x) for x in demo_seeds(parse_seeds(args.demo_episodes))]
+    overlap = set(episode_seeds) & set(eval_seeds)
+    if overlap:
         raise SystemExit(f"evaluation seeds overlap demonstration seeds: {sorted(overlap)[:5]}")
+    run = RunDir(args.out, label=backend_label(probe))
     config = {
         "seed": args.seed,
         "backend": backend,
@@ -104,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         "manifest_sha256": file_digest(args.manifest),
         "schema_digest": probe.schema_digest,
         "demo": asdict(demo_cfg),
-        "demo_seeds": args.demo_seeds,
+        "demo_episodes": None if args.dataset else args.demo_episodes,
         "dataset": args.dataset,
         "ranker": asdict(rcfg),
         "val_fraction": args.val_fraction,
@@ -116,11 +151,10 @@ def main(argv: list[str] | None = None) -> int:
         config["notice"] = MOCK_NOTICE
     run.write_json("config.json", config)
 
-    if args.dataset:
-        ds = DemoDataset.load(args.dataset)
-    else:
-        ds = generate_demonstrations(factory, demo_seeds, demo_cfg)
+    if ds is None:
+        ds = generate_demonstrations(factory, episode_seeds, demo_cfg)
         ds.save(run.path / "demos.npz")
+    k = int(ds.meta.get("config", {}).get("k_continuations", demo_cfg.k_continuations))
     train_ds, val_ds = split_by_seed(ds, args.val_fraction)
 
     def log(rec):
@@ -139,8 +173,12 @@ def main(argv: list[str] | None = None) -> int:
         pred = predict_dataset(ens, val_ds)
         m = val_ds.forked
         calib = {
-            "ontime": calibration_report(pred["ontime"].mean(0)[m], val_ds.ontime[m]),
-            "trouble": calibration_report(pred["trouble"].mean(0)[m], val_ds.trouble[m]),
+            "ontime": calibration_report(
+                pred["ontime"].mean(0)[m], val_ds.ontime[m], targets="fraction", continuations=k
+            ),
+            "trouble": calibration_report(
+                pred["trouble"].mean(0)[m], val_ds.trouble[m], targets="fraction", continuations=k
+            ),
             "share_mse": float(np.mean((pred["share"].mean(0)[m] - val_ds.share[m]) ** 2)),
             "ranking": ranking_quality(ens, val_ds),
         }
@@ -165,9 +203,13 @@ def main(argv: list[str] | None = None) -> int:
             k: ds.meta.get(k) for k in ("behaviour_transitions", "fork_transitions", "k_effective")
         },
         "calibration": {
-            k: (v["brier"] if isinstance(v, dict) and "brier" in v else v)
-            for k, v in calib.items()
-            if k != "notice"
+            name: (
+                {key: v[key] for key in ("brier", "brier_vs_soft_target", "continuations")}
+                if isinstance(v, dict) and "brier" in v
+                else v
+            )
+            for name, v in calib.items()
+            if name != "notice"
         },
         "evaluation": {
             "ranker": summarize(per_seed),

@@ -388,3 +388,195 @@ pub fn link_clear(a: &Asset, b: &Asset, params: &LinkParams, t_us: i64) -> bool 
         .eval(seconds(t_us))
         .ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::elements::{Elements, Gravity};
+    use crate::window::{scan, Found, Refine, Scratch, Span};
+    use crate::{MICROS, STATION_ID_BASE};
+
+    /// SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            lo + (hi - lo) * ((z >> 11) as f64 / (1u64 << 53) as f64)
+        }
+    }
+
+    fn random_orbit(rng: &mut Rng, gravity: Gravity) -> Orbit {
+        let e = Elements::from_degrees(
+            rng.uniform(300.0, 2000.0),
+            rng.uniform(0.0, 180.0),
+            rng.uniform(0.0, 360.0),
+            rng.uniform(0.0, 360.0),
+        );
+        Orbit::new(&e, gravity).unwrap()
+    }
+
+    fn random_station(rng: &mut Rng) -> Station {
+        Station::from_degrees(
+            STATION_ID_BASE,
+            rng.uniform(-89.0, 89.0),
+            rng.uniform(-180.0, 180.0),
+            rng.uniform(0.0, 30.0),
+        )
+    }
+
+    /// Check the two inequalities of the module documentation for every component of `m` at
+    /// `t` against the predicate itself at later times. `scale` sets the rounding allowance.
+    /// Returns how many (component, τ) cases were checked.
+    fn check_bounds<M: Margin>(label: &str, m: &M, t: f64, scale: f64) -> usize {
+        let s = m.eval(t);
+        let mut checked = 0;
+        for (k, c) in s.comps[..s.n].iter().enumerate() {
+            for tau in [0.25, 1.0, 3.0, 10.0, 30.0, 60.0, 150.0, 400.0, 1000.0] {
+                if tau > c.horizon {
+                    continue;
+                }
+                let later = m.eval(t + tau).comps[k].v;
+                let slack = 1e-9 * (scale + c.v.abs() + later.abs());
+                let upper = c.v + c.d_up * tau + 0.5 * c.g2 * tau * tau;
+                let lower = c.v + c.d_lo * tau - 0.5 * c.g2 * tau * tau;
+                assert!(
+                    later <= upper + slack,
+                    "{label} comp {k} t {t} τ {tau}: {later} above the upper bound {upper}"
+                );
+                assert!(
+                    later >= lower - slack,
+                    "{label} comp {k} t {t} τ {tau}: {later} below the lower bound {lower}"
+                );
+                checked += 1;
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn every_component_respects_its_slope_and_curvature_bounds() {
+        let mut rng = Rng(0x000B_00D5);
+        let env = Env {
+            earth_angle0_rad: 0.4,
+            sun: Sun {
+                // A fast Sun makes the Sun-rate terms of the shadow bound matter.
+                rate_rad_s: 3e-4,
+                ..Sun::default()
+            },
+        };
+        let mut checked = 0;
+        for case in 0..300 {
+            let gravity = if case % 2 == 0 {
+                Gravity::J2
+            } else {
+                Gravity::Spherical
+            };
+            let (oa, ob) = (
+                random_orbit(&mut rng, gravity),
+                random_orbit(&mut rng, gravity),
+            );
+            let st = random_station(&mut rng);
+            let params = LinkParams::new(rng.uniform(500.0, 12000.0), rng.uniform(-50.0, 300.0));
+            let ground = GroundMargin::new(&oa, &st, &env);
+            let shadow = ShadowMargin::new(&oa, &env.sun);
+            let link = LinkMargin::new(&oa, &ob, &params);
+            let link_scale = (oa.a_km() + ob.a_km()).powi(2);
+            for _ in 0..12 {
+                let t = rng.uniform(0.0, 86_400.0);
+                checked += check_bounds("ground", &ground, t, 1.0);
+                checked += check_bounds("shadow", &shadow, t, 1.0);
+                checked += check_bounds("link", &link, t, link_scale);
+            }
+        }
+        assert!(checked > 50_000, "{checked}");
+    }
+
+    /// A margin with its closed-form seeds removed: only the certified bounds decide where the
+    /// finder samples.
+    struct NoSeed<'a, M>(&'a M);
+
+    impl<M: Margin> Margin for NoSeed<'_, M> {
+        const ROUND: Rounding = M::ROUND;
+        fn eval(&self, t_s: f64) -> Sample {
+            self.0.eval(t_s)
+        }
+        fn summary(&self, t_s: f64) -> (f64, f64) {
+            self.0.summary(t_s)
+        }
+    }
+
+    fn windows_of<M: Margin>(m: &M, from: i64, to: i64, q: i64) -> Vec<Found> {
+        let span = Span {
+            s: from,
+            e: to,
+            hard_end: to,
+            from,
+            to,
+            skip_initial: false,
+        };
+        let mut out = Vec::new();
+        scan(m, &span, q, &mut Scratch::default(), |f| out.push(f));
+        out
+    }
+
+    /// Every instant at which the predicate holds, sampled every `step`, must lie in a reported
+    /// window widened by `step`.
+    fn assert_covers<M: Margin>(label: &str, m: &M, w: &[Found], from: i64, to: i64, step: i64) {
+        let mut t = from;
+        while t < to {
+            if m.eval(seconds(t)).ok() {
+                assert!(
+                    w.iter().any(|f| f.open - step <= t && t <= f.close + step),
+                    "{label}: true at {t} µs but in no window of {w:?}"
+                );
+            }
+            t += step;
+        }
+    }
+
+    #[test]
+    fn without_seeds_the_bounds_alone_find_near_grazing_contacts() {
+        let mut rng = Rng(0x06EA_21A6);
+        let env = Env::default();
+        let q = Refine::new(20_000).grid_us();
+        let step = 250_000;
+        let mut grazing = 0;
+        for case in 0..60 {
+            let o = random_orbit(&mut rng, Gravity::J2);
+            let mut st = random_station(&mut rng);
+            let (from, to) = (0, 8 * 3600 * MICROS);
+            // Raise the mask until the highest pass only just clears it.
+            let peak = {
+                let m = GroundMargin::new(&o, &st, &env);
+                let mut best = f64::MIN;
+                let mut t = from;
+                while t < to {
+                    best = best.max(m.summary(seconds(t)).1);
+                    t += 1_000_000;
+                }
+                best
+            };
+            if peak < 0.0 {
+                continue;
+            }
+            st.min_elevation_rad = (peak - rng.uniform(0.0, 0.01)).min(1.5);
+            let m = GroundMargin::new(&o, &st, &env);
+            let w = windows_of(&NoSeed(&m), from, to, q);
+            assert_covers(&format!("ground case {case}"), &m, &w, from, to, step);
+            grazing += w.iter().filter(|f| f.close - f.open < 60 * MICROS).count();
+            // Links limited by line of sight: grazing heights near the pair's lowest segment.
+            let ob = random_orbit(&mut rng, Gravity::J2);
+            let params = LinkParams::new(15_000.0, rng.uniform(0.0, 400.0));
+            let (a, b) = (&o, &ob);
+            let lm = LinkMargin::new(a, b, &params);
+            let w = windows_of(&lm, from, to, q);
+            assert_covers(&format!("link case {case}"), &lm, &w, from, to, step);
+        }
+        assert!(grazing >= 10, "only {grazing} grazing passes");
+    }
+}

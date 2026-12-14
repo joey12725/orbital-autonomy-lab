@@ -201,11 +201,15 @@ def simultaneous_bands(
     successes: ArrayLike,
     trials: ArrayLike,
     confidence: float = 0.95,
+    *,
+    family_size: int | None = None,
 ) -> GapBands:
     """Bonferroni-adjusted Clopper-Pearson intervals across the tested gaps.
 
-    Gaps with zero trials are untested and are removed; they do not count toward the
-    Bonferroni divisor.
+    Gaps with zero trials are untested and are removed; by default they do not count
+    toward the Bonferroni divisor. ``family_size`` sets the divisor explicitly, for
+    example to the union of gaps tested by any policy in one figure, so that every band
+    in it has the stated familywise level; it must be at least the number of tested gaps.
     """
     g = np.asarray(gaps, dtype=float)
     k = np.asarray(successes, dtype=float)
@@ -219,6 +223,10 @@ def simultaneous_bands(
     if len(np.unique(g)) != len(g):
         raise ValueError("each gap must appear once")
     m = max(1, len(g))
+    if family_size is not None:
+        if family_size < m:
+            raise ValueError(f"family_size {family_size} is below the {m} tested gaps")
+        m = int(family_size)
     per_gap = 1 - (1 - confidence) / m
     lo, hi = clopper_pearson_interval(k, n, per_gap)
     with np.errstate(divide="ignore", invalid="ignore"):

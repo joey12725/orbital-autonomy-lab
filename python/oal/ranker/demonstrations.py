@@ -22,10 +22,15 @@ Decision sampling is keyed by (config seed, episode seed, node, sequence), so a
 rerun produces identical targets. All fork transitions are counted as labeling
 cost, separately from the behaviour run.
 
+The continuation policy must be deterministic (it declares `deterministic =
+True`: each row's choice depends only on that row), otherwise continuation k
+would draw different random choices for different candidates and would not be
+matched. A stochastic policy is rejected.
+
 Engine requirements beyond crates/README.md: `observe()` after `restore`,
 `outcomes()["decision_outcomes"]`, and optionally `reseed_future`. Without
-`reseed_future` and with a deterministic continuation policy, the K
-continuations coincide; the dataset records `k_effective = 1` in that case.
+`reseed_future` the K continuations of a candidate coincide (the continuation
+policy is deterministic); the dataset records `k_effective = 1` in that case.
 """
 
 from __future__ import annotations
@@ -144,7 +149,13 @@ def generate_demonstrations(
         else:
             raise ValueError(f"unknown behaviour {config.behaviour!r}")
     behave = as_act_fn(behaviour_policy)
-    cont = as_act_fn(continuation_policy or AbstainPolicy())
+    continuation_policy = continuation_policy or AbstainPolicy()
+    if not getattr(continuation_policy, "deterministic", False):
+        raise ValueError(
+            "the continuation policy must be deterministic (declare deterministic = True); "
+            "a stochastic one would give candidates different draws in the same continuation"
+        )
+    cont = as_act_fn(continuation_policy)
     main = env_factory(1)
     forks: dict[int, Any] = {}
     reseed = None

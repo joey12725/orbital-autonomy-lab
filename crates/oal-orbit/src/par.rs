@@ -6,6 +6,34 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// Items per merge worker.
+const MERGE_GRAIN: usize = 1 << 16;
+
+#[cfg(test)]
+thread_local! {
+    /// Set by [`tests::with_fine_grain`]: every grain is one item, so small test inputs take the
+    /// parallel paths.
+    static FINE_GRAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Calls on this thread that went parallel.
+    pub(crate) static PARALLEL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The grain to use: `grain`, or one item in a fine-grain test.
+#[inline]
+fn grain_of(grain: usize) -> usize {
+    #[cfg(test)]
+    if FINE_GRAIN.with(|f| f.get()) {
+        return 1;
+    }
+    grain
+}
+
+#[inline]
+fn note_parallel() {
+    #[cfg(test)]
+    PARALLEL_CALLS.with(|c| c.set(c.get() + 1));
+}
+
 /// Split `0..n` into contiguous blocks, run `f` on each block on up to `threads` workers, and
 /// return the per-block results in block order. The output is independent of the thread count.
 /// At most one worker is started per `grain` items, so small inputs run on the calling thread.
@@ -15,10 +43,13 @@ pub(crate) fn map_parts<R: Send>(
     grain: usize,
     f: impl Fn(Range<usize>) -> Vec<R> + Sync,
 ) -> Vec<Vec<R>> {
-    let threads = threads.max(1).min(n.div_ceil(grain.max(1)).max(1));
+    let threads = threads
+        .max(1)
+        .min(n.div_ceil(grain_of(grain).max(1)).max(1));
     if threads == 1 || n < 2 {
         return vec![f(0..n)];
     }
+    note_parallel();
     let block = n.div_ceil(threads * 8).max(1);
     let blocks = n.div_ceil(block);
     let next = AtomicUsize::new(0);
@@ -76,9 +107,14 @@ where
     let parts: Vec<Vec<R>> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     let total: usize = parts.iter().map(Vec::len).sum();
     // One worker per 64k items at most.
-    let threads = threads.max(1).min(total.div_ceil(1 << 16).max(1));
+    let threads = threads
+        .max(1)
+        .min(total.div_ceil(grain_of(MERGE_GRAIN)).max(1));
     if parts.len() <= 1 {
         return parts.into_iter().next().unwrap_or_default();
+    }
+    if threads > 1 {
+        note_parallel();
     }
     // Splitters from evenly spaced samples of every part.
     let segments = (threads.max(1) * 4).min(total);
@@ -146,8 +182,18 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Run `f` with every grain set to one item on this thread, and return its result with the
+    /// number of calls that went parallel.
+    pub(crate) fn with_fine_grain<R>(f: impl FnOnce() -> R) -> (R, u64) {
+        let before = PARALLEL_CALLS.with(|c| c.get());
+        FINE_GRAIN.with(|g| g.set(true));
+        let r = f();
+        FINE_GRAIN.with(|g| g.set(false));
+        (r, PARALLEL_CALLS.with(|c| c.get()) - before)
+    }
 
     #[test]
     fn merge_equals_a_full_sort_for_any_thread_count() {
@@ -170,14 +216,21 @@ mod tests {
         }
         let mut expect: Vec<u64> = parts.concat();
         expect.sort_unstable();
+        assert!(
+            expect.len() < MERGE_GRAIN,
+            "the default grain would merge on one thread"
+        );
         for threads in [1, 2, 3, 8, 64] {
-            assert_eq!(
-                merge_sorted(parts.clone(), |v| *v, threads),
-                expect,
-                "threads {threads}"
-            );
+            let (got, parallel) = with_fine_grain(|| merge_sorted(parts.clone(), |v| *v, threads));
+            assert_eq!(got, expect, "threads {threads}");
+            assert_eq!(parallel > 0, threads > 1, "threads {threads}");
+            assert_eq!(merge_sorted(parts.clone(), |v| *v, threads), expect);
         }
-        let blocks = map_blocks(1000, 7, 10, |r| r.map(|i| i * 2).collect());
-        assert_eq!(blocks, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
+        for threads in [1, 2, 7, 64] {
+            let (blocks, parallel) =
+                with_fine_grain(|| map_blocks(1000, threads, 10, |r| r.map(|i| i * 2).collect()));
+            assert_eq!(blocks, (0..1000).map(|i| i * 2).collect::<Vec<_>>());
+            assert_eq!(parallel > 0, threads > 1, "threads {threads}");
+        }
     }
 }

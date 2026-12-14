@@ -15,14 +15,39 @@ fn orbit(alt: f64, inc: f64, raan: f64, u: f64, g: Gravity) -> Orbit {
 }
 
 #[test]
-fn period_at_560_km_matches_the_replay_window() {
-    // experiments/replay/window.json: "period_s": 5751.42270031632
+fn keplerian_period_at_560_km_matches_the_replay_window() {
+    // experiments/replay/window.json: "period_s": 5751.42270031632. This is the Keplerian
+    // period, 2π √(a³/μ): what the engine simulates only with J2 off.
     let p = orbit(560.0, 30.0, 0.0, 0.0, Gravity::J2).kepler_period_s();
     assert!((p - 5751.42).abs() < 0.01, "{p}");
     assert!((p - 5_751.422_700_316_32).abs() < 1e-6, "{p}");
     // With J2 off the nodal period is the Keplerian period.
     let s = orbit(560.0, 30.0, 0.0, 0.0, Gravity::Spherical);
     assert_eq!(s.nodal_period_s(), s.kepler_period_s());
+}
+
+#[test]
+fn j2_nodal_period_at_560_km_and_30_degrees() {
+    // u̇ = n [1 + 3/4 J2 (R/a)² (8 cos² i − 2)] (Vallado, secular J2 rates for e = 0), evaluated
+    // by hand: n = 1.092459e-3 rad/s, J2 (R/a)² = 9.149e-4, 8 cos² 30° − 2 = 4, so the nodal
+    // period 2π/u̇ is 5735.68 s, 15.74 s shorter than the Keplerian 5751.42 s.
+    let o = orbit(560.0, 30.0, 0.0, 0.0, Gravity::J2);
+    let p = o.nodal_period_s();
+    assert!((p - 5735.68).abs() < 0.005, "{p}");
+    // The propagation uses that rate: after one nodal period the spacecraft is back at the
+    // ascending node, which has regressed by Ω̇ P about the pole.
+    let t = (p * 1e6).round() as i64;
+    let (x, y, z) = {
+        let r = o.position_km(t);
+        (r[0], r[1], r[2])
+    };
+    let dn = o.raan_rate_rad_s() * p;
+    let a = o.a_km();
+    assert!((dn.to_degrees() + 6.4275 * p / DAY_S).abs() < 1e-5, "{dn}");
+    let expect = [a * dn.cos(), a * dn.sin(), 0.0];
+    for (got, want) in [x, y, z].iter().zip(expect) {
+        assert!((got - want).abs() < 0.01, "{:?} vs {expect:?}", [x, y, z]);
+    }
 }
 
 #[test]
@@ -92,7 +117,7 @@ fn interior(w: &[oal_orbit::Window]) -> Vec<oal_orbit::Window> {
 }
 
 #[test]
-fn eclipse_lasts_about_35_6_minutes_at_beta_zero() {
+fn eclipse_at_beta_zero_lasts_35_585_min_with_j2_off_and_35_524_min_with_j2() {
     let env = frozen_sun_env();
     // Sun on +x at the epoch, node on +x: the Sun lies in the orbit plane, beta = 0.
     let o = orbit(560.0, 30.0, 0.0, 0.0, Gravity::Spherical);
@@ -116,16 +141,103 @@ fn eclipse_lasts_about_35_6_minutes_at_beta_zero() {
         assert!(!in_shadow(&o, &env, x.open) && in_shadow(&o, &env, x.open + x.err));
         assert!(!in_shadow(&o, &env, x.close) && in_shadow(&o, &env, x.close - x.err));
     }
-    // With J2 on and the Sun moving the duration stays near the same value.
-    let j2 = Asset {
-        id: 0,
-        orbit: orbit(560.0, 30.0, 0.0, 0.0, Gravity::J2),
-    };
+    // With J2 on, the spacecraft turns about the instantaneous orbit normal at u̇ + Ω̇ cos i, not
+    // at n, so the same shadow arc takes 35.524 min at β = 0 (hand value: 2 acos √(1 − (R/a)²)
+    // / (u̇ + Ω̇ cos i) with u̇ = 2π / 5735.6797 s and Ω̇ = −6.42752°/day). The node regresses, so
+    // β drifts from zero; the analytic duration uses β at mid-shadow.
+    let j2o = orbit(560.0, 30.0, 0.0, 0.0, Gravity::J2);
+    let j2 = Asset { id: 0, orbit: j2o };
+    let rate = std::f64::consts::TAU / 5735.6797
+        - 6.427_52_f64.to_radians() / DAY_S * 30f64.to_radians().cos();
+    assert!((analytic_eclipse_s(o.a_km(), 0.0, rate) / 60.0 - 35.5244).abs() < 1e-4);
+    let w = interior(&shadow_windows(&[j2], &env, &refine, 0, 3 * 5752 * MICROS).unwrap());
+    assert!(w.len() >= 2, "{w:?}");
+    for x in &w {
+        let beta = j2o.beta_rad(&env.sun, (x.open + x.close) / 2);
+        let expect = analytic_eclipse_s(o.a_km(), beta, rate);
+        let d = x.duration_us() as f64 / 1e6;
+        assert!((d - expect).abs() < 0.005, "{d} vs {expect} s at β {beta}");
+    }
+    // With the Sun moving as well the duration stays near the same value.
     let w =
         interior(&shadow_windows(&[j2], &Env::default(), &refine, 0, 3 * 5752 * MICROS).unwrap());
     for x in &w {
         let d = x.duration_us() as f64 / 60e6;
         assert!((d - 35.6).abs() < 0.3, "{d} min");
+    }
+}
+
+#[test]
+fn the_sun_moves_east_along_an_ecliptic_tilted_by_the_obliquity() {
+    let sun = Sun::default();
+    let eps = 23.439_291_1_f64.to_radians();
+    let year_s = 365.256_363_004 * DAY_S;
+    // March equinox, June solstice, September equinox, December solstice.
+    for (k, want) in [
+        [1.0, 0.0, 0.0],
+        [0.0, eps.cos(), eps.sin()],
+        [-1.0, 0.0, 0.0],
+        [0.0, -eps.cos(), -eps.sin()],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let got = sun.direction(k as f64 * year_s / 4.0);
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-12, "quarter {k}: {got:?} vs {want:?}");
+        }
+    }
+    // Declination at the June solstice is +ε.
+    let june = sun.direction(year_s / 4.0);
+    assert!((june[2].asin() - eps).abs() < 1e-12);
+}
+
+#[test]
+fn eclipse_at_the_june_solstice_follows_the_tilted_sun() {
+    // On the June solstice the Sun is at (0, cos ε, sin ε). A 60° orbit whose normal is
+    // (0, ± sin 60°, cos 60°) then has β = ±(60° ∓ ε) by hand: Ω = 180° gives β = 60° + ε =
+    // 83.44°, above the critical 66.8°, so no eclipse; Ω = 0° gives β = −(60° − ε) = −36.56°
+    // and an eclipse of 2 acos(√(1 − (R/a)²) / cos β) / n. With no obliquity both would be
+    // β = ±60° and both would be eclipsed for 20.3 min.
+    let env = Env::default();
+    let eps = 23.439_291_1_f64.to_radians();
+    let t0 = (365.256_363_004 * DAY_S / 4.0 * 1e6).round() as i64;
+    let refine = Refine::new(1000);
+    let a = EARTH_RADIUS_KM + 560.0;
+    let n = (MU_KM3_S2 / a.powi(3)).sqrt();
+    let high = orbit(560.0, 60.0, 180.0, 0.0, Gravity::Spherical);
+    let beta = high.beta_rad(&env.sun, t0);
+    assert!((beta - (60f64.to_radians() + eps)).abs() < 1e-6, "{beta}");
+    let w = shadow_windows(
+        &[Asset { id: 1, orbit: high }],
+        &env,
+        &refine,
+        t0,
+        t0 + 4 * HOUR,
+    );
+    assert_eq!(w.unwrap(), vec![]);
+    let low = orbit(560.0, 60.0, 0.0, 0.0, Gravity::Spherical);
+    let beta = low.beta_rad(&env.sun, t0);
+    assert!((beta + (60f64.to_radians() - eps)).abs() < 1e-6, "{beta}");
+    let w = interior(
+        &shadow_windows(
+            &[Asset { id: 2, orbit: low }],
+            &env,
+            &refine,
+            t0,
+            t0 + 4 * HOUR,
+        )
+        .unwrap(),
+    );
+    assert!(w.len() >= 2, "{w:?}");
+    for x in &w {
+        // The static formula with β at mid-shadow. The Sun's own motion along the ecliptic
+        // (0.03° per pass) lengthens the shadow by about 0.4 s, which it ignores.
+        let mid = (x.open + x.close) / 2;
+        let expect = analytic_eclipse_s(a, low.beta_rad(&env.sun, mid), n);
+        let d = x.duration_us() as f64 / 1e6;
+        assert!((d - expect).abs() < 1.0, "{d} vs {expect}");
+        assert!((d / 60.0 - 32.3).abs() < 0.1, "{d}");
     }
 }
 
@@ -216,7 +328,7 @@ fn shadow_rolling_matches_one_shot() {
     for chunk in [7 * MINUTE, 33 * MINUTE] {
         let rolled: Vec<_> = oal_orbit::Rolling::new(
             oal_orbit::Source::Shadow {
-                assets: &assets,
+                assets: assets.clone().into(),
                 env,
             },
             refine,

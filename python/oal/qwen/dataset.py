@@ -7,6 +7,13 @@ A demonstration is one JSON line:
      "teacher": "rule/<name>" | "fork-v1" | "astra", "weight": <positive number>,
      "family": <optional string>}
 
+Menu ids must equal their index (0, 1, 2, ...), as the engine contract requires
+(crates/oal-contract: candidate id equals its index), so an id the model emits
+is the menu index the engine applies. The target is one of those indices. The
+contract also lets a policy abstain (choice -1, the manifest fallback applies);
+the language-model policy cannot express that, so a row with target -1 is
+rejected with its own reason, and the LM policy always picks a menu entry.
+
 `parent`, `episode` and `decision` identify the row for splitting and audit.
 They never reach a prompt: only `local` is rendered. `family` names an optional
 held-out group (an incident family or hardware mix).
@@ -49,6 +56,7 @@ from oal.qwen.render import (
 )
 
 DEMO_SCHEMA = 1
+ABSTAIN = -1  # crates/README.md: a choice is a menu index, or -1 to abstain
 SPLIT_SCHEME = "oal.split/1"
 SPLIT_BOUNDS = (7000, 8500, 10000)  # train < 7000 <= dev < 8500 <= test
 MAX_MENU = 8  # crates/README.md: candidates [B,8], choice in 0..8
@@ -209,8 +217,12 @@ def validate_row(row: Any) -> list[str]:
         errors.append(f"menu has {len(ids)} entries, more than {MAX_MENU}")
     if any(i >= MAX_MENU for i in ids):
         errors.append(f"menu ids must be below {MAX_MENU}")
+    if list(ids) != list(range(len(ids))):
+        errors.append(f"menu ids must equal their index 0..{len(ids) - 1}, got {list(ids)}")
     target = row.get("target")
-    if type(target) is not int or target not in ids:
+    if type(target) is int and target == ABSTAIN:
+        errors.append("target -1 (abstain) cannot be taught: the LM policy always picks an entry")
+    elif type(target) is not int or target not in ids:
         errors.append("target is not a menu id")
     if not isinstance(local.get("kind"), str):
         errors.append("local.kind must be a string")

@@ -10,7 +10,7 @@ One headless Rust event loop owns causality at every scale. This page fixes the 
 |---|---|---|
 | `crates/oal-contract` | serde only | Time, identifiers, the local decision record, candidate menu, `Policy` trait, and the tensor, text and byte codecs. **No dependency on the engine.** |
 | `crates/oal-core` | contract | The kernel. Event queue and ordering, world state, compute, communications, peer protocol, node-local knowledge, ground segment, power, heat, operations, ledger, digest, snapshot. |
-| `crates/oal-orbit` | libm | Circular J2 orbits, eclipse, ground visibility, inter-satellite line of sight, contact window generation and its exhaustive checks. No dependency on the kernel. |
+| `crates/oal-orbit` | libm, serde | Circular J2 orbits, eclipse, ground visibility, inter-satellite line of sight, contact window generation and its exhaustive checks. No dependency on the kernel. |
 | `crates/oal-scenario` | core, orbit, fleet-sample | Manifests (TOML), population binding by parent asset ID, the two fixtures, randomized scenario families. |
 | `crates/oal-policy` | **contract only** | Rule policies. A policy crate that cannot name `oal_core` cannot read world truth. |
 | `crates/oal-eval` | contract, core | Scores computed from the ledger after a run. |

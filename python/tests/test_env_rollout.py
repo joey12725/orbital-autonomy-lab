@@ -122,3 +122,39 @@ def test_rejects_wrong_choice_count():
 
     with pytest.raises(ValueError):
         collect_episodes(ScriptedEnv(), bad, [100, 101])
+
+
+class NoChoiceEnv(ScriptedEnv):
+    """Like ScriptedEnv, but the decision with row id 4 offers no valid slot."""
+
+    @staticmethod
+    def _mask(b):
+        b.valid[b.self_job[:, 0] == 4] = False
+        return b
+
+    def reset(self, seeds):
+        return self._mask(super().reset(seeds))
+
+    def step(self, choices):
+        return self._mask(super().step(choices))
+
+
+def test_bootstrap_skips_an_observation_without_choice():
+    """Chain (slot 0, node 10) = transitions 0, 3, 5 with returns 0.75. Transition 3
+    (row 4) offers no valid slot, so a 1-step target for transition 0 must not
+    bootstrap from it (an empty max) but extend to row 6."""
+    tr = collect_episodes(NoChoiceEnv(), policy, [100, 101]).transitions
+    assert not tr.next_valid[0].any()
+    g, boot, disc = nstep_targets(tr, n=1)
+    assert boot[0] == 3 and disc[0] == 1.0 and g[0] == 0.0
+    assert tr.next_self_job[boot[0], 0] == 6 and tr.next_valid[boot[0]].any()
+    # The old behaviour, kept behind the flag, bootstraps from the empty row.
+    _, boot_old, _ = nstep_targets(tr, n=1, extend_past_no_choice=False)
+    assert boot_old[0] == 0
+
+    from oal.rl.ddqn import nstep_items
+
+    items = nstep_items(tr, n=1, gamma=1.0)
+    first = int(np.flatnonzero(items["self_job"][:, 0] == 1)[0])
+    assert items["boot_self_job"][first, 0] == 6 and items["disc"][first] == 1.0
+    assert items["boot_valid"][first].any()

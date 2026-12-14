@@ -176,3 +176,105 @@ def test_cli_list_and_quote_against_mock():
         quote = json.loads(run("quote", "--instance-type", "gpu_1x_a100"))
     assert [(i["name"], i["status"]) for i in listed] == [("job-h", "active")]
     assert quote["rate_usd_per_hour"] == "1.99"
+
+
+# --- failure paths: listings that lie, names that never match, late instances -------
+
+
+@pytest.mark.parametrize("fault", ["empty_listings", "dataless_listings"])
+def test_one_bad_listing_does_not_end_the_watch(tmp_path, fault):
+    with mock_mod.MockLambda(KEY) as mock:
+        inst = mock.state.add_instance("job-i")
+        deadline = time.time() + 1.5
+        dog = make_dog(mock, tmp_path, deadline_unix=deadline, instance_name="job-i")
+        result = {}
+        t = threading.Thread(target=lambda: result.setdefault("rc", dog.run()))
+        t.start()
+        time.sleep(0.4)  # the watchdog has seen the instance by now
+        setattr(mock.state, fault, 1)
+        t.join(timeout=15)
+        snap = mock.state.snapshot()["instances"][inst["id"]]
+    assert result["rc"] == wd_mod.EXIT_CONFIRMED
+    assert snap["status"] == "terminated" and snap["_terminate_requested_unix"] >= deadline
+
+
+@pytest.mark.parametrize("fault", ["empty_listings", "dataless_listings"])
+def test_terminate_confirm_survives_one_bad_listing(fault):
+    with mock_mod.MockLambda(KEY) as mock:
+        inst = mock.state.add_instance("job-j")
+        setattr(mock.state, fault, 1)
+        api = api_mod.LambdaAPI(mock.url, KEY)
+        result = api_mod.terminate_and_confirm(
+            api, name="job-j", instance_id=None, timeout_s=10, poll_s=0.05
+        )
+        status = mock.state.snapshot()["instances"][inst["id"]]["status"]
+    assert result["confirmed"] and result["instances"] == [inst["id"]]
+    assert status == "terminated"
+
+
+def test_listing_without_data_is_an_error_not_an_empty_account():
+    with mock_mod.MockLambda(KEY) as mock:
+        mock.state.dataless_listings = 1
+        api = api_mod.LambdaAPI(mock.url, KEY)
+        with pytest.raises(api_mod.ApiError, match="data"):
+            api.list_instances()
+
+
+def test_fire_without_ever_seeing_the_target_is_unconfirmed(tmp_path):
+    with mock_mod.MockLambda(KEY) as mock:
+        inst = mock.state.add_instance("job-k-renamed-by-provider")
+        rc = make_dog(
+            mock, tmp_path, deadline_unix=time.time() + 0.2, instance_name="job-k",
+            confirm_timeout_s=1.0,
+        ).run()  # fmt: skip
+        status = mock.state.snapshot()["instances"][inst["id"]]["status"]
+    state = json.loads((tmp_path / "wd" / "watchdog.json").read_text())
+    assert rc == wd_mod.EXIT_UNCONFIRMED and state["phase"] == "unconfirmed"
+    assert (tmp_path / "wd" / "ALERT").exists() and status == "active"
+
+
+def test_announced_instance_id_covers_an_instance_whose_name_differs(tmp_path):
+    with mock_mod.MockLambda(KEY) as mock:
+        inst = mock.state.add_instance("job-l-renamed-by-provider")
+        (tmp_path / "wd").mkdir()
+        (tmp_path / "wd" / wd_mod.ANNOUNCED_IDS).write_text(inst["id"] + "\n")
+        rc = make_dog(mock, tmp_path, deadline_unix=time.time() + 0.3, instance_name="job-l").run()
+        status = mock.state.snapshot()["instances"][inst["id"]]["status"]
+    assert rc == wd_mod.EXIT_CONFIRMED and status == "terminated"
+
+
+def test_terminate_confirm_waits_for_an_instance_that_appears_late():
+    with mock_mod.MockLambda(KEY) as mock:
+        late = threading.Timer(0.6, mock.state.add_instance, ("job-m",))
+        late.start()
+        api = api_mod.LambdaAPI(mock.url, KEY)
+        result = api_mod.terminate_and_confirm(
+            api, name="job-m", instance_id=None, timeout_s=10, poll_s=0.05, grace_s=3
+        )
+        (inst,) = mock.state.snapshot()["instances"].values()
+    assert result["confirmed"] and result["instances"] == [inst["id"]]
+    assert inst["status"] == "terminated"
+
+
+def test_terminate_confirm_never_confirms_what_it_never_saw():
+    with mock_mod.MockLambda(KEY) as mock:
+        api = api_mod.LambdaAPI(mock.url, KEY)
+        result = api_mod.terminate_and_confirm(
+            api, name="job-n", instance_id="mock-9999", timeout_s=5, poll_s=0.05, grace_s=0.3
+        )
+        env = {**os.environ, "LAMBDA_API_KEY": KEY}
+        cli = subprocess.run(
+            [sys.executable, str(LAMBDA_DIR / "lambda_api.py"), "--api-base", mock.url,
+             "terminate-confirm", "--name", "job-n", "--grace-seconds", "0.3",
+             "--poll-seconds", "0.05"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )  # fmt: skip
+    assert result["confirmed"] is False and result["nothing_observed"] is True
+    assert cli.returncode == api_mod.EXIT_NOTHING_OBSERVED
+    assert json.loads(cli.stdout)["nothing_observed"] is True
+
+
+def test_client_can_be_restricted_to_loopback():
+    api_mod.LambdaAPI("http://127.0.0.1:9/api/v1", KEY, require_loopback=True)
+    with pytest.raises(ValueError, match="loopback"):
+        api_mod.LambdaAPI("https://example.invalid/api/v1", KEY, require_loopback=True)

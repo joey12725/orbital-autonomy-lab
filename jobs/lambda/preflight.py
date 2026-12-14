@@ -13,6 +13,7 @@ never printed or written.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import shutil
@@ -78,15 +79,41 @@ def rental_fields(rental: dict, rehearsal: bool) -> tuple[bool, str]:
         missing.append("seed_indices must be a non-empty list of integers")
     if type(rental.get("export_every_seconds")) is not int or rental["export_every_seconds"] < 60:
         missing.append("export_every_seconds must be an integer >= 60")
+    includes = rental.get("prior_spend", {}).get("includes_runs", [])
+    if not isinstance(includes, list) or not all(isinstance(r, str) for r in includes):
+        missing.append("prior_spend.includes_runs must be a list of run names")
     resume = rental.get("resume_from")
     if resume is not None:
         path = Path(os.path.expanduser(str(resume)))
         path = path if path.is_absolute() else freeze.REPO / path
         if not any(path.glob("seed-*/LATEST")):
             missing.append("resume_from has no seed-*/LATEST checkpoint")
+        if not rehearsal:
+            problem = resume_torch_problem(path, str(torch.get("version", "")))
+            if problem:
+                missing.append(problem)
     if missing:
         return False, "missing or invalid: " + ", ".join(missing)
     return True, f"{rental['instance_type']} in {rental['region']}"
+
+
+def resume_torch_problem(export: Path, pinned: str) -> str | None:
+    """A resumed run must use the torch build that wrote its checkpoints.
+
+    Resume is bit-exact only on CPU (established by the dry run); on CUDA it at
+    least needs the same torch version. The earlier run's env/torch.json records it.
+    """
+    try:
+        used = str(json.loads((export / "env" / "torch.json").read_text())["torch"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "resume_from has no readable env/torch.json to compare the torch version"
+    same = used == pinned if "+" in pinned else used.split("+")[0] == pinned
+    return None if same else f"resume_from was trained with torch {used}, rental pins {pinned}"
+
+
+def export_root(rental: dict) -> Path:
+    d = Path(os.path.expanduser(str(rental.get("export_dir", ""))))
+    return (d if d.is_absolute() else freeze.REPO / d).resolve()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -126,15 +153,20 @@ def main(argv: list[str] | None = None) -> int:
         m = ctx["manifest"]
         cfg_path = (freeze.REPO / rental["config"]).resolve()
         same = freeze.file_sha256(cfg_path) == m["config"]["sha256"]
-        pinned = m["config"]["pinned"] or args.rehearsal
+        pinned = freeze.config_entry(cfg_path, freeze.REPO)["pinned"] or args.rehearsal
+        errors = freeze.config_problems(
+            json.loads(cfg_path.read_text()), for_launch=not args.rehearsal
+        )
         detail = (
             f"{m['config']['name']} model {m['config']['model_id']}@{m['config']['model_revision']}"
         )
         if not same:
             detail = "rental config is not the frozen config"
+        elif errors:
+            detail = "trainer would refuse the config: " + "; ".join(errors)
         elif not pinned:
-            detail = "model id or revision still TODO-PIN"
-        return same and pinned, detail
+            detail = "model id or revision not pinned (revision must be a 40-character hash)"
+        return same and pinned and not errors, detail
 
     cl.check("rental config is the frozen, pinned config", config_matches)
 
@@ -144,12 +176,14 @@ def main(argv: list[str] | None = None) -> int:
     cl.check("API key in environment", key_present)
 
     def base_ok():
-        base = check_base(rental["api_base"])
+        # A rehearsal must never reach a real provider: it would rent a real GPU
+        # while the job runs in a local directory.
+        base = check_base(rental["api_base"], require_loopback=args.rehearsal)
         if not args.rehearsal and not base.startswith("https://"):
             return False, "real launch requires an https API base"
         return True, base
 
-    cl.check("API base is safe", base_ok)
+    base_passed = cl.check("API base is safe", base_ok)
 
     def tools():
         need = ["python3", "setsid"] + ([] if args.rehearsal else ["ssh", "rsync", "git"])
@@ -186,6 +220,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.online:
 
         def api_online():
+            if not base_passed:
+                return False, "not contacted: the API base failed its check"
             api = LambdaAPI(
                 rental["api_base"], os.environ[API_KEY_ENV], auth=rental.get("api_auth", "basic")
             )
@@ -200,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
         cl.check("provider API reachable, no stray instances", api_online)
 
         def quote_matches():
+            if "api" not in ctx:
+                return False, "not checked: the provider API was not reached"
             cents = ctx["api"].price_cents_per_hour(rental["instance_type"])
             quoted = budget.money(rental["quote"]["rate_usd_per_hour"])
             listed = budget.Fraction(cents, 100)
@@ -220,15 +258,41 @@ def main(argv: list[str] | None = None) -> int:
             "api_key_present": bool(os.environ.get(API_KEY_ENV, "").strip()),
         }
         ctx["controls"] = controls
-        plan = budget.plan(budget.inputs_from_rental(rental), budget.controls_from_json(controls))
+        ledger_path = export_root(rental) / "ledger.jsonl"
+        ledger = budget.ledger_unreconciled(
+            ledger_path,
+            now=time.time(),
+            rehearsal=args.rehearsal,
+            reconciled=frozenset(rental.get("prior_spend", {}).get("includes_runs", [])),
+        )
+        inputs = budget.inputs_from_rental(rental)
+        inputs = dataclasses.replace(
+            inputs,
+            prior_compute_usd=inputs.prior_compute_usd + ledger["compute_usd"],
+            prior_all_in_usd=inputs.prior_all_in_usd + ledger["all_in_usd"],
+        )
+        plan = budget.plan(inputs, budget.controls_from_json(controls))
+        plan["ledger"] = {
+            "path": str(ledger_path),
+            "unreconciled_runs": ledger["runs"],
+            "added_compute_usd": budget.cents_up(ledger["compute_usd"]),
+            "added_all_in_usd": budget.cents_up(ledger["all_in_usd"]),
+        }
         need = int(rental.get("min_training_minutes", 1))
         ctx["plan"] = plan
         ok = plan["minutes"]["training"] >= need
+        added = ""
+        if ledger["runs"]:
+            added = (
+                f"; prior spend raised by ${plan['ledger']['added_compute_usd']} compute / "
+                f"${plan['ledger']['added_all_in_usd']} all-in for {len(ledger['runs'])} "
+                "ledger run(s) not in prior_spend.includes_runs"
+            )
         return ok, (
             f"{plan['max_billable_minutes']} billable min ({plan['binding_limit']}), "
             f"{plan['minutes']['training']} training min (need {need}), projected "
             f"${plan['projected_usd']['period_compute']} compute / "
-            f"${plan['projected_usd']['period_all_in']} all-in this period"
+            f"${plan['projected_usd']['period_all_in']} all-in this period{added}"
         )
 
     cl.check("budget plan inside $20 compute and $25 all-in", budget_plan)

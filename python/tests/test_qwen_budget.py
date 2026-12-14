@@ -187,3 +187,46 @@ def test_cli_cost_and_plan(tmp_path):
         capture_output=True, text=True, check=False,
     )  # fmt: skip
     assert refused.returncode == 2 and "launch refused" in refused.stderr
+
+
+def test_ledger_counts_this_months_unreconciled_runs(tmp_path):
+    plan = budget.plan(inputs(tax_rate=budget.money("0.08")), controls(), now=NOW)
+    ledger = tmp_path / "ledger.jsonl"
+    last_month = NOW - 40 * 86400
+
+    def add(run, event, minutes, *, unix=NOW - 3600, rehearsal=False, confirmed=None):
+        budget.append_ledger(
+            ledger,
+            budget.ledger_entry(run, event, plan, minutes, unix=unix, rehearsal=rehearsal,
+                                termination_confirmed=confirmed),
+        )  # fmt: skip
+
+    full = plan["max_billable_minutes"]
+    add("done-ok", "planned", full)
+    add("done-ok", "finished", 60, confirmed=True)  # counts its finished estimate
+    add("crashed", "planned", full)  # no finished line: counts the planned maximum
+    add("unconfirmed", "planned", 30)
+    add("unconfirmed", "finished", 45, confirmed=False)  # the larger of the two
+    add("billed", "planned", full)  # already in prior spend
+    add("old", "planned", full, unix=last_month)
+    add("mock", "planned", full, rehearsal=True)
+
+    got = budget.ledger_unreconciled(ledger, now=NOW, rehearsal=False, reconciled={"billed"})
+    rate = budget.money("1.09")
+    want = budget.compute_cost(60, rate) + budget.compute_cost(full, rate)
+    want += budget.compute_cost(45, rate)
+    assert got["runs"] == ["crashed", "done-ok", "unconfirmed"]
+    # Each line is rounded up to the cent, so the total is within a cent per run above.
+    assert want <= got["compute_usd"] <= want + Fraction(3, 100)
+    assert got["all_in_usd"] >= got["compute_usd"] * Fraction(108, 100)
+    first = json.loads(ledger.read_text().splitlines()[0])
+    assert first["compute_usd"] == plan["projected_usd"]["this_rental_compute"]
+    assert first["all_in_usd"] == plan["projected_usd"]["this_rental_all_in"]
+
+    with open(ledger, "a") as f:
+        f.write('{"not": "a ledger line"}\n')
+    with pytest.raises(ValueError, match="ledger"):
+        budget.ledger_unreconciled(ledger, now=NOW, rehearsal=False, reconciled=set())
+    assert budget.ledger_unreconciled(
+        tmp_path / "absent.jsonl", now=NOW, rehearsal=False, reconciled=set()
+    ) == {"runs": [], "compute_usd": 0, "all_in_usd": 0}

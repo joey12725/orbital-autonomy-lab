@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+from datetime import UTC, datetime
 
 import pytest
 from qwen_helpers import LAMBDA_DIR, demo_row, lambda_module
@@ -15,6 +17,9 @@ from oal.qwen.canonical import canonical_sha256
 from oal.qwen.dataset import build, write
 
 freeze = lambda_module("freeze")
+budget = lambda_module("budget")
+mock_mod = lambda_module("mock_lambda")
+KEY = "preflight-key-not-a-secret"
 
 
 @pytest.fixture
@@ -122,3 +127,127 @@ def test_preflight_fails_closed_without_key_or_pins(frozen, tmp_path):
     } <= failed
     assert not (tmp_path / "run" / "plan.json").exists()
     assert "PREFLIGHT FAILED" in out.stderr
+
+
+def test_branch_or_tag_revision_and_invalid_configs_are_refused_at_the_desk(frozen):
+    tmp, _ = frozen
+    real_git = {"revision": "0" * 40, "dirty": False, "dirty_paths": []}
+    cfg = json.loads((tmp / "config.json").read_text())
+    for rev in ("main", "local", "v1.0", "A" * 40):
+        cfg["model"].update(id="Org/Model", revision=rev)
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        assert freeze.config_entry(tmp / "config.json", freeze.REPO)["pinned"] is False, rev
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(freeze, "git_state", lambda: real_git)
+        with pytest.raises(freeze.FreezeError, match="40-character"):
+            freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False)
+        cfg["model"].update(revision="a" * 40, backend="vllm")
+        (tmp / "config.json").write_text(json.dumps(cfg))
+        with pytest.raises(freeze.FreezeError, match="model.backend"):
+            freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False)
+        with pytest.raises(freeze.FreezeError, match="model.backend"):
+            freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=True)
+
+
+# --- preflight against the mock API ----------------------------------------------
+
+
+def preflight_rental(tmp, tmp_path, api_base: str, **over) -> object:
+    rental = json.loads((LAMBDA_DIR / "rental.example.json").read_text())
+    rental.update(
+        {
+            "config": str(tmp / "config.json"),
+            "region": "us-test-1",
+            "ssh_key_name": "k",
+            "api_base": api_base,
+            "export_dir": str(tmp_path / "export"),
+            "min_training_minutes": 1,
+            "quote": {"rate_usd_per_hour": "1.09", "quoted_at_utc": datetime.now(UTC).isoformat()},
+            "tax_rate": "0.08",
+            "prior_spend": {"compute_usd": "19.80", "all_in_usd": "21.40", "includes_runs": []},
+            "reserves_minutes": {"startup": 1, "export": 1, "teardown": 2},
+        }
+    )
+    rental.update(over)
+    path = tmp_path / "rental.json"
+    path.write_text(json.dumps(rental))
+    return path
+
+
+def run_preflight(rental, manifest, run_dir, *flags):
+    env = dict(os.environ, LAMBDA_API_KEY=KEY)
+    out = subprocess.run(
+        [sys.executable, str(LAMBDA_DIR / "preflight.py"), "--rental", str(rental),
+         "--manifest", str(manifest), "--run-dir", str(run_dir), *flags],
+        env=env, capture_output=True, text=True, timeout=120, check=False,
+    )  # fmt: skip
+    report = json.loads((run_dir / "preflight.json").read_text())
+    return out, {i["item"]: i for i in report["items"]}
+
+
+STRAY = "provider API reachable, no stray instances"
+RATE = "listed rate equals the quoted rate"
+BUDGET = "budget plan inside $20 compute and $25 all-in"
+
+
+def test_online_preflight_refuses_stray_instances_and_a_changed_rate(frozen, tmp_path):
+    tmp, manifest = frozen
+    with mock_mod.MockLambda(KEY) as mock:
+        rental = preflight_rental(tmp, tmp_path, mock.url)
+        out, items = run_preflight(rental, manifest, tmp_path / "ok", "--online", "--rehearsal")
+        assert out.returncode == 0, out.stdout + out.stderr
+        assert items[STRAY]["ok"] and items[RATE]["ok"]
+
+        mock.state.add_instance("forgotten-from-last-week")
+        quote = {"rate_usd_per_hour": "1.10", "quoted_at_utc": datetime.now(UTC).isoformat()}
+        rental = preflight_rental(tmp, tmp_path, mock.url, quote=quote)
+        out, items = run_preflight(rental, manifest, tmp_path / "bad", "--online", "--rehearsal")
+    assert out.returncode == 1 and not (tmp_path / "bad" / "plan.json").exists()
+    assert not items[STRAY]["ok"] and "forgotten-from-last-week" in items[STRAY]["detail"]
+    assert not items[RATE]["ok"] and "$1.09/h" in items[RATE]["detail"]
+
+
+def test_rehearsal_preflight_requires_a_loopback_api_and_never_contacts_another(frozen, tmp_path):
+    tmp, manifest = frozen
+    rental = preflight_rental(tmp, tmp_path, "https://cloud.example.invalid/api/v1")
+    out, items = run_preflight(rental, manifest, tmp_path / "run", "--online", "--rehearsal")
+    assert out.returncode == 1
+    assert not items["API base is safe"]["ok"] and "loopback" in items["API base is safe"]["detail"]
+    assert not items[STRAY]["ok"] and "not contacted" in items[STRAY]["detail"]
+
+
+def test_preflight_adds_unreconciled_ledger_runs_to_prior_spend(frozen, tmp_path):
+    tmp, manifest = frozen
+    rental = preflight_rental(tmp, tmp_path, "http://127.0.0.1:9/api/v1")
+    out, items = run_preflight(rental, manifest, tmp_path / "first", "--rehearsal")
+    assert out.returncode == 0, out.stdout + out.stderr
+    plan = json.loads((tmp_path / "first" / "plan.json").read_text())
+    assert plan["ledger"]["unreconciled_runs"] == []
+
+    # The first rental launched and spent its plan; prior_spend was not updated.
+    entry = budget.ledger_entry("oal-earlier", "planned", plan, plan["max_billable_minutes"],
+                                unix=time.time() - 600, rehearsal=True)  # fmt: skip
+    budget.append_ledger(tmp_path / "export" / "ledger.jsonl", entry)
+    out, items = run_preflight(rental, manifest, tmp_path / "second", "--rehearsal")
+    assert out.returncode == 1 and not items[BUDGET]["ok"], items[BUDGET]
+    assert not (tmp_path / "second" / "plan.json").exists()
+
+    # Once prior_spend includes that run, the operator lists it and may plan again.
+    prior = {"compute_usd": "19.80", "all_in_usd": "21.40", "includes_runs": ["oal-earlier"]}
+    rental = preflight_rental(tmp, tmp_path, "http://127.0.0.1:9/api/v1", prior_spend=prior)
+    out, items = run_preflight(rental, manifest, tmp_path / "third", "--rehearsal")
+    assert out.returncode == 0, items[BUDGET]
+
+
+def test_real_preflight_refuses_a_branch_name_revision(frozen, tmp_path):
+    tmp, _ = frozen
+    cfg = json.loads((tmp / "config.json").read_text())
+    cfg["model"].update(id="Org/Model", revision="main")
+    (tmp / "config.json").write_text(json.dumps(cfg, indent=2))
+    manifest = tmp_path / "manifest.json"
+    freeze.write(tmp / "config.json", tmp / "data", manifest, rehearsal=True)
+    rental = preflight_rental(tmp, tmp_path, "https://cloud.example.invalid/api/v1")
+    out, items = run_preflight(rental, manifest, tmp_path / "run")
+    item = items["rental config is the frozen, pinned config"]
+    assert out.returncode == 1 and not item["ok"]
+    assert "40-character" in item["detail"]

@@ -5,9 +5,18 @@
         --cache CACHE_DIR --private-dir PRIVATE_DIR --summary SUMMARY.json [--mock | --live]
 
 ``run`` reads one record JSON per line (the output of ``BatchEnv.records_json()``) and
-writes one choice per line. Without ``--live`` or ``--mock`` it replays from the cache and
-fails on any request that was never recorded. ``--live`` is the only mode that contacts
-the API; it reads OPENAI_API_KEY from the environment and stops at the spend cap.
+writes one choice per line. Without ``--live`` or ``--mock`` it replays live recordings
+from the cache and fails on any request that was never recorded. ``--live`` is the only
+mode that contacts the API; it reads OPENAI_API_KEY from the environment and stops at the
+spend cap. ``--mock`` answers with a deterministic stand-in; its responses are cached
+apart from live ones and never replayed as a model's answers. ``--replicate N`` repeats
+the same requests under separate cache entries to estimate hosted variability.
+
+The choices file and the public summary are written even when the run stops early.
+Exit status: 0 every decision completed; 3 spend cap reached; 4 replay found an
+unrecorded request; 5 at least one decision ended in a transport failure (the engine
+would apply the local fallback, so the run does not measure the model); 6 a fatal
+transport error (bad key, no permission, unknown model) stopped the run.
 """
 
 from __future__ import annotations
@@ -19,10 +28,10 @@ from pathlib import Path
 
 from .budget import SpendCapExceeded, SpendLedger
 from .cache import CacheMiss, ResponseCache
-from .client import HostedClient, HostedRunLog
+from .client import TRANSPORT_FAILURE, HostedClient, HostedRunLog
 from .config import DEFAULT_CONFIG, load_config
 from .policy import HostedPolicy
-from .transport import MockTransport, OpenAITransport
+from .transport import FatalTransportError, MockTransport, OpenAITransport
 
 
 def cmd_estimate(args: argparse.Namespace) -> int:
@@ -56,6 +65,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         cache=ResponseCache(args.cache),
         log=log,
         effort=args.effort,
+        replicate=args.replicate,
     )
     policy = HostedPolicy(client, max_workers=args.workers)
     records = [
@@ -64,34 +74,54 @@ def cmd_run(args: argparse.Namespace) -> int:
         if line.strip()
     ]
     status = 0
-    out_lines = []
+    out_lines: list[str] = []
+
+    def emit(decisions) -> None:
+        for d in decisions:
+            out_lines.append(
+                json.dumps(
+                    {
+                        "request_hash": d.request_hash,
+                        "replicate": d.replicate,
+                        "action": int(d.action),
+                        "reason": d.reason,
+                        "cached": d.cached,
+                    }
+                )
+            )
+
     try:
         for start in range(0, len(records), args.batch):
             chunk = records[start : start + args.batch]
-            choices = policy.act(chunk)
-            for d, c in zip(policy.last_decisions, choices, strict=True):
-                out_lines.append(
-                    json.dumps(
-                        {
-                            "request_hash": d.request_hash,
-                            "action": int(c),
-                            "reason": d.reason,
-                            "cached": d.cached,
-                        }
-                    )
-                )
+            try:
+                policy.act(chunk)
+            finally:
+                emit(policy.last_decisions)
     except SpendCapExceeded as exc:
         print(f"stopped: {exc}", file=sys.stderr)
         status = 3
     except CacheMiss as exc:
         print(f"replay failed: {exc}", file=sys.stderr)
         status = 4
-    Path(args.out).write_text("".join(line + "\n" for line in out_lines), encoding="utf-8")
-    log.write_public_summary(args.summary, cfg, ledger)
-    print(
-        f"{len(out_lines)} of {len(records)} decisions; spent ${ledger.spent_usd:.4f} "
-        f"of ${ledger.cap_usd:.2f}"
-    )
+    except FatalTransportError as exc:
+        print(f"stopped: fatal transport error: {exc}", file=sys.stderr)
+        status = 6
+    finally:
+        Path(args.out).write_text("".join(line + "\n" for line in out_lines), encoding="utf-8")
+        log.write_public_summary(args.summary, cfg, ledger)
+        print(
+            f"{len(out_lines)} of {len(records)} decisions; spent ${ledger.spent_usd:.4f} "
+            f"of ${ledger.cap_usd:.2f}"
+        )
+    failures = sum(d.reason == TRANSPORT_FAILURE for d in log.decisions)
+    if failures:
+        print(
+            f"{failures} decision(s) ended in a transport failure; the engine would apply "
+            "the local fallback for them",
+            file=sys.stderr,
+        )
+        if status == 0:
+            status = 5
     return status
 
 
@@ -115,6 +145,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--spend-cap", type=float, default=None, help="USD; default from config")
     r.add_argument("--workers", type=int, default=1)
     r.add_argument("--batch", type=int, default=64)
+    r.add_argument(
+        "--replicate",
+        type=int,
+        default=0,
+        help="repeat index; each value gets its own cache entries (default 0)",
+    )
     mode = r.add_mutually_exclusive_group()
     mode.add_argument("--live", action="store_true", help="call the OpenAI API")
     mode.add_argument("--mock", action="store_true", help="deterministic mock transport")

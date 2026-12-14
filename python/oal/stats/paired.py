@@ -45,6 +45,11 @@ class PairedTable:
     runs: np.ndarray
     regimes: np.ndarray | None
     dropped_keys: tuple[tuple, ...] = field(default=())
+    # Names of the key columns, in key order. Lets the regime-weighted aggregate find
+    # scenarios that share every key part except the regime (the same seed swept across
+    # regimes).
+    key_names: tuple[str, ...] = DEFAULT_KEY
+    regime_column: str | None = "regime"
 
     @property
     def n(self) -> int:
@@ -73,6 +78,8 @@ class PairedTable:
             runs=self.runs[mask],
             regimes=None if self.regimes is None else self.regimes[mask],
             dropped_keys=self.dropped_keys,
+            key_names=self.key_names,
+            regime_column=self.regime_column,
         )
 
 
@@ -161,6 +168,8 @@ def paired_table(
         runs=runs,
         regimes=regs,
         dropped_keys=tuple(dropped),
+        key_names=tuple(key),
+        regime_column=regime,
     )
 
 
@@ -348,9 +357,19 @@ def regime_weighted_difference(
 ) -> PairedDifference:
     """Predeclared aggregate ``sum_r w_r * mean_r(policy - baseline)``.
 
-    The bootstrap is stratified: scenarios are resampled within each regime, so every
-    resample keeps the declared regime weights. Regimes are processed in sorted order
-    with independent child seeds of ``seed``. ``n`` is the total scenario count.
+    When every scenario belongs to one regime, the bootstrap is stratified: scenarios
+    are resampled within each regime, so every resample keeps the declared regime
+    weights. Regimes are processed in sorted order with independent child seeds of
+    ``seed``.
+
+    When the regime is part of the scenario key and the same remaining key (for example
+    the same family and seed, swept from scarce to ample return capacity) appears in
+    more than one weighted regime, those rows share external conditions and are not
+    independent. The unit of resampling is then the shared key, a cluster: clusters are
+    resampled within groups of clusters that cover the same set of regimes, each regime
+    mean is recomputed over the resampled clusters, and the weights are applied inside
+    every resample. ``n`` is then the number of clusters, the independent scenarios;
+    otherwise it is the total scenario count.
     """
     if table.regimes is None:
         raise ValueError("table has no regime column")
@@ -359,25 +378,89 @@ def regime_weighted_difference(
     w = check_weights(weights, present)
     d = scale * table.difference(policy, baseline)
     used = [r for r in present if w[r] > 0]
-    children = np.random.SeedSequence(seed).spawn(len(used))
     estimate = 0.0
-    boot = np.zeros(n_resamples)
-    for r, child in zip(used, children, strict=True):
-        dr = d[regs == r]
-        estimate += w[r] * float(dr.mean())
-        child_seed = int(child.generate_state(1, dtype=np.uint64)[0])
-        boot += w[r] * bootstrap_means(dr, n_resamples, child_seed)
+    for r in used:
+        estimate += w[r] * float(d[regs == r].mean())
+    clusters = _shared_clusters(table, regs, used)
+    if clusters is None:
+        n = table.n
+        children = np.random.SeedSequence(seed).spawn(len(used))
+        boot = np.zeros(n_resamples)
+        for r, child in zip(used, children, strict=True):
+            child_seed = int(child.generate_state(1, dtype=np.uint64)[0])
+            boot += w[r] * bootstrap_means(d[regs == r], n_resamples, child_seed)
+    else:
+        n = int(clusters.max()) + 1
+        boot = _cluster_bootstrap(d, regs, clusters, used, w, n_resamples, seed)
     lo, hi = percentile_interval(boot, confidence)
     return PairedDifference(
         estimate=estimate,
         lower=float(lo),
         upper=float(hi),
-        n=table.n,
+        n=n,
         confidence=confidence,
         policy=policy,
         baseline=baseline,
         units=units,
     )
+
+
+def _shared_clusters(
+    table: PairedTable, regs: np.ndarray, used: Sequence[str]
+) -> np.ndarray | None:
+    """Cluster index per row (``-1`` outside ``used``) when some cluster spans two used
+    regimes, else ``None``. A cluster is the scenario key without its regime part."""
+    if table.regime_column is None or table.regime_column not in table.key_names:
+        return None
+    pos = table.key_names.index(table.regime_column)
+    in_used = np.isin(regs, list(used))
+    rest = [k[:pos] + k[pos + 1 :] for k in table.keys]
+    seen: dict[tuple, set[str]] = {}
+    for k, r, u in zip(rest, regs, in_used, strict=True):
+        if u:
+            seen.setdefault(k, set()).add(r)
+    if all(len(v) == 1 for v in seen.values()):
+        return None
+    order = {k: i for i, k in enumerate(sorted(seen, key=_sort_key))}
+    return np.array([order[k] if u else -1 for k, u in zip(rest, in_used, strict=True)])
+
+
+def _cluster_bootstrap(
+    d: np.ndarray,
+    regs: np.ndarray,
+    clusters: np.ndarray,
+    used: Sequence[str],
+    w: Mapping[str, float],
+    n_resamples: int,
+    seed: int,
+) -> np.ndarray:
+    n_clusters = int(clusters.max()) + 1
+    sums = np.zeros((n_clusters, len(used)))
+    counts = np.zeros((n_clusters, len(used)))
+    for j, r in enumerate(used):
+        m = regs == r
+        np.add.at(sums[:, j], clusters[m], d[m])
+        np.add.at(counts[:, j], clusters[m], 1.0)
+    # Strata: clusters that cover the same regimes. Each stratum keeps its size in every
+    # resample, so every regime always has rows.
+    patterns: dict[tuple, list[int]] = {}
+    for c in range(n_clusters):
+        patterns.setdefault(tuple(counts[c] > 0), []).append(c)
+    strata = [np.array(v) for _, v in sorted(patterns.items())]
+    weights = np.array([w[r] for r in used])
+    rng = np.random.default_rng(seed)
+    out = np.empty(n_resamples)
+    block = max(1, _BLOCK_ELEMENTS // n_clusters)
+    for start in range(0, n_resamples, block):
+        stop = min(n_resamples, start + block)
+        reps = stop - start
+        mult = np.zeros((reps, n_clusters))
+        rows = np.arange(reps)[:, None]
+        for members in strata:
+            idx = members[rng.integers(0, len(members), size=(reps, len(members)))]
+            np.add.at(mult, (np.broadcast_to(rows, idx.shape), idx), 1.0)
+        out[start:stop] = ((mult @ sums) / (mult @ counts)) @ weights
+    return out
 
 
 def by_regime(

@@ -5,8 +5,13 @@ The page is one self-contained file. It loads nothing from the network, uses inl
 written by :mod:`oal.report.svg`, follows the reader's light or dark preference and
 reflows to phone width. Every figure and table carries its evidence label (measured,
 simulated or illustrative), the number of independent scenarios behind it and the policy
-revisions it shows. A view whose input columns are absent shows the open question and
-the test specification instead of a chart.
+revisions it shows. A view whose input columns are absent, or that has no usable rows
+left after filtering, shows the open question and the test specification instead of a
+chart.
+
+Hosted references are recognized only by an explicit ``hosted`` value. A policy with
+no ``hosted`` value on any of its rows is unclassified: it is labeled so, never judged
+by the onboard provisional rule and never placed on the onboard cost chart.
 """
 
 from __future__ import annotations
@@ -21,11 +26,13 @@ from pathlib import Path
 import numpy as np
 
 from ..stats import (
+    MIN_SCENARIOS,
     beats_controls,
     bootstrap_means,
     by_regime,
     check_weights,
     compare_to_baseline,
+    insufficient,
     longest_demonstrated_gap,
     paired_table,
     regime_weighted_difference,
@@ -62,6 +69,7 @@ class ReportOptions:
     n_resamples: int = 10_000
     seed: int = 0
     confidence: float = 0.95
+    min_rule_scenarios: int = MIN_SCENARIOS
     input_digest: str = ""
     source_name: str = ""
     notes: Sequence[str] = field(default_factory=tuple)
@@ -71,6 +79,8 @@ class ReportOptions:
             raise ValueError(f"default_evidence must be one of {EVIDENCE_LABELS}")
         if self.success_target is not None and not 0 <= self.success_target <= 1:
             raise ValueError("success_target must lie in [0, 1]")
+        if self.min_rule_scenarios < 2:
+            raise ValueError("min_rule_scenarios must be at least 2")
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -98,12 +108,35 @@ def _bool_col(res: Results, name: str) -> np.ndarray:
     return _float_col(res, name)
 
 
-def policy_is_hosted(res: Results) -> dict[str, bool]:
+def policy_is_hosted(res: Results) -> dict[str, bool | None]:
+    """``True`` for a hosted reference (any row says so), ``False`` for an onboard
+    policy (every row says so) and ``None`` when the kind is not recorded on every row.
+    ``None`` fails closed: such a policy is neither judged nor plotted as onboard."""
     pol = _str_col(res, "policy")
-    if not res.has("hosted"):
-        return {p: False for p in sorted(set(pol))}
-    h = _bool_col(res, "hosted")
-    return {p: bool(np.nansum(h[pol == p]) > 0) for p in sorted(set(pol))}
+    h = _bool_col(res, "hosted") if "hosted" in res else np.full(res.n, np.nan)
+    out: dict[str, bool | None] = {}
+    for p in sorted(set(pol)):
+        v = h[pol == p]
+        if np.any(v == 1):
+            out[p] = True
+        elif len(v) and np.all(v == 0):
+            out[p] = False
+        else:
+            out[p] = None
+    return out
+
+
+def role(kind: bool | None) -> str:
+    if kind is None:
+        return "kind not recorded"
+    return "hosted reference (hypothetical)" if kind else "onboard candidate"
+
+
+UNCLASSIFIED_NOTE = (
+    "No hosted value is recorded for {names}. Each row must say whether its policy is a "
+    "hosted reference (hosted: true) or onboard (hosted: false), so these are not judged "
+    "by the provisional rule and not plotted against onboard cost."
+)
 
 
 def revisions(res: Results) -> dict[str, list[str]]:
@@ -320,14 +353,13 @@ def primary_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                 seed=opt.seed,
                 confidence=opt.confidence,
             )[p]
-            kind = "hosted reference (hypothetical)" if hosted.get(p) else "onboard candidate"
             rows.append(
                 [
                     f"{legend_swatch(pal.series(p))} {escape(p)}",
-                    escape(kind),
+                    escape(role(hosted.get(p))),
                     str(t.n),
                     _pp(d.estimate),
-                    f"[{_pp(d.lower)}, {_pp(d.upper)}]",
+                    _interval(d, opt),
                 ]
             )
             if t.regimes is not None and len(set(map(str, t.regimes))) > 1:
@@ -345,7 +377,7 @@ def primary_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                             "",
                             str(dr.n),
                             _pp(dr.estimate),
-                            f"[{_pp(dr.lower)}, {_pp(dr.upper)}]",
+                            _interval(dr, opt),
                         ]
                     )
             if opt.regime_weights:
@@ -367,7 +399,7 @@ def primary_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                             "",
                             str(agg.n),
                             _pp(agg.estimate),
-                            f"[{_pp(agg.lower)}, {_pp(agg.upper)}]",
+                            _interval(agg, opt),
                         ]
                     )
                 except ValueError as exc:
@@ -392,6 +424,13 @@ def primary_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                     numeric_from=2,
                     meta=meta,
                 )
+            )
+        if any("†" in r[4] for r in rows):
+            notes.append(
+                f"† Fewer than {opt.min_rule_scenarios} paired scenarios. The percentile "
+                "bootstrap interval undercovers at this size (in simulation a nominal 95% "
+                "interval covered about 85% of the time at 5 scenarios and 75% at 3); read "
+                "it as descriptive, not as a result."
             )
         if not opt.regime_weights:
             notes.append(
@@ -436,6 +475,12 @@ def primary_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
             )
     out.append("</section>")
     return "".join(out)
+
+
+def _interval(d, opt: ReportOptions) -> str:
+    """Interval cell; marked when too few scenarios back it (see the table note)."""
+    cell = f"[{_pp(d.lower)}, {_pp(d.upper)}]"
+    return cell + " †" if d.n < opt.min_rule_scenarios else cell
 
 
 def _seed_label(s: object) -> str:
@@ -530,8 +575,14 @@ def _rule_table(
     hv = _float_col(sub, "hard_violations")
     viol = {p: float(np.nansum(hv[pol == p])) for p in pols}
     rows = []
+    unclassified = []
     for p in pols:
-        if p in (opt.local_only, opt.static) or hosted.get(p):
+        if p in (opt.local_only, opt.static):
+            continue
+        if hosted.get(p) is None:
+            unclassified.append(p)
+            continue
+        if hosted.get(p):
             continue
         cols = {c: sub[c] for c in (*SCENARIO_KEY, "policy", "split_share")}
         try:
@@ -549,35 +600,52 @@ def _rule_table(
             n_resamples=opt.n_resamples,
             seed=opt.seed,
             confidence=opt.confidence,
+            min_scenarios=opt.min_rule_scenarios,
         )
         failed = [c.name for c in o.checks if not c.passed]
+        verdict = (
+            "insufficient scenarios"
+            if insufficient(o)
+            else "meets"
+            if o.passed
+            else "does not meet"
+        )
         rows.append(
             [
                 escape(p),
                 str(t.n),
-                "meets" if o.passed else "does not meet",
+                verdict,
                 escape("; ".join(failed) or "all checks pass"),
             ]
         )
+    note = (
+        f'<p class="notes">{escape(UNCLASSIFIED_NOTE.format(names=", ".join(unclassified)))}</p>'
+        if unclassified
+        else ""
+    )
     if not rows:
-        return ""
+        return note
     meta = figure_meta(
         evidence_of(sub, opt.default_evidence),
         sub.scenario_count(),
         {p: revs[p] for p in pols},
         f"scope: {scope}",
     )
-    return _table(
-        ["Candidate", "Paired scenarios", "Provisional rule", "Failed checks"],
-        rows,
-        caption=(
-            "Provisional rule: at least 5 points over both local-only and "
-            "static placement, lower paired bound above zero, no hard "
-            "violations."
-        ),
-        numeric_from=1,
-        numeric_to=2,
-        meta=meta,
+    return (
+        _table(
+            ["Candidate", "Paired scenarios", "Provisional rule", "Failed checks"],
+            rows,
+            caption=(
+                "Provisional rule: at least 5 points over both local-only and "
+                "static placement, lower paired bound above zero, no hard "
+                f"violations, judged only on at least {opt.min_rule_scenarios} paired "
+                "scenarios."
+            ),
+            numeric_from=1,
+            numeric_to=2,
+            meta=meta,
+        )
+        + note
     )
 
 
@@ -617,12 +685,27 @@ def gap_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
     ok_all = _bool_col(res, "success")
     usable = np.isfinite(gap_all) & np.isfinite(ok_all)
     res = res.where(usable)
+    if res.n == 0:
+        # The columns exist but never on the same row.
+        out.append(open_question(question, spec, ["gap_minutes", "success"]))
+        out.append("</section>")
+        return "".join(out)
     modes = _str_col(res, "deadline_mode") if res.has("deadline_mode") else np.full(res.n, None)
+    families = _str_col(res, "scenario_family")
+    regimes = _str_col(res, "regime")
     revs = revisions(res)
     hosted = policy_is_hosted(res)
-    for mode in sorted(set(modes), key=lambda m: (m is None, str(m))):
-        sub = res.where(modes == mode)
-        mode_label = f"Deadline mode: {mode}" if mode is not None else "Deadline mode not recorded"
+    # One sweep per deadline mode, workload (scenario family) and regime: pooling them
+    # would let an easy regime carry a hard one past the target.
+    groups = sorted(
+        set(zip(modes, families, regimes, strict=True)),
+        key=lambda g: tuple((x is None, str(x)) for x in g),
+    )
+    for mode, family, regime in groups:
+        sub = res.where((modes == mode) & (families == family) & (regimes == regime))
+        mode_label = (
+            f"Deadline mode: {mode}" if mode is not None else "Deadline mode not recorded"
+        ) + f" · scenario family {family} · regime {regime}"
         out.append(f"<h3>{escape(mode_label)}</h3>")
         pols = sub.policies()
         gap = _float_col(sub, "gap_minutes")
@@ -651,7 +734,7 @@ def gap_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
             g, k, n = success_counts(gap[m], ok[m], key=[c[m] for c in key_cols])
             if np.any(k != np.round(k)):
                 any_replicates = True
-            b = simultaneous_bands(g, k, n, opt.confidence)
+            b = simultaneous_bands(g, k, n, opt.confidence, family_size=len(tested))
             dx = (i - (len(pols) - 1) / 2) * 7.0
             rng_rule = (
                 longest_demonstrated_gap(b.gaps, b.lower, opt.success_target)
@@ -701,7 +784,8 @@ def gap_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                 )
         extra = (
             f"bands: Bonferroni-adjusted Clopper-Pearson, {opt.confidence:.0%} "
-            f"simultaneous across {len(tested)} tested gaps"
+            f"simultaneous across the {len(tested)} gaps tested here, the same divisor "
+            "for every policy"
         )
         meta = figure_meta(
             evidence_of(sub, opt.default_evidence),
@@ -817,7 +901,9 @@ def cost_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
             for c in ("energy_j_per_sat_hour", "accelerator_s_per_sat_hour")
             if res.has(c)
             and any(
-                np.any(np.isfinite(_float_col(res, c)[pol == p])) for p in pols if not hosted[p]
+                np.any(np.isfinite(_float_col(res, c)[pol == p]))
+                for p in pols
+                if hosted[p] is False
             )
         ),
         None,
@@ -857,10 +943,11 @@ def cost_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
             "fallback": (fb / dec) if dec > 0 else math.nan,
             "violations": float(np.nansum(_float_col(res, "hard_violations")[m])),
         }
-    onboard = [p for p in pols if not hosted[p]]
+    onboard = [p for p in pols if hosted[p] is False]
     hosted_pols = [p for p in pols if hosted[p]]
+    unclassified = [p for p in pols if hosted[p] is None]
     plotted = [p for p in onboard if math.isfinite(stats[p]["x"])]
-    onboard_res = res.where(np.array([not hosted[p] for p in pol], dtype=bool))
+    onboard_res = res.where(np.array([hosted[p] is False for p in pol], dtype=bool))
     if x_col is None or not plotted:
         out.append(
             open_question(question, spec, ["energy_j_per_sat_hour", "accelerator_s_per_sat_hour"])
@@ -932,14 +1019,22 @@ def cost_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
                 + escape(", ".join(missing_cost))
                 + ". Not plotted.</p>"
             )
+    if unclassified:
+        out.append(
+            f'<p class="notes">{escape(UNCLASSIFIED_NOTE.format(names=", ".join(unclassified)))}'
+            "</p>"
+        )
     if hosted_pols:
         out.append(_hosted_strip(res, hosted_pols, stats, opt, pal, revs))
     rows = []
     for p in pols:
         s = stats[p]
+        onb = hosted[p] is False
         elig = (
             "hosted reference"
             if hosted[p]
+            else "kind not recorded"
+            if hosted[p] is None
             else "not assessed"
             if s["eligible"] is None
             else "eligible"
@@ -949,20 +1044,19 @@ def cost_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
         energy = (
             "unavailable (hosted)"
             if hosted[p]
+            else "not shown (kind not recorded)"
+            if hosted[p] is None
             else (fmt_number(s["energy"]) if math.isfinite(s["energy"]) else "–")
         )
         rows.append(
             [
-                (
-                    f"{legend_swatch(pal.series(p), not (hosted[p] or s['eligible'] is False))} "
-                    f"{escape(p)}"
-                ),
+                (f"{legend_swatch(pal.series(p), onb and s['eligible'] is not False)} {escape(p)}"),
                 escape(", ".join(revs[p]) or "not recorded"),
                 str(s["n"]),
                 f"{_pct(s['value'])} [{_pct(s['lo'])}, {_pct(s['hi'])}]",
                 escape(energy),
-                fmt_number(s["accel"]) if math.isfinite(s["accel"]) and not hosted[p] else "–",
-                fmt_number(s["memory"]) if math.isfinite(s["memory"]) and not hosted[p] else "–",
+                fmt_number(s["accel"]) if math.isfinite(s["accel"]) and onb else "–",
+                fmt_number(s["memory"]) if math.isfinite(s["memory"]) and onb else "–",
                 fmt_number(s["p99"]) if math.isfinite(s["p99"]) else "–",
                 _pct(s["fallback"]),
                 fmt_number(s["violations"]),
@@ -1081,6 +1175,12 @@ def burden_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
         return "".join(out)
     hours = _float_col(res, "satellite_hours")
     res = res.where(np.isfinite(hours) & (hours > 0))
+    have = [c for c in BURDEN_COLUMNS if res.has(c)]
+    if res.n == 0 or not have:
+        # Columns exist, but no row has positive satellite-hours and a burden value.
+        out.append(open_question(question, spec, ["satellite_hours > 0", *BURDEN_COLUMNS]))
+        out.append("</section>")
+        return "".join(out)
     hours = _float_col(res, "satellite_hours")
     pol = _str_col(res, "policy")
     pols = res.policies()
@@ -1097,7 +1197,17 @@ def burden_section(res: Results, opt: ReportOptions, pal: Palette) -> str:
 
     rates = [per_k("interventions", pol == p) for p in pols]
     missed = [per_k("missed_reviews", pol == p) for p in pols]
-    names = [p + (" (hosted reference)" if hosted[p] else "") for p in pols]
+    names = [
+        p
+        + (
+            " (hosted reference)"
+            if hosted[p]
+            else " (kind not recorded)"
+            if hosted[p] is None
+            else ""
+        )
+        for p in pols
+    ]
     meta = figure_meta(
         evidence_of(res, opt.default_evidence),
         res.scenario_count(),
@@ -1315,9 +1425,11 @@ def render_report(res: Results, opt: ReportOptions | None = None) -> str:
     pol_list = "".join(
         f"<li>{legend_swatch(pal.series(p), not hosted[p])}<span>{escape(p)}</span> "
         f"<span class=muted>{escape(', '.join(r) or 'revision not recorded')}"
-        f"{' · hosted reference' if hosted[p] else ''}</span></li>"
+        f"{' · hosted reference' if hosted[p] else ' · kind not recorded' if hosted[p] is None else ''}"
+        "</span></li>"
         for p, r in revs.items()
     )
+    unclassified = [p for p, k in hosted.items() if k is None]
     meta = [
         ("Source", opt.source_name or res.source or "not recorded"),
         ("Input SHA-256", opt.input_digest or "not computed"),
@@ -1353,6 +1465,11 @@ def render_report(res: Results, opt: ReportOptions | None = None) -> str:
         + "</dl>"
         + (f'<ul class="legend">{pol_list}</ul>' if pol_list else "")
         + "".join(f"<p class=notes>{escape(n)}</p>" for n in opt.notes)
+        + (
+            f"<p class=notes>{escape(UNCLASSIFIED_NOTE.format(names=', '.join(unclassified)))}</p>"
+            if unclassified
+            else ""
+        )
         + "</header>"
     )
     body = (

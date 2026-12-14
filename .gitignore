@@ -8,3 +8,6 @@ __pycache__/
 /python/.venv/
 /runs/
 *.so
+
+# Agent worktrees
+/.claude/

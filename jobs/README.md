@@ -15,10 +15,10 @@ One rental trains one frozen configuration on one GPU within the month's limits:
 | `lambda/requirements-gpu.txt` | Hashed Python pins for the GPU job, exported offline from `python/uv.lock`, torch excluded. |
 | `lambda/freeze.py` | Writes and verifies the frozen manifest: git revision, lockfiles, config, dataset and split hashes, job code hash. |
 | `lambda/budget.py` | Largest billable minutes inside both limits, and the launch plan with deadlines. Refuses when an input or control is missing. |
-| `lambda/watchdog.py` | Independent termination timer. Runs on the operator's machine and terminates by instance name at a wall-clock deadline. |
+| `lambda/watchdog.py` | Independent termination timer. Runs on the operator's machine and terminates by instance name, and by instance id once `launch.sh` knows it, at a wall-clock deadline. |
 | `lambda/preflight.py` | Fail-closed checklist. Writes the controls and the budget plan. |
 | `lambda/launch.sh` | Local orchestration from manifest check to confirmed termination. |
-| `lambda/run_job.sh`, `lambda/setup_instance.sh` | On the instance: verify, build the pinned environment, train, evaluate, mark done. |
+| `lambda/run_job.sh`, `lambda/setup_instance.sh`, `lambda/check_env.py` | On the instance: verify, build the pinned environment and check it against the pins, train, evaluate, mark done. |
 | `lambda/lambda_api.py`, `lambda/mock_lambda.py` | Minimal API client and command line; local mock used by tests and the rehearsal. |
 
 Training and evaluation code is in [`python/oal/qwen`](../python/oal/qwen).
@@ -27,7 +27,7 @@ Training and evaluation code is in [`python/oal/qwen`](../python/oal/qwen).
 
 Do all of this at a desk, with no instance running. Each step fails loudly if something is missing.
 
-1. **Build the dataset from engine records.** Demonstrations are JSONL rows `{"schema":1,"parent","episode","decision","local","target","teacher","weight"}` with an optional `family`. Splits are by parent seed (70/15/15 by hash), never by row. Oversized rows are rejected, not truncated, against a UTF-8 byte bound that cannot be exceeded by a byte-level tokenizer.
+1. **Build the dataset from engine records.** Demonstrations are JSONL rows `{"schema":1,"parent","episode","decision","local","target","teacher","weight"}` with an optional `family`. Menu ids must equal their index, as in the engine contract, so a reply is applied as the menu index it names. The language-model policy always picks an entry: rows teaching abstention (target `-1`) are rejected with their own reason. Splits are by parent seed (70/15/15 by hash), never by row. Oversized rows are rejected, not truncated, against a UTF-8 byte bound that cannot be exceeded by a byte-level tokenizer.
 
    ```sh
    cd python
@@ -37,7 +37,7 @@ Do all of this at a desk, with no instance running. Each step fails loudly if so
 
    Read `frozen/data/report.json` (rows per split, class balance by action type, menu sizes, length buckets) and `rejections.jsonl`. Rows taught by `astra` on test or held-out parents are rejected.
 
-2. **Pin the model.** In the chosen config, replace `model.id` with the verified Hugging Face repository of the text-only Qwen3.5 checkpoint and `model.revision` with the 40-character commit hash shown on its history page. Do not use a branch name. Check that the license permits the use and that the repository is not gated.
+2. **Pin the model.** In the chosen config, replace `model.id` with the verified Hugging Face repository of the text-only Qwen3.5 checkpoint and `model.revision` with the 40-character commit hash shown on its history page. Do not use a branch name. Check that the license permits the use and that the repository is not gated. `freeze.py` and the preflight apply the trainer's own config validation, so a branch or tag name, or any other config error, is refused at the desk rather than on a billed instance.
 
 3. **Regenerate the GPU pins if `python/uv.lock` changed.** The command is in the header of `lambda/requirements-gpu.txt`.
 
@@ -76,6 +76,7 @@ Run everything from the repository root on an always-on Linux machine with `ssh`
    - `quote.rate_usd_per_hour` and `quote.quoted_at_utc` from step 1. The quote expires after 60 minutes.
    - `tax_rate` as a fraction, `0` only if no tax applies.
    - `prior_spend.compute_usd` (pre-tax compute already billed this month) and `prior_spend.all_in_usd` (everything billed this month, including tax and fees), from the billing page.
+   - `prior_spend.includes_runs`: the names of this month's earlier runs whose charges those figures already include. Every run `launch.sh` starts is recorded in `<export_dir>/ledger.jsonl`; the preflight adds each run of this calendar month (UTC) not listed here at its recorded cost (the planned maximum until the run has a confirmed finish). Keep `export_dir` the same all month.
    - `region`, `ssh_key_name` (registered with Lambda), `ssh_private_key_path`.
    - `torch.version` and `torch.index_url`: a CUDA build of the torch version in `python/uv.lock` that supports the instance's driver. Confirm the wheel exists on that index.
    - `seed_indices`: which entries of the config's frozen `train.seeds` this rental trains, in order.
@@ -114,7 +115,7 @@ Run everything from the repository root on an always-on Linux machine with `ssh`
 
    `jobs/lambda/runs/<run>/watchdog/watchdog.json` shows the watchdog's phase and heartbeat.
 
-7. **Let it finish.** When `JOB_DONE` appears, or half the export reserve after the training deadline, `launch.sh` makes a final pull, terminates the instance through the API and polls until the API reports it gone. The watchdog sees the instance gone and exits. If `launch.sh` dies, the watchdog still terminates at the deadline.
+7. **Let it finish.** When `JOB_DONE` appears, or half the export reserve after the training deadline, `launch.sh` makes a final pull, terminates the instance through the API and polls until the API reports it gone (two consecutive observations, each instance re-read by id). The watchdog sees the instance gone and exits. If `launch.sh` dies, the watchdog still terminates at the deadline. If the launch request itself failed, `launch.sh` looks for an instance under the run name for five minutes; if none appears it prints `NO INSTANCE OBSERVED` and leaves the watchdog armed until its deadline, because the provider may still create one.
 
 8. **Confirm termination.** `launch.sh` prints `termination confirmed` and writes `summary.json` with `"termination_confirmed": true`. Then check independently:
 
@@ -128,7 +129,7 @@ Run everything from the repository root on an always-on Linux machine with `ssh`
    python3 jobs/lambda/lambda_api.py terminate-confirm --name <run name>
    ```
 
-9. **Record the spend.** Add the invoiced charge to the month's prior spend before any further rental. `summary.json` holds only a local-clock estimate. Delete the rental's API key.
+9. **Record the spend.** Add the invoiced charge to the month's prior spend before any further rental, and add the run name to `prior_spend.includes_runs`. Until then the preflight counts the run at its ledger estimate. `summary.json` and the ledger hold only local-clock estimates. Delete the rental's API key.
 
 ### Backstop
 
@@ -139,7 +140,7 @@ LAMBDA_API_KEY=... python3 jobs/lambda/watchdog.py arm --instance-name <run name
     --deadline-unix <watchdog fire time + 300> --state-dir /tmp/oal-watchdog-2
 ```
 
-A watchdog armed by name before the instance exists waits for the deadline, terminates whatever carries that name, and exits once the API confirms it is gone.
+A watchdog armed by name before the instance exists waits for the deadline, terminates whatever carries that name, and exits once the API confirms it is gone. If it never sees an instance with that name, it writes `ALERT` and exits unconfirmed rather than reporting success.
 
 ### If something goes wrong
 
@@ -147,14 +148,16 @@ A watchdog armed by name before the instance exists waits for the deadline, term
 |---|---|
 | Preflight item fails | Do not rent. Fix the input; rerun. |
 | `watchdog/ALERT` exists, or `launch.sh` prints `TERMINATION NOT CONFIRMED` | Terminate in the dashboard now, then `lambda_api.py list`. |
-| `launch.sh` killed or the terminal closed | The watchdog keeps running (own session, ignores hangup and interrupt). Run `terminate-confirm --name <run>` now rather than wait. |
-| Job stopped at the deadline | The exported checkpoint resumes exactly with `--resume auto` on the same frozen manifest in a later rental. |
+| `launch.sh` prints `NO INSTANCE OBSERVED` (the launch request failed) | Do not stop the watchdog. Check the dashboard and `lambda_api.py list` now and again a few minutes later; terminate anything carrying the run name. |
+| Terminal closed, `^C` or logout while `launch.sh` runs | `launch.sh` still makes the final pull, terminates, confirms and writes `summary.json` (read `launch.log` in the run directory). The watchdog keeps running in its own session. |
+| `launch.sh` killed with SIGKILL, or the machine lost | Nothing tears down but the watchdog. Run `terminate-confirm --name <run>` now rather than wait. |
+| Job stopped at the deadline | The exported checkpoint resumes with `--resume auto` on the same frozen manifest in a later rental, from the saved optimizer, scheduler, RNG and sampler state. Bit-exact resume is established on CPU only; on CUDA (bf16, `determinism.cuda: "warn"`) it may drift. The preflight refuses a resume whose `env/torch.json` shows a different torch version from the rental's. |
 | `train_lora` reports LoRA targets missing, `end_of_turn` not a single token, or `logits_to_keep` ignored | The checkpoint differs from the configuration's assumptions. Stop, fix the config on the desk, refreeze. |
 
 ## What the CPU checks establish
 
 `python -m oal.qwen.dryrun` builds a tiny tokenizer and a tiny randomly initialized Qwen3-style model locally and runs the same dataset, collator, LoRA, loss and optimizer code as the GPU job. Twenty uninterrupted updates and ten updates, a checkpoint, a fresh-process resume and ten more give identical sampled example IDs, bit-identical losses, identical adapter and optimizer tensors, and identical decoded choices. On this desktop it takes about 22 seconds on two threads (measured). It proves pipeline correctness only. It says nothing about how well any Qwen checkpoint chooses actions; decision quality is scored on deliveries in the engine.
 
-`tests/test_qwen_launch_rehearsal.py` runs `launch.sh --rehearsal`: the same sequence against the local mock API, with a directory standing in for the instance and the CPU environment. It checks that the watchdog was armed before the launch request, that the plan stays inside both limits, that artifacts were exported and that termination was confirmed.
+`tests/test_qwen_launch_rehearsal.py` runs `launch.sh --rehearsal`: the same sequence against the local mock API, with a directory standing in for the instance and the CPU environment. It checks that the watchdog was armed before the launch request, that the plan stays inside both limits, that artifacts were exported, that termination was confirmed and that the run was recorded in the ledger. Its failure cases: a launch request that times out or fails while the instance is created later (terminate-confirm catches it, or the watchdog stays armed and terminates it), a hangup or termination signal to the launching terminal mid-run, and a non-loopback API base in a rehearsal. `tests/test_qwen_watchdog.py` covers empty or malformed listings, a target whose name never matches, and an instance that appears late. The rehearsal never contacts a non-loopback API.
 
 Not established here: CUDA behaviour, bf16 numerics, peak GPU memory, Unsloth, the real API's responses and billing, and whether `AutoModelForCausalLM` loads the chosen Qwen3.5 checkpoint. The first minutes of the first rental measure these; the early export makes them visible before most of the budget is spent.

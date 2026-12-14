@@ -3,6 +3,7 @@ bootstrapped ensemble of small MLPs, calibration checks and a fallback policy.""
 
 from oal.ranker.calibration import (
     brier_score,
+    brier_score_from_fractions,
     calibration_report,
     expected_calibration_error,
     reliability_bins,
@@ -29,6 +30,7 @@ __all__ = [
     "RankerEnsemble",
     "RankerPolicy",
     "brier_score",
+    "brier_score_from_fractions",
     "calibration_report",
     "candidate_features",
     "expected_calibration_error",

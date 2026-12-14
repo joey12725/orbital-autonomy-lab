@@ -24,7 +24,7 @@ from oal.env import (
     make_env,
     native_available,
 )
-from oal.mock_env import SLOT_DEFER, MockConfig, MockSplitEnv
+from oal.mock_env import SLOT_DEFER, SLOT_LOCAL, SLOT_OFFER0, MockConfig, MockSplitEnv
 
 torch.set_num_threads(2)
 
@@ -185,6 +185,52 @@ def test_hidden_future_is_not_observable():
     b1 = env.observe()
     for k in OBS_SHAPES:
         assert np.array_equal(getattr(b0, k), getattr(b1, k))
+
+
+def _fork_pair(seed, cfg):
+    """Fork 'run here' against 'offer' at the first decision offering both, with the
+    same snapshot and hidden-future salt. Return each fork's ack-loss draws."""
+    env = MockSplitEnv(1, config=cfg)
+    b = env.reset([seed])
+    while len(b):
+        both = b.valid[:, SLOT_LOCAL] & b.valid[:, SLOT_OFFER0]
+        if both.any():
+            break
+        b = env.step(np.full(len(b), -1, np.int16))
+    else:
+        return None
+    row = int(np.flatnonzero(both)[0])
+    blob = env.snapshot(0)
+    forks = MockSplitEnv(2, config=cfg)
+    forks.reset([seed, seed])
+    for j in range(2):
+        forks.restore(j, blob)
+        forks.reseed_future(j, 1)
+    fb = forks.observe()
+    choices = np.full(len(fb), -1, np.int16)
+    choices[np.flatnonzero(fb.keys[:, 0] == 0)[row]] = SLOT_LOCAL
+    choices[np.flatnonzero(fb.keys[:, 0] == 1)[row]] = SLOT_OFFER0
+    fb = forks.step(choices)
+    while len(fb):
+        fb = forks.step(np.full(len(fb), -1, np.int16))
+    return [{d[:4]: d[4] for d in forks._episodes[j].ack_draws} for j in range(2)]
+
+
+def test_forks_share_ack_loss_of_the_same_transfer():
+    """A physical transfer (sender, receiver, job, attempt) must draw the same ack
+    loss in every fork, whatever earlier choices changed the sender's transfer count."""
+    cfg = MockConfig(ack_loss_prob=(0.3, 0.5))
+    common = differ = 0
+    for seed in range(40, 70):
+        pair = _fork_pair(seed, cfg)
+        if pair is None:
+            continue
+        a, b = pair
+        for key in a.keys() & b.keys():
+            common += 1
+            differ += a[key] != b[key]
+    assert common > 100, common
+    assert differ == 0, f"{differ} of {common} shared transfers changed their ack loss"
 
 
 def test_controlled_subset_and_records():

@@ -35,19 +35,24 @@ class HostedPolicy:
         self.last_decisions: list[Decision] = []
 
     def act(self, records: Sequence[str]) -> np.ndarray:
+        """Decide every record. If a decision raises (spend cap, fatal transport error),
+        ``last_decisions`` keeps the completed decisions for the leading records, in row
+        order, before the exception propagates."""
         records = list(records)
+        self.last_decisions = decisions = []
         if self.max_workers == 1 or len(records) <= 1:
-            decisions = [self.client.decide(r) for r in records]
+            for r in records:
+                decisions.append(self.client.decide(r))
         else:
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
                 futures = [pool.submit(self.client.decide, r) for r in records]
                 try:
-                    decisions = [f.result() for f in futures]
+                    for f in futures:
+                        decisions.append(f.result())
                 except BaseException:
                     for f in futures:
                         f.cancel()
                     raise
-        self.last_decisions = decisions
         return np.array([d.action for d in decisions], dtype=np.int16)
 
     __call__ = act
@@ -72,10 +77,31 @@ class RecordsFromEnv:
         rows = evaluate(adapter, adapter.wrap_factory(env_factory(...)), seeds)
     """
 
+    hosted = True
+
     def __init__(self, policy: HostedPolicy) -> None:
         self.policy = policy
         self.name = policy.name
         self._env = None
+
+    def label_rows(self, rows: Sequence[dict]) -> list[dict]:
+        """Rows from ``evaluate`` labeled for the report (:mod:`oal.report`): policy name,
+        ``hosted: true`` and the model revisions the API reported. The report treats a
+        policy without a ``hosted`` value as unclassified, so hosted rows must carry it.
+
+            rows = adapter.label_rows(evaluate(adapter, factory, seeds))
+        """
+        revs = sorted(
+            {d.revision for d in self.policy.client.log.decisions if d.revision}
+            if self.policy.client.log is not None
+            else set()
+        )
+        extra = {"policy": self.name, "hosted": True}
+        if revs:
+            extra["policy_revision"] = ", ".join(revs)
+        if self.policy.client.source != "live":
+            extra["evidence"] = "illustrative"
+        return [{**row, **extra} for row in rows]
 
     def wrap_factory(self, factory):
         def make(num_episodes: int):

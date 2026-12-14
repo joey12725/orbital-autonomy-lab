@@ -56,6 +56,19 @@ def test_forbidden_keys_and_menu_limits_in_record_are_rejected():
     assert any("missing keys" in e for e in validate_row(missing))
 
 
+def test_menu_ids_must_be_engine_indices_and_abstention_is_explicit():
+    # crates/oal-contract: candidate id equals its index; a reply is applied as an index.
+    row = demo_row(target=5)
+    row["local"]["menu"][0]["id"] = 5
+    errors = validate_row(row)
+    assert any("must equal their index" in e for e in errors), errors
+    row = demo_row()
+    row["local"]["menu"][0]["id"], row["local"]["menu"][1]["id"] = 1, 0
+    assert any("must equal their index" in e for e in validate_row(row))
+    errors = validate_row(demo_row(target=-1))
+    assert any("abstain" in e for e in errors), errors
+
+
 def test_split_is_by_parent_hash_and_roughly_70_15_15():
     counts = {"train": 0, "dev": 0, "test": 0}
     for i in range(4000):

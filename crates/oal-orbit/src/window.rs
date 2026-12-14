@@ -17,6 +17,10 @@
 //!
 //! * A window or a gap longer than `q` cannot fall between two samples, because consecutive
 //!   samples are either at most `q` apart or separated by an interval the bounds certify.
+//! * A shadow longer than `q` is therefore always reported. A contact is reported only if at
+//!   least two grid points lie inside it, which every contact longer than `2q` satisfies: its
+//!   edges round inward to the first and last true grid points, so a contact holding at a single
+//!   grid point (possible for any length up to `2q`) rounds to nothing and is dropped.
 //! * Every reported edge is within `q` of a true crossing, displaced against the benefit: a
 //!   contact opens late and closes early, a shadow opens early and closes late
 //!   (crates/README.md, "Rounding goes against the benefit"). `Window::err` reports `q`.
@@ -25,7 +29,7 @@
 //!   bracket found it. This is what lets the rolling form and the indexed inter-satellite search
 //!   agree exactly with the one-shot and exhaustive references.
 //!
-//! Limits: features shorter than `q` (a pass, a dropout, or two crossings within one grid step)
+//! Limits: contacts shorter than `2q`, and shadows, dropouts or pairs of crossings within `q`,
 //! may be dropped or merged. Near a tangency the crossing time is ill-conditioned and
 //! floating-point error in the predicate, not `q`, dominates the edge error.
 
@@ -162,12 +166,30 @@ pub(crate) struct Found {
     pub close: i64,
     pub clip: u8,
     pub peak: i64,
+    /// The first sample after the window at which the predicate was seen false, or
+    /// `span.hard_end` if the window was still open there. A later scan of the same pair may
+    /// start here instead of following the window again: no window opens before it.
+    pub resume: i64,
 }
 
 /// Reusable per-thread scratch for [`scan`].
 #[derive(Default)]
 pub(crate) struct Scratch {
     inside: Vec<(i64, Sample)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Predicate evaluations made by the finder on this thread, for work-bound tests.
+    pub(crate) static EVALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Evaluate the predicate; counted in tests.
+#[inline]
+fn eval<M: Margin>(m: &M, t: i64) -> Sample {
+    #[cfg(test)]
+    EVALS.with(|c| c.set(c.get() + 1));
+    m.eval(seconds(t))
 }
 
 #[inline]
@@ -206,7 +228,7 @@ fn bisect<M: Margin>(
             return (lo, hi);
         }
         let mid = first + (last - first) / q / 2 * q;
-        let s = m.eval(seconds(mid));
+        let s = eval(m, mid);
         if s.ok() == state {
             lo = (mid, s);
         } else {
@@ -244,7 +266,7 @@ fn peak<M: Margin>(m: &M, samples: &[(i64, Sample)], q: i64) -> i64 {
             break;
         }
         let mid = first + (last - first) / q / 2 * q;
-        let s = m.eval(seconds(mid));
+        let s = eval(m, mid);
         if d(&s) > 0.0 {
             lo = (mid, s);
         } else {
@@ -270,7 +292,7 @@ pub(crate) fn scan<M: Margin>(
     let buf = &mut scratch.inside;
     buf.clear();
     let mut t = span.s;
-    let mut cur = m.eval(seconds(t));
+    let mut cur = eval(m, t);
     let mut inside = cur.ok();
     let mut report = inside && !span.skip_initial;
     let mut open = t;
@@ -283,7 +305,7 @@ pub(crate) fn scan<M: Margin>(
         buf.push((t, cur));
     }
     let mut seed: Option<i64> = None;
-    let mut finish = |open: i64, close: i64, clip: u8, buf: &[(i64, Sample)]| {
+    let mut finish = |open: i64, close: i64, clip: u8, resume: i64, buf: &[(i64, Sample)]| {
         if close > open {
             let p = peak(m, buf, q).clamp(open, close - 1);
             emit(Found {
@@ -295,6 +317,7 @@ pub(crate) fn scan<M: Margin>(
                 } else {
                     p
                 },
+                resume,
             });
         }
     };
@@ -315,7 +338,7 @@ pub(crate) fn scan<M: Margin>(
                 tn = sd;
             }
         }
-        let nx = m.eval(seconds(tn));
+        let nx = eval(m, tn);
         if nx.ok() != inside {
             let (lo, hi) = bisect(m, (t, cur), (tn, nx), q);
             if inside {
@@ -327,7 +350,7 @@ pub(crate) fn scan<M: Margin>(
                     if buf.last().is_none_or(|l| l.0 < lo.0) {
                         buf.push(lo);
                     }
-                    finish(open, close, clip, buf);
+                    finish(open, close, clip, hi.0, buf);
                 }
                 buf.clear();
                 inside = false;
@@ -354,6 +377,6 @@ pub(crate) fn scan<M: Margin>(
         if span.hard_end == span.to {
             clip |= CLOSE_CLIPPED;
         }
-        finish(open, span.hard_end, clip, buf);
+        finish(open, span.hard_end, clip, span.hard_end, buf);
     }
 }

@@ -93,6 +93,19 @@ def request_hash(request: Mapping) -> str:
     return hashlib.sha256(canonical_json(request).encode("utf-8")).hexdigest()
 
 
+def cache_key(request: Mapping, replicate: int = 0) -> str:
+    """Cache key of one call. Replicate 0 is the request hash. A repeated call of the same
+    request (to estimate hosted variability) gets its own key from the request hash and
+    the replicate index. The index never enters the API body."""
+    if isinstance(replicate, bool) or not isinstance(replicate, int) or replicate < 0:
+        raise ValueError("replicate must be a non-negative integer")
+    h = request_hash(request)
+    if replicate == 0:
+        return h
+    tagged = canonical_json({"replicate": replicate, "request_hash": h})
+    return hashlib.sha256(tagged.encode("utf-8")).hexdigest()
+
+
 def input_token_bound(request: Mapping) -> int:
     """An upper bound on billed input tokens: the UTF-8 byte count of the instructions,
     the record and the schema, plus a fixed allowance for message framing. A BPE token

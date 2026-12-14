@@ -9,18 +9,23 @@ The unit of analysis is an independent scenario, never an individual job.
 - :mod:`.gaps` gives simultaneous success bands across tested contact gaps and the
   longest demonstrated gap.
 - :mod:`.decision` applies the provisional decision rules from the docs.
-- :mod:`.sample_size` sizes held-out sets from pilot variance.
+- :mod:`.sample_size` sizes held-out sets from pilot variance, for the whole decision
+  rule and for the whole range of tested gaps.
 - :mod:`.training` reports training-seed variability separately.
 """
 
 from .decision import (
+    INSUFFICIENT,
+    MIN_SCENARIOS,
     Check,
     RuleOutcome,
     Selection,
     beats_controls,
     beats_strongest_rule,
     cheapest_within_margin,
+    insufficient,
     lower_cost_at_matched_service,
+    sample_check,
     strongest_by_mean,
 )
 from .gaps import (
@@ -51,6 +56,9 @@ from .sample_size import (
     SampleSizePlan,
     paired_sample_size,
     plan_from_pilot,
+    range_power,
+    rule_power,
+    rule_sample_size,
     success_power,
     success_sample_size,
 )
@@ -59,6 +67,8 @@ from .training import TrainingSeedSummary, training_seed_summary
 
 __all__ = [
     "DEMONSTRATED",
+    "INSUFFICIENT",
+    "MIN_SCENARIOS",
     "NOT_DEMONSTRATED",
     "UNCLASSIFIED",
     "Check",
@@ -80,13 +90,18 @@ __all__ = [
     "check_weights",
     "clopper_pearson_interval",
     "compare_to_baseline",
+    "insufficient",
     "longest_demonstrated_gap",
     "lower_cost_at_matched_service",
     "paired_difference",
     "paired_sample_size",
     "paired_table",
     "plan_from_pilot",
+    "range_power",
     "regime_weighted_difference",
+    "rule_power",
+    "rule_sample_size",
+    "sample_check",
     "simultaneous_bands",
     "strongest_by_mean",
     "success_counts",

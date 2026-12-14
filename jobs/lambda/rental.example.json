@@ -1,6 +1,6 @@
 {
   "schema": "oal.lambda.rental/1",
-  "note": "Copy to jobs/lambda/rental.json at rental time and replace every TODO-PIN. rental.json is ignored by git. resume_from: null, or the export directory of an earlier run of the same frozen manifest to continue its seeds.",
+  "note": "Copy to jobs/lambda/rental.json at rental time and replace every TODO-PIN. rental.json is ignored by git. resume_from: null, or the export directory of an earlier run of the same frozen manifest to continue its seeds. prior_spend.includes_runs: names of this month's runs in EXPORT_DIR/ledger.jsonl whose charges prior_spend already includes; the preflight adds every other run of the month at its recorded cost. unsloth_version: installed under constraints that hold every pinned package; setup_instance.sh stops the job if the installed set differs from the pins.",
   "config": "jobs/lambda/configs/qwen3.5-4b.json",
   "seed_indices": [
     0
@@ -22,7 +22,8 @@
   "tax_rate": "TODO-PIN",
   "prior_spend": {
     "compute_usd": "TODO-PIN",
-    "all_in_usd": "TODO-PIN"
+    "all_in_usd": "TODO-PIN",
+    "includes_runs": []
   },
   "other_fees_usd": "0.00",
   "reserves_minutes": {

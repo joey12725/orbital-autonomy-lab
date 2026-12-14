@@ -6,7 +6,10 @@ chain of decisions (gamma = 1, reward only at the node's last transition):
 
     y_t = sum_{i<n} r_{t+i} + [chain continues] * Q_target(o', argmax_{a valid} Q_online(o', a))
 
-where o' is the observation n decisions later. Actions are those applied by the
+where o' is the observation n decisions later. If o' offers no valid slot (the
+engine applies its rule there), the target extends through it to the next
+observation of the chain that offers a choice, or to the end of the chain, so a
+forced step never bootstraps from an empty max. Actions are those applied by the
 environment after revalidation. Exploration is epsilon-greedy over valid slots.
 """
 
@@ -21,7 +24,7 @@ import torch.nn.functional as F
 
 from oal.env import OBS_FIELDS, OBS_SHAPES, EnvFactory, Transitions, nstep_targets
 from oal.rl.common import TrainConfig, Trainer, run_training
-from oal.rl.networks import build_net, masked_argmax, to_tensors
+from oal.rl.networks import masked_argmax, to_tensors
 
 
 @dataclass
@@ -85,7 +88,7 @@ class Replay:
 
 
 def nstep_items(tr: Transitions, n: int, gamma: float) -> dict[str, np.ndarray]:
-    g, boot, disc = nstep_targets(tr, n, gamma)
+    g, boot, disc = nstep_targets(tr, n, gamma, extend_past_no_choice=True)
     keep = tr.applied >= 0
     has = boot >= 0
     safe = np.where(has, boot, 0)
@@ -100,13 +103,30 @@ def nstep_items(tr: Transitions, n: int, gamma: float) -> dict[str, np.ndarray]:
     return items
 
 
+@torch.no_grad()
+def double_dqn_target(online, target, boot: dict[str, torch.Tensor], ret, disc) -> torch.Tensor:
+    """y = ret + disc * Q_target(o', argmax_{a valid in o'} Q_online(o', a)).
+
+    The next action is chosen by the online network under the next observation's
+    mask and evaluated by the target network. Rows whose bootstrap observation
+    offers no valid slot contribute no continuation value (their `disc` is 0 by
+    construction of `nstep_items`).
+    """
+    q_next_online, _ = online.forward_obs(boot)
+    a_next = masked_argmax(q_next_online, boot["valid"])
+    q_next_target, _ = target.forward_obs(boot)
+    q_next = q_next_target.gather(1, a_next.clamp(min=0)[:, None]).squeeze(1)
+    q_next = torch.where(a_next >= 0, q_next, torch.zeros_like(q_next))
+    return ret + disc * q_next
+
+
 class DDQNTrainer(Trainer):
     algo = "ddqn"
     config_cls = DDQNConfig
 
     def __init__(self, env_factory: EnvFactory, config: DDQNConfig, seed: int):
         super().__init__(env_factory, config, seed)
-        self.target = build_net(self.seed, config.hidden, config.recurrent, config.gru_hidden)
+        self.target = self.build_net()
         self.target.load_state_dict(self.net.state_dict())
         self.replay = Replay(config.replay_capacity)
 
@@ -139,14 +159,7 @@ class DDQNTrainer(Trainer):
         disc = torch.from_numpy(b["disc"])
         q, _ = self.net.forward_obs(obs)
         q_a = q.gather(1, action[:, None]).squeeze(1)
-        with torch.no_grad():
-            q_next_online, _ = self.net.forward_obs(boot)
-            a_next = masked_argmax(q_next_online, boot["valid"])
-            q_next_target, _ = self.target.forward_obs(boot)
-            has_valid = a_next >= 0
-            q_next = q_next_target.gather(1, a_next.clamp(min=0)[:, None]).squeeze(1)
-            q_next = torch.where(has_valid, q_next, torch.zeros_like(q_next))
-            y = ret + disc * q_next
+        y = double_dqn_target(self.net, self.target, boot, ret, disc)
         loss = F.huber_loss(q_a, y, delta=c.huber_delta)
         self.opt.zero_grad()
         loss.backward()

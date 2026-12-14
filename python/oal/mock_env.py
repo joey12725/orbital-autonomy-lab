@@ -304,6 +304,8 @@ class _Episode:
         self.fallbacks = 0
         self.abstentions = 0
         self.invalid = 0
+        # (sender, receiver, job, attempt, lost) for every accepted transfer.
+        self.ack_draws: list[tuple[int, int, int, int, bool]] = []
         self.pending: list[dict] = []  # rows of the current barrier, node order
         self.pending_rule: list[tuple[int, int]] = []  # (node, rule choice) for uncontrolled
         self.now = 0
@@ -495,9 +497,14 @@ class _Episode:
                 if len(node.run_queue) + (node.busy is not None) < c.buffer_jobs:
                     node.run_queue.append((job, attempt, sender))
                     self._start(node, t)
+                    # Keyed by what the transfer is, not by the sender's transfer
+                    # counter, so forks that differ in earlier choices draw the same
+                    # loss for the same physical transfer.
                     lost = (
-                        keyed_uniform(self.seed, P_ACK_LOSS, self.salt, sender, xid) < self.ack_loss
+                        keyed_uniform(self.seed, P_ACK_LOSS, self.salt, sender, owner, job, attempt)
+                        < self.ack_loss
                     )
+                    self.ack_draws.append((sender, owner, job, attempt, lost))
                     if not lost:
                         self._push(ack_t, PH_DELIVER, K_ACK, sender, owner, xid)
                 else:

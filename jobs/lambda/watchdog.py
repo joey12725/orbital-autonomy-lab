@@ -10,15 +10,26 @@ deadline, whichever comes first) it asks the provider API to terminate every
 instance matching the target, retries with backoff, and exits 0 only after
 the API reports the instances gone. Targeting by name lets it be armed before
 the launch request, so an instance created by a launch call that timed out is
-still covered. While waiting it polls status; if the instances it has seen are
-already terminated it confirms and exits early. SIGHUP, SIGINT and SIGTERM are
-ignored once armed; stopping it early requires SIGKILL, a deliberate act.
+still covered. Ids written one per line to DIR/instance_ids (launch.sh writes
+the id the launch request returned) are targeted too, so an instance whose
+name the provider changed is still covered.
+
+Only instances the API has actually returned count as observed, and every id
+observed before is re-read individually on each poll, so a listing that lags,
+drops entries or comes back without data never ends the watch. While waiting,
+it exits early only after two consecutive polls show every observed instance
+gone. At the deadline, if no matching instance was ever observed, it keeps
+looking until the confirmation timeout and then reports UNCONFIRMED with an
+ALERT file: it cannot tell "never launched" from "launched under another name".
+SIGHUP, SIGINT and SIGTERM are ignored once armed; stopping it early requires
+SIGKILL, a deliberate act.
 
 `--dry-run` performs every read but sends no terminate request and logs what
 it would have terminated. `selftest` runs the real `arm` command in a child
-process against the local mock API (`mock_lambda.py`), once with a transient
-terminate failure and once in dry-run mode, and prints a JSON result. It never
-contacts the real service.
+process against the local mock API (`mock_lambda.py`): once with a transient
+terminate failure, once with empty listings while it waits, once in dry-run
+mode and once with a wrong key, and prints a JSON result. It never contacts
+the real service.
 
 State is written to DIR/watchdog.json (phase, target, deadline, heartbeat) and
 DIR/watchdog.log. The API key is never written or logged.
@@ -40,16 +51,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from lambda_api import (
     API_KEY_ENV,
+    CONFIRM_OBSERVATIONS,
     DEFAULT_API_BASE,
     ApiError,
     KeyMissing,
     LambdaAPI,
     api_key_from_env,
+    live_of,
 )
 
 EXIT_CONFIRMED = 0
 EXIT_UNCONFIRMED = 1
 EXIT_USAGE = 2
+ANNOUNCED_IDS = "instance_ids"
 
 
 class Watchdog:
@@ -111,27 +125,51 @@ class Watchdog:
 
     # --- targets -------------------------------------------------------------
 
+    def announced(self) -> set[str]:
+        """Ids written to DIR/instance_ids by the launcher, plus --instance-id."""
+        ids = {self.instance_id} if self.instance_id else set()
+        try:
+            text = (self.state_dir / ANNOUNCED_IDS).read_text()
+        except OSError:
+            return ids
+        return ids | {ln.strip() for ln in text.splitlines() if ln.strip()}
+
     def targets(self) -> dict[str, str]:
-        """{id: status} for instances matching the target that are not yet gone."""
-        live = self.api.live_targets(name=self.instance_name, instance_id=self.instance_id)
-        self.seen.update(live)
-        return live
+        """{id: status} for matching instances that are still running.
+
+        Re-reads every id observed before and every announced id, not only the
+        current listing. Records each id the API returned in `self.seen`.
+        """
+        observed = self.api.observe(
+            name=self.instance_name, instance_ids=self.seen | self.announced()
+        )
+        new = {i for i, st in observed.items() if st is not None} - self.seen
+        if new:
+            self.seen |= new
+            self.state["seen"] = sorted(self.seen)
+            self.log("observed", ids=sorted(new))
+        return live_of(observed)
 
     # --- main loop -----------------------------------------------------------
 
     def run(self) -> int:
         self.phase("armed", deadline_unix=self.deadline)
         mono_deadline = time.monotonic() + max(0.0, self.deadline - time.time())
+        gone_streak = 0
         while True:
             remaining = min(self.deadline - time.time(), mono_deadline - time.monotonic())
             if remaining <= 0:
                 break
             try:
                 live = self.targets()
-                if self.seen and not live:
-                    self.phase("terminated", reason="already gone before deadline")
+                gone_streak = gone_streak + 1 if self.seen and not live else 0
+                if gone_streak >= CONFIRM_OBSERVATIONS:
+                    self.phase(
+                        "terminated", reason="already gone before deadline", seen=sorted(self.seen)
+                    )
                     return EXIT_CONFIRMED
             except ApiError as exc:
+                gone_streak = 0
                 self.log("status poll failed; timer continues", error=str(exc)[:200])
             self.save()
             time.sleep(max(0.0, min(self.poll_s, remaining)))
@@ -141,13 +179,19 @@ class Watchdog:
         self.phase("firing")
         give_up = time.monotonic() + self.confirm_timeout_s
         backoff = self.retry_s
+        gone_streak = 0
         while time.monotonic() < give_up:
             try:
                 live = self.targets()
                 if not live:
-                    self.phase("terminated", seen=sorted(self.seen))
-                    return EXIT_CONFIRMED
-                if self.dry_run:
+                    gone_streak += 1
+                    if self.seen and gone_streak >= CONFIRM_OBSERVATIONS:
+                        self.phase("terminated", seen=sorted(self.seen))
+                        return EXIT_CONFIRMED
+                    # Nothing observed yet: keep looking until the confirmation timeout.
+                else:
+                    gone_streak = 0
+                if live and self.dry_run:
                     self.phase("dry_run_fired", would_terminate=sorted(live))
                     return EXIT_CONFIRMED
                 send = sorted(i for i, st in live.items() if st != "terminating")
@@ -155,16 +199,19 @@ class Watchdog:
                     self.log("terminate request", ids=send)
                     self.api.terminate(send)
             except ApiError as exc:
+                gone_streak = 0
                 if exc.status in (401, 403):
                     self.log("API refused the key; cannot terminate", error=str(exc)[:200])
                     break
                 self.log("terminate attempt failed; retrying", error=str(exc)[:200])
             time.sleep(min(backoff, max(0.0, give_up - time.monotonic())))
             backoff = min(backoff * 2, 30.0)
-        self.phase("unconfirmed", seen=sorted(self.seen))
+        reason = "terminate not confirmed" if self.seen else "no matching instance ever observed"
+        self.phase("unconfirmed", seen=sorted(self.seen), reason=reason)
         (self.state_dir / "ALERT").write_text(
-            "Watchdog could not confirm termination. Terminate the instance in the "
-            "Lambda dashboard now and check billing.\n"
+            f"Watchdog could not confirm termination ({reason}; target "
+            f"{json.dumps(self.state['target'])}). Check the Lambda dashboard now, "
+            "terminate any instance from this run and check billing.\n"
         )
         return EXIT_UNCONFIRMED
 
@@ -211,7 +258,7 @@ def cmd_arm(args) -> int:
 # --- self-test ----------------------------------------------------------------------
 
 
-def _arm_child(url: str, key: str, state_dir: Path, name: str, deadline: float, *extra: str):
+def _arm_cmd(url: str, key: str, state_dir: Path, name: str, deadline: float, *extra: str):
     env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
     env[API_KEY_ENV] = key
     cmd = [
@@ -234,6 +281,11 @@ def _arm_child(url: str, key: str, state_dir: Path, name: str, deadline: float, 
         "0.2",
         *extra,
     ]
+    return cmd, env
+
+
+def _arm_child(url: str, key: str, state_dir: Path, name: str, deadline: float, *extra: str):
+    cmd, env = _arm_cmd(url, key, state_dir, name, deadline, *extra)
     return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, check=False)
 
 
@@ -260,6 +312,19 @@ def selftest() -> dict:
             "retried_after_failure": len(posts) >= 2,
             "all_requests_authorized": all(r["authorized"] for r in snap["requests"]),
         }
+        lag = mock.state.add_instance("oal-selftest-lag")
+        t1 = time.time() + 2.0
+        cmd, env = _arm_cmd(mock.url, key, Path(tmp) / "lag", "oal-selftest-lag", t1)
+        child = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(1.0)  # the child has observed the instance by now
+        mock.state.empty_listings = 2  # a listing that lags must not end the watch
+        rc = child.wait(timeout=60)
+        snap = mock.state.snapshot()["instances"][lag["id"]]
+        results["lagging_listing"] = {
+            "exit_code": rc,
+            "terminated_at_deadline_not_before": snap["status"] == "terminated"
+            and (snap["_terminate_requested_unix"] or 0) >= t1,
+        }
         dry = mock.state.add_instance("oal-selftest-dry")
         n_before = len(mock.state.snapshot()["requests"])
         proc = _arm_child(
@@ -275,9 +340,12 @@ def selftest() -> dict:
         proc = _arm_child(mock.url, "wrong-key", Path(tmp) / "bad", "x", time.time() + 0.2)
         results["wrong_key"] = {"refused_at_arm": proc.returncode == EXIT_USAGE}
     live = results["live"]
+    lag = results["lagging_listing"]
     passed = (
         live.pop("exit_code") == EXIT_CONFIRMED
         and all(live.values())
+        and lag.pop("exit_code") == EXIT_CONFIRMED
+        and all(lag.values())
         and results["dry_run"].pop("exit_code") == EXIT_CONFIRMED
         and all(results["dry_run"].values())
         and results["wrong_key"]["refused_at_arm"]

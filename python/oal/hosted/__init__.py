@@ -7,7 +7,8 @@ known, and no hosted model is ever part of an onboard policy (docs/policy-compar
 - :mod:`.request` builds one request per satellite record with the common schema.
 - :mod:`.transport` sends it: :class:`MockTransport` for tests, :class:`OpenAITransport`
   only for an explicit live run with the key in the environment.
-- :mod:`.cache` replays recorded responses keyed by (model, request hash).
+- :mod:`.cache` replays recorded responses keyed by (source, model, cache key); mock
+  and live responses never share entries.
 - :mod:`.budget` enforces a hard spend cap; :mod:`.config` holds the rates (rates.toml).
 - :mod:`.client` runs one decision with retries and logging.
 - :mod:`.policy` exposes a model as ``act(records)`` and adapts it to ``oal.train``.
@@ -24,11 +25,13 @@ from .request import (
     ACTION_SCHEMA,
     INSTRUCTIONS,
     build_request,
+    cache_key,
     menu_validity,
     parse_action,
     request_hash,
 )
 from .transport import (
+    FatalTransportError,
     MockTransport,
     OpenAITransport,
     PermanentTransportError,
@@ -43,6 +46,7 @@ __all__ = [
     "INSTRUCTIONS",
     "CacheMiss",
     "Decision",
+    "FatalTransportError",
     "HostedClient",
     "HostedConfig",
     "HostedPolicy",
@@ -58,6 +62,7 @@ __all__ = [
     "TransientTransportError",
     "Usage",
     "build_request",
+    "cache_key",
     "load_config",
     "load_subset",
     "menu_validity",

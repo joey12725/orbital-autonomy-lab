@@ -8,14 +8,16 @@ other rows share its batch.
 Structure:
   context   = MLP(self_job, flattened peers, history encoding)     two 64-unit layers
   history   = flattened 8x8 window, or a GRU (32 units) run over the same
-              window from a zero state for every row (reset per window)
+              window from a zero state for every row (reset per window). The GRU
+              skips absent slots using the `history.present` column, located by
+              name in the engine's `feature_names` (columns are otherwise opaque)
   score_i   = MLP([context, candidate_i])                           one per menu slot
   value     = Linear(context)                                       scalar critic head
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import torch
@@ -36,12 +38,45 @@ def to_tensors(obs: Mapping[str, np.ndarray]) -> dict[str, torch.Tensor]:
     return out
 
 
+PRESENCE_FEATURE = "history.present"
+
+
+def history_presence_column(feature_names: Sequence[str]) -> int:
+    """Index of the presence flag within a history event, found by name.
+
+    `feature_names` is the engine's flat `array.column` list in layout order.
+    Raises ValueError when the history block has the wrong width or no
+    presence column, rather than gating the GRU on an arbitrary feature.
+    """
+    if feature_names is None:
+        raise ValueError("feature_names are required to locate the history presence column")
+    hist = [str(n) for n in feature_names if str(n).startswith("history.")]
+    if len(hist) != HIST_DIM:
+        raise ValueError(f"expected {HIST_DIM} history columns, found {len(hist)}")
+    if PRESENCE_FEATURE not in hist:
+        raise ValueError(f"feature_names has no {PRESENCE_FEATURE!r} column")
+    return hist.index(PRESENCE_FEATURE)
+
+
 class CandidateScorer(nn.Module):
-    def __init__(self, hidden: int = 64, recurrent: bool = False, gru_hidden: int = 32):
+    def __init__(
+        self,
+        hidden: int = 64,
+        recurrent: bool = False,
+        gru_hidden: int = 32,
+        presence_col: int | None = None,
+    ):
         super().__init__()
         self.recurrent = recurrent
         if recurrent:
+            if presence_col is None or not 0 <= presence_col < HIST_DIM:
+                raise ValueError(
+                    "the recurrent encoder needs the history presence column; "
+                    "pass history_presence_column(env.feature_names)"
+                )
             self.gru = nn.GRUCell(HIST_DIM, gru_hidden)
+            # Saved with the weights, so a checkpoint carries the column it was trained on.
+            self.register_buffer("presence_col", torch.tensor(int(presence_col)))
             hist_out = gru_hidden
         else:
             self.gru = None
@@ -61,7 +96,8 @@ class CandidateScorer(nn.Module):
         h = history.new_zeros(history.shape[0], self.gru.hidden_size)
         for t in range(history.shape[1]):
             x = history[:, t]
-            present = x[:, :1]
+            col = int(self.presence_col)
+            present = x[:, col : col + 1]
             h = present * self.gru(x, h) + (1.0 - present) * h  # absent slots leave h unchanged
         return h
 
@@ -79,11 +115,29 @@ class CandidateScorer(nn.Module):
         return self(obs["self_job"], obs["peers"], obs["history"], obs["candidates"])
 
 
-def build_net(seed: int, hidden: int, recurrent: bool, gru_hidden: int) -> CandidateScorer:
-    """Initialize from a private stream so the global torch RNG is left untouched."""
+def build_net(
+    seed: int,
+    hidden: int,
+    recurrent: bool,
+    gru_hidden: int,
+    feature_names: Sequence[str] | None = None,
+    presence_col: int | None = None,
+) -> CandidateScorer:
+    """Initialize from a private stream so the global torch RNG is left untouched.
+
+    A recurrent net needs `feature_names` (or an explicit `presence_col`, e.g.
+    from a checkpoint) to locate the history presence column.
+    """
+    if recurrent and presence_col is None:
+        presence_col = history_presence_column(feature_names)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        return CandidateScorer(hidden=hidden, recurrent=recurrent, gru_hidden=gru_hidden)
+        return CandidateScorer(
+            hidden=hidden,
+            recurrent=recurrent,
+            gru_hidden=gru_hidden,
+            presence_col=presence_col if recurrent else None,
+        )
 
 
 def masked(scores: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:

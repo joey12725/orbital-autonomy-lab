@@ -6,12 +6,17 @@ A run directory holds:
                     manifest path and digest, observation schema digest, git commit
     metrics.jsonl   one JSON object per training wave (or ranker epoch)
     checkpoints/    latest.pt and any periodic checkpoints
+    eval.jsonl      one JSON object per evaluated policy and seed
     summary.json    budget accounting, final evaluation and the backend notice
 
+Every JSONL row carries `backend`, and on the mock also the notice that its
+numbers are not results.
+
 Interaction budget: one environment transition is one decision row submitted to
-`step`, counted across all nodes. Trainers stop at the first wave boundary at or
-after the budget, because the return is only known when an episode ends; the
-summary records the exact count and the overshoot.
+`step`, counted across all nodes. When a transition budget is given it is the
+only stopping rule. Trainers stop at the first wave boundary at or after it,
+because the return is only known when an episode ends; the summary records the
+exact count and the overshoot, which is never negative.
 """
 
 from __future__ import annotations
@@ -24,10 +29,13 @@ from typing import Any
 
 import torch
 
-MOCK_NOTICE = (
-    "Produced on MockSplitEnv, a contract test double. These numbers are not results "
-    "and must not be reported as policy performance."
-)
+from oal.env import MOCK_NOTICE  # noqa: F401  (re-exported)
+
+# The held-out evaluation seeds every policy family is scored on by default, so
+# RL, ranker and rule results pair seed by seed. Training and demonstration
+# seeds carry the top bit (oal.env.derive_seeds, oal.env.demo_seeds) and never
+# fall in this range.
+DEFAULT_EVAL_SEEDS = "0:64"
 
 
 def parse_seeds(spec: str) -> list[int]:
@@ -84,8 +92,10 @@ def budget_report(transitions: int, budget: int | None) -> dict[str, Any]:
 
 
 class RunDir:
-    def __init__(self, path: str | Path, resume: bool = False):
+    def __init__(self, path: str | Path, resume: bool = False, label: dict | None = None):
         self.path = Path(path)
+        # Merged into every JSONL row: the backend, and the notice on the mock.
+        self.label = dict(label or {})
         if self.path.exists() and any(self.path.iterdir()) and not resume:
             raise FileExistsError(f"run directory {self.path} is not empty (use --resume)")
         (self.path / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -97,7 +107,8 @@ class RunDir:
 
     def append_jsonl(self, name: str, obj: Any) -> None:
         with (self.path / name).open("a") as f:
-            f.write(json.dumps(obj, sort_keys=True, default=_json_default) + "\n")
+            row = {**obj, **self.label} if isinstance(obj, dict) else obj
+            f.write(json.dumps(row, sort_keys=True, default=_json_default) + "\n")
 
 
 def _json_default(o: Any):

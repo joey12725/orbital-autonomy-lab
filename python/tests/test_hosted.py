@@ -11,6 +11,7 @@ from oal.hosted import (
     ACTION_SCHEMA,
     INSTRUCTIONS,
     CacheMiss,
+    FatalTransportError,
     HostedClient,
     HostedPolicy,
     HostedRunLog,
@@ -24,6 +25,7 @@ from oal.hosted import (
     TransientTransportError,
     Usage,
     build_request,
+    cache_key,
     load_config,
     load_subset,
     menu_validity,
@@ -61,8 +63,47 @@ class FakeClock:
         return self.t
 
 
-def make_client(tmp_path, transport, cap=1.0, model="gpt-6-luna", **kw):
-    ledger = SpendLedger(cap)
+class LiveStandIn(MockTransport):
+    """A transport that reports itself as live, standing in for the API."""
+
+    def __init__(self, **kw):
+        super().__init__(revision_suffix="-2026-11-01", **kw)
+        self.kind = "live"
+
+
+class Raising:
+    """A live transport whose every send raises ``exc``."""
+
+    kind = "live"
+
+    def __init__(self, exc):
+        self.exc = exc
+        self.calls = 0
+
+    def send(self, request, timeout_s):
+        self.calls += 1
+        raise self.exc
+
+
+def replay_client(tmp_path, **kw):
+    return HostedClient(
+        "gpt-6-luna",
+        config=CFG,
+        ledger=SpendLedger(0.0),
+        transport=None,
+        cache=ResponseCache(tmp_path / "cache"),
+        **kw,
+    )
+
+
+def req_hash(rec, model="gpt-6-luna", effort="low"):
+    return request_hash(
+        build_request(model, rec, effort=effort, max_output_tokens=CFG.max_output_tokens)
+    )
+
+
+def make_client(tmp_path, transport, cap=1.0, model="gpt-6-luna", ledger=None, **kw):
+    ledger = SpendLedger(cap) if ledger is None else ledger
     sleeps = []
     client = HostedClient(
         model,
@@ -210,14 +251,9 @@ def test_decide_charges_measured_usage_and_replays_without_network(tmp_path):
     assert sum(d.cost_usd for d in first) == pytest.approx(expected)
     assert first[0].revision == "gpt-6-luna-mock"
 
-    replay_ledger = SpendLedger(0.0)  # a replay must not need any budget
-    replay = HostedClient(
-        "gpt-6-luna",
-        config=CFG,
-        ledger=replay_ledger,
-        transport=None,
-        cache=ResponseCache(tmp_path / "cache"),
-    )
+    # A replay must not need any budget. These were mock answers, so only a replay that
+    # asks for mock recordings finds them.
+    replay = replay_client(tmp_path, source="mock")
     again = [replay.decide(r) for r in recs]
     assert [d.action for d in again] == [d.action for d in first]
     assert all(d.cached and d.cost_usd == 0 for d in again)
@@ -261,36 +297,169 @@ def test_retries_with_backoff_and_uncertain_billing(tmp_path):
     assert ledger.bound_overruns == 0
 
 
-def test_exhausted_retries_become_a_cached_abstention(tmp_path):
+def test_exhausted_retries_abstain_replay_as_recorded_and_are_asked_again_live(tmp_path):
     rec = record()
-    h = request_hash(
-        build_request("gpt-6-luna", rec, effort="low", max_output_tokens=CFG.max_output_tokens)
-    )
-    transport = MockTransport(failures={h: [TransientTransportError("503")] * 4})
+    h = req_hash(rec)
+    transport = LiveStandIn(failures={h: [TransientTransportError("503")] * 4})
     client, ledger, sleeps = make_client(tmp_path, transport)
     d = client.decide(rec)
     assert (d.action, d.reason, d.attempts) == (-1, "transport_failure", 4)
     assert sleeps == [2.0, 4.0, 8.0]
     assert ledger.spent_usd == 0.0
-    replay = HostedClient(
-        "gpt-6-luna",
-        config=CFG,
-        ledger=SpendLedger(0),
-        transport=None,
-        cache=ResponseCache(tmp_path / "cache"),
-    )
-    assert replay.decide(rec).reason == "transport_failure"
+    # A replay reproduces the failure that happened.
+    assert replay_client(tmp_path).decide(rec).reason == "transport_failure"
+    # A later run with a transport does not reuse it: it asks again and records the answer.
+    working = LiveStandIn()
+    later, _, _ = make_client(tmp_path, working)
+    again = later.decide(rec)
+    assert (again.reason, again.cached, len(working.calls)) == ("ok", False, 1)
+    assert replay_client(tmp_path).decide(rec).reason == "ok"
 
 
-def test_permanent_error_is_not_retried(tmp_path):
+def test_permanent_error_is_not_retried_and_not_replayed_to_a_live_run(tmp_path):
     rec = record()
-    h = request_hash(
-        build_request("gpt-6-luna", rec, effort="low", max_output_tokens=CFG.max_output_tokens)
-    )
-    transport = MockTransport(failures={h: [PermanentTransportError("401")]})
+    h = req_hash(rec)
+    transport = LiveStandIn(failures={h: [PermanentTransportError("status 400")]})
     client, _, sleeps = make_client(tmp_path, transport)
     d = client.decide(rec)
     assert (d.reason, d.attempts, sleeps) == ("transport_failure", 1, [])
+    working = LiveStandIn()
+    later, _, _ = make_client(tmp_path, working)
+    assert later.decide(rec).reason == "ok" and len(working.calls) == 1
+
+
+def test_fatal_error_stops_the_run_and_is_not_cached(tmp_path):
+    rec = record()
+    bad_key = Raising(FatalTransportError("status 401: invalid api key"))
+    client, ledger, sleeps = make_client(tmp_path, bad_key)
+    with pytest.raises(FatalTransportError):
+        HostedPolicy(client).act([rec, record(tag="b")])
+    assert bad_key.calls == 1 and sleeps == []
+    assert ledger.spent_usd == 0.0 and ledger.reserved_usd == 0.0
+    assert ResponseCache(tmp_path / "cache").count() == 0
+    [aborted] = client.log.decisions
+    assert aborted.reason == "aborted" and aborted.attempts == 1
+    # Fixing the key is enough: nothing was recorded.
+    working = LiveStandIn()
+    fixed, _, _ = make_client(tmp_path, working)
+    assert fixed.decide(rec).reason == "ok" and len(working.calls) == 1
+
+
+def test_openai_auth_permission_and_not_found_are_fatal():
+    import httpx2
+    import openai
+
+    req = httpx2.Request("POST", "https://api.invalid/v1/responses")
+
+    class Client:
+        def __init__(self, exc):
+            class Responses:
+                def create(self, **kwargs):
+                    raise exc
+
+            self.responses = Responses()
+
+    for cls, code in (
+        (openai.AuthenticationError, 401),
+        (openai.PermissionDeniedError, 403),
+        (openai.NotFoundError, 404),
+    ):
+        exc = cls("no", response=httpx2.Response(code, request=req), body=None)
+        with pytest.raises(FatalTransportError, match=str(code)):
+            OpenAITransport(live=True, client=Client(exc)).send({}, 1.0)
+
+
+def test_unclassified_exception_charges_worst_case_and_reaches_the_summary(tmp_path):
+    rec = record()
+    transport = Raising(ValueError("response failed validation"))
+    client, ledger, _ = make_client(tmp_path, transport)
+    worst = client.worst_case_usd(client.request_for(rec))
+    with pytest.raises(ValueError, match="validation"):
+        client.decide(rec)
+    assert ledger.reserved_usd == pytest.approx(0.0)
+    assert ledger.spent_usd == pytest.approx(worst)
+    assert ledger.uncertain_usd == pytest.approx(worst)
+    summary = client.log.public_summary(CFG, ledger)
+    m = summary["models"]["gpt-6-luna@low"]
+    assert m["reasons"] == {"aborted": 1}
+    assert m["cost_charged_usd"] == pytest.approx(summary["spent_usd"], abs=1e-6)
+
+
+def test_spend_cap_on_a_retry_keeps_the_charged_attempt_in_the_summary(tmp_path):
+    rec = record()
+    h = req_hash(rec)
+    probe, _, _ = make_client(tmp_path / "probe", LiveStandIn())
+    worst = probe.worst_case_usd(probe.request_for(rec))
+    transport = LiveStandIn(failures={h: [TransientTransportError("timeout", billed_unknown=True)]})
+    client, ledger, _ = make_client(tmp_path, transport, cap=1.5 * worst)
+    with pytest.raises(SpendCapExceeded):
+        client.decide(rec)
+    assert ledger.spent_usd == pytest.approx(worst) and ledger.reserved_usd == 0.0
+    m = client.log.public_summary(CFG, ledger)["models"]["gpt-6-luna@low"]
+    assert m["cost_charged_usd"] == pytest.approx(worst, abs=1e-6)
+
+
+def test_spend_cap_holds_under_concurrency_and_a_shared_ledger(tmp_path):
+    probe, _, _ = make_client(tmp_path / "probe", LiveStandIn())
+    worst = probe.worst_case_usd(probe.request_for(record(tag="00")))
+    ledger = SpendLedger(6.5 * worst)
+    luna, _, _ = make_client(tmp_path / "a", LiveStandIn(), ledger=ledger)
+    sol, _, _ = make_client(tmp_path / "b", LiveStandIn(), ledger=ledger, model="gpt-6.2-sol")
+    recs = [record(tag=f"{i:02d}") for i in range(200)]
+    for client in (luna, sol):
+        policy = HostedPolicy(client, max_workers=8)
+        with pytest.raises(SpendCapExceeded):
+            policy.act(recs)
+        # The completed decisions for the leading rows survive the exception.
+        assert len(policy.last_decisions) <= len(client.log.decisions)
+    assert ledger.spent_usd <= ledger.cap_usd + 1e-12
+    assert ledger.reserved_usd == pytest.approx(0.0, abs=1e-15)
+    charged = sum(d.cost_usd for c in (luna, sol) for d in c.log.decisions)
+    assert charged == pytest.approx(ledger.spent_usd)
+
+
+def test_mock_answers_are_never_served_to_a_live_or_plain_replay_run(tmp_path):
+    rec = record()
+    mock, _, _ = make_client(tmp_path, MockTransport())
+    assert mock.decide(rec).revision == "gpt-6-luna-mock"
+    with pytest.raises(CacheMiss, match="no live recording"):
+        replay_client(tmp_path).decide(rec)
+    live_transport = LiveStandIn()
+    live, _, _ = make_client(tmp_path, live_transport)
+    d = live.decide(rec)
+    assert (d.cached, d.revision, len(live_transport.calls)) == (False, "gpt-6-luna-2026-11-01", 1)
+    cache = ResponseCache(tmp_path / "cache")
+    assert (cache.count("mock"), cache.count("live")) == (1, 1)
+    with pytest.raises(ValueError, match="does not match"):
+        HostedClient(
+            "gpt-6-luna",
+            config=CFG,
+            ledger=SpendLedger(1),
+            transport=MockTransport(),
+            cache=cache,
+            source="live",
+        )
+    with pytest.raises(ValueError, match="kind"):
+        make_client(tmp_path, object())
+
+
+def test_replicates_are_separate_calls_with_separate_cache_entries(tmp_path):
+    rec = record()
+    transport = LiveStandIn()
+    first, _, _ = make_client(tmp_path, transport)
+    second, _, _ = make_client(tmp_path, transport, replicate=1)
+    a, b, a_again = first.decide(rec), second.decide(rec), first.decide(rec)
+    assert len(transport.calls) == 2  # replicate 1 is asked; replicate 0 hits the cache
+    assert (a.cached, b.cached, a_again.cached) == (False, False, True)
+    assert (a.request_hash == b.request_hash) and (a.replicate, b.replicate) == (0, 1)
+    req = first.request_for(rec)
+    assert cache_key(req, 0) == request_hash(req) != cache_key(req, 1)
+    assert "replicate" not in json.dumps(req)
+    assert replay_client(tmp_path, replicate=1).decide(rec).cached
+    with pytest.raises(CacheMiss):
+        replay_client(tmp_path, replicate=2).decide(rec)
+    with pytest.raises(ValueError):
+        make_client(tmp_path, transport, replicate=-1)
 
 
 def test_spend_cap_stops_before_sending(tmp_path):
@@ -349,7 +518,11 @@ def test_private_log_and_public_summary_are_separate(tmp_path):
     text = out.read_text()
     assert "secret" not in text and "output_text" not in text and 'evidence": [' not in text
     summary = json.loads(text)
-    m = summary["models"]["gpt-6-luna@low"]
+    # Mock decisions are labeled as such, never as measured API usage.
+    assert summary["sources"] == ["mock"] and summary["evidence"].startswith("illustrative")
+    assert "measured usage" not in text
+    m = summary["models"]["gpt-6-luna@low (mock)"]
+    assert m["source"] == "mock" and m["replicates"] == [0]
     assert m["decisions"] == 4 and m["live_requests"] == 4 and m["reasons"] == {"ok": 4}
     assert m["latency_p50_s"] == pytest.approx(0.25)
     assert summary["spent_usd"] == pytest.approx(ledger.spent_usd, abs=1e-6)
@@ -479,14 +652,12 @@ def test_adapter_runs_inside_the_common_evaluation_loop(tmp_path):
     decisions = client.log.decisions
     assert decisions and all(d.reason == "ok" for d in decisions)
     assert ledger.spent_usd > 0
-    # The same loop replays from the cache with no transport and no budget.
-    replay = HostedClient(
-        "gpt-6-luna",
-        config=CFG,
-        ledger=SpendLedger(0),
-        transport=None,
-        cache=ResponseCache(tmp_path / "cache"),
-    )
+    labeled = adapter.label_rows(rows)
+    assert all(r["hosted"] is True and r["policy"] == "gpt-6-luna@low" for r in labeled)
+    assert all(r["evidence"] == "illustrative" for r in labeled)
+    assert labeled[0]["policy_revision"] == "gpt-6-luna-mock"
+    # The same loop replays the mock recordings with no transport and no budget.
+    replay = replay_client(tmp_path, source="mock")
     adapter2 = RecordsFromEnv(HostedPolicy(replay))
     rows2 = evaluate_mod.evaluate(
         adapter2, adapter2.wrap_factory(env_mod.env_factory(backend="mock")), [11, 12]
@@ -497,13 +668,10 @@ def test_adapter_runs_inside_the_common_evaluation_loop(tmp_path):
 # ------------------------------------------------------------------------------ CLI
 
 
-def test_cli_estimate_and_mock_run_then_replay(tmp_path, capsys):
-    assert hosted_main(["estimate"]) == 0
-    out = capsys.readouterr().out
-    assert "$0.18" in out and "$3.60" in out and "$14.40" in out and "illustrative" in out
+def _cli_common(tmp_path, n=6):
     recs = tmp_path / "records.jsonl"
-    recs.write_text("\n".join(record(tag=str(i)) for i in range(6)) + "\n", encoding="utf-8")
-    common = [
+    recs.write_text("\n".join(record(tag=str(i)) for i in range(n)) + "\n", encoding="utf-8")
+    return recs, [
         "run",
         "--model",
         "gpt-6-luna",
@@ -514,48 +682,69 @@ def test_cli_estimate_and_mock_run_then_replay(tmp_path, capsys):
         "--private-dir",
         str(tmp_path / "private"),
     ]
-    assert (
-        hosted_main(
-            [
-                *common,
-                "--out",
-                str(tmp_path / "a.jsonl"),
-                "--summary",
-                str(tmp_path / "s1.json"),
-                "--mock",
-            ]
-        )
-        == 0
-    )
-    assert (
-        hosted_main(
-            [*common, "--out", str(tmp_path / "b.jsonl"), "--summary", str(tmp_path / "s2.json")]
-        )
-        == 0
-    )
-    a = [json.loads(x)["action"] for x in (tmp_path / "a.jsonl").read_text().splitlines()]
-    b = [json.loads(x) for x in (tmp_path / "b.jsonl").read_text().splitlines()]
-    assert a == [x["action"] for x in b] and all(x["cached"] for x in b)
-    assert json.loads((tmp_path / "s2.json").read_text())["spent_usd"] == 0
+
+
+def _outs(tmp_path, name):
+    return ["--out", str(tmp_path / f"{name}.jsonl"), "--summary", str(tmp_path / f"{name}.json")]
+
+
+def _lines(tmp_path, name):
+    return [json.loads(x) for x in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+
+
+def test_cli_estimate_and_mock_runs_stay_out_of_replay(tmp_path, capsys):
+    assert hosted_main(["estimate"]) == 0
+    out = capsys.readouterr().out
+    assert "$0.18" in out and "$3.60" in out and "$14.40" in out and "illustrative" in out
+    recs, common = _cli_common(tmp_path)
+    assert hosted_main([*common, *_outs(tmp_path, "a"), "--mock"]) == 0
+    s1 = json.loads((tmp_path / "a.json").read_text())
+    assert s1["evidence"].startswith("illustrative") and "measured usage" not in s1["evidence"]
+    # A plain replay reads live recordings only, so the mock answers are not found.
+    assert hosted_main([*common, *_outs(tmp_path, "b")]) == 4
+    # Rerunning the mock run reuses its own recordings.
+    assert hosted_main([*common, *_outs(tmp_path, "c"), "--mock"]) == 0
+    a, c = _lines(tmp_path, "a"), _lines(tmp_path, "c")
+    assert [x["action"] for x in a] == [x["action"] for x in c] and all(x["cached"] for x in c)
+    assert json.loads((tmp_path / "c.json").read_text())["spent_usd"] == 0
+    # The spend cap stops a run; its outputs are still written.
     recs.write_text(record(tag="new") + "\n", encoding="utf-8")
-    assert (
-        hosted_main(
-            [*common, "--out", str(tmp_path / "c.jsonl"), "--summary", str(tmp_path / "s3.json")]
-        )
-        == 4
+    assert hosted_main([*common, *_outs(tmp_path, "d"), "--mock", "--spend-cap", "0"]) == 3
+    assert _lines(tmp_path, "d") == [] and (tmp_path / "d.json").exists()
+
+
+def test_cli_exits_nonzero_when_decisions_fail_or_the_key_is_bad(tmp_path, monkeypatch, capsys):
+    import oal.hosted.__main__ as cli
+
+    _, common = _cli_common(tmp_path, n=5)
+    monkeypatch.setattr(
+        cli, "MockTransport", lambda: Raising(PermanentTransportError("status 400"))
     )
-    assert (
-        hosted_main(
-            [
-                *common,
-                "--out",
-                str(tmp_path / "d.jsonl"),
-                "--summary",
-                str(tmp_path / "s4.json"),
-                "--mock",
-                "--spend-cap",
-                "0",
-            ]
-        )
-        == 3
+    assert hosted_main([*common, *_outs(tmp_path, "a"), "--mock"]) == 5
+    assert "transport failure" in capsys.readouterr().err
+    assert [x["reason"] for x in _lines(tmp_path, "a")] == ["transport_failure"] * 5
+    # A bad key stops at the first request; the choices file and summary are written.
+    monkeypatch.setattr(
+        cli, "MockTransport", lambda: Raising(FatalTransportError("status 401: bad key"))
     )
+    assert hosted_main([*common, *_outs(tmp_path, "b"), "--mock"]) == 6
+    assert _lines(tmp_path, "b") == []
+    summary = json.loads((tmp_path / "b.json").read_text())
+    assert next(iter(summary["models"].values()))["reasons"] == {"aborted": 1}
+    # An unexpected error still writes the decisions already made, then propagates.
+    rec_hashes = []
+
+    class FailsThird(MockTransport):
+        def send(self, request, timeout_s):
+            rec_hashes.append(request_hash(request))
+            if len(rec_hashes) == 3:
+                raise RuntimeError("unexpected")
+            return super().send(request, timeout_s)
+
+    monkeypatch.setattr(cli, "MockTransport", FailsThird)
+    with pytest.raises(RuntimeError):
+        hosted_main([*common, *_outs(tmp_path, "c"), "--mock", "--replicate", "1"])
+    lines = _lines(tmp_path, "c")
+    assert len(lines) == 2 and all(x["replicate"] == 1 for x in lines)
+    summary = json.loads((tmp_path / "c.json").read_text())
+    assert summary["spent_usd"] > 0

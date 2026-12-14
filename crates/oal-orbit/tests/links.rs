@@ -16,7 +16,7 @@ fn assets(c: &Constellation) -> Vec<Asset> {
     c.assets(Gravity::J2).unwrap()
 }
 
-/// Indexed and exhaustive windows must be identical (edges exactly, summaries within error).
+/// Indexed and exhaustive windows must be identical in every field. Returns the indexed ones.
 fn compare(label: &str, assets: &[Asset], params: &LinkParams, refine: &Refine) -> Vec<Window> {
     let reference = link_windows_exhaustive(assets, params, refine, 0, SPAN).unwrap();
     let report = link_windows(assets, params, refine, 0, SPAN).unwrap();
@@ -42,15 +42,7 @@ fn compare(label: &str, assets: &[Asset], params: &LinkParams, refine: &Refine) 
         "{label}: index found extra windows"
     );
     for (w, r) in report.windows.iter().zip(&reference) {
-        assert_eq!(
-            (w.a, w.b, w.open, w.close, w.clip, w.err),
-            (r.a, r.b, r.open, r.close, r.clip, r.err),
-            "{label}"
-        );
-        assert!(
-            (w.peak - r.peak).abs() <= w.err && (w.peak_range_km - r.peak_range_km).abs() < 1e-3,
-            "{label}: {w:?} vs {r:?}"
-        );
+        assert_eq!(w, r, "{label}");
         assert!(w.a < w.b);
     }
     // The index is conservative but must still prune when the range is short.
@@ -60,7 +52,7 @@ fn compare(label: &str, assets: &[Asset], params: &LinkParams, refine: &Refine) 
             "{label}: {report:?}"
         );
     }
-    reference
+    report.windows
 }
 
 fn plane_of(c: &Constellation, id: u32) -> (u32, u32) {
@@ -140,7 +132,7 @@ fn inclined_delta_shell_with_index_wrap_and_crossing_planes() {
 #[test]
 fn polar_delta_shell_with_short_buckets_and_long_buckets() {
     // Sun-synchronous-like delta: all planes cross near the poles. The bucket length changes
-    // the work done by the index, never the windows.
+    // the work done by the index, never the windows: the two indexed runs must agree.
     let c = Constellation::new(vec![Shell::delta(8, 12, 575.0, 97.7, 0.0)], vec![]).unwrap();
     let a = assets(&c);
     let refine = Refine::new(10_000);

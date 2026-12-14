@@ -25,12 +25,34 @@ from .config import HostedConfig, Usage
 from .request import (
     ABSTAIN,
     build_request,
+    cache_key,
     input_token_bound,
     menu_validity,
     parse_action,
     request_hash,
 )
-from .transport import PermanentTransportError, TransientTransportError, Transport
+from .transport import (
+    LIVE,
+    MOCK,
+    SOURCES,
+    FatalTransportError,
+    PermanentTransportError,
+    TransientTransportError,
+    Transport,
+)
+
+# Reason of a decision whose request was abandoned by an exception that stopped the run
+# (spend cap on a retry, fatal transport error, unexpected error). It is logged so its
+# cost reaches the summary, and it never reaches the evaluation loop.
+ABORTED = "aborted"
+TRANSPORT_FAILURE = "transport_failure"
+
+EVIDENCE = {
+    LIVE: "measured usage and latency of hosted API calls; costs computed from the rates "
+    "dated {rates}",
+    MOCK: "illustrative: mock transport, a deterministic stand-in for a hosted model; "
+    "usage, latency and costs are synthetic and were not measured",
+}
 
 
 @dataclass(frozen=True)
@@ -53,6 +75,8 @@ class Decision:
     evidence: tuple[str, ...] = ()
     confidence: float | None = None
     errors: tuple[str, ...] = field(default=())
+    source: str = LIVE
+    replicate: int = 0
 
 
 def _utc_now() -> str:
@@ -88,6 +112,8 @@ class HostedRunLog:
                 "model": decision.model,
                 "effort": decision.effort,
                 "request_hash": decision.request_hash,
+                "replicate": decision.replicate,
+                "source": decision.source,
                 "record_text": record_text,
                 "response": response,
                 "action": decision.action,
@@ -103,10 +129,16 @@ class HostedRunLog:
                 fh.write(json.dumps(line, sort_keys=True) + "\n")
 
     def public_summary(self, config: HostedConfig, ledger: SpendLedger) -> dict:
+        sources = sorted({d.source for d in self.decisions}) or [LIVE]
+        evidence = "; ".join(
+            (f"{s} decisions: " if len(sources) > 1 else "")
+            + EVIDENCE[s].format(rates=config.rates_as_of)
+            for s in sources
+        )
         out: dict = {
             "schema": "oal.hosted-summary/1",
-            "evidence": "measured usage and latency of hosted API calls; costs computed from "
-            f"the rates dated {config.rates_as_of}",
+            "evidence": evidence,
+            "sources": sources,
             "run_date": self.run_date,
             "rates_as_of": config.rates_as_of,
             "spend_cap_usd": ledger.cap_usd,
@@ -115,17 +147,20 @@ class HostedRunLog:
             "bound_overruns": ledger.bound_overruns,
             "models": {},
         }
-        by_model: dict[tuple[str, str], list[Decision]] = {}
+        by_model: dict[tuple[str, str, str], list[Decision]] = {}
         for d in self.decisions:
-            by_model.setdefault((d.model, d.effort), []).append(d)
-        for (model, effort), ds in sorted(by_model.items()):
+            by_model.setdefault((d.model, d.effort, d.source), []).append(d)
+        for (model, effort, source), ds in sorted(by_model.items()):
             live = [d for d in ds if not d.cached and d.latency_s is not None]
             lat = np.array([d.latency_s for d in live]) if live else np.array([])
             usage = Counter()
             for d in ds:
                 usage.update(d.usage.as_dict())
-            out["models"][f"{model}@{effort}"] = {
+            name = f"{model}@{effort}" + ("" if source == LIVE else f" ({source})")
+            out["models"][name] = {
                 "model": model,
+                "source": source,
+                "evidence": EVIDENCE[source].format(rates=config.rates_as_of),
                 "display_name": config.models[model].display_name
                 if model in config.models
                 else model,
@@ -137,6 +172,7 @@ class HostedRunLog:
                 "cache_hits": sum(d.cached for d in ds),
                 "live_requests": len(ds) - sum(d.cached for d in ds),
                 "attempts": sum(d.attempts for d in ds),
+                "replicates": sorted({d.replicate for d in ds}),
                 "reasons": dict(sorted(Counter(d.reason for d in ds).items())),
                 "revisions": sorted({d.revision for d in ds if d.revision}),
                 "usage": dict(sorted(usage.items())),
@@ -166,11 +202,22 @@ class HostedRunLog:
 class HostedClient:
     """Decisions from one hosted model at one effort level.
 
-    ``transport=None`` means replay only: every request must be in ``cache``, or
-    :class:`~oal.hosted.cache.CacheMiss` is raised. Transport failures, including
-    permanent ones, become abstentions with reason ``transport_failure`` and are cached so
-    a replay reproduces them. :class:`~oal.hosted.budget.SpendCapExceeded` propagates and
-    stops the run.
+    ``transport=None`` means replay only: every request must be in ``cache`` under
+    ``source`` (``"live"`` unless given), or :class:`~oal.hosted.cache.CacheMiss` is
+    raised. With a transport the source is the transport's ``kind``, so mock and live
+    responses never share cache entries.
+
+    A request that still fails after its retries, or fails permanently, becomes an
+    abstention with reason ``transport_failure``. The failure is recorded in the cache
+    only so that a replay reproduces it: a client with a transport ignores a recorded
+    failure and sends the request again, replacing the entry if it succeeds.
+    :class:`~oal.hosted.transport.FatalTransportError` (bad key, no permission, unknown
+    model) and :class:`~oal.hosted.budget.SpendCapExceeded` propagate and stop the run.
+    Any exception that escapes a send charges that attempt at the worst case, because
+    the request may have been billed.
+
+    ``replicate`` repeats a request under a separate cache key, to estimate hosted
+    variability; the index is not sent to the API.
     """
 
     def __init__(
@@ -187,6 +234,8 @@ class HostedClient:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], str] = _utc_now,
+        replicate: int = 0,
+        source: str | None = None,
     ) -> None:
         config.rate(model)  # unknown models fail here, before any spend
         self.model = model
@@ -196,6 +245,19 @@ class HostedClient:
             raise ValueError(f"effort {self.effort!r} not in {config.allowed_efforts}")
         if transport is None and cache is None:
             raise ValueError("need a transport, a cache to replay from, or both")
+        if transport is not None:
+            kind = getattr(transport, "kind", None)
+            if kind not in SOURCES:
+                raise ValueError(f"transport must declare kind as one of {SOURCES}, got {kind!r}")
+            if source is not None and source != kind:
+                raise ValueError(f"source {source!r} does not match the {kind} transport")
+            source = kind
+        self.source = source or LIVE
+        if self.source not in SOURCES:
+            raise ValueError(f"source must be one of {SOURCES}")
+        if isinstance(replicate, bool) or not isinstance(replicate, int) or replicate < 0:
+            raise ValueError("replicate must be a non-negative integer")
+        self.replicate = replicate
         self.ledger = ledger
         self.transport = transport
         self.cache = cache
@@ -223,56 +285,82 @@ class HostedClient:
     def decide(self, record_text: str) -> Decision:
         request = self.request_for(record_text)
         h = request_hash(request)
+        key = cache_key(request, self.replicate)
         if self.cache is not None:
-            entry = self.cache.get(self.model, h)
-            if entry is not None:
+            entry = self.cache.get(self.source, self.model, key)
+            # A recorded failure is replayed only when there is no transport to ask again.
+            if entry is not None and (entry.get("response") is not None or self.transport is None):
                 return self._finish(record_text, h, entry, cached=True)
         if self.transport is None:
-            raise CacheMiss(f"{self.model} {h}: not recorded and no transport (replay only)")
-        entry = self._call(request, h)
+            raise CacheMiss(
+                f"{self.model} {key}: no {self.source} recording and no transport (replay only)"
+            )
+        entry = self._call(request, h, key, record_text)
         if self.cache is not None:
             self.cache.put(entry)
         return self._finish(record_text, h, entry, cached=False)
 
-    def _call(self, request: dict, h: str) -> dict:
+    def _call(self, request: dict, h: str, key: str, record_text: str) -> dict:
+        state: dict = {"attempts": 0, "cost": 0.0, "errors": []}
+        try:
+            response, latency = self._attempt_all(request, state)
+        except BaseException as exc:
+            # The run stops here. Log what this request already cost, so the summary's
+            # per-model cost matches the ledger, then let the exception through.
+            if state["attempts"] and self.log is not None:
+                state["errors"].append(f"aborted: {type(exc).__name__}: {exc}")
+                self.log.record(self._aborted(h, state), record_text, None)
+            raise
+        return {
+            "source": self.source,
+            "model": self.model,
+            "key": key,
+            "request_hash": h,
+            "replicate": self.replicate,
+            "request": request,
+            "response": response,
+            "attempts": state["attempts"],
+            "latency_s": latency,
+            "cost_usd": state["cost"],
+            "errors": state["errors"],
+            "recorded_at": self.now(),
+        }
+
+    def _attempt_all(self, request: dict, state: dict) -> tuple[dict | None, float | None]:
         cfg = self.config
         worst = self.worst_case_usd(request)
-        errors: list[str] = []
-        attempts = 0
-        response = None
-        latency = None
-        cost = 0.0
+        errors: list[str] = state["errors"]
         for attempt in range(cfg.max_retries + 1):
             reservation = self.ledger.reserve(worst)
-            attempts += 1
+            state["attempts"] += 1
             t0 = self.clock()
             try:
                 response = self.transport.send(request, cfg.timeout_s)
+            except FatalTransportError as exc:
+                state["cost"] += self._charge_failure(reservation, exc)
+                errors.append(f"fatal: {exc}")
+                raise
             except TransientTransportError as exc:
-                cost += self._charge_failure(reservation, exc)
+                state["cost"] += self._charge_failure(reservation, exc)
                 errors.append(f"transient: {exc}")
                 if attempt < cfg.max_retries:
                     self.sleep(min(cfg.backoff_cap_s, cfg.backoff_base_s * 2**attempt))
                 continue
             except PermanentTransportError as exc:
-                cost += self._charge_failure(reservation, exc)
+                state["cost"] += self._charge_failure(reservation, exc)
                 errors.append(f"permanent: {exc}")
-                break
+                return None, None
+            except BaseException:
+                # Not a classified transport error (an SDK validation error, an
+                # interrupt, a bug): the request may have reached the API and been
+                # billed, so charge the worst case rather than leak the reservation.
+                state["cost"] += self.ledger.charge_uncertain(reservation)
+                raise
             latency = self.clock() - t0
             usage = Usage.from_api(response.get("usage"))
-            cost += self.ledger.settle(reservation, cfg.cost_usd(self.model, usage))
-            break
-        return {
-            "model": self.model,
-            "request_hash": h,
-            "request": request,
-            "response": response,
-            "attempts": attempts,
-            "latency_s": latency,
-            "cost_usd": cost,
-            "errors": errors,
-            "recorded_at": self.now(),
-        }
+            state["cost"] += self.ledger.settle(reservation, cfg.cost_usd(self.model, usage))
+            return response, latency
+        return None, None
 
     def _charge_failure(self, reservation, exc: Exception) -> float:
         if getattr(exc, "billed_unknown", False):
@@ -280,10 +368,28 @@ class HostedClient:
         self.ledger.release(reservation)
         return 0.0
 
+    def _aborted(self, h: str, state: dict) -> Decision:
+        return Decision(
+            model=self.model,
+            effort=self.effort,
+            request_hash=h,
+            action=ABSTAIN,
+            reason=ABORTED,
+            cached=False,
+            attempts=state["attempts"],
+            latency_s=None,
+            usage=Usage(),
+            cost_usd=state["cost"],
+            recorded_cost_usd=state["cost"],
+            errors=tuple(state["errors"]),
+            source=self.source,
+            replicate=self.replicate,
+        )
+
     def _finish(self, record_text: str, h: str, entry: dict, *, cached: bool) -> Decision:
         response = entry.get("response")
         if response is None:
-            action, reason, evidence, confidence = ABSTAIN, "transport_failure", (), None
+            action, reason, evidence, confidence = ABSTAIN, TRANSPORT_FAILURE, (), None
             usage = Usage()
         else:
             usage = Usage.from_api(response.get("usage"))
@@ -312,6 +418,8 @@ class HostedClient:
             evidence=evidence,
             confidence=confidence,
             errors=tuple(entry.get("errors", ())),
+            source=self.source,
+            replicate=self.replicate,
         )
         if self.log is not None:
             self.log.record(decision, record_text, response)

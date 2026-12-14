@@ -303,3 +303,186 @@ def test_bad_regime_weights_are_reported_not_renormalized():
         res, ReportOptions(baseline="local-only", n_resamples=200, regime_weights={"stressed": 1.0})
     )
     assert "aggregate not computed" in html and "predeclared aggregate" not in html
+
+
+def section(html, name, nxt=None):
+    start = html.index(f'id="{name}"')
+    return html[start : html.index(f'id="{nxt}"') if nxt else html.index("</section>", start)]
+
+
+def table_rows(html_fragment):
+    """Cell text of every body row, tags stripped."""
+    rows = []
+    for tr in re.findall(r"<tr>(.*?)</tr>", html_fragment):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", tr)
+        if cells:
+            rows.append(tuple(re.sub(r"<[^>]+>", "", c).strip() for c in cells))
+    return rows
+
+
+def rule_rows(n_seeds, hosted_column=True, candidate="gpt-6-luna@low"):
+    rows = []
+    for seed in range(n_seeds):
+        for p, share in (("local-only", 0.40), ("static", 0.42), (candidate, 0.60)):
+            extra = {"hosted": p == candidate} if hosted_column else {}
+            if p == candidate:
+                extra["energy_j_per_sat_hour"] = 1.0
+            rows.append(base_row(p, "stressed", seed, share + 0.001 * (seed % 3), **extra))
+    return rows
+
+
+def test_policy_without_a_hosted_value_is_never_judged_or_plotted_as_onboard():
+    # Hosted evaluation rows as `evaluate` produces them: no hosted column.
+    res = from_rows(rule_rows(40, hosted_column=False), "no-hosted")
+    opt = ReportOptions(
+        baseline="local-only", local_only="local-only", static="static", n_resamples=300
+    )
+    html = render_report(res, opt)
+    primary = section(html, "primary", "gap")
+    roles = {r[0]: r[1] for r in table_rows(primary) if len(r) == 5}
+    assert roles["gpt-6-luna@low"] == "kind not recorded"
+    assert "onboard candidate" not in primary
+    assert "meets" not in primary and "No hosted value is recorded for" in primary
+    cost = section(html, "cost", "burden")
+    assert '<svg class="chart"' not in cost  # not plotted against onboard cost
+    assert "not shown (kind not recorded)" in cost
+    header = html[: html.index('id="primary"')]
+    assert "kind not recorded" in header and "No hosted value is recorded" in header
+    # The same rows labeled hosted are a hosted reference, and labeled onboard are judged.
+    hosted = render_report(from_rows(rule_rows(40), "hosted"), opt)
+    assert "hosted reference (hypothetical)" in section(hosted, "primary", "gap")
+    assert "meets" not in section(hosted, "primary", "gap")
+    onboard = [{**r, "hosted": False} for r in rule_rows(40, hosted_column=False)]
+    judged = render_report(from_rows(onboard, "onboard"), opt)
+    assert ("gpt-6-luna@low", "40", "meets", "all checks pass") in table_rows(
+        section(judged, "primary", "gap")
+    )
+
+
+def test_provisional_rule_reports_insufficient_scenarios_below_the_minimum():
+    onboard = [{**r, "hosted": False} for r in rule_rows(2, hosted_column=False)]
+    opt = ReportOptions(
+        baseline="local-only", local_only="local-only", static="static", n_resamples=300
+    )
+    primary = section(render_report(from_rows(onboard, "two"), opt), "primary", "gap")
+    [row] = [r for r in table_rows(primary) if len(r) == 4]
+    assert row[:3] == ("gpt-6-luna@low", "2", "insufficient scenarios")
+    assert "at least 30 paired scenarios" in row[3]
+    # Small-n intervals in the paired table are marked and explained.
+    assert "†" in primary and "undercovers" in primary
+    lowered = ReportOptions(
+        baseline="local-only",
+        local_only="local-only",
+        static="static",
+        n_resamples=300,
+        min_rule_scenarios=2,
+    )
+    primary = section(render_report(from_rows(onboard, "two"), lowered), "primary", "gap")
+    assert "insufficient scenarios" not in primary and "†" not in primary
+
+
+def gap_rows(spec):
+    """spec: list of (policy, regime, gaps, successes per gap, n)."""
+    rows = []
+    for policy, regime, gaps, wins, n in spec:
+        for g, w in zip(gaps, wins, strict=True):
+            for seed in range(n):
+                rows.append(
+                    base_row(
+                        policy,
+                        regime,
+                        seed,
+                        0.5,
+                        hosted=False,
+                        gap_minutes=g,
+                        deadline_mode="fixed",
+                        success=seed < w,
+                    )
+                )
+    return rows
+
+
+def test_gap_view_sweeps_each_regime_separately():
+    rows = gap_rows(
+        [
+            ("rule", "ample", [0, 10], [30, 30], 30),
+            ("rule", "scarce", [0, 10], [15, 15], 30),
+        ]
+    )
+    html = render_report(from_rows(rows, "regimes"), ReportOptions(success_target=0.6))
+    gap = section(html, "gap", "cost")
+    assert "regime ample" in gap and "regime scarce" in gap
+    assert "45 / 60" not in gap  # never pooled across regimes
+    ample = gap[gap.index("regime ample") : gap.index("regime scarce")]
+    scarce = gap[gap.index("regime scarce") :]
+    assert "<strong>10 min</strong>" in ample
+    assert "<strong>no demonstrated range</strong>" in scarce
+    assert ("rule", "0", "15 / 30", "50.0%") == table_rows(scarce)[0][:4]
+
+
+def test_gap_bands_use_one_divisor_for_every_policy_in_a_figure():
+    from oal.stats import clopper_pearson_interval
+
+    six = [0, 10, 30, 60, 120, 240]
+    rows = gap_rows(
+        [
+            ("a", "r", six, [30] * 6, 30),
+            ("b", "r", [0, 10], [30, 30], 30),
+        ]
+    )
+    gap = section(render_report(from_rows(rows, "m"), ReportOptions()), "gap", "cost")
+    assert "simultaneous across the 6 gaps tested here" in gap
+    lo, _ = clopper_pearson_interval(30, 30, 1 - 0.05 / 6)
+    expected = f"{100 * float(lo):.1f}% – 100.0%"
+    bands = {(r[0], r[1]): r[4] for r in table_rows(gap) if len(r) == 6 and r[1]}
+    assert bands[("a", "0")] == expected
+    assert bands[("b", "0")] == expected  # not the narrower two-gap band
+
+
+def test_views_with_no_usable_rows_show_the_open_question():
+    rows = synthetic_rows(2, with_views=False)
+    for i, r in enumerate(rows):
+        r["satellite_hours"] = 0.0
+        r["interventions"] = 1
+        # gap_minutes and success never on the same row
+        r.update({"gap_minutes": 10} if i % 2 else {"success": True})
+    html = render_report(from_rows(rows, "empty-views"), ReportOptions(n_resamples=200))
+    for name, nxt in (("gap", "cost"), ("burden", None)):
+        view = section(html, name, nxt)
+        assert "Open question." in view and "Nothing is plotted" in view
+        assert "<table>" not in view and '<svg class="chart"' not in view
+
+
+def test_hostile_strings_are_escaped_everywhere():
+    payload = "<img src=x onerror=alert(1)><script>alert(2)</script>\"'&"
+    rows = []
+    for row in synthetic_rows(3):
+        row = dict(row)
+        for k in ("policy", "regime", "scenario_family", "policy_revision", "fault_type"):
+            row[k] = f"{row[k]}{payload}"
+        if row.get("failure_reason"):
+            row["failure_reason"] = payload
+        row["deadline_mode"] = payload
+        row[payload] = payload  # an unknown column name and value
+        row["note"] = payload
+        rows.append(row)
+    res = from_rows(rows, payload)
+    opt = ReportOptions(
+        title=payload,
+        baseline=f"local-only{payload}",
+        local_only=f"local-only{payload}",
+        static=f"static{payload}",
+        regime_weights={f"stressed{payload}": 0.5, f"ample{payload}": 0.5},
+        rule_regimes=[f"stressed{payload}"],
+        success_target=0.5,
+        n_resamples=200,
+        source_name=payload,
+        notes=[payload],
+    )
+    html = render_report(res, opt)
+    parser = Collector()
+    parser.feed(html)
+    assert "script" not in parser.tags and "img" not in parser.tags
+    assert all(not name.startswith("on") for name, _ in parser.attrs)
+    assert "<img" not in html and "<script" not in html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in html

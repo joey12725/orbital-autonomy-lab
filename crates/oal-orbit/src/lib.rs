@@ -25,7 +25,7 @@ pub mod window;
 
 pub use contacts::{
     ground_windows, link_windows, link_windows_exhaustive, pair_ground_windows, pair_link_windows,
-    pair_shadow_windows, shadow_windows, LinkParams, LinkReport, Rolling, Source,
+    pair_shadow_windows, shadow_windows, LinkParams, LinkReport, Rolling, RollingState, Source,
 };
 pub use elements::{
     Asset, Constellation, ConstellationSpec, Elements, EstimatedElements, Gravity, Orbit, Shell,
@@ -71,6 +71,8 @@ pub enum OrbitError {
     StationId(u32),
     /// Two assets share an ID.
     DuplicateAsset(u32),
+    /// Two stations share a node ID.
+    DuplicateStation(u32),
 }
 
 impl std::fmt::Display for OrbitError {
@@ -88,6 +90,7 @@ impl std::fmt::Display for OrbitError {
             }
             OrbitError::StationId(id) => write!(f, "station ID {id:#x} is below 0xF000_0000"),
             OrbitError::DuplicateAsset(id) => write!(f, "asset ID {id} appears twice"),
+            OrbitError::DuplicateStation(id) => write!(f, "station ID {id:#x} appears twice"),
         }
     }
 }

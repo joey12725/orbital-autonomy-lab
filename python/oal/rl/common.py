@@ -16,6 +16,7 @@ from oal.env import (
     DecisionBatch,
     EnvFactory,
     Rollout,
+    backend_label,
     backend_name,
     collect_episodes,
     derive_seeds,
@@ -25,11 +26,17 @@ from oal.rl.networks import CandidateScorer, build_net, masked_argmax, to_tensor
 
 @dataclass
 class TrainConfig:
-    """Fields every RL trainer shares. Budgets count whole waves of episodes."""
+    """Fields every RL trainer shares. Budgets count whole waves of episodes.
+
+    Exactly one stopping rule applies: `max_transitions` (the interaction budget
+    across all nodes, the one to use when comparing methods) or `max_episodes`.
+    Episode length depends on the policy, so an episode cap would stop methods
+    at different transition counts; setting both is rejected.
+    """
 
     episodes_per_wave: int = 16
-    max_episodes: int = 1024
-    max_transitions: int | None = None  # interaction budget across all nodes
+    max_episodes: int | None = None
+    max_transitions: int | None = None
     hidden: int = 64
     recurrent: bool = False
     gru_hidden: int = 32
@@ -46,6 +53,7 @@ class RLPolicy:
         self.net = net.eval()
         self.name = name
         self.greedy = greedy
+        self.deterministic = greedy  # greedy rows depend only on their own observation
         self.rng = np.random.default_rng(seed)
 
     @torch.no_grad()
@@ -99,8 +107,13 @@ class Trainer:
         self.seed = int(seed)
         torch.set_num_threads(config.threads)
         self.env_factory = env_factory
+        if config.max_episodes is not None and config.max_transitions is not None:
+            raise ValueError(
+                "set max_transitions or max_episodes, not both: an episode cap would stop "
+                "methods at different transition counts"
+            )
         self.env = env_factory(config.episodes_per_wave)
-        self.net = build_net(self.seed, config.hidden, config.recurrent, config.gru_hidden)
+        self.net = self.build_net()
         self.opt = torch.optim.Adam(self.net.parameters(), lr=config.lr)
         self.rng = np.random.default_rng([self.seed, 0x52_4C])
         self.wave = 0
@@ -108,13 +121,21 @@ class Trainer:
         self.transitions = 0
         self.updates = 0
 
+    def build_net(self) -> CandidateScorer:
+        c = self.config
+        return build_net(
+            self.seed, c.hidden, c.recurrent, c.gru_hidden, feature_names=self.env.feature_names
+        )
+
     # -- budget -------------------------------------------------------------
 
     def finished(self) -> bool:
         c = self.config
-        if self.episodes >= c.max_episodes:
-            return True
-        return c.max_transitions is not None and self.transitions >= c.max_transitions
+        if c.max_transitions is not None:
+            return self.transitions >= c.max_transitions
+        if c.max_episodes is not None:
+            return self.episodes >= c.max_episodes
+        raise ValueError("no budget: set max_transitions or max_episodes")
 
     # -- one iteration ------------------------------------------------------
 
@@ -153,6 +174,9 @@ class Trainer:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if state["algo"] != self.algo:
             raise ValueError(f"checkpoint is {state['algo']}, trainer is {self.algo}")
+        mine = getattr(self.net, "presence_col", None)
+        if mine is not None and not torch.equal(state["model"]["presence_col"], mine):
+            raise ValueError("checkpoint was trained with a different history presence column")
         self.wave = state["wave"]
         self.episodes = state["episodes"]
         self.transitions = state["transitions"]
@@ -182,15 +206,24 @@ def load_policy(path: str | Path, greedy: bool = True) -> RLPolicy:
     """Build an evaluation policy from any RL checkpoint."""
     state = torch.load(path, map_location="cpu", weights_only=False)
     c = state["config"]
-    net = build_net(0, c["hidden"], c["recurrent"], c["gru_hidden"])
+    col = state["model"].get("presence_col")
+    net = build_net(
+        0,
+        c["hidden"],
+        c["recurrent"],
+        c["gru_hidden"],
+        presence_col=None if col is None else int(col),
+    )
     net.load_state_dict(state["model"])
     return RLPolicy(net, state["algo"], greedy=greedy)
 
 
 def run_training(trainer: Trainer, out_dir: str | Path | None = None, log=None) -> dict[str, Any]:
     """Run iterations until the budget is reached. With `out_dir`, append one line
-    per wave to metrics.jsonl and write checkpoints/latest.pt (plus periodic ones)."""
+    per wave to metrics.jsonl (labelled with the backend, and the notice on the
+    mock) and write checkpoints/latest.pt (plus periodic ones)."""
     out = Path(out_dir) if out_dir is not None else None
+    label = backend_label(trainer.env)
     if out is not None:
         (out / "checkpoints").mkdir(parents=True, exist_ok=True)
     history = []
@@ -201,7 +234,7 @@ def run_training(trainer: Trainer, out_dir: str | Path | None = None, log=None) 
         history.append(m)
         if out is not None:
             with (out / "metrics.jsonl").open("a") as f:
-                f.write(json.dumps(m, sort_keys=True) + "\n")
+                f.write(json.dumps({**m, **label}, sort_keys=True) + "\n")
             every = trainer.config.checkpoint_every
             if every and trainer.wave % every == 0:
                 trainer.save(out / "checkpoints" / f"wave_{trainer.wave:05d}.pt")

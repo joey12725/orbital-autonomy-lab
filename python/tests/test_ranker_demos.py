@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from oal.env import env_factory
+from oal.env import AbstainPolicy, RandomValidPolicy, env_factory
 from oal.ranker import (
     DemoConfig,
     DemoDataset,
@@ -102,7 +102,7 @@ def test_ranker_cli(tmp_path):
     out = tmp_path / "rk"
     rc = ranker_cli.main(
         [
-            "--demo-seeds",
+            "--demo-episodes",
             "0:4",
             "--k",
             "2",
@@ -138,3 +138,40 @@ def test_ranker_cli(tmp_path):
     assert s["notice"] == MOCK_NOTICE
     assert s["labeling"]["fork_transitions"] > 0
     assert s["evaluation"]["ranker_minus_rule"]["n"] == 4
+    for name in ("metrics.jsonl", "eval.jsonl"):
+        rows = [json.loads(x) for x in (out / name).read_text().splitlines()]
+        assert rows and all(r["backend"] == "mock" and r["notice"] == MOCK_NOTICE for r in rows)
+    for target in ("ontime", "trouble"):
+        c = s["calibration"][target]
+        assert c["continuations"] == 2
+        assert c["brier"] >= c["brier_vs_soft_target"]
+
+
+def test_ranker_cli_refuses_a_dataset_on_evaluation_seeds(tmp_path):
+    """A reused dataset is checked by the seeds it actually contains."""
+    ds = generate_demonstrations(env_factory(backend="mock"), [0, 1, 2, 3], CFG)
+    ds.save(tmp_path / "d.npz")
+    args = ["--dataset", str(tmp_path / "d.npz"), "--epochs", "1", "--seed", "0"]
+    args += ["--backend", "mock", "--quiet", "--out"]
+    with pytest.raises(SystemExit, match="overlap"):
+        ranker_cli.main([*args, str(tmp_path / "a"), "--eval-seeds", "0:4"])
+    with pytest.raises(SystemExit, match="overlap"):  # the default evaluation seeds too
+        ranker_cli.main([*args, str(tmp_path / "b")])
+    assert ranker_cli.main([*args, str(tmp_path / "c"), "--eval-seeds", "100:102"]) == 0
+
+
+def test_continuation_policy_must_be_deterministic():
+    """A stochastic continuation policy would draw differently for each candidate in
+    the same continuation k, so the labels would not be matched."""
+    f = env_factory(backend="mock")
+    with pytest.raises(ValueError, match="deterministic"):
+        generate_demonstrations(f, [11], CFG, continuation_policy=RandomValidPolicy(0))
+
+    class Undeclared:
+        def act(self, batch):
+            return AbstainPolicy().act(batch)
+
+    with pytest.raises(ValueError, match="deterministic"):
+        generate_demonstrations(f, [11], CFG, continuation_policy=Undeclared())
+    ds = generate_demonstrations(f, [11], CFG, continuation_policy=AbstainPolicy())
+    assert ds.meta["k_effective"] == CFG.k_continuations

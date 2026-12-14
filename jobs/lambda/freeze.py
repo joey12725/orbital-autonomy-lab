@@ -12,6 +12,12 @@ each one and fails on any difference. On the instance there is no git
 checkout; the shipped tree carries a REVISION file written by launch.sh from
 `git archive`, and the code hash stands in for the git status check.
 
+The config is checked with the trainer's own rules (`oal.qwen.config.validate`,
+standard library only, loaded from this tree): for a real manifest with
+`for_launch=True`, so the model revision must be a 40-character commit hash
+and not a branch or tag, and for a rehearsal with `for_launch=False`. A
+config the trainer would refuse is refused here, before any instance exists.
+
 A manifest written with `--rehearsal` may come from a dirty tree and an
 unpinned config. Preflight refuses it for a real launch.
 """
@@ -21,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -34,10 +41,23 @@ CODE_EXCLUDE_PARTS = {"__pycache__", "frozen", "runs", ".pytest_cache"}
 CODE_EXCLUDE_NAMES = {"rental.json", "controls.json"}
 CODE_SUFFIXES = (".py", ".sh", ".json", ".txt", ".toml", ".md")
 TODO_MARK = "TODO-PIN"
+REVISION_RE = re.compile(r"^[0-9a-f]{40}$")  # same rule as oal.qwen.config
 
 
 class FreezeError(RuntimeError):
     pass
+
+
+def config_problems(cfg: dict, *, for_launch: bool) -> list[str]:
+    """The trainer's validation of a training config. Empty means valid."""
+    python_root = str(REPO / "python")
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
+    from oal.qwen import config as qconfig  # standard library only; no torch
+
+    if not isinstance(cfg, dict):
+        return ["config is not a JSON object"]
+    return qconfig.validate(cfg, for_launch=for_launch)
 
 
 def file_sha256(path: Path) -> str:
@@ -107,10 +127,15 @@ def lockfile_hashes(root: Path) -> dict:
 
 def config_entry(path: Path, root: Path) -> dict:
     cfg = json.loads(path.read_text())
-    model = cfg.get("model", {})
-    pinned = all(
-        isinstance(model.get(k), str) and model.get(k) and TODO_MARK not in model[k]
-        for k in ("id", "revision")
+    model = cfg.get("model", {}) if isinstance(cfg, dict) else {}
+    model = model if isinstance(model, dict) else {}
+    pinned = (
+        all(
+            isinstance(model.get(k), str) and model.get(k) and TODO_MARK not in model[k]
+            for k in ("id", "revision")
+        )
+        and isinstance(model.get("revision"), str)
+        and bool(REVISION_RE.match(model["revision"]))
     )
     return {
         "path": _rel(path, root),
@@ -158,7 +183,13 @@ def write(config: Path, data: Path, out: Path, *, rehearsal: bool) -> dict:
         )
     cfg = config_entry(config, REPO)
     if not cfg["pinned"] and not rehearsal:
-        raise FreezeError(f"{config} still has {TODO_MARK} model fields; pin them first")
+        raise FreezeError(
+            f"{config}: model id and revision must be pinned ({TODO_MARK} replaced, revision "
+            "a 40-character commit hash, not a branch or tag)"
+        )
+    errors = config_problems(json.loads(config.read_text()), for_launch=not rehearsal)
+    if errors:
+        raise FreezeError(f"{config} fails the trainer's validation:\n  " + "\n  ".join(errors))
     manifest = {
         "schema": SCHEMA,
         "created_unix": round(time.time(), 3),
@@ -216,8 +247,11 @@ def verify(
         for key in ("sha256", "canonical_sha256"):
             if cfg[key] != m["config"][key]:
                 problems.append(f"config {key} differs")
-        if not cfg["pinned"] and not (allow_rehearsal and m["rehearsal"]):
-            problems.append(f"config model fields still {TODO_MARK}")
+        rehearsal_ok = allow_rehearsal and m["rehearsal"]
+        if not cfg["pinned"] and not rehearsal_ok:
+            problems.append(f"config model fields still {TODO_MARK} or revision not a commit hash")
+        for err in config_problems(json.loads(cfg_path.read_text()), for_launch=not rehearsal_ok):
+            problems.append(f"config: {err}")
     except (OSError, ValueError) as exc:
         problems.append(f"config unreadable: {exc}")
     data_path = data or root / m["dataset"]["path"]

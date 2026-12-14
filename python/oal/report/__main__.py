@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from ..stats import MIN_SCENARIOS
 from .html import ReportOptions, file_digest, render_report
 from .load import EVIDENCE_LABELS, ResultsError, load_results
 
@@ -56,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=EVIDENCE_LABELS,
         help="label for rows without an 'evidence' column (default: simulated)",
     )
+    p.add_argument(
+        "--min-rule-scenarios",
+        type=int,
+        default=MIN_SCENARIOS,
+        help=f"paired scenarios a provisional rule needs before it can pass (default "
+        f"{MIN_SCENARIOS}); below it the rule reads 'insufficient scenarios'",
+    )
     p.add_argument("--resamples", type=int, default=10_000)
     p.add_argument("--seed", type=int, default=0, help="bootstrap seed")
     return p
@@ -78,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         success_target=args.success_target,
         default_evidence=args.evidence,
         n_resamples=args.resamples,
+        min_rule_scenarios=args.min_rule_scenarios,
         seed=args.seed,
         input_digest=file_digest(args.input),
         source_name=Path(args.input).name,

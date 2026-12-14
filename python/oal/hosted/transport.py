@@ -33,10 +33,26 @@ class TransientTransportError(TransportError):
 
 
 class PermanentTransportError(TransportError):
-    """Not worth retrying: bad request, authentication, unknown model."""
+    """Not worth retrying this request: for example a bad request."""
+
+
+class FatalTransportError(PermanentTransportError):
+    """No request in the run can succeed: authentication, permission or unknown model.
+
+    The client releases the attempt and re-raises, so the run stops instead of turning
+    every later decision into a fallback abstention."""
+
+
+# Where responses come from. Cache entries are kept apart by source, so a mock answer
+# is never served as a model's answer.
+LIVE = "live"
+MOCK = "mock"
+SOURCES = (LIVE, MOCK)
 
 
 class Transport(Protocol):
+    kind: str  # LIVE or MOCK
+
     def send(self, request: Mapping, timeout_s: float) -> dict: ...
 
 
@@ -88,7 +104,8 @@ class MockTransport:
     ``choose(record_text, model, effort) -> int`` picks the action. Usage is derived
     from the request size so cost accounting can be exercised. ``failures`` maps a
     request hash to a list of exceptions to raise on successive attempts, so failure
-    injection does not depend on call order. ``output_override`` maps a request hash to a
+    injection does not depend on call order. Responses are synthetic, so ``kind`` is
+    ``"mock"``: they are cached apart from live responses and labeled illustrative. ``output_override`` maps a request hash to a
     raw output text (for malformed outputs). ``status_override`` maps a request hash to
     ``"incomplete"`` to simulate hitting the output ceiling.
     """
@@ -103,6 +120,7 @@ class MockTransport:
         reasoning_tokens: Mapping[str, int] | None = None,
         revision_suffix: str = "-mock",
     ) -> None:
+        self.kind = MOCK
         self.choose = choose
         self.failures = {k: list(v) for k, v in (failures or {}).items()}
         self.output_override = dict(output_override or {})
@@ -159,8 +177,11 @@ class OpenAITransport:
 
     The API key is read from the environment variable ``api_key_env`` and nowhere else.
     The SDK's own retries are disabled; the harness retries so every attempt is counted.
-    ``client`` lets tests inject a stand-in without network access.
+    ``client`` lets tests inject a stand-in without network access. Authentication,
+    permission and not-found errors raise :class:`FatalTransportError`.
     """
+
+    kind = LIVE
 
     def __init__(
         self,
@@ -197,6 +218,12 @@ class OpenAITransport:
             raise TransientTransportError(f"rate limited: {exc}") from exc
         except openai.InternalServerError as exc:
             raise TransientTransportError(f"server error: {exc}", billed_unknown=True) from exc
+        except (
+            openai.AuthenticationError,
+            openai.PermissionDeniedError,
+            openai.NotFoundError,
+        ) as exc:
+            raise FatalTransportError(f"status {exc.status_code}: {exc}") from exc
         except openai.APIStatusError as exc:
             raise PermanentTransportError(f"status {exc.status_code}: {exc}") from exc
         raw = response.model_dump() if hasattr(response, "model_dump") else dict(response)

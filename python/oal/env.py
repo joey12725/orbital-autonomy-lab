@@ -279,6 +279,19 @@ def backend_name(env: Any) -> str:
     return "mock" if getattr(env, "is_mock", False) else "native"
 
 
+MOCK_NOTICE = (
+    "Produced on MockSplitEnv, a contract test double. These numbers are not results "
+    "and must not be reported as policy performance."
+)
+
+
+def backend_label(env: Any) -> dict[str, str]:
+    """Fields to attach to every logged row or printed line: the backend, plus the
+    notice on the mock so no copied line looks like a result."""
+    name = backend_name(env)
+    return {"backend": name, "notice": MOCK_NOTICE} if name == "mock" else {"backend": name}
+
+
 TRAIN_SEED_BIT = 1 << 63
 
 
@@ -290,6 +303,18 @@ def derive_seeds(seed: int, wave: int, n: int) -> np.ndarray:
     return np.array(
         [keyed_u64(0x7472616E, seed, wave, i) | TRAIN_SEED_BIT for i in range(n)], np.uint64
     )
+
+
+def demo_seeds(indices: Sequence[int]) -> np.ndarray:
+    """Episode seeds for ranker demonstrations, by demonstration index.
+
+    Like RL training seeds they carry the top bit, so demonstrations never share
+    a seed with the held-out evaluation seeds below 2**63 that every family is
+    evaluated on, and they come from their own keyed stream.
+    """
+    from oal.mock_env import keyed_u64
+
+    return np.array([keyed_u64(0x64656D6F, int(i)) | TRAIN_SEED_BIT for i in indices], np.uint64)
 
 
 # ----------------------------------------------------------------------------
@@ -320,6 +345,7 @@ class AbstainPolicy:
     """Abstain on every row. The engine applies the manifest's rule and logs a fallback."""
 
     name = "abstain-rule"
+    deterministic = True  # each row's choice depends only on that row
 
     def act(self, batch: DecisionBatch) -> np.ndarray:
         return np.full(len(batch), ABSTAIN, np.int16)
@@ -329,6 +355,7 @@ class RandomValidPolicy:
     """Uniform choice among valid menu entries; abstains when none is valid."""
 
     name = "random-valid"
+    deterministic = False
 
     def __init__(self, seed: int = 0):
         self.rng = np.random.default_rng(seed)
@@ -533,12 +560,17 @@ def returns_to_go(tr: Transitions, gamma: float = 1.0) -> np.ndarray:
     return g
 
 
-def nstep_targets(tr: Transitions, n: int, gamma: float = 1.0):
+def nstep_targets(tr: Transitions, n: int, gamma: float = 1.0, extend_past_no_choice: bool = True):
     """n-step returns along each node's chain.
 
     Returns (G, boot_index, boot_discount). G sums rewards of transitions t..t+n-1
     in the chain. boot_index is the transition whose next observation bootstraps
     the target, or -1 when the chain ends within n steps.
+
+    With `extend_past_no_choice`, a bootstrap observation with no valid slot (the
+    engine applies its rule there, so it has no action value to maximize) is
+    skipped: the window extends through it, adding its rewards, to the next
+    observation of the chain that offers a choice, or to the end of the chain.
     """
     by_chain: dict[int, list[int]] = {}
     for t in range(len(tr)):
@@ -550,6 +582,9 @@ def nstep_targets(tr: Transitions, n: int, gamma: float = 1.0):
         m = len(idxs)
         for j, t in enumerate(idxs):
             last = min(j + n, m) - 1
+            if extend_past_no_choice:
+                while last < m - 1 and not tr.next_valid[idxs[last]].any():
+                    last += 1
             g[t] = sum(gamma**i * float(tr.reward[idxs[j + i]]) for i in range(last - j + 1))
             if not tr.done[idxs[last]]:
                 boot[t] = idxs[last]
