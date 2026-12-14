@@ -194,7 +194,7 @@ test('every kind in the trace kinds table has exactly one viewer class', () => {
   const classified = Object.values(O.KIND_CLASSES).flat();
   assert.equal(new Set(classified).size, classified.length, 'no kind is in two classes');
   const table = M.kinds.map(k => k.name);
-  assert.ok(table.length >= 90);
+  assert.ok(table.length >= 94 && table.includes('bulk_resumed'));
   for (const k of table) assert.ok(O.KIND_CLASS.has(k), k + ' is in kinds.json but the viewer does not classify it');
   for (const k of classified) assert.ok(table.includes(k), k + ' is classified but not a kind');
   // The custody kinds of the first fix wave, named because they were once missing.
