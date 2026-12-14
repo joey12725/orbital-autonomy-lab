@@ -1,0 +1,88 @@
+# Experiment C (docs/preregistration.md, section 4): the controlled stale-advert world.
+#
+# One focal decision per episode. At `decision_s` node E releases the focal job and its
+# competing jobs while both of its workers are busy; it can run the job here, offer it to D,
+# offer it to F, or defer. D advertised a moderately loaded state two seconds earlier. F is the
+# manipulated advertiser. Every parent crosses three factors into eight matched cells:
+#
+#   F advertisement age      2 s or 90 s
+#   F advertised backlog     empty or three reference service times
+#   F actual backlog at T    empty or three reference service times
+#
+# F's advert is a real advert of a real state: a short or long workload starts on F at T - age,
+# and F's own advert of that state is the newest E holds at T. The prescribed actual state at T
+# comes from an independent completion (the short job ends at T) or arrival (a top-up released
+# at T + 100 us). Backlog levels are waits: the time until F could start one more job. The judgment
+# generator (crates/oal-scenario/src/judgment_gen.rs) documents the construction and checks its
+# feasibility; crates/oal-conformance/tests/prereg_c.rs verifies it on the engine.
+#
+# Units: seconds unless named. All timings are simulated.
+
+[family]
+version = 1
+name = "prereg-c-judgment"
+generator = "judgment"
+description = "Experiment C controlled stale-advert population: eight matched cells per parent"
+protocol = "OAL-CPU-01 section 4"
+
+[timeline]
+# The ten-minute split: the island is cut from ground over [0, cut_s].
+cut_s = 600
+# The focal decision time T.
+decision_s = 450
+# Ground deadline after the cut. Ample: the return links carry every result in under a second.
+return_window_s = 30
+# Simulated time after the deadline before the episode ends.
+post_s = 60
+# Reference service time S, every island node.
+service_s = 60
+# Decision latency of every node and policy (section 1.4: 10 ms for the decision-quality track).
+decision_delay_ms = 10
+
+[cells]
+ages_s = [2, 90]
+# Backlog level "three reference service times".
+busy_services = 3
+# Conditional advertisement accuracy, ppm: 90% fresh, 50% stale (section 4 cell weights).
+fresh_accuracy_ppm = 900000
+stale_accuracy_ppm = 500000
+# F's adverts to E after the sampled one (number 2 on the F-E link in every cell) arrive this
+# much later: E cannot learn F's actual state at T just by waiting a moment.
+f_sample_nth = 2
+f_later_advert_delay_s = 120
+
+[capacity]
+workers = 2
+e_buffer = 2
+d_buffer = 2
+f_buffer = 1
+# Island links, bytes per second each way, and their propagation delay.
+island_rate = 32000
+island_delay_ms = 10
+ground_rate = 1000000
+result_bytes = 8000
+
+# Per-parent draws, inclusive integer ranges, keyed by the parent seed. They are the same in all
+# eight cells of a parent.
+[draws]
+competing_jobs = [2, 5]
+# E's workers are busy until T + e_wait_s; D's until T + d_wait_s, and D's advert was sampled
+# at T - 2 s. Running the focal job here, or at D, may or may not finish inside the cut; one of
+# the two always can: a keyed coin picks which, and draws that wait from its feasible range.
+e_wait_s = [20, 140]
+d_wait_s = [20, 120]
+feasible_e_wait_s = [20, 85]
+feasible_d_wait_s = [20, 75]
+# Input transfer time over an island link.
+transfer_s = [2, 10]
+# Hidden future disturbance: each input receipt to E from D or F is lost with this probability
+# (first and second attempts). Re-keyed by the demonstration salts.
+receipt_loss_ppm = [50000, 50000]
+# Hidden future disturbance: each input transfer of those jobs to D or F is held up by
+# input_delay_s with this probability.
+input_delay_ppm = [250000, 250000]
+input_delay_s = 30
+
+[value]
+# Value of each background job; the focal job gets a quarter of the offered value.
+background = 3

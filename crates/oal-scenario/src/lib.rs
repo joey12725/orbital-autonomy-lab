@@ -34,6 +34,7 @@ pub mod energy;
 pub mod families;
 pub mod geometry;
 pub mod incident_gen;
+pub mod judgment_gen;
 pub mod knowledge;
 pub mod mission_gen;
 mod ops;
