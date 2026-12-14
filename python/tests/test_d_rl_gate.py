@@ -1,0 +1,383 @@
+"""Gate G3 of protocol OAL-CPU-01 for Experiment D, on the native engine.
+
+The native `BatchEnv` runs complete randomized episodes of Experiment A's nine primary split
+conditions, reports the actions actually applied (after revalidation and fallback), and the
+learners train on them; terminal outcomes agree with a Rust-only `oal sweep` of the same
+parents under a rule policy (split share and event digest); no reward or outcome is visible
+before an episode ends; routing keys never reach a network; networks are sized from the
+engine's shape metadata. Pinned are behaviours and invariants, never a score or a digest of a
+randomized episode (the kernel fix wave moves both).
+
+Generating split parents needs the `oal` binary (OAL_BIN, CARGO_TARGET_DIR/release/oal or
+target/release/oal); without it these tests skip with that reason.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+oal_engine = pytest.importorskip("oal_engine")
+
+from oal.env import RandomValidPolicy, collect_episodes, context_dim
+from oal.rl import TRAINERS
+from oal.rl import pilot as P
+from oal.rl.ddqn import nstep_items
+from oal.rl.ippo import advantages, applied_advantages
+from oal.rl.mixture import (
+    FAMILIES_DIR,
+    ISLAND,
+    PRIMARY_CONDITIONS,
+    ManifestSource,
+    MixtureEnv,
+    condition_of,
+    find_oal_bin,
+    mixture_factory,
+)
+from oal.rl.networks import CandidateScorer, build_net, history_presence_column
+
+torch.set_num_threads(2)
+REPO = Path(__file__).resolve().parents[2]
+OAL_BIN = find_oal_bin()
+needs_bin = pytest.mark.skipif(
+    OAL_BIN is None,
+    reason="G3 needs the `oal` binary: cargo build --release -p oal-cli (or set OAL_BIN)",
+)
+
+
+def one_parent_per_condition() -> list[int]:
+    """The first integration parent assigned to each of the nine conditions."""
+    out: dict[int, int] = {}
+    for s in range(1000, 2000):
+        out.setdefault(condition_of(s), s)
+        if len(out) == len(PRIMARY_CONDITIONS):
+            break
+    return [out[k] for k in sorted(out)]
+
+
+@pytest.fixture(scope="module")
+def source():
+    if OAL_BIN is None:
+        pytest.skip("no oal binary")
+    s = ManifestSource(OAL_BIN, workers=2)
+    yield s
+    s.close()
+
+
+@pytest.fixture(scope="module")
+def random_rollout(source):
+    """Random valid choices on 16 integration parents: complete episodes with real
+    revalidation, so some proposals are replaced or not applied."""
+    seeds = list(range(1000, 1016))
+    env = MixtureEnv(len(seeds), source)
+    pol = RandomValidPolicy(7)
+    return env, collect_episodes(env, lambda b: (pol.act(b), {}), seeds), seeds
+
+
+# ---------------------------------------------------------------------------------------------
+# The training distribution
+# ---------------------------------------------------------------------------------------------
+
+
+def test_the_mixture_is_the_nine_primary_a_conditions_with_equal_weight():
+    assert len(PRIMARY_CONDITIONS) == 9 and len(set(PRIMARY_CONDITIONS)) == 9
+    import tomllib
+
+    for fam, regime in PRIMARY_CONDITIONS:
+        path = FAMILIES_DIR / f"{fam.replace('_', '-')}.toml"
+        doc = tomllib.loads(path.read_text())
+        assert doc["family"]["name"] == fam
+        (r,) = [r for r in doc["regimes"] if r["label"] == regime]
+        assert r["set"]["cut"] == "cut" and r["set"]["return_capacity_ppm"] == 1_250_000
+        assert r["set"]["outage_s"] == 60 * int(regime[1:3])
+    counts = np.bincount([condition_of(s) for s in range(100_000, 118_000)], minlength=9)
+    assert counts.min() > 1850 and counts.max() < 2150  # 2000 expected each
+    # A parent's condition depends on its seed alone.
+    assert [condition_of(s) for s in range(1000, 1050)] == [
+        condition_of(s) for s in range(1000, 1050)
+    ]
+
+
+@needs_bin
+def test_native_episodes_run_complete_from_every_primary_condition(source):
+    seeds = one_parent_per_condition()
+    env = MixtureEnv(len(seeds), source)
+    pol = RandomValidPolicy(1)
+    ro = collect_episodes(env, lambda b: (pol.act(b), {}), seeds)
+    assert env.done.all()
+    assert sorted(o["condition"] for o in ro.outcomes) == sorted(
+        f"{f}/{r}" for f, r in PRIMARY_CONDITIONS
+    )
+    for o in ro.outcomes:
+        assert o["seed"] == seeds[o["episode"]]
+        assert o["cohort_jobs"] > 0 and o["decisions"] > 0
+        assert 0.0 <= o["split_share"] <= 1.0
+        assert o["hard_violations"] == 0
+    # Only the island workers D, E and F are decided by the learner, each from its own
+    # observation; every other node is answered inside the engine.
+    for e in range(len(seeds)):
+        island = {env.role_assets[e][r] for r in ISLAND}
+        nodes = set(ro.transitions.node[ro.transitions.episode == e].tolist())
+        assert nodes and nodes <= island, (e, nodes, island)
+
+
+# ---------------------------------------------------------------------------------------------
+# Native parity with a Rust-only run
+# ---------------------------------------------------------------------------------------------
+
+
+@needs_bin
+def test_terminal_outcomes_agree_with_a_rust_only_sweep_of_the_same_parents(source, tmp_path):
+    seeds = one_parent_per_condition()
+    rule = "edf_pull"
+    out = tmp_path / "rows.jsonl"
+    cmd = [
+        str(OAL_BIN),
+        "sweep",
+        "--families",
+        str(FAMILIES_DIR),
+        "--policies",
+        rule,
+        "--seeds",
+        ",".join(map(str, seeds)),
+        "--workers",
+        "2",
+        "--out",
+        str(out),
+    ]
+    for _, regime in PRIMARY_CONDITIONS[:3]:
+        cmd += ["--regime", regime]
+    subprocess.run(cmd, check=True, capture_output=True)
+    sweep = {
+        (r["scenario_family"], r["regime"], r["seed"]): r
+        for r in map(json.loads, out.read_text().splitlines())
+        if r["policy"] == rule
+    }
+    # Rust decides every node inside the engine.
+    rust = MixtureEnv(len(seeds), source, controlled=[], rule=rule)
+    assert len(rust.reset(seeds)) == 0 and rust.done.all()
+    a = rust.outcomes()
+    # Python decides the island through step() with the same rule's choices; the engine
+    # answers every other node with the rule.
+    py = MixtureEnv(len(seeds), source, rule=rule)
+    b = py.reset(seeds)
+    while len(b):
+        b = py.step(py.rule_choices(rule))
+    c = py.outcomes()
+    for i, s in enumerate(seeds):
+        fam, regime = PRIMARY_CONDITIONS[condition_of(s)]
+        row = sweep[(fam, regime, s)]
+        assert a["seed"][i] == c["seed"][i] == s
+        assert a["digest"][i] == row["digest"] == c["digest"][i]
+        assert a["split_share"][i] == pytest.approx(row["split_share"], abs=1e-12)
+        assert c["split_share"][i] == pytest.approx(row["split_share"], abs=1e-12)
+        assert a["on_time_share"][i] == pytest.approx(row["on_time_share"], abs=1e-12)
+
+
+# ---------------------------------------------------------------------------------------------
+# Applied actions
+# ---------------------------------------------------------------------------------------------
+
+
+@needs_bin
+def test_applied_actions_are_reported_and_are_menu_entries(random_rollout):
+    _, ro, _ = random_rollout
+    tr = ro.transitions
+    assert len(tr.applied) == len(tr.proposed) == ro.num_transitions
+    ok = tr.applied >= 0
+    assert tr.valid[np.flatnonzero(ok), tr.applied[ok]].all()
+    # Revalidation replaced or dropped some proposals: the harness sees them.
+    assert (tr.applied != tr.proposed).any()
+
+
+@needs_bin
+def test_double_dqn_trains_on_the_applied_action(random_rollout):
+    _, ro, _ = random_rollout
+    tr = ro.transitions
+    items = nstep_items(tr, n=5, gamma=1.0)
+    keep = np.flatnonzero(tr.applied >= 0)
+    assert np.array_equal(items["action"], tr.applied[keep])
+    # Rows whose proposal was replaced enter replay with the replacement, and rows where
+    # nothing was applied do not enter at all.
+    assert len(items["action"]) == int((tr.applied >= 0).sum())
+
+
+def test_ppo_credits_only_actions_applied_as_sampled():
+    ret = np.array([1.0, 0.0, 1.0, 0.5], np.float32)
+    v = np.array([0.2, 0.4, 0.1, 0.5], np.float32)
+    same = np.array([True, False, True, True])
+    adv = applied_advantages(ret, v, same, normalize=True)
+    assert adv[1] == 0.0
+    assert np.allclose(adv[same], advantages(ret[same], v[same], True))
+    assert np.allclose(applied_advantages(ret, v, np.ones(4, bool), True), advantages(ret, v, True))
+
+
+# ---------------------------------------------------------------------------------------------
+# No early reward; no routing keys in the network
+# ---------------------------------------------------------------------------------------------
+
+
+@needs_bin
+def test_no_reward_or_outcome_is_visible_before_an_episode_ends(source):
+    seeds = list(range(1100, 1108))
+    env = MixtureEnv(len(seeds), source)
+    pol = RandomValidPolicy(3)
+    b = env.reset(seeds)
+    reported: set[int] = set()
+    while len(b):
+        out = env.outcomes()
+        for slot in out.get("episode", []):
+            assert env.done[slot]
+            reported.add(slot)
+        live = set(b.keys[:, 0].tolist())
+        assert not (live & reported)
+        b = env.step(pol.act(b))
+    out = env.outcomes()
+    reported |= set(out.get("episode", []))
+    assert reported == set(range(len(seeds)))
+    # The rollout attaches the return only to each node's last transition.
+    env2 = MixtureEnv(len(seeds), source)
+    ro = collect_episodes(env2, lambda b: (pol.act(b), {}), seeds)
+    tr = ro.transitions
+    assert np.all(tr.reward[~tr.done] == 0.0)
+    for o in ro.outcomes:
+        last = tr.done & (tr.episode == o["episode"])
+        assert np.allclose(tr.reward[last], o["split_share"])
+
+
+@needs_bin
+def test_routing_keys_never_reach_a_network(random_rollout, monkeypatch):
+    env, _ro, _ = random_rollout
+    shapes = env.shapes
+    seen = []
+    orig = CandidateScorer.forward
+
+    def spy(self, *args):
+        seen.append([tuple(a.shape[1:]) for a in args])
+        return orig(self, *args)
+
+    monkeypatch.setattr(CandidateScorer, "forward", spy)
+    b = env.reset(list(range(1200, 1216)))
+    expected = [shapes["self_job"], shapes["peers"], shapes["history"], shapes["candidates"]]
+    for algo, cls in TRAINERS.items():
+        t = cls(mixture_factory(env.source), P.method_config(algo, 10**6), 3999)
+        seen.clear()
+        t.act(b)
+        assert seen and all(s == [tuple(e) for e in expected] for s in seen), algo
+        # Scrambling the routing columns and the clock changes no choice.
+        scrambled = b.__class__(
+            keys=b.keys[::-1].copy(),
+            self_job=b.self_job,
+            peers=b.peers,
+            history=b.history,
+            candidates=b.candidates,
+            valid=b.valid,
+            time_us=b.time_us[::-1].copy(),
+        )
+        assert np.array_equal(t.policy().act(b), t.policy().act(scrambled))
+        if algo == "ddqn":
+            assert not any("key" in k or "time" in k for k in t.replay.data)
+
+
+# ---------------------------------------------------------------------------------------------
+# Networks and buffers sized from the engine's shape metadata
+# ---------------------------------------------------------------------------------------------
+
+
+def test_networks_and_buffers_are_sized_from_the_engine_layout():
+    layout = json.loads((REPO / "crates/oal-contract/fixtures/layout.json").read_text())
+    shapes = {k: tuple(v) for k, v in oal_engine.shapes().items()}
+    for blk in layout["blocks"]:
+        assert tuple(blk["shape"]) == shapes[blk["name"]]
+    names = oal_engine.feature_names()
+    net = build_net(0, 64, False, 32, shapes=shapes)
+    flat = int(np.prod(shapes["self_job"]) + np.prod(shapes["peers"]) + np.prod(shapes["history"]))
+    assert net.context[0].in_features == flat == context_dim(shapes)
+    assert net.scorer[0].in_features == 64 + shapes["candidates"][1]
+    rnet = build_net(0, 64, True, 32, feature_names=names, shapes=shapes)
+    col = history_presence_column(names, shapes)
+    assert col == list(names["history"]).index("present")
+    assert int(rnet.presence_col) == col
+    assert rnet.gru.input_size == shapes["history"][1]
+    from oal.rl.ddqn import Replay
+
+    r = Replay(4, shapes)
+    assert r.data["candidates"].shape == (4, *shapes["candidates"])
+    assert r.data["boot_valid"].shape == (4, *shapes["valid"])
+
+
+def test_the_rl_package_holds_no_literal_layout_width():
+    widths = {str(int(np.prod(v))) for v in oal_engine.shapes().values()} | {
+        str(v[-1]) for v in oal_engine.shapes().values()
+    }
+    widths -= {"3", "8", "4"}  # key width, menu size and peer slots are also ordinary numbers
+    pattern = re.compile(r"(?<![\w.])(" + "|".join(sorted(widths)) + r")(?![\w.])")
+    for path in sorted((REPO / "python/oal/rl").glob("*.py")):
+        code = "\n".join(line.split("#", 1)[0] for line in path.read_text().splitlines())
+        hits = pattern.findall(code)
+        assert not hits, (path.name, hits)
+
+
+# ---------------------------------------------------------------------------------------------
+# Checkpoint restart equivalence and incomplete runs
+# ---------------------------------------------------------------------------------------------
+
+
+@needs_bin
+def test_checkpoint_restart_is_equivalent_for_every_method(tmp_path):
+    res = P.restart_check(tmp_path, OAL_BIN, waves=2)
+    assert res["equivalent"], res
+    assert res["evidence"] == "harness check"
+
+
+@needs_bin
+def test_a_capped_run_is_incomplete_unevaluated_and_resumes_to_the_same_result(tmp_path):
+    parents = P.evaluation_parents("harness", 4)
+    kw = {
+        "mode": "harness",
+        "budget": 3000,
+        "eval_parents": parents,
+        "oal_bin": OAL_BIN,
+        "log": lambda *_: None,
+    }
+    whole = P.train_run("ddqn", 3999, out=tmp_path / "whole", **kw)
+    assert whole["status"] == "complete" and whole["transitions"] >= 3000
+
+    ticks = iter([0.0, 0.0] + [1e18] * 10_000)
+    cut = P.train_run(
+        "ddqn", 3999, out=tmp_path / "cut", deadline=1.0, clock=lambda: next(ticks), **kw
+    )
+    assert cut["status"] == "incomplete" and cut["waves"] == 2
+    assert not (tmp_path / "cut" / "eval_final.jsonl").exists()
+    assert not (tmp_path / "cut" / "checkpoints" / "final.pt").exists()
+    resumed = P.train_run("ddqn", 3999, out=tmp_path / "cut", **kw)
+    assert resumed["status"] == "complete" and resumed["restarts"] == 1
+
+    def strip(rows):
+        return [{k: v for k, v in r.items() if k != "wall_s"} for r in rows]
+
+    a = P.read_jsonl(tmp_path / "whole" / "metrics.jsonl")
+    b = P.read_jsonl(tmp_path / "cut" / "metrics.jsonl")
+    assert strip(a) == strip(b)
+    for tag in ("init", "final"):
+        ea = P.read_jsonl(tmp_path / "whole" / f"eval_{tag}.jsonl")
+        eb = P.read_jsonl(tmp_path / "cut" / f"eval_{tag}.jsonl")
+        assert [r["digest"] for r in ea] == [r["digest"] for r in eb]
+    for k in ("transitions", "episodes", "waves", "gradient_updates", "overshoot"):
+        assert whole[k] == resumed[k], k
+
+
+@needs_bin
+def test_resume_refuses_a_different_fingerprint(tmp_path):
+    parents = P.evaluation_parents("harness", 2)
+    P.train_run("ippo", 3999, "harness", tmp_path, 1, parents, oal_bin=OAL_BIN, log=lambda *_: None)
+    with pytest.raises(RuntimeError, match="fingerprint"):
+        P.train_run(
+            "ippo", 3999, "harness", tmp_path, 2, parents, oal_bin=OAL_BIN, log=lambda *_: None
+        )

@@ -300,3 +300,23 @@ The engineer's departures W1-W12 (deviation log entries 58-69) as they stand aft
 | W10 | 67 | Kept: salt exposure is audited per stratum, and the stochastic probe proves matched histories and changed future draws. |
 | W11 | 68 | Fixed by `fork-v1/2` (entry 70). Index-decided labels are a rental gate (at most 5%). |
 | W12 | 69 | Kept: relative times to three decimals and explicit unbounded durations. The selected-barrier probe compares prompts and tensors. |
+
+## Experiment D (equal-interaction RL pilots)
+
+`run_d.sh calibrate|harness|pilot` (its own modes; `--workers` is unused because the thread
+budget is fixed at three trainers with two torch threads each) drives
+`python -m oal.rl.pilot` and then `python -m oal.program.d_rl`. Training and evaluation
+parents are drawn from the nine primary conditions of A (`scenarios/families/prereg-a/`,
+`c02/c10/c30_ample` of A1-A3) by a keyed draw on the parent seed (`oal.rl.mixture`). The
+learner decides for the island workers D, E and F; every other node runs R*.
+
+| Mode | Seeds | Output |
+| --- | --- | --- |
+| `calibrate` | trainer 3999, integration parents | `runs/program/d/dev/calibrate/calibration.json` (weights discarded) |
+| `harness` | trainer 3999, integration parents | `runs/program/d/dev/harness/` and `report/` (harness check) |
+| `pilot [--tier full\|3101-3102\|3101] [--cap-min 60]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
+
+The pilot runs R* on the 256 RL-evaluation parents, the checkpoint restart check, then one
+three-method block per trainer seed. Each run checkpoints every 50 waves and resumes on rerun
+after its fingerprint is checked. A run still training at the cap is checkpointed, marked
+incomplete and never evaluated on the 256 parents.

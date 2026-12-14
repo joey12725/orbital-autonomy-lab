@@ -7,6 +7,8 @@ advantage is the Monte Carlo estimate A = R - V(o). Advantages are normalized
 over each wave's transitions (an update statistic, not a network layer). The
 policy loss is the clipped surrogate (clip 0.2) with an entropy bonus over the
 valid slots.
+A sampled action that the engine replaced at application (revalidation or fallback) earns
+no policy credit (`applied_advantages`): the return that followed is the applied action's.
 
 Recurrent IPPO differs only in the history encoder: a GRU (32 units) unrolled
 over the same bounded 8-event window, from a zero state for every observation,
@@ -53,6 +55,24 @@ def advantages(ret: np.ndarray, old_value: np.ndarray, normalize: bool) -> np.nd
     if normalize and adv.size > 1:
         adv = (adv - adv.mean()) / (adv.std() + 1e-8)
     return adv.astype(np.float32)
+
+
+def applied_advantages(
+    ret: np.ndarray, old_value: np.ndarray, applied_as_proposed: np.ndarray, normalize: bool
+) -> np.ndarray:
+    """Advantages that credit only actions the engine applied as sampled.
+
+    When revalidation or fallback replaced a sampled action (or nothing was applied), the
+    return that followed belongs to the applied action, not to the sampled one, so that row
+    gets zero advantage: it adds no policy gradient, while its value target still trains the
+    critic. Normalization runs over the credited rows. With no replacement this equals
+    `advantages(ret, old_value, normalize)`.
+    """
+    m = np.asarray(applied_as_proposed, bool)
+    adv = np.zeros(len(m), np.float32)
+    if m.any():
+        adv[m] = advantages(np.asarray(ret)[m], np.asarray(old_value)[m], normalize)
+    return adv
 
 
 def ppo_loss(
@@ -113,7 +133,9 @@ class IPPOTrainer(Trainer):
         ret = returns_to_go(tr, 1.0)[keep].astype(np.float32)
         old_logp = tr.extras["logp"][keep]
         old_v = tr.extras["value"][keep]
-        adv = advantages(ret, old_v, c.normalize_advantage)
+        adv = applied_advantages(
+            ret, old_v, tr.applied[keep] == tr.proposed[keep], c.normalize_advantage
+        )
         obs_all = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
         act_all = tr.proposed[keep].astype(np.int64)
         n = int(keep.sum())

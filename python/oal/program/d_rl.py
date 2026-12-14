@@ -1,0 +1,659 @@
+"""Experiment D analysis: the reporting of protocol OAL-CPU-01, section 5, for RL pilots.
+
+Reads one pilot (or harness-check) directory written by ``python -m oal.rl.pilot`` and
+writes, for every algorithm and trainer seed separately:
+
+- training decisions, episodes, waves and gradient updates; overshoot, elapsed time, CPU
+  time and peak RSS; end-to-end decisions per second and the time spent in environment,
+  inference, optimization and serialization (``runs.csv``);
+- initial and final greedy evaluation share; differences from initialization and from the
+  frozen strongest rule R* with descriptive paired-parent 95% intervals (50,000 whole-parent
+  resamples, PCG64 seed 20261214); worst-5% episode mean and fifth percentile; applied-action
+  mismatch, invalid proposals, fallbacks, stale choices and violations (``evaluation.csv``);
+- across-training-seed standard deviation and range per method (``seeds.csv``);
+- checkpoint restart equivalence (``restart_check`` in ``report.json``);
+- training curves against submitted decisions (``training_curves.svg``).
+
+Every row carries ``study_status = "pilot"`` and an ``evidence`` label. The output never
+orders the methods: they appear in the protocol's listed order whatever their numbers, and
+`order_methods` refuses. The mandatory caption is printed verbatim only when it is accurate
+(all nine runs complete through the first complete wave at or past one million submitted
+decisions, with initial, final and R* evaluations on the identical 256 parents); otherwise an
+accurate caption says what was run.
+
+    python -m oal.program.d_rl RUN_DIR [--out RUN_DIR/report] [--resamples 50000]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+STUDY_STATUS = "pilot"
+METHODS = ("ddqn", "ippo", "rippo")
+METHOD_NAMES = {"ddqn": "Independent Double DQN", "ippo": "IPPO", "rippo": "Recurrent IPPO"}
+BUDGET = 1_000_000
+EVAL_PARENTS = 256
+RESAMPLES = 50_000
+BOOT_SEED = 20261214
+CAPTION = (
+    "Native-engine RL pilot. Three trainer seeds per method, one million submitted decisions "
+    "per run, no native-engine hyperparameter search. Intervals describe evaluation-scenario "
+    "variability conditional on these trained models. Results do not establish an algorithm "
+    "ranking."
+)
+NO_ORDERING = (
+    "No ordering of the methods is reported: protocol OAL-CPU-01 section 5 registers no "
+    "ordering hypothesis, and even a complete nine-run pilot supports a pilot report only."
+)
+
+
+class AnalysisRefused(RuntimeError):
+    """The inputs cannot support the requested output."""
+
+
+def order_methods(*_args, **_kwargs):
+    """The pilot never ranks methods (protocol section 5, 'Results do not establish an
+    algorithm ranking')."""
+    raise AnalysisRefused(NO_ORDERING)
+
+
+# ---------------------------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------------------------
+
+
+def _jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+
+
+def _json(path: Path) -> dict | None:
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def load(root: Path) -> dict[str, Any]:
+    root = Path(root)
+    plan = _json(root / "plan.json")
+    if plan is None:
+        raise AnalysisRefused(f"{root}: no plan.json (not a pilot directory)")
+    runs = {}
+    for algo in METHODS:
+        for seed in plan["trainer_seeds"]:
+            d = root / "runs" / f"{algo}-{seed}"
+            runs[(algo, int(seed))] = {
+                "dir": d,
+                "config": _json(d / "config.json"),
+                "summary": _json(d / "summary.json"),
+                "progress": _json(d / "progress.json"),
+                "metrics": _jsonl(d / "metrics.jsonl"),
+                "init": _jsonl(d / "eval_init.jsonl"),
+                "final": _jsonl(d / "eval_final.jsonl"),
+            }
+    restart = _json(root / "restart_check" / "restart_check.json") or _json(
+        root / "restart_check.json"
+    )
+    return {
+        "root": root,
+        "plan": plan,
+        "runs": runs,
+        "rstar": _jsonl(root / "rstar.jsonl"),
+        "restart": restart,
+    }
+
+
+def check_inputs(data: dict) -> list[str]:
+    """Refuse mock rows, broken pairing and mixed provenance; return notes on the rest."""
+    notes = []
+    plan = data["plan"]
+    rows = list(data["rstar"])
+    for r in data["runs"].values():
+        rows += r["metrics"] + r["init"] + r["final"]
+    if any(x.get("backend") == "mock" for x in rows):
+        raise AnalysisRefused("mock-environment rows are harness checks and never results")
+    parents = [int(x["seed"]) for x in data["rstar"]]
+    if not parents:
+        raise AnalysisRefused("no R* evaluation rows (rstar.jsonl)")
+    if len(set(parents)) != len(parents):
+        raise AnalysisRefused("R* evaluation repeats a parent")
+    for key, r in data["runs"].items():
+        for tag in ("init", "final"):
+            got = [int(x["seed"]) for x in r[tag]]
+            if got and got != parents:
+                raise AnalysisRefused(f"{key} {tag}: evaluation parents differ from R*'s")
+            conds = [x.get("condition") for x in r[tag]]
+            want = [x.get("condition") for x in data["rstar"]]
+            if got and conds != want:
+                raise AnalysisRefused(f"{key} {tag}: parent conditions differ from R*'s")
+    commits = {
+        (r["config"] or {}).get("fingerprint", {}).get("git_commit")
+        for r in data["runs"].values()
+        if r["config"]
+    }
+    modules = {
+        (r["config"] or {}).get("fingerprint", {}).get("oal_engine_sha256")
+        for r in data["runs"].values()
+        if r["config"]
+    }
+    if len(commits) > 1 or len(modules) > 1:
+        msg = f"mixed provenance: commits {sorted(map(str, commits))}, modules {len(modules)}"
+        if plan.get("tier") != "harness":
+            raise AnalysisRefused(msg)
+        notes.append(msg)
+    return notes
+
+
+# ---------------------------------------------------------------------------------------------
+# Tables
+# ---------------------------------------------------------------------------------------------
+
+
+def _labels(evidence: str) -> dict[str, str]:
+    return {"study_status": STUDY_STATUS, "evidence": evidence}
+
+
+def evidence_of(plan: dict) -> str:
+    return (
+        "simulated (native-engine RL pilot)"
+        if plan.get("tier") != "harness"
+        else ("harness check (integration parents, unregistered trainer seed)")
+    )
+
+
+def run_rows(data: dict) -> list[dict]:
+    out = []
+    ev = evidence_of(data["plan"])
+    for algo in METHODS:
+        for seed in data["plan"]["trainer_seeds"]:
+            r = data["runs"][(algo, int(seed))]
+            s = r["summary"] or {}
+            p = r["progress"] or {}
+            t = s.get("timing_s") or p.get("timing") or {}
+            tot = s.get("training_totals") or {}
+            row = {
+                **_labels(ev),
+                "method": METHOD_NAMES[algo],
+                "algo": algo,
+                "trainer_seed": int(seed),
+                "status": s.get("status") or ("incomplete" if p else "not run"),
+                "decisions": s.get("transitions", p.get("transitions")),
+                "budget": s.get("budget_transitions"),
+                "overshoot": s.get("overshoot"),
+                "episodes": s.get("episodes"),
+                "waves": s.get("waves", p.get("wave")),
+                "gradient_updates": s.get("gradient_updates"),
+                "elapsed_s": s.get("elapsed_s", p.get("wall_s")),
+                "train_wall_s": s.get("train_wall_s"),
+                "eval_wall_s": s.get("eval_wall_s"),
+                "cpu_s": s.get("cpu_s", p.get("cpu_s")),
+                "peak_rss_mib": s.get("peak_rss_mib", p.get("peak_rss_mib")),
+                "decisions_per_s": s.get("decisions_per_s"),
+                "environment_s": t.get("environment"),
+                "env_generate_wait_s": t.get("env_generate_wait"),
+                "env_construct_s": t.get("env_construct"),
+                "env_engine_s": t.get("env_engine"),
+                "inference_s": t.get("inference"),
+                "optimization_s": t.get("optimization"),
+                "serialization_s": t.get("serialization"),
+                "restarts": s.get("restarts", p.get("restarts")),
+                "train_applied_mismatch": tot.get("applied_mismatch"),
+                "train_applied_none": tot.get("applied_none"),
+                "train_policy_abstain": tot.get("proposed_abstain"),
+                "train_engine_fallbacks": tot.get("engine_fallbacks"),
+                "train_stale_choices": tot.get("stale_choices"),
+                "train_hard_violations": tot.get("hard_violations"),
+                # Invalid proposals cannot reach the engine: BatchEnv refuses a batch with one
+                # before any episode changes, which stops the run.
+                "train_invalid_proposals": 0 if s else None,
+            }
+            out.append(row)
+    return out
+
+
+def _sum(rows: list[dict], key: str) -> int:
+    return int(sum(int(r.get(key, 0) or 0) for r in rows))
+
+
+def eval_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
+    from oal.stats.paired import paired_difference
+    from oal.stats.tails import worst_tail
+
+    ev = evidence_of(data["plan"])
+    rstar = np.array([r["split_share"] for r in data["rstar"]], float)
+    out = []
+    rt = worst_tail(rstar, 0.05)
+    out.append(
+        {
+            **_labels(ev),
+            "policy": "R* " + str(data["plan"].get("rstar")),
+            "algo": "rstar",
+            "trainer_seed": None,
+            "checkpoint": "rule",
+            "n_parents": len(rstar),
+            "mean_split_share": float(rstar.mean()),
+            "worst5_mean": rt.bottom_mean,
+            "p05": rt.percentile,
+            "fallbacks": _sum(data["rstar"], "fallbacks"),
+            "stale_choices": _sum(data["rstar"], "stale_choices"),
+            "hard_violations": _sum(data["rstar"], "hard_violations"),
+        }
+    )
+
+    def interval(a, b, name, base):
+        d = paired_difference(
+            a,
+            b,
+            scale=100.0,
+            n_resamples=resamples,
+            seed=BOOT_SEED,
+            confidence=0.95,
+            policy=name,
+            baseline=base,
+        )
+        return {"pp": d.estimate, "lo95": d.lower, "hi95": d.upper}
+
+    for algo in METHODS:
+        for seed in data["plan"]["trainer_seeds"]:
+            r = data["runs"][(algo, int(seed))]
+            if len(r["final"]) != len(rstar) or len(r["init"]) != len(rstar):
+                out.append(
+                    {
+                        **_labels(ev),
+                        "policy": f"{algo}-{seed}",
+                        "algo": algo,
+                        "trainer_seed": int(seed),
+                        "checkpoint": "not evaluated",
+                        "n_parents": 0,
+                        "note": "run incomplete or not run: never evaluated on the parents",
+                    }
+                )
+                continue
+            init = np.array([x["split_share"] for x in r["init"]], float)
+            fin = np.array([x["split_share"] for x in r["final"]], float)
+            for tag, vals, rows in (("init", init, r["init"]), ("final", fin, r["final"])):
+                t = worst_tail(vals, 0.05)
+                row = {
+                    **_labels(ev),
+                    "policy": f"{algo}-{seed}-{tag}",
+                    "algo": algo,
+                    "trainer_seed": int(seed),
+                    "checkpoint": tag,
+                    "n_parents": len(vals),
+                    "mean_split_share": float(vals.mean()),
+                    "worst5_mean": t.bottom_mean,
+                    "p05": t.percentile,
+                    "decisions": _sum(rows, "transitions"),
+                    "applied_mismatch": _sum(rows, "applied_mismatch"),
+                    "policy_abstain": _sum(rows, "proposed_abstain"),
+                    "invalid_proposals": 0,
+                    "fallbacks": _sum(rows, "fallbacks"),
+                    "stale_choices": _sum(rows, "stale_choices"),
+                    "hard_violations": _sum(rows, "hard_violations"),
+                }
+                d = interval(vals, rstar, row["policy"], "R*")
+                row.update(
+                    minus_rstar_pp=d["pp"], minus_rstar_lo95=d["lo95"], minus_rstar_hi95=d["hi95"]
+                )
+                if tag == "final":
+                    d = interval(fin, init, row["policy"], "init")
+                    row.update(
+                        minus_init_pp=d["pp"], minus_init_lo95=d["lo95"], minus_init_hi95=d["hi95"]
+                    )
+                out.append(row)
+    return out
+
+
+def seed_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
+    """Per method: across-training-seed SD and range of the final share and of final - R*,
+    and the seed-averaged paired difference from R* (seeds averaged within parent first,
+    protocol section 1.4 step 1). Descriptive."""
+    from oal.stats.paired import paired_difference
+
+    ev = evidence_of(data["plan"])
+    rstar = np.array([r["split_share"] for r in data["rstar"]], float)
+    out = []
+    for algo in METHODS:
+        finals = []
+        for seed in data["plan"]["trainer_seeds"]:
+            r = data["runs"][(algo, int(seed))]
+            if len(r["final"]) == len(rstar):
+                finals.append(np.array([x["split_share"] for x in r["final"]], float))
+        row = {
+            **_labels(ev),
+            "method": METHOD_NAMES[algo],
+            "algo": algo,
+            "seeds_evaluated": len(finals),
+            "seeds_planned": len(data["plan"]["trainer_seeds"]),
+        }
+        if finals:
+            means = np.array([f.mean() for f in finals])
+            diffs = 100 * (means - rstar.mean())
+            row.update(
+                final_mean_by_seed=[float(x) for x in means],
+                final_sd_across_seeds=float(means.std(ddof=1)) if len(means) > 1 else None,
+                final_range=[float(means.min()), float(means.max())],
+                minus_rstar_pp_by_seed=[float(x) for x in diffs],
+                minus_rstar_sd_across_seeds=float(diffs.std(ddof=1)) if len(diffs) > 1 else None,
+            )
+            avg = np.mean(finals, axis=0)
+            d = paired_difference(
+                avg, rstar, scale=100.0, n_resamples=resamples, seed=BOOT_SEED, confidence=0.95
+            )
+            row.update(
+                seed_averaged_minus_rstar_pp=d.estimate,
+                seed_averaged_lo95=d.lower,
+                seed_averaged_hi95=d.upper,
+            )
+        out.append(row)
+    return out
+
+
+def completeness(data: dict) -> dict[str, Any]:
+    plan = data["plan"]
+    runs = data["runs"]
+    n_rstar = len(data["rstar"])
+    done = []
+    budget = int(plan.get("budget", BUDGET))
+    for r in runs.values():
+        s = r["summary"] or {}
+        ok = (
+            s.get("status") == "complete"
+            and int(s.get("transitions", 0)) >= budget
+            and len(r["init"]) == n_rstar == len(r["final"])
+        )
+        done.append(ok)
+    full_design = (
+        plan.get("tier") == "full"
+        and list(plan.get("trainer_seeds", [])) == [3101, 3102, 3103]
+        and n_rstar == EVAL_PARENTS
+        and budget == BUDGET
+    )
+    return {
+        "runs_planned": len(runs),
+        "runs_complete": int(sum(done)),
+        "full_pilot": bool(full_design and all(done) and len(runs) == 9),
+        "tier": plan.get("tier"),
+        "eval_parents": n_rstar,
+    }
+
+
+def figure_caption(state: dict) -> str:
+    """The registered caption verbatim when accurate (D boundary: 'Use the section 5 caption
+    only when accurate'), else an accurate one."""
+    if state["full_pilot"]:
+        return CAPTION
+    kind = "harness check" if state["tier"] == "harness" else "incomplete pilot"
+    return (
+        f"Native-engine RL {kind}. {state['runs_complete']} of {state['runs_planned']} planned "
+        f"runs complete (tier {state['tier']}); the registered design is three trainer seeds "
+        "per method and one million submitted decisions per run. No native-engine "
+        "hyperparameter search. Intervals describe evaluation-scenario variability "
+        "conditional on these trained models. Results do not establish an algorithm ranking."
+    )
+
+
+# ---------------------------------------------------------------------------------------------
+# Figure
+# ---------------------------------------------------------------------------------------------
+
+
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def training_curves_svg(data: dict, caption: str, window: int = 25) -> str:
+    """Training share per wave against submitted decisions, one panel per method in protocol
+    order, one line per trainer seed (rolling mean over `window` waves)."""
+    w, h, pad = 300, 220, 46
+    width = pad + len(METHODS) * (w + pad)
+    height = h + 2 * pad + 60
+    xmax = max(
+        [BUDGET] + [int(m["transitions"]) for r in data["runs"].values() for m in r["metrics"]]
+    )
+    dashes = ["", "6 3", "2 3", "8 3 2 3"]
+    parts = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}" font-family="sans-serif" font-size="11">'
+        ),
+        f"<title>{_esc(caption)}</title>",
+    ]
+    for k, algo in enumerate(METHODS):
+        x0 = pad + k * (w + pad)
+        y0 = pad
+        parts.append(
+            f'<rect x="{x0}" y="{y0}" width="{w}" height="{h}" fill="none" stroke="#999"/>'
+        )
+        parts.append(
+            f'<text x="{x0}" y="{y0 - 8}" font-weight="bold">{_esc(METHOD_NAMES[algo])}</text>'
+        )
+        for v in (0.0, 0.5, 1.0):
+            y = y0 + h - v * h
+            parts.append(f'<text x="{x0 - 6}" y="{y + 4}" text-anchor="end">{v:.1f}</text>')
+        for v in (0, xmax // 2, xmax):
+            x = x0 + w * v / xmax
+            parts.append(
+                f'<text x="{x}" y="{y0 + h + 14}" text-anchor="middle">{v / 1e6:g}M</text>'
+            )
+        for j, seed in enumerate(data["plan"]["trainer_seeds"]):
+            ms = data["runs"][(algo, int(seed))]["metrics"]
+            if not ms:
+                continue
+            xs = np.array([m["transitions"] for m in ms], float)
+            ys = np.array([m["train_share"] for m in ms], float)
+            c = np.cumsum(np.insert(ys, 0, 0.0))
+            k_ = np.minimum(np.arange(1, len(ys) + 1), window)
+            roll = (c[1:] - c[np.arange(1, len(ys) + 1) - k_]) / k_
+            pts = " ".join(
+                f"{x0 + w * x / xmax:.1f},{y0 + h - h * min(1, max(0, y)):.1f}"
+                for x, y in zip(xs, roll)
+            )
+            dash = f' stroke-dasharray="{dashes[j % len(dashes)]}"' if dashes[j % 4] else ""
+            parts.append(
+                f'<polyline points="{pts}" fill="none" stroke="#333" '
+                f'stroke-width="1.4"{dash}><title>trainer seed {seed}</title>'
+                "</polyline>"
+            )
+            parts.append(
+                f'<text x="{x0 + w - 4}" y="{y0 + 14 + 13 * j}" text-anchor="end">'
+                f"seed {seed}{' (' + dashes[j % 4] + ')' if dashes[j % 4] else ''}"
+                "</text>"
+            )
+    parts.append(
+        f'<text x="{pad}" y="{pad + h + 32}">Training split share (rolling mean of '
+        f"{window} waves of 16 episodes) against submitted decisions</text>"
+    )
+    words, line, lines = caption.split(), "", []
+    for wd in words:
+        if len(line) + len(wd) > 150:
+            lines.append(line)
+            line = ""
+        line += ("" if not line else " ") + wd
+    lines.append(line)
+    for i, ln in enumerate(lines):
+        parts.append(f'<text x="{pad}" y="{pad + h + 50 + 13 * i}">{_esc(ln)}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts) + "\n"
+
+
+# ---------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------
+
+
+def _write_csv(path: Path, rows: list[dict]) -> None:
+    keys: list[str] = []
+    for r in rows:
+        for k in r:
+            if k not in keys:
+                keys.append(k)
+    with path.open("w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=keys)
+        wr.writeheader()
+        for r in rows:
+            wr.writerow({k: json.dumps(v) if isinstance(v, list) else v for k, v in r.items()})
+
+
+def _fmt(v, nd=3) -> str:
+    if v is None:
+        return "-"
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "-"
+        return f"{v:.{nd}f}"
+    return str(v)
+
+
+def render_text(report: dict) -> str:
+    st = report["state"]
+    lines = [
+        f"Experiment D - study_status: {STUDY_STATUS} - evidence: {report['evidence']}",
+        (
+            f"tier {st['tier']}: {st['runs_complete']} of {st['runs_planned']} runs complete; "
+            f"evaluation parents {st['eval_parents']}"
+        ),
+        NO_ORDERING,
+        "",
+        "Runs (methods in protocol order; measured on this machine):",
+    ]
+    cols = (
+        "algo",
+        "trainer_seed",
+        "status",
+        "decisions",
+        "overshoot",
+        "episodes",
+        "waves",
+        "gradient_updates",
+        "elapsed_s",
+        "cpu_s",
+        "peak_rss_mib",
+        "decisions_per_s",
+        "environment_s",
+        "inference_s",
+        "optimization_s",
+        "serialization_s",
+        "train_applied_mismatch",
+        "train_stale_choices",
+        "train_hard_violations",
+    )
+    lines.append(" | ".join(cols))
+    for r in report["runs"]:
+        lines.append(" | ".join(_fmt(r.get(c), 1) for c in cols))
+    lines += [
+        "",
+        (
+            "Greedy evaluation (simulated; differences in percentage points with "
+            "descriptive paired-parent 95% intervals):"
+        ),
+    ]
+    cols = (
+        "policy",
+        "n_parents",
+        "mean_split_share",
+        "worst5_mean",
+        "p05",
+        "minus_init_pp",
+        "minus_init_lo95",
+        "minus_init_hi95",
+        "minus_rstar_pp",
+        "minus_rstar_lo95",
+        "minus_rstar_hi95",
+        "applied_mismatch",
+        "fallbacks",
+        "stale_choices",
+        "hard_violations",
+    )
+    lines.append(" | ".join(cols))
+    for r in report["evaluation"]:
+        lines.append(" | ".join(_fmt(r.get(c), 3) for c in cols))
+    lines += ["", "Across training seeds (descriptive):"]
+    for r in report["seeds"]:
+        lines.append(
+            f"{r['algo']}: seeds evaluated {r['seeds_evaluated']}/{r['seeds_planned']}, final "
+            f"means {[round(x, 3) for x in r.get('final_mean_by_seed', [])]}, SD "
+            f"{_fmt(r.get('final_sd_across_seeds'))}, range "
+            f"{[round(x, 3) for x in r.get('final_range', [])]}, seed-averaged minus R* "
+            f"{_fmt(r.get('seed_averaged_minus_rstar_pp'), 2)} pp "
+            f"[{_fmt(r.get('seed_averaged_lo95'), 2)}, {_fmt(r.get('seed_averaged_hi95'), 2)}]"
+        )
+    rc = report.get("restart_check")
+    lines += [
+        "",
+        "Checkpoint restart equivalence: "
+        + (
+            "not checked"
+            if not rc
+            else ("equivalent" if rc.get("equivalent") else "MISMATCH: the pilot is blocked")
+        ),
+    ]
+    lines += ["", "Figure caption: " + report["caption"]]
+    return "\n".join(lines) + "\n"
+
+
+def analyze(root: Path, out: Path | None = None, resamples: int = RESAMPLES) -> dict:
+    data = load(root)
+    notes = check_inputs(data)
+    out = Path(out) if out is not None else Path(root) / "report"
+    out.mkdir(parents=True, exist_ok=True)
+    state = completeness(data)
+    caption = figure_caption(state)
+    report = {
+        **_labels(evidence_of(data["plan"])),
+        "protocol": "OAL-CPU-01",
+        "experiment": "D",
+        "state": state,
+        "caption": caption,
+        "no_ordering": NO_ORDERING,
+        "notes": notes,
+        "runs": run_rows(data),
+        "evaluation": eval_rows(data, resamples),
+        "seeds": seed_rows(data, resamples),
+        "restart_check": data["restart"],
+        "bootstrap": {
+            "resamples": resamples,
+            "generator": "PCG64",
+            "seed": BOOT_SEED,
+            "confidence": 0.95,
+            "kind": "descriptive, whole parents",
+        },
+    }
+    _write_csv(out / "runs.csv", report["runs"])
+    _write_csv(out / "evaluation.csv", report["evaluation"])
+    _write_csv(out / "seeds.csv", report["seeds"])
+    (out / "training_curves.svg").write_text(training_curves_svg(data, caption))
+    (out / "report.json").write_text(json.dumps(report, indent=2, default=str) + "\n")
+    text = render_text(report)
+    (out / "report.txt").write_text(text)
+    report["text"] = text
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="python -m oal.program.d_rl",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("root")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--resamples", type=int, default=RESAMPLES)
+    args = ap.parse_args(argv)
+    try:
+        rep = analyze(Path(args.root), args.out, args.resamples)
+    except AnalysisRefused as e:
+        print(f"refused: {e}")
+        return 3
+    print(rep["text"], end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
