@@ -20,6 +20,7 @@ use crate::ids::{Dir, LinkIx, NodeIx};
 use crate::kernel::Kernel;
 use crate::ledger::{Outcome, Record, RecordKind, Subject};
 use crate::message::{Class, Message, Payload};
+use crate::protocol::IdentKey;
 use crate::scenario::{ContactWindow, DirSpec, InjectionEffect, MsgIdent, SlotDir};
 use oal_contract::{AssetId, Dur, LinkState, Time};
 use serde::{Deserialize, Serialize};
@@ -222,23 +223,34 @@ impl Kernel {
         };
         let to_asset = self.asset(to);
         let node = &mut self.w.nodes[from];
+        let custody = payload.custody_kind();
         let key = (
             payload.kind(),
             to_asset,
             payload.job(),
             payload.attempt().map(|a| (a.issuer, a.ordinal)),
+            custody,
         );
-        let nth = if self
+        let counted = self
             .sc
             .private
             .injections
             .iter()
-            .any(|i| i.sender == node.asset)
-        {
+            .any(|i| i.sender == node.asset);
+        let mut occurrence = |key: IdentKey| {
+            if !counted {
+                return 0;
+            }
             let c = node.proto.idents.entry_or_insert_with(key, || 0);
             let n = *c;
             *c += 1;
             n
+        };
+        let nth = occurrence(key);
+        // A receipt is also counted among the receipts of its custody kind for the job,
+        // whatever the attempt (a key no message has, since every receipt names an attempt).
+        let nth_any_attempt = if custody.is_some() {
+            occurrence((key.0, key.1, key.2, None, custody))
         } else {
             0
         };
@@ -248,6 +260,7 @@ impl Kernel {
             job: key.2,
             attempt: key.3,
             nth,
+            custody,
         };
         let mut rec = Record::new(
             RecordKind::MsgQueued,
@@ -275,6 +288,7 @@ impl Kernel {
             queued_at: self.now(),
             progress: 0,
             ident,
+            nth_any_attempt,
             cause: Some(cause),
         };
         let ch = &mut self.w.links[l].ch[d.index()];
@@ -541,18 +555,31 @@ impl Kernel {
     /// the message's semantic identity and the injection's own content, never by the
     /// injection's position in the list, so the same message meets the same fate in every run
     /// with this seed whatever other injections the scenario declares.
+    ///
+    /// An injection that names no custody kind matches one occurrence of one attempt's message,
+    /// a receipt of either custody kind included. One that names a custody kind matches every
+    /// receipt of that kind for its job from its sender to its recipient, and draws a coin per
+    /// occurrence among them (`Message::nth_any_attempt`): the same receipt meets the same coin
+    /// under every policy, whatever attempt ordinal the policy's choices gave it.
     fn injection_for(&self, msg: &Message) -> Option<InjectionEffect> {
+        let m = &msg.ident;
         for inj in &self.sc.private.injections {
-            if inj.sender != msg.sender || inj.ident != msg.ident {
+            let id = &inj.ident;
+            if inj.sender != msg.sender || id.kind != m.kind || id.to != m.to || id.job != m.job {
                 continue;
             }
+            let index = match id.custody {
+                None if id.attempt == m.attempt && id.nth == m.nth => m.nth,
+                Some(c) if m.custody == Some(c) => msg.nth_any_attempt,
+                _ => continue,
+            };
             let p = inj.probability_ppm;
             if p >= oal_contract::PPM
                 || self.exogenous_ppm(
                     "injection",
                     msg.sender.0 as u64,
                     injection_key(inj),
-                    msg.ident.nth as u64,
+                    index as u64,
                 ) < p
             {
                 return Some(inj.effect);
@@ -934,6 +961,13 @@ fn injection_key(inj: &crate::scenario::Injection) -> u64 {
         None => b.push(0),
     }
     b.extend_from_slice(&id.nth.to_le_bytes());
+    // Only an injection that names a custody kind adds it, so every other key is unchanged.
+    if let Some(c) = id.custody {
+        b.push(match c {
+            crate::message::CustodyKind::Input => 1,
+            crate::message::CustodyKind::Result => 2,
+        });
+    }
     match inj.effect {
         InjectionEffect::Drop => b.push(0),
         InjectionEffect::Delay(d) => {

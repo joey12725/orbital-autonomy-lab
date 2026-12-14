@@ -812,16 +812,20 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     if loss > 0 || (status_delay > 0 && status_ppm > 0) {
         for j in jobs.iter().filter(|j| ISLAND.contains(&j.holder.as_str())) {
             for w in neighbours(&j.holder) {
+                // Receipt loss hits input receipts only, keyed by worker, holder, job, custody
+                // kind and occurrence: every input receipt for the job draws its own coin,
+                // whatever attempt ordinal the policy's choices gave it, and a result-custody
+                // receipt (which a run-local policy also sends) never matches.
+                if loss > 0 {
+                    writeln!(
+                        inj,
+                        "[[scenario.private.injections]]\nsender = \"{w}\"\nto = \"{h}\"\nkind = \"receipt\"\njob = {id}\ncustody = \"input\"\neffect = \"drop\"\nprobability_ppm = {loss}\n",
+                        h = j.holder,
+                        id = j.id
+                    )
+                    .expect("write");
+                }
                 for ordinal in 1..=2 {
-                    if loss > 0 {
-                        writeln!(
-                            inj,
-                            "[[scenario.private.injections]]\nsender = \"{w}\"\nto = \"{h}\"\nkind = \"receipt\"\njob = {id}\nattempt_issuer = \"{h}\"\nattempt_ordinal = {ordinal}\neffect = \"drop\"\nprobability_ppm = {loss}\n",
-                            h = j.holder,
-                            id = j.id
-                        )
-                        .expect("write");
-                    }
                     if status_delay > 0 && status_ppm > 0 {
                         writeln!(
                             inj,
