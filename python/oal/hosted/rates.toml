@@ -1,0 +1,47 @@
+# Hosted reference models: rates and fixed request settings.
+#
+# The rates are planning figures copied from docs/policy-comparison.md, "Pilot budget",
+# dated 14 December 2026. Confirm current rates before any paid run and edit them here
+# only. Every cost the harness reports is computed from measured usage times these
+# rates; nothing here is a measurement.
+#
+# Rates are US dollars per million tokens. The docs give no separate rate for cached
+# input, so cached input is charged at the full input rate, which can only overstate
+# spend. Reasoning tokens are billed as output tokens and are included in the measured
+# output count.
+
+rates_as_of = "2026-12-14"
+currency = "USD"
+
+[models."gpt-6-luna"]
+display_name = "GPT-6 Luna"
+input_per_million = 0.10
+cached_input_per_million = 0.10
+output_per_million = 0.50
+
+[models."gpt-6.2-sol"]
+display_name = "GPT-6.2 Sol"
+input_per_million = 2.00
+cached_input_per_million = 2.00
+output_per_million = 10.00
+
+[models."gpt-6.3-astra"]
+display_name = "GPT-6.3 Astra"
+input_per_million = 8.00
+cached_input_per_million = 8.00
+output_per_million = 40.00
+
+[request]
+# Identical for every model. Medium effort is used only on a prespecified subset.
+default_effort = "low"
+allowed_efforts = ["low", "medium"]
+# Common output ceiling, reasoning tokens included.
+max_output_tokens = 2048
+timeout_s = 60.0
+max_retries = 3
+backoff_base_s = 2.0
+backoff_cap_s = 30.0
+
+[budget]
+# Hard cap for one run. A request is sent only if its worst-case cost fits under it.
+default_spend_cap_usd = 5.00

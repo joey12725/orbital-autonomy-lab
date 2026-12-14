@@ -1,0 +1,93 @@
+{
+  "schema": "oal.qwen.train/1",
+  "name": "qwen3.5-2b-sft-lora",
+  "model": {
+    "id": "TODO-PIN",
+    "revision": "TODO-PIN",
+    "pin_note": "Required at rental time: the Hugging Face repository of the text-only Qwen3.5 2B checkpoint and the 40-character commit hash of the revision to train. Verify both online; no value here has been verified. Candidate repository to check: Qwen/Qwen3.5-2B.",
+    "backend": "transformers",
+    "trust_remote_code": false,
+    "attn_implementation": "sdpa"
+  },
+  "chat": {
+    "template_kwargs": {
+      "enable_thinking": false
+    },
+    "end_of_turn": "<|im_end|>"
+  },
+  "lora": {
+    "r": 8,
+    "alpha": 16,
+    "dropout": 0.05,
+    "allowlist": [
+      "q_proj",
+      "k_proj",
+      "v_proj",
+      "o_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "require": [
+      "q_proj",
+      "v_proj",
+      "gate_proj",
+      "up_proj",
+      "down_proj"
+    ],
+    "exclude_substrings": [
+      "visual",
+      "vision",
+      "lm_head",
+      "embed"
+    ]
+  },
+  "optim": {
+    "lr": 0.0002,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "eps": 1e-08,
+    "weight_decay": 0.0,
+    "max_grad_norm": 1.0,
+    "schedule": "cosine",
+    "warmup_updates": 10,
+    "min_lr_ratio": 0.1
+  },
+  "batch": {
+    "effective": 32,
+    "micro": 16,
+    "bucket_window_updates": 4
+  },
+  "sequence": {
+    "max_tokens": 3072,
+    "template_overhead_tokens": 64
+  },
+  "train": {
+    "epochs": 2,
+    "max_updates": null,
+    "seeds": [
+      1101,
+      1102,
+      1103
+    ]
+  },
+  "checkpoint": {
+    "first_update": 10,
+    "every_updates": 50,
+    "keep_last": 2
+  },
+  "precision": {
+    "cuda": "bf16",
+    "cpu": "fp32"
+  },
+  "determinism": {
+    "cpu": "strict",
+    "cuda": "warn"
+  },
+  "gradient_checkpointing": false,
+  "eval": {
+    "max_new_tokens": 16
+  }
+}

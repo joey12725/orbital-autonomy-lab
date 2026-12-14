@@ -1,0 +1,6 @@
+# Filled in at rental time; never committed (edits would dirty the frozen tree).
+rental.json
+# Frozen manifests, datasets and exported runs live outside git.
+frozen/
+runs/
+__pycache__/

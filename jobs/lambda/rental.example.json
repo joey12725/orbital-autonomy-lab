@@ -1,0 +1,41 @@
+{
+  "schema": "oal.lambda.rental/1",
+  "note": "Copy to jobs/lambda/rental.json at rental time and replace every TODO-PIN. rental.json is ignored by git. resume_from: null, or the export directory of an earlier run of the same frozen manifest to continue its seeds.",
+  "config": "jobs/lambda/configs/qwen3.5-4b.json",
+  "seed_indices": [
+    0
+  ],
+  "min_training_minutes": 60,
+  "instance_type": "gpu_1x_a6000",
+  "region": "TODO-PIN",
+  "ssh_key_name": "TODO-PIN",
+  "ssh_private_key_path": "~/.ssh/id_ed25519",
+  "ssh_user": "ubuntu",
+  "api_base": "https://cloud.lambda.ai/api/v1",
+  "api_auth": "basic",
+  "file_system_names": [],
+  "quote": {
+    "rate_usd_per_hour": "TODO-PIN",
+    "quoted_at_utc": "TODO-PIN",
+    "source": "Lambda instances page or GET /instance-types, read at launch"
+  },
+  "tax_rate": "TODO-PIN",
+  "prior_spend": {
+    "compute_usd": "TODO-PIN",
+    "all_in_usd": "TODO-PIN"
+  },
+  "other_fees_usd": "0.00",
+  "reserves_minutes": {
+    "startup": 25,
+    "export": 10,
+    "teardown": 5
+  },
+  "export_dir": "jobs/lambda/runs",
+  "export_every_seconds": 600,
+  "torch": {
+    "version": "TODO-PIN",
+    "index_url": "TODO-PIN"
+  },
+  "unsloth_version": null,
+  "resume_from": null
+}

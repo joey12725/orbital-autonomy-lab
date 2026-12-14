@@ -1,0 +1,133 @@
+"""Independent PPO and recurrent independent PPO over the shared candidate scorer.
+
+Each node acts from its own observation with shared weights and a local critic
+V(o) on the same context. With the episode return R given only to each node's
+last transition and gamma = 1, the return of every transition is R, and the
+advantage is the Monte Carlo estimate A = R - V(o). Advantages are normalized
+over each wave's transitions (an update statistic, not a network layer). The
+policy loss is the clipped surrogate (clip 0.2) with an entropy bonus over the
+valid slots.
+
+Recurrent IPPO differs only in the history encoder: a GRU (32 units) unrolled
+over the same bounded 8-event window, from a zero state for every observation,
+so each node has its own state and the state is reset per window. Persistent
+memory across decisions is a separate experiment and is not implemented here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import torch
+
+from oal.env import OBS_FIELDS, EnvFactory, returns_to_go
+from oal.rl.common import TrainConfig, Trainer, run_training, sample_rows
+from oal.rl.networks import masked_entropy, masked_log_softmax, to_tensors
+
+
+@dataclass
+class IPPOConfig(TrainConfig):
+    epochs: int = 4
+    minibatch_size: int = 128
+    clip: float = 0.2
+    value_coef: float = 0.5
+    entropy_coef: float = 0.01
+    normalize_advantage: bool = True
+    max_grad_norm: float = 0.5
+
+
+@dataclass
+class RecurrentIPPOConfig(IPPOConfig):
+    recurrent: bool = True
+    gru_hidden: int = 32
+    epochs: int = 8
+
+
+class IPPOTrainer(Trainer):
+    algo = "ippo"
+    config_cls = IPPOConfig
+
+    @torch.no_grad()
+    def act(self, batch):
+        obs = to_tensors(batch.obs())
+        scores, value = self.net.forward_obs(obs)
+        logp = masked_log_softmax(scores, obs["valid"])
+        choice = sample_rows(logp.exp().double().numpy(), batch.valid, self.rng)
+        idx = torch.from_numpy(np.maximum(choice, 0).astype(np.int64))
+        lp = logp.gather(1, idx[:, None]).squeeze(1).numpy().astype(np.float32)
+        return choice, {"logp": lp, "value": value.numpy().astype(np.float32)}
+
+    def iteration(self) -> dict[str, Any]:
+        c = self.config
+        ro = self.collect(self.act)
+        tr = ro.transitions
+        keep = tr.proposed >= 0
+        ret = returns_to_go(tr, 1.0)[keep].astype(np.float32)
+        old_logp = tr.extras["logp"][keep]
+        old_v = tr.extras["value"][keep]
+        adv = ret - old_v
+        if c.normalize_advantage and adv.size > 1:
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        obs_all = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
+        act_all = tr.proposed[keep].astype(np.int64)
+        n = int(keep.sum())
+        stats = {"policy_loss": [], "value_loss": [], "entropy": [], "clip_frac": []}
+        for _ in range(c.epochs):
+            perm = self.rng.permutation(n)
+            for s in range(0, n, c.minibatch_size):
+                mb = perm[s : s + c.minibatch_size]
+                obs = to_tensors({k: v[mb] for k, v in obs_all.items()})
+                a = torch.from_numpy(act_all[mb])
+                scores, value = self.net.forward_obs(obs)
+                logp_all = masked_log_softmax(scores, obs["valid"])
+                logp = logp_all.gather(1, a[:, None]).squeeze(1)
+                ratio = torch.exp(logp - torch.from_numpy(old_logp[mb]))
+                adv_t = torch.from_numpy(adv[mb].astype(np.float32))
+                surr = torch.minimum(ratio * adv_t, ratio.clamp(1 - c.clip, 1 + c.clip) * adv_t)
+                pol_loss = -surr.mean()
+                v_loss = ((value - torch.from_numpy(ret[mb])) ** 2).mean()
+                ent = masked_entropy(logp_all, obs["valid"]).mean()
+                loss = pol_loss + c.value_coef * v_loss - c.entropy_coef * ent
+                self.opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.net.parameters(), c.max_grad_norm)
+                self.opt.step()
+                self.updates += 1
+                stats["policy_loss"].append(float(pol_loss.detach()))
+                stats["value_loss"].append(float(v_loss.detach()))
+                stats["entropy"].append(float(ent.detach()))
+                stats["clip_frac"].append(float(((ratio - 1).abs() > c.clip).float().mean()))
+        shares = [o["split_share"] for o in ro.outcomes]
+        m = {
+            "wave": self.wave,
+            "episodes": self.episodes,
+            "transitions": self.transitions,
+            "updates": self.updates,
+            "train_share": float(np.mean(shares)),
+        }
+        m.update({k: float(np.mean(v)) if v else None for k, v in stats.items()})
+        return m
+
+
+class RecurrentIPPOTrainer(IPPOTrainer):
+    algo = "rippo"
+    config_cls = RecurrentIPPOConfig
+
+    def __init__(self, env_factory: EnvFactory, config: RecurrentIPPOConfig, seed: int):
+        if not config.recurrent:
+            raise ValueError("recurrent IPPO needs recurrent=True")
+        super().__init__(env_factory, config, seed)
+
+
+def train(env_factory: EnvFactory, config: IPPOConfig, seed: int, out_dir=None) -> dict:
+    """Train IPPO; returns metrics and saves a checkpoint when out_dir is set."""
+    return run_training(IPPOTrainer(env_factory, config, seed), out_dir)
+
+
+def train_recurrent(
+    env_factory: EnvFactory, config: RecurrentIPPOConfig, seed: int, out_dir=None
+) -> dict:
+    """Train recurrent IPPO; returns metrics and saves a checkpoint when out_dir is set."""
+    return run_training(RecurrentIPPOTrainer(env_factory, config, seed), out_dir)

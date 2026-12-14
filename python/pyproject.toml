@@ -26,6 +26,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["oal*"]
 
+[tool.setuptools.package-data]
+oal = ["hosted/*.toml"]
+
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 
