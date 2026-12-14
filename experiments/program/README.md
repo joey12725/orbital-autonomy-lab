@@ -1,8 +1,15 @@
 # Experiment program (protocol OAL-CPU-01)
 
-Protocol OAL-CPU-01, `docs/preregistration.md`. Every outcome number this directory produces
-is **simulated**: engine episodes under declared synthetic scenario families. Cost figures read
-from a run manifest are **measured** on the machine and commit that ran it.
+Protocol OAL-CPU-01, [`docs/preregistration.md`](../../docs/preregistration.md). Every outcome
+number this directory produces is **simulated**: engine episodes under declared synthetic
+scenario families. Cost figures read from a run manifest are **measured** on the machine and
+commit that ran it.
+
+The protocol's rulings and amendments of 14 December 2026 are in
+[`docs/amendments.md`](../../docs/amendments.md) (cited below as "ruling N", "amendment N",
+"entry N" and "the decision record") and
+[`docs/amendments-experiment-f.md`](../../docs/amendments-experiment-f.md) (the Experiment F
+ruling, entries 58 to 75).
 
 ## The runners
 
@@ -250,7 +257,8 @@ still pending at the cut start and less jobs released exactly at the cut end
 shared by the numerical ranker and the Qwen fine-tune, then runs the exact-resume dry run on its
 rows. It is the CPU go/no-go gate for the GPU rental (`jobs/README.md`, "Go/no-go checklist").
 Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
-`docs/amendments-experiment-f.md`. Code: `python/oal/program/f_corpus.py` (generation and assembly),
+[`docs/amendments-experiment-f.md`](../../docs/amendments-experiment-f.md). Code:
+`python/oal/program/f_corpus.py` (generation and assembly),
 `f_audit.py` (leakage checks, regeneration, statistics, freeze, rental conditions), `f_score.py`
 (baselines and answer scoring), `python/oal/ranker/demonstrations.py` (the teacher).
 

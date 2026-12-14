@@ -51,6 +51,8 @@ The mock also assumes `keys[:, 0]` and `outcomes()["episode"]` are the slot inde
 
 Three island nodes (roles D, E, F) after the cut. Cohort jobs start mostly on one holder whose role rotates. Each node has its own true service time, one is slowed by a fault drawn after placement, and links have their own transfer times, an occasional broken link and lost acceptance acknowledgments that can cause duplicate attempts (each loss is keyed by the transfer itself, sender, receiver, job and attempt, so forks share it). Dated capacity advertisements have a period and initial age drawn independently of the sender's load. Energy margins fall with work and transfers; a reserve crossing halves the node's service rate. A return window of limited size opens at a hidden reconnection time; nodes hold only noisy forecasts of it. The menu is run here, offer to either peer, or defer. The outcome is distinct qualifying on-time results divided by cohort size. All ranges in `MockConfig` are illustrative and can be overridden by a `[mock]` table in a TOML manifest.
 
+<a name="conventional-rl"></a>
+
 ## Conventional RL (`oal/rl`)
 
 One candidate-scoring network serves every homogeneous node. A context MLP (two 64-unit layers) reads `self_job`, the flattened `peers` and a history encoding. A second MLP scores each menu slot from the context and that slot's candidate features. Invalid slots are masked. A scalar critic head reads the context. Rows never exchange information and no layer normalizes across a batch; a test checks that a row's output does not depend on its batch.

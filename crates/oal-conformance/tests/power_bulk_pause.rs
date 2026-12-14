@@ -1,8 +1,7 @@
-//! A payload shed pauses bulk sends only while the node is net-negative with its payload off
-//!. The pause keeps every link, its terminals and
-//! its control traffic, is re-evaluated at every settle of the node, and ends as soon as supply
-//! covers the payload-off load; restricting the radio stays with bus safe and the discharge
-//! cap.
+//! A payload shed pauses bulk sends only while the node is net-negative with its payload off.
+//! The pause keeps every link, its terminals and its control traffic, is re-evaluated at every
+//! settle of the node, and ends as soon as supply covers the payload-off load; restricting the
+//! radio stays with bus safe and the discharge cap.
 //!
 //! X (asset 1) and P (asset 2) share a link open for the whole run (all values synthetic). X is
 //! in eclipse from 0 to 20 s with a 10 kJ store at 3.2 kJ, a 100 W bus, a 20 W payload and a

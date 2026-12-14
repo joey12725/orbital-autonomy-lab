@@ -29,14 +29,14 @@ Discrete events are steps at their recorded instants. Nothing is interpolated: a
 Write a trace with
 
 ```sh
-cargo run -p oal-cli -- run scenarios/split24.toml --policy greedy_pull --trace /tmp/run
-cargo run -p oal-cli -- trace verify /tmp/run
+cargo run -p oal-cli --bin oal -- run scenarios/split24.toml --policy greedy_pull --trace /tmp/run
+cargo run -p oal-cli --bin oal -- trace verify /tmp/run
 ```
 
 then drop the folder on the page or choose it with *choose a folder*. A browser refuses to read sibling files of a page opened from disk, so a trace can also be bundled into one script, which the page reads with *choose files*:
 
 ```sh
-cargo run -p oal-cli -- trace bundle /tmp/run      # writes /tmp/run/trace.js
+cargo run -p oal-cli --bin oal -- trace bundle /tmp/run      # writes /tmp/run/trace.js
 ```
 
 A bundle holds each file gzip-compressed and base64-encoded; the page decompresses it with the browser's `DecompressionStream`. `oal trace verify` accepts a directory that holds only `header.json` and `trace.js`. The page refuses a `header.json` whose record, decision or observation counts differ from the files loaded with it, so a header alone is never shown with its digest; a loose `header.json` beside a bundle is taken as the bundle's own.
@@ -61,7 +61,7 @@ A bundle holds each file gzip-compressed and base64-encoded; the page decompress
 ## Cinematic hand-off
 
 ```sh
-cargo run -p oal-cli -- trace window views/samples/split24-pull --from 0 --to 120 --actors E,D,F --out /tmp/window.json
+cargo run -p oal-cli --bin oal -- trace window views/samples/split24-pull --from 0 --to 120 --actors E,D,F --out /tmp/window.json
 ```
 
 writes the `window.json` that [render.py](../experiments/replay/render.py) reads, without changing the renderer. Links come from recorded message events between the actors and caption cues from recorded decisions. Orbit, positions, camera and the stretch of short messages are symbolic and listed under `symbolic`. Messages the renderer cannot label correctly are listed under `omitted_links`, and `renderer_changes` says what would need to change: a presentation length other than 60 s, tags for advert, accept, deny, receipt, result and reply messages and a loss mode per type, the trace label and simulated clock instead of the film's fixed caption, framing for more than three actors, and removal of the cue colour reserved for the original film's 19 s mark. The window export has not been rendered here: the renderer needs an OpenGL 3.3 EGL device, Cairo and FFmpeg.

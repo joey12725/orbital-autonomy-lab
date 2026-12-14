@@ -1,5 +1,6 @@
 # Experiment F corpus configuration (protocol OAL-CPU-01, docs/preregistration.md, sections 4
-# and 7, as amended by the author's F rulings of 14 December 2026: deviation entries 58-75).
+# and 7, as amended by the author's F rulings of 14 December 2026: deviation entries 58-75,
+# docs/amendments-experiment-f.md).
 #
 # The one file that fixes the shared demonstration corpus: teacher, rules, salts, tiers,
 # parent sources, the regime mix, training weights, rental gates and the stratum list. Read by
@@ -72,10 +73,10 @@ default_tier = "smoke"
 
 # Accepted rows per split (train/dev/test, then the hardware holdout). Ordinary splits are
 # shared equally by the four ordinary strata. full/half/quarter are the author's fixed tiers
-# (docs/amendments.md ruling 7, item 54): at least rows/4 distinct parents per split, all strata,
-# keyed mixture, assignment order, four salts and every check. Below quarter is harness only:
-# smoke and pilot are development tiers. The stratum draw always uses the full tier's weights,
-# so a parent's assignment never depends on the tier.
+# (docs/amendments.md ruling 7 and entry 54): at least rows/4 distinct parents per split, all
+# strata, keyed mixture, assignment order, four salts and every check. Below quarter is harness
+# only: smoke and pilot are development tiers. The stratum draw always uses the full tier's
+# weights, so a parent's assignment never depends on the tier.
 [tiers.full]
 train = 3584
 dev = 768
@@ -119,9 +120,9 @@ cut = { c02 = 1, c10 = 1, c30 = 1 }
 [weights]
 qwen_decisive_train = 3.0
 
-# Rental go/no-go gates on the frozen corpus (docs/amendments-experiment-f.md, "Go/no-go for the rental"),
-# machine-checked in freeze.json. They apply to the full tier only; any other tier fails
-# `tier`. They are computed once and never used to refill, rebalance or tune.
+# Rental go/no-go gates on the frozen corpus (docs/amendments-experiment-f.md, "Go/no-go for
+# the rental"), machine-checked in freeze.json. They apply to the full tier only; any other
+# tier fails `tier`. They are computed once and never used to refill, rebalance or tune.
 [rental_gates]
 tier = "full"
 accepted_rows = 5632

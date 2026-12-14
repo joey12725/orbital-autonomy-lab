@@ -1,9 +1,9 @@
-//! Reserve labels and the derating split (docs/amendments.md
-//! entry 9). A node crossed its reserve only when an energy-reserve latch engaged
-//! (`PayloadShed`, `BusSafeEntered`); a compute scale of zero from a thermal trip or a throttle
-//! fault is not a crossing. The diagnostics split time below nominal speed into time at an
-//! energy reserve (`reserve_s`), time thermally throttled (`thermal_throttle_s`) and other
-//! derating (`derate_s`), and count bus-safe entries apart from payload sheds.
+//! Reserve labels and the derating split (docs/amendments.md entry 9). A node crossed its
+//! reserve only when an energy-reserve latch engaged (`PayloadShed`, `BusSafeEntered`); a
+//! compute scale of zero from a thermal trip or a throttle fault is not a crossing. The
+//! diagnostics split time below nominal speed into time at an energy reserve (`reserve_s`),
+//! time thermally throttled (`thermal_throttle_s`) and other derating (`derate_s`), and count
+//! bus-safe entries apart from payload sheds.
 //!
 //! Node E (asset 1, all values synthetic) runs one 60 s job under modelled power: 10 kW bus,
 //! 136 kW payload, 200 kW of solar, a 100 Wh store. The three cases are a thermal trip, a

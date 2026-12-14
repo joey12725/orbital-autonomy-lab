@@ -1,7 +1,6 @@
-//! Energy used accumulates without saturation. A node
-//! drawing 145 kW for 40 hours uses about 2.09e10 J, past the 1.8e10 J a `u64` count of
-//! nanojoules holds; the reported microjoules still equal the store's demanded energy.
-//! Synthetic values.
+//! Energy used accumulates without saturation. A node drawing 145 kW for 40 hours uses about
+//! 2.09e10 J, past the 1.8e10 J a `u64` count of nanojoules holds; the reported microjoules
+//! still equal the store's demanded energy. Synthetic values.
 
 mod power_common;
 

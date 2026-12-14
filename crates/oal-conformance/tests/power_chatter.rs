@@ -1,7 +1,7 @@
-//! A latch cannot chatter. Validation refuses a
-//! reserve with neither an exit margin nor a dwell, for the payload and for the bus; the
-//! fallback for a node without an energy spec takes the manifest defaults; and a latch never
-//! leaves and enters again in one instant, however small its margin.
+//! A latch cannot chatter. Validation refuses a reserve with neither an exit margin nor a
+//! dwell, for the payload and for the bus; the fallback for a node without an energy spec takes
+//! the manifest defaults; and a latch never leaves and enters again in one instant, however
+//! small its margin.
 //!
 //! One compute node X (asset 1, all values synthetic) runs one long job in full sunlight: 1 kW
 //! of solar against a 100 W bus and a 2 kW payload, so it drains with the payload on and

@@ -1,8 +1,16 @@
 # Orbital Autonomy Lab
 
+> **Status: under active development. Snapshot of December 2026.**
+>
+> This is a working research repository made public, not a release.
+>
+> - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
+> - **No confirmatory results yet.** Every experiment output so far comes from development seeds. No held-out (evaluation) seed has been run.
+> - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
+
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
 
-Orbital Autonomy Lab is a research project building one headless Rust simulator for distributed spacecraft operations. The aim is to follow a decision from a single satellite's inbox to its effect on an entire fleet. A six-spacecraft incident and a million-spacecraft survey share the same rules for motion, communications, power, heat, compute and operations.
+Orbital Autonomy Lab is a research project building one headless Rust simulator for distributed spacecraft operations. The aim is to follow a decision from a single satellite's inbox to its effect on an entire fleet. A six-spacecraft incident and a fleet survey are meant to share the same rules for motion, communications, power, heat, compute and operations. Today the engine runs a six-spacecraft incident and a 96-satellite shell under those rules. Nothing larger has been run as a mission.
 
 [SpaceX's Starmind proposal](https://new.spacex.com/spacexai/starmind) motivates the orbital data center. Terafab motivates studying successive generations of hardware. The [public record](docs/public-record.md) explains which constraints come from public plans. Fleet layouts, mission rules, outages and example hardware are independent research choices.
 
@@ -14,41 +22,145 @@ Three spacecraft lose every route to ground. E sends urgent work to D, then hear
 
 The operator, the satellite and the person reviewing the incident have different evidence. Ground issues work and operating limits over real contacts. Each satellite acts on local state and messages it has received. No dispatcher can see every queue. A result earns credit once, when ground receives and validates it by the deadline.
 
-## What runs today
+The same incident runs in the engine. The [quick start](#quick-start) replays it under two rules.
 
-The working components are independent. The shared event loop, closed-loop mission trials and trained policy comparisons are still to be built. **The million-node results cover population generation and geometric screening.** They establish no fleet endurance or model performance.
+## What is in the repository today
 
-| Try it | What it establishes |
-|---|---|
-| [Generate a mixed fleet](experiments/fleet/README.md) and [vary battery storage](docs/battery.html) | Stable hardware draws, weighted satellite types and a constant-load eclipse calculation |
-| [Run the visibility benchmark](experiments/visibility/README.md) and [explore the timings](docs/visibility.html) | CPU and CUDA agreement on which slots clear one site's elevation mask, before contention or routing |
-| [Change the return window](docs/return-window.html) and [inspect the lost receipt](docs/incident-replay.html) | Hand-checkable outcomes for two synthetic tests of the future engine |
-| [Render an event window](experiments/replay/README.md) | On-demand 3D camera moves and symbolic messages from an authored timeline |
+"Gated" means the repository's one check, [`check.sh`](check.sh), exercises it and passes. The states are: **works and gated**; **development runs only** (it runs, on development seeds, and nothing held-out exists); **built, not run** (the code and its CPU checks exist, the real run has never happened); **planned**.
 
-Open the HTML files locally for the interactive examples. With stable Rust and Cargo installed, run these from the repository root. Cargo fetches the locked dependencies on first use. Both checks run on the CPU without a viewer.
+| Component | Where | State |
+|---|---|---|
+| Event loop with integer-microsecond time, ledger and run digest, node-local knowledge, result custody, power, heat, operations commands | [`crates/oal-contract`, `crates/oal-core`](crates/README.md) | Works and gated |
+| Contact geometry: circular orbits with J2 drift, eclipse, ground visibility, line of sight, up to a 96-satellite shell | [`crates/oal-orbit`](crates/oal-orbit/README.md), `scenarios/geo-*.toml` | Works and gated |
+| Manifests, the two acceptance fixtures (the 24-job split and job 42), randomized scenario families | `crates/oal-scenario`, `scenarios/` | Works and gated |
+| Rule policies: placement rules and the four incident rules | `crates/oal-policy` | Works and gated |
+| Scores from the ledger, trace export, verification and replay, the `oal` command line | `crates/oal-eval`, `crates/oal-cli` | Works and gated |
+| Batch environment and its Python binding `oal_engine` | `crates/oal-batch`, `crates/oal-py` | Works and gated |
+| Trace viewer: mission control, incident reconstruction, topology | [`views/`](views/README.md) | Works and gated (data and controls; appearance is not checked) |
+| Statistics, experiment analyses, the evidence report builder | `python/oal/stats`, `python/oal/program`, `python/oal/report` | Works and gated |
+| Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Development runs only |
+| Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Development runs only. The corpus fails its own go/no-go gate today |
+| Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Built, not run. Harness checks only |
+| Experiment C, the stale-message judgment test | not in this tree yet | Planned. Its runner is written and is being integrated |
+| Numerical candidate ranker | `python/oal/ranker` | Built, not run. Exercised by tests only |
+| Kit for fine-tuning a small language model on rented GPU time | [`jobs/lambda/`](jobs/README.md), `python/oal/qwen` | Built, not run. CPU dry run and a rehearsal against a local imitation of the provider only |
+| Client for hosted reference models | `python/oal/hosted` | Built, not run. No paid API has been called |
+| Interactive explainers | `docs/*.html` | Illustrative pages; open them from disk |
+| The original standalone experiments: [fleet sampler](experiments/fleet/README.md), [visibility probe](experiments/visibility/README.md), [geometry cost](experiments/geometry/README.md), [replay film](experiments/replay/README.md) | `experiments/` | The fleet sampler is gated. The others run by hand |
+
+## Quick start
+
+Everything here runs on a CPU. No GPU, model download, credential or network service is needed once dependencies are fetched. Development and the gate have only been run on Linux x86-64.
+
+**Prerequisites**
+
+- Rust 1.85 or newer, with Cargo (the workspace's `rust-version`).
+- For the Python side and the full gate: Python 3.12 to 3.14 and [uv](https://docs.astral.sh/uv/). The native module `oal_engine` is built from `crates/oal-py` with maturin, which uv installs. [python/README.md](python/README.md) has the details.
+- Optional: Node.js and Chromium. The viewer's tests use them and say so when they are skipped.
+
+**Build the command line.** Cargo fetches the locked dependencies on first use.
 
 ```sh
-cargo run --locked --release --manifest-path experiments/fleet/Cargo.toml -- experiments/fleet/mixed.toml
-./experiments/visibility/run.sh
+cargo build --locked --release -p oal-cli
 ```
 
-## One engine, four independent choices
+**Run one incident.** This is job 42 from the section above, with the hidden cause set to "input lost and status delayed". Run it under the rule that queries D and waits, then under the rule that queries and retries at the last feasible minute.
 
-| Choice | What changes | What stays fixed when testing that choice |
-|---|---|---|
-| **Population** | Satellite types, mix, individual characteristics and placement | The event rules, numerical accuracy plan, decision policies and capture settings |
-| **Fidelity** | Resolution of each physical or operational calculation, by region and time | The same spacecraft, constraints, pending work, messages and decision authority |
-| **Policy** | A rule, numerical model, RL agent or language model at a named decision | The information boundary, action permissions, physics and scoring |
-| **Capture** | Summary, trace, operator view, incident reconstruction or cinematic export | The scored trajectory, event order and outcome |
+```sh
+cargo run --locked --release -p oal-cli --bin oal -- run scenarios/job42.toml --policy query-first --set hidden=late
+cargo run --locked --release -p oal-cli --bin oal -- run scenarios/job42.toml --policy query-deadline --set hidden=late
+```
 
-A slice selects original IDs and a time window in a parent fleet. Outside relays, competing traffic and reservations continue to matter. Increasing the population never silently changes the policy or the physics. Changing the camera never changes the run. See the [engine design](docs/environment.md) and [validation criteria](docs/scale-and-validation.md).
+Each run prints one JSON object:
 
-## The research sequence
+- `digests` are the digests of the manifest's blocks: what was simulated.
+- `summary.digest` is the head of the ledger's hash chain: what happened. The same manifest, seed and policy give the same digest on every run.
+- `summary.split_share` is the share of the cut's work that ground credited on time. It is 0.0 under `query-first`, because the result is ready after the return contact, and 1.0 under `query-deadline`. These are **simulated** outcomes of a synthetic fixture with prescribed answers, not a finding.
+- `incident` holds delivery, recovery, operator demand, reconciliation and cost for the same episode.
 
-1. **Preserve service through a split.** Reproduce the [six-spacecraft accounting test](docs/network-split.md). Trace each accepted result back to the local decisions and messages that made it possible.
-2. **Connect hardware to operations.** In the [paired mission study](docs/mission-study.md), vary one hardware assumption at a time. Follow its effects through task placement, relay congestion, recovery and ground receipts.
-3. **Find the minimum useful intelligence.** Compare [local rules, conventional RL, a compact ranker and fine-tuned Qwen](docs/policy-comparison.md) under measured resource limits. Hosted frontier models provide separate reference trials. Only local execution counts during isolation.
-4. **Establish how long service holds.** Sweep contact gaps and report [unassisted mission success](docs/lost-receipt.md#score-service-health-and-supervision-together), costs, interventions and failure cases. Verify representative slices against tractable full fleets before extending a conclusion.
-5. **Make each claim inspectable.** Use one recorded episode for the [orbital globe, mission control, incident reconstruction and cinematic export](docs/presentation.md). Publish the inputs, raw receipts, uncertainty and a reproducible failure alongside the result.
+`--set hidden=receipt` and `--set hidden=lost` select the other two hidden causes. E's evidence at minute 25 is identical in all three. [docs/lost-receipt.md](docs/lost-receipt.md) has the full table.
 
-The first integrated release should let someone run a CPU-only incident, inspect E's evidence, change one decision, and explain the difference in deliveries, spacecraft health and operator workload.
+**Record a trace and check it.** `runs/` is ignored by git.
+
+```sh
+cargo run --locked --release -p oal-cli --bin oal -- run scenarios/job42.toml --policy query-deadline --set hidden=late --trace runs/job42-late
+cargo run --locked --release -p oal-cli --bin oal -- trace verify runs/job42-late
+cargo run --locked --release -p oal-cli --bin oal -- trace bundle runs/job42-late
+```
+
+`trace verify` recomputes the hash chain from the exported records and checks every other file against it. `trace bundle` writes `runs/job42-late/trace.js`, one file a browser can load from disk.
+
+**Open the viewer.** Open [`views/index.html`](views/index.html) in a browser, straight from disk. It shows the bundled sample, a simulated run of the 24-job split. To see your own run, use *choose files*, pick `runs/job42-late/trace.js`, then select it under *Trace*. Switch between what ground knew, what one satellite knew, and the after-action view. [views/README.md](views/README.md) explains each screen.
+
+**Run the gate.** One script formats, lints and tests the Rust workspace, builds the native module, then lints and tests the Python packages.
+
+```sh
+(cd python && uv sync --all-extras)
+./check.sh
+```
+
+`./check.sh --fast` skips the release-mode conformance run. The script prints `all checks passed` at the end, and a timing table either way.
+
+## The experiment program in one screen
+
+Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was written before the runners existed. It fixes six CPU-only experiments, their seeds, their analyses and their decision rules. Rulings made after a review of the first integrated build, before any held-out run, are in [docs/amendments.md](docs/amendments.md) and [docs/amendments-experiment-f.md](docs/amendments-experiment-f.md).
+
+| | Question | Status today | Development command | Label on its numbers |
+|---|---|---|---|---|
+| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds | `experiments/program/run_a.sh dev` | Simulated |
+| **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Development runs only | `experiments/program/run_b.sh dev` | Simulated |
+| **C** | Does a learned ranker place work better than a tuned age-aware rule when a peer's advertisement is stale and misleading? | Not run. The runner is not in this tree yet | none yet | Simulated |
+| **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Harness checks only. The registered pilot has not been run | `experiments/program/run_d.sh dev` | Simulated, pilot |
+| **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Development runs only, on part of the development set. Periodic operation is not yet demonstrated | `experiments/program/run_e.sh dev --parents 1` | Simulated |
+| **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Development tiers only. Go/no-go verdict: no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
+
+Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `run_a.sh dev` also rewrites the frozen rule file `experiments/program/frozen/rstar.json`. `run_d.sh dev` is a cost calibration; its weights are discarded. `run_e.sh dev` without `--parents` runs every development parent and needs several GiB of memory per concurrent arm. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores; the only committed product of a run is the frozen rule file.
+
+`experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
+
+## How results are kept honest
+
+- **Determinism.** Time is an integer count of microseconds. Event order is derived from event content, never from insertion order. Random draws are keyed by what they are for, so a retry cannot resample the weather. Every committed change appends one record to a ledger, and the run digest is a BLAKE3 chain over those records. Capture level, worker count, batching, and snapshot then continue must leave the digest unchanged; the conformance suite checks each and pins the digests of the fixtures.
+- **The information boundary.** A policy receives one local record and returns one choice. The record is built only from what that node was provisioned with, sensed, did, and actually received. The policy crate depends on the contract crate alone, so it cannot name the engine's world state. Tests change hidden truth elsewhere in the world and require the node's records to stay byte-identical until a message could have carried the news.
+- **Accounting.** One credit per job, when ground receives a valid result by the deadline. Every finished result is accounted for at every step: at ground, held, in flight, or dropped with a logged reason.
+- **Pre-registration.** Scenario families, seeds, contrasts, intervals and decision rules were fixed in the protocol before any scored run. Departures go in its deviation log with the reason, and are never edited into the sections above it.
+- **Labels.** Every number is *measured* (time, memory and throughput of the machine that ran it), *simulated* (engine episodes under declared synthetic scenarios), *illustrative* (arithmetic fixtures and planning figures) or carries *pilot* status. The report builder refuses rows from the mock environment used in software tests.
+- **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds only. The held-out namespaces are reserved for one run each from a frozen commit.
+
+## Repository map
+
+| Path | Contents |
+|---|---|
+| [`crates/`](crates/README.md) | The Rust workspace: contract, kernel, orbit geometry, scenarios, rule policies, scoring, conformance suite, command line, batch environment, Python binding |
+| `scenarios/` | Versioned manifests: fixtures, geometric shells, mission parents, and `families/` of randomized scenarios |
+| [`python/`](python/README.md) | The `oal` package: environment boundary, statistics, experiment analyses and report, RL learners, ranker, language-model pipeline, hosted-model client, and tests |
+| [`experiments/program/`](experiments/program/README.md) | The pre-registered program: one runner per experiment, the seed registry, frozen choices |
+| `experiments/fleet`, `visibility`, `geometry`, `replay` | The original standalone experiments, each with its own README |
+| [`jobs/`](jobs/README.md) | The rented-GPU launch kit and its go/no-go checklist |
+| [`views/`](views/README.md) | The offline trace viewer, its sample and its tests |
+| [`docs/`](docs/README.md) | Design documents, the protocol and its amendments, and the interactive explainers |
+| [`check.sh`](check.sh) | The gate |
+
+## What is not done, and known limitations
+
+- **No held-out result exists.** Experiments A, B, E and F have been run on development seeds only, and only the frozen rule file from A is committed. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
+- **Experiment C is not in this tree.** Experiment F's corpus has no judgment stratum until C's scenario family and its age-tuned rule exist.
+- **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
+- **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
+- **Nothing has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. The one GPU measurement in the repository is the optional CUDA path of the standalone visibility probe, a geometry benchmark.
+- **The deviation log is in two places.** Section 12 of the protocol still reads "No entries yet". The entries are in the two amendment documents and are being folded in.
+- **Scale.** The largest world run through the engine is a 96-satellite shell with its ground stations. Geometry-only contact screening, the hardware sampler and the visibility probe have been measured on larger populations, each as a separate component check. No fleet-scale mission has been run, and nothing here supports a claim about a million spacecraft.
+- **Physics is deliberately simple and synthetic.** Circular orbits with secular J2 drift, a mean Sun, a cylindrical shadow, one first-order heat store per node, scripted or geometric contacts. Hardware parameters, outages and workloads are declared assumptions. No orbit, link, thermal or power model has been validated against an independent reference or flight data. Results cannot establish real outage frequencies, flight reliability or onboard model feasibility.
+- **A known engine gap.** A ground forecast cannot yet describe a return path through a relay; one conformance test is ignored for it and the affected scenario family works around it.
+- **The viewer** has no orbital globe. Its rendering, contrast and small-screen layout are not checked automatically.
+- **Some pages are older than the code.** The design documents under `docs/` were written before the engine and say "will" about things that now exist; [python/README.md](python/README.md) opens with a warning about a mock fallback that predates the native environment.
+- **Platform.** Only Linux x86-64 has been exercised. Hardware sampling uses the platform's floating-point functions; a conformance test pins the resolved hardware so a platform that differs fails loudly.
+- **No continuous integration yet.** The gate is run by hand.
+
+## Contributing and reporting problems
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build, what a change must keep deterministic, and how to report a failing seed so someone else can reproduce it. The project changes daily, so please open an issue before starting anything large.
+
+## Licence
+
+No licence has been chosen yet. Until one is added, the code is published for reading and evaluation and all rights are reserved. A licence will be added.

@@ -357,8 +357,8 @@ def _empty(k: str, shapes) -> np.ndarray:
 FORK_V1 = "fork-v1"
 # Bump when the continuation protocol, the extracted outcomes or the label rule change.
 # fork-v1/1: six steps, lowest menu index after nominal bytes. fork-v1/2 (OAL-CPU-01 amendment,
-# docs/amendments-experiment-f.md ruling 1): the frozen rule's own choice r is preferred within the outcome-optimal
-# set O before nominal bytes; r and O are stored with every row.
+# docs/amendments-experiment-f.md ruling 1): the frozen rule's own choice r is preferred within
+# the outcome-optimal set O before nominal bytes; r and O are stored with every row.
 FORK_V1_REVISION = "fork-v1/2"
 # Four re-keyed hidden futures, the same for every candidate of every row, in this order (the
 # ruling requires exactly [1, 2, 3, 4]). Salt 0 is the identity (the behaviour run's own
