@@ -1,0 +1,33 @@
+# Role rotation (docs/network-split.md, "A tiny case with a known answer", last paragraph).
+#
+# Input holders, the bottleneck, the bridge and the first returning node are drawn
+# independently; the order in which links are listed, and so every node's peer aliases, is
+# drawn too. Inputs are concentrated on one node or spread across D, E and F. Half the
+# episodes have a triangle instead of a line, half a second, later return. In the broken-link
+# regime one island link never opens. All numbers are synthetic.
+
+[family]
+version = 1
+name = "role_rotation"
+description = "Independently rotated holders, bottleneck, bridge and returner; spread inputs; a broken link."
+generator = "split"
+success_floor = 0.5
+
+[base]
+triangle = { p = 0.5 }
+second_return = { p = 0.5 }
+
+[[regimes]]
+label = "concentrated"
+probability = 0.4
+set = { placement = "concentrated" }
+
+[[regimes]]
+label = "spread"
+probability = 0.4
+set = { placement = "spread" }
+
+[[regimes]]
+label = "broken_link"
+probability = 0.2
+set = { placement = "concentrated", broken_link = true }

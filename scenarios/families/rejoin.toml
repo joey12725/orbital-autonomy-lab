@@ -1,0 +1,26 @@
+# A rejoining node.
+#
+# One island node has no island links for part of the outage: absent from the start and back
+# at 30-50% of it (early_rejoin), or leaving at 10-30% and back at 60-90% (late_rejoin). It
+# keeps any work it holds, and its ground contact if it has one. All numbers are synthetic.
+
+[family]
+version = 1
+name = "rejoin"
+description = "One island node absent for part of the outage, then rejoining."
+generator = "split"
+success_floor = 0.5
+
+[base]
+rejoin = true
+placement = "spread"
+
+[[regimes]]
+label = "early_rejoin"
+probability = 0.5
+set = { leave_at_ppm = 0, back_at_ppm = { min = 300000, max = 500000 } }
+
+[[regimes]]
+label = "late_rejoin"
+probability = 0.5
+set = { leave_at_ppm = { min = 100000, max = 300000 }, back_at_ppm = { min = 600000, max = 900000 } }

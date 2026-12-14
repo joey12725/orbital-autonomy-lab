@@ -1,0 +1,26 @@
+# Input-to-result size ratios.
+#
+# Inputs are 1, 5 or 40 times the 1 MB result. At 1 MB/s island links a 40 MB input takes
+# 40 s to move, two thirds of a nominal service time. All numbers are synthetic.
+
+[family]
+version = 1
+name = "size_ratio"
+description = "Inputs 1x, 5x or 40x the result size."
+generator = "split"
+success_floor = 0.5
+
+[[regimes]]
+label = "small_inputs"
+probability = 0.333333
+set = { input_ratio = 1 }
+
+[[regimes]]
+label = "balanced"
+probability = 0.333333
+set = { input_ratio = 5 }
+
+[[regimes]]
+label = "heavy_inputs"
+probability = 0.333334
+set = { input_ratio = 40 }

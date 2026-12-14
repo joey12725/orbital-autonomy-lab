@@ -6,7 +6,11 @@
 
 use oal_contract::{Action, Choice, LocalRecord, Policy};
 
+pub mod ablation;
 pub mod incident;
+pub mod rules;
+
+pub use rules::{by_spec, EarliestDelivery, EdfPull, Knobs, ResourceAware, Spec};
 
 /// Policy names accepted by [`by_name`].
 pub const NAMES: [&str; 3] = ["local_only", "static_split", "greedy_pull"];
@@ -19,9 +23,11 @@ pub const INCIDENT_NAMES: [&str; 4] = [
     "query_deadline",
 ];
 
-/// A fresh instance of the named policy. Hyphens and underscores are interchangeable.
-pub fn by_name(name: &str) -> Option<Box<dyn Policy>> {
-    let name = name.replace('-', "_");
+/// A fresh instance of the named policy. Hyphens and underscores are interchangeable in
+/// names. Names outside [`NAMES`] and [`INCIDENT_NAMES`] are read as a [`rules::by_spec`] spec,
+/// so the full rule field and its ablations resolve here too.
+pub fn by_name(raw: &str) -> Option<Box<dyn Policy>> {
+    let name = raw.replace('-', "_");
     match name.as_str() {
         "local_only" => Some(Box::new(LocalOnly)),
         "static_split" => Some(Box::new(StaticSplit)),
@@ -32,7 +38,8 @@ pub fn by_name(name: &str) -> Option<Box<dyn Policy>> {
         "query_deadline" | "query_with_deadline" => {
             Some(Box::new(incident::QueryWithDeadline::default()))
         }
-        _ => None,
+        // The spec is parsed as given first, so a knob value keeps its sign.
+        _ => rules::by_spec(raw).or_else(|_| rules::by_spec(&name)).ok(),
     }
 }
 

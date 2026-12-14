@@ -1,0 +1,26 @@
+# A single-factor resource treatment.
+#
+# The same episodes with battery and heat unconstrained or modelled (radio draw 20 W, hot
+# limit 330 K). Turning a constraint off is a scenario treatment, never a fidelity setting, so
+# every exogenous draw is identical across the two regimes. How much the modelled regime
+# binds depends on the power and thermal models in oal-core. All numbers are synthetic.
+
+[family]
+version = 1
+name = "resource_treatment"
+description = "Battery and heat unconstrained or modelled, everything else paired."
+generator = "split"
+success_floor = 0.5
+
+[base]
+radio_mw = 20000
+
+[[regimes]]
+label = "unconstrained"
+probability = 0.5
+set = { power = "unconstrained", thermal = "unconstrained" }
+
+[[regimes]]
+label = "modelled"
+probability = 0.5
+set = { power = "modelled", thermal = "modelled" }

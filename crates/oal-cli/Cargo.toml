@@ -13,6 +13,9 @@ oal-policy.workspace = true
 oal-eval.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+oal-contract.workspace = true
+rayon.workspace = true
+toml.workspace = true
 
 [[bin]]
 name = "oal"

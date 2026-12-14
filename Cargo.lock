@@ -230,12 +230,15 @@ dependencies = [
 name = "oal-cli"
 version = "0.1.0"
 dependencies = [
+ "oal-contract",
  "oal-core",
  "oal-eval",
  "oal-policy",
  "oal-scenario",
+ "rayon",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@
 //! for every node), and prints a JSON summary. `--trace DIR` writes an `oal.trace/1` directory:
 //! `header.json`, `events.jsonl` (one ledger record per line) and `decisions.jsonl` (record,
 //! menu, choice, delay and outcome per decision).
+//!
+//! `sweep` and `tune` run randomized scenario families in parallel; see [`sweep`].
 
 use oal_core::{Capture, DecisionTrace, Engine, Record, Sink};
 use serde::Serialize;
@@ -16,6 +18,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
+
+mod sweep;
 
 const USAGE: &str =
     "usage: oal run <manifest> [--policy NAME] [--seed N] [--set key=value]... [--trace DIR]";
@@ -214,7 +218,20 @@ fn run(a: Args) -> Result<String, String> {
 }
 
 fn main() -> ExitCode {
-    match parse(std::env::args().skip(1)).and_then(run) {
+    let mut args = std::env::args().skip(1).peekable();
+    if let Some(cmd) = args.next_if(|c| sweep::COMMANDS.contains(&c.as_str())) {
+        return match sweep::cli(&cmd, args) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("oal: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match parse(args).and_then(run) {
         Ok(s) => {
             println!("{s}");
             ExitCode::SUCCESS

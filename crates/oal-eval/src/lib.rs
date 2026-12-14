@@ -14,7 +14,12 @@ use oal_core::{AttemptId, Engine, JobId, RecordKind, Subject};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod bound;
+pub mod diagnostics;
 pub mod incident;
+
+pub use bound::{feasibility_bound, Bound};
+pub use diagnostics::{diagnose, run_observed, Diagnostics, Observed, Paired};
 
 /// The scored outcome of one episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

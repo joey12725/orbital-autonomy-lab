@@ -1,0 +1,21 @@
+# Asymmetric island link rates.
+#
+# Each island link has independently drawn rates in its two directions: fast one way and 5% to
+# 50% as fast the other. All numbers are synthetic.
+
+[family]
+version = 1
+name = "asymmetric_links"
+description = "Island links fast in one direction and slow in the other."
+generator = "split"
+success_floor = 0.5
+
+[[regimes]]
+label = "slow_back"
+probability = 0.5
+set = { island_rate_out = { min = 1000000, max = 2000000 }, island_rate_back = { min = 50000, max = 500000 } }
+
+[[regimes]]
+label = "slow_out"
+probability = 0.5
+set = { island_rate_out = { min = 100000, max = 500000 }, island_rate_back = { min = 1000000, max = 2000000 } }

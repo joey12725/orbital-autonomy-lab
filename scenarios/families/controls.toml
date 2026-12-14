@@ -1,0 +1,30 @@
+# Controls that expose scoring bugs.
+#
+# uncut: the return contact is open from time zero to the deadline.
+# bypass: the cut link from C to one island node stays open, so results can reach ground
+#   through C, B, A and the relay throughout the outage; island attempts still qualify.
+# impossible: the return window exists but its rate cannot carry one complete result, so
+#   every rule must score zero on time.
+# All numbers are synthetic.
+
+[family]
+version = 1
+name = "controls"
+description = "Uncut run, a working relay bypass and a physically impossible return."
+generator = "split"
+success_floor = 0.5
+
+[[regimes]]
+label = "uncut"
+probability = 0.333333
+set = { cut = "uncut" }
+
+[[regimes]]
+label = "bypass"
+probability = 0.333333
+set = { cut = "bypass" }
+
+[[regimes]]
+label = "impossible"
+probability = 0.333334
+set = { cut = "impossible" }

@@ -1,0 +1,26 @@
+# Lost receipts and delayed status.
+#
+# Each input receipt from a worker to the holder is lost with probability 10% or 30%, drawn
+# per message from the parent seed. Half the status replies arrive 45 s late. A holder that
+# misses a receipt can query, wait, or run a duplicate. All numbers are synthetic.
+
+[family]
+version = 1
+name = "lost_receipts"
+description = "Input receipts lost with probability 0.1 or 0.3; half the status replies 45 s late."
+generator = "split"
+success_floor = 0.5
+
+[base]
+status_delay_s = 45
+status_delay_ppm = 500000
+
+[[regimes]]
+label = "loss_10"
+probability = 0.5
+set = { receipt_loss_ppm = 100000 }
+
+[[regimes]]
+label = "loss_30"
+probability = 0.5
+set = { receipt_loss_ppm = 300000 }

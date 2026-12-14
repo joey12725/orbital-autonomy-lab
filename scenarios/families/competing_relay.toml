@@ -1,0 +1,32 @@
+# Competing traffic for the relay after reconnection.
+#
+# The returning island node reaches ground only through the external relay R, whose gateway
+# link it shares with the far side. A, B and C each finish 1 to 3 large results (10 MB) just as
+# the island reconnects. With the reservation (reserved), the gateway carries eight island
+# results per second; without it (contended) it carries one, the island's own return rate, and
+# the relay queue holds 24 results. The island has no forecast of the relay contact: it learns
+# the route when the relay's advert arrives. All numbers are synthetic.
+
+[family]
+version = 1
+name = "competing_relay"
+description = "Return through a shared relay with far-side traffic, with and without a reservation."
+generator = "split"
+success_floor = 0.5
+
+[base]
+relay = "relay"
+far_holders = "all"
+far_jobs = { min = 1, max = 3 }
+far_release = "return"
+far_result_ratio = 10
+
+[[regimes]]
+label = "reserved"
+probability = 0.5
+set = { gateway_rate_milli = 8000 }
+
+[[regimes]]
+label = "contended"
+probability = 0.5
+set = { gateway_rate_milli = 1000, relay_queue_results = 24 }

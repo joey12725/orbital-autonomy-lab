@@ -31,7 +31,9 @@ use toml::Value;
 
 pub mod cases;
 pub mod energy;
+pub mod families;
 mod ops;
+pub mod split_gen;
 
 /// The five block names, in order.
 pub const BLOCKS: [&str; 5] = ["scenario", "population", "fidelity", "policy", "capture"];
