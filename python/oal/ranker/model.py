@@ -27,25 +27,26 @@ import torch
 from torch import nn
 
 from oal.env import (
-    CAND_DIM,
-    HIST_DIM,
-    HIST_LEN,
-    MAX_CANDIDATES,
-    MAX_PEERS,
-    PEER_DIM,
-    SELF_DIM,
     AbstainPolicy,
     DecisionBatch,
+    Shapes,
     as_act_fn,
+    candidate_dim,
+    context_dim,
 )
 from oal.ranker.demonstrations import DemoDataset
 
-FEATURE_DIM = SELF_DIM + MAX_PEERS * PEER_DIM + HIST_LEN * HIST_DIM + CAND_DIM
+
+def feature_dim(shapes: Shapes) -> int:
+    """Width of one candidate's feature vector: the node's flattened context and the
+    candidate's own features, from the environment's per-row shapes."""
+    return context_dim(shapes) + candidate_dim(shapes)
 
 
 def candidate_features(self_job, peers, history, candidates) -> np.ndarray:
-    """[B, 8, FEATURE_DIM] float32: the node's context repeated beside each candidate."""
+    """[B, menu, feature] float32: the node's context repeated beside each candidate."""
     b = np.asarray(self_job).shape[0]
+    menu = np.asarray(candidates).shape[1]
     ctx = np.concatenate(
         [
             np.asarray(self_job, np.float32),
@@ -54,7 +55,7 @@ def candidate_features(self_job, peers, history, candidates) -> np.ndarray:
         ],
         axis=1,
     )
-    ctx = np.broadcast_to(ctx[:, None, :], (b, MAX_CANDIDATES, ctx.shape[1]))
+    ctx = np.broadcast_to(ctx[:, None, :], (b, menu, ctx.shape[1]))
     return np.ascontiguousarray(
         np.concatenate([ctx, np.asarray(candidates, np.float32)], axis=2), np.float32
     )
@@ -77,10 +78,10 @@ class RankerConfig:
 
 
 class RankerMLP(nn.Module):
-    def __init__(self, hidden: int):
+    def __init__(self, hidden: int, features: int):
         super().__init__()
         self.body = nn.Sequential(
-            nn.Linear(FEATURE_DIM, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
+            nn.Linear(features, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
         )
         self.head = nn.Linear(hidden, 3)
 
@@ -90,13 +91,14 @@ class RankerMLP(nn.Module):
 
 
 class RankerEnsemble(nn.Module):
-    def __init__(self, hidden: int = 64, members: int = 3):
+    def __init__(self, features: int, hidden: int = 64, members: int = 3):
         super().__init__()
-        self.members = nn.ModuleList(RankerMLP(hidden) for _ in range(members))
+        self.features = int(features)
+        self.members = nn.ModuleList(RankerMLP(hidden, self.features) for _ in range(members))
 
     @torch.no_grad()
     def predict(self, feats: np.ndarray) -> dict[str, np.ndarray]:
-        """Member predictions, each [M, B, 8]."""
+        """Member predictions, each [members, B, menu]."""
         x = torch.from_numpy(np.ascontiguousarray(feats, np.float32))
         out = torch.stack([torch.sigmoid(m(x)) for m in self.members]).numpy()
         return {"ontime": out[..., 0], "trouble": out[..., 1], "share": out[..., 2]}
@@ -129,10 +131,10 @@ def train_ranker(
     if len(dataset) == 0:
         raise ValueError("empty demonstration dataset")
     torch.set_num_threads(config.threads)
+    feats, mask, tg = _tensors(dataset)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
-        ens = RankerEnsemble(config.hidden, config.members)
-    feats, mask, tg = _tensors(dataset)
+        ens = RankerEnsemble(feats.shape[-1], config.hidden, config.members)
     n = len(dataset)
     history: list[dict[str, Any]] = []
     for mi, model in enumerate(ens.members):
@@ -272,13 +274,23 @@ class RankerPolicy:
 def save_ranker(path: str | Path, ens: RankerEnsemble, config: RankerConfig, meta=None) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"model": ens.state_dict(), "config": asdict(config), "meta": meta or {}}, path)
+    torch.save(
+        {
+            "model": ens.state_dict(),
+            "features": ens.features,
+            "config": asdict(config),
+            "meta": meta or {},
+        },
+        path,
+    )
 
 
 def load_ranker(path: str | Path, **policy_overrides) -> RankerPolicy:
     state = torch.load(path, map_location="cpu", weights_only=False)
     cfg = RankerConfig(**state["config"])
-    ens = RankerEnsemble(cfg.hidden, cfg.members)
+    if "features" not in state:
+        raise ValueError(f"{path} records no feature width; it predates env.shapes")
+    ens = RankerEnsemble(state["features"], cfg.hidden, cfg.members)
     ens.load_state_dict(state["model"])
     kw = {"std_max": cfg.std_max, "margin_min": cfg.margin_min, "trouble_max": cfg.trouble_max}
     kw.update(policy_overrides)

@@ -38,8 +38,8 @@ that the native module is asked to provide (see python/README.md):
 
 - `DecisionBatch.time_us`: each row's decision time in microseconds.
 - `env.last_applied`: i16 per row of the previous batch, the menu index actually
-  applied after revalidation (the rule's choice after an abstention or invalid
-  choice).
+  applied after revalidation (the rule's choice after an abstention).
+- `env.shapes`: the per-row shape of each block, without the batch axis.
 - `env.observe()`: the current barrier's rows without advancing, required after
   `restore`.
 - `env.reseed_future(episode, salt)`: redraw hidden future quantities of one
@@ -61,19 +61,28 @@ from pathlib import Path
 
 import numpy as np
 
-from oal.env import (
-    CAND_DIM,
-    HIST_DIM,
-    HIST_LEN,
-    MAX_CANDIDATES,
-    MAX_PEERS,
-    OBS_SCHEMA,
-    PEER_DIM,
-    SELF_DIM,
-    DecisionBatch,
-)
+from oal.env import BLOCKS, OBS_DTYPES, OBS_SCHEMA, DecisionBatch, Shapes, obs_shapes
 
 US = 1_000_000
+
+# The mock's own layout. It mirrors the first `oal.obs/1` widths, but nothing
+# outside this module may rely on it: learners read `env.shapes`, and
+# `MockSplitEnv(shapes=...)` pads every block to a wider layout to prove it.
+SELF_DIM = 32
+MAX_PEERS = 4
+PEER_DIM = 12
+HIST_LEN = 8
+HIST_DIM = 8
+MAX_CANDIDATES = 8
+CAND_DIM = 12
+MOCK_SHAPES: Shapes = {
+    "keys": (3,),
+    "self_job": (SELF_DIM,),
+    "peers": (MAX_PEERS, PEER_DIM),
+    "history": (HIST_LEN, HIST_DIM),
+    "candidates": (MAX_CANDIDATES, CAND_DIM),
+    "valid": (MAX_CANDIDATES,),
+}
 
 # ----------------------------------------------------------------------------
 # Stateless keyed random draws, keyed by (seed, process, subject..., index).
@@ -303,7 +312,6 @@ class _Episode:
         self.decisions = 0
         self.fallbacks = 0
         self.abstentions = 0
-        self.invalid = 0
         # (sender, receiver, job, attempt, lost) for every accepted transfer.
         self.ack_draws: list[tuple[int, int, int, int, bool]] = []
         self.pending: list[dict] = []  # rows of the current barrier, node order
@@ -680,9 +688,7 @@ class _Episode:
                 self.fallbacks += 1
                 use = row["rule"]
             elif not (0 <= ch < MAX_CANDIDATES) or not row["valid"][ch]:
-                self.invalid += 1
-                self.fallbacks += 1
-                use = row["rule"]
+                raise ValueError(f"choice {ch} is not -1 or a valid menu entry")
             else:
                 use = ch
             applied.append(use)
@@ -776,7 +782,6 @@ class _Episode:
             "hard_violations": 0,
             "digest": self.chain.hex(),
             "abstentions": self.abstentions,
-            "invalid_choices": self.invalid,
             "finished_in_isolation": len(finished_in_isolation) / n_jobs,
             "duplicates": len(self.results) - len(distinct),
             "reserve_crossings": sum(n.crossed_at is not None for n in self.nodes),
@@ -824,7 +829,10 @@ class MockSplitEnv:
         controlled: str | list[str] = "all",
         workers: int = 0,
         config: MockConfig | None = None,
+        shapes: Shapes | None = None,
     ):
+        """`shapes` pads every block to a wider layout (zeros, padding never valid),
+        so learners can be checked against a layout they were not written for."""
         if num_episodes < 1:
             raise ValueError("num_episodes must be positive")
         self.config = config or MockConfig()
@@ -837,10 +845,23 @@ class MockSplitEnv:
             self._controlled = frozenset(controlled)
         self.num_episodes = int(num_episodes)
         self.workers = workers
-        # Flat `array.column` names in layout order, the convention of oal-contract.
-        self.feature_names = [f"{arr}.{col}" for arr, cols in FEATURE_NAMES.items() for col in cols]
+        self.shapes = obs_shapes(MOCK_SHAPES if shapes is None else shapes)
+        for k in BLOCKS:
+            if any(w < m for w, m in zip(self.shapes[k], MOCK_SHAPES[k], strict=True)):
+                raise ValueError(f"{k}: shape {self.shapes[k]} is narrower than the mock's")
+        # Column names per block in layout order, as the native module gives them.
+        self.feature_names = {
+            k: list(cols) + [f"pad_{i}" for i in range(len(cols), self.shapes[k][-1])]
+            for k, cols in FEATURE_NAMES.items()
+        }
         blob = json.dumps(
-            {"schema": OBS_SCHEMA, "names": FEATURE_NAMES, "backend": "mock"}, sort_keys=True
+            {
+                "schema": OBS_SCHEMA,
+                "names": self.feature_names,
+                "shapes": self.shapes,
+                "backend": "mock",
+            },
+            sort_keys=True,
         ).encode()
         self.schema_digest = "mock-" + hashlib.blake2b(blob, digest_size=16).hexdigest()
         self._episodes: list[_Episode | None] = [None] * self.num_episodes
@@ -865,12 +886,35 @@ class MockSplitEnv:
         self.last_applied = np.zeros(0, np.int16)
         return self.observe()
 
+    def reset_episodes(self, indices, seeds) -> DecisionBatch:
+        """Restart the listed slots from new seeds; return the whole current batch."""
+        indices = [int(i) for i in np.asarray(indices).reshape(-1)]
+        seeds = np.asarray(seeds, dtype=np.uint64).reshape(-1)
+        if len(indices) != len(seeds):
+            raise ValueError(f"{len(indices)} indices but {len(seeds)} seeds")
+        if len(set(indices)) != len(indices) or any(
+            not 0 <= i < self.num_episodes for i in indices
+        ):
+            raise ValueError("indices must be distinct slots in range")
+        for i, s in zip(indices, seeds):
+            ep = _Episode(int(s), self.config, self._controlled)
+            ep.advance()
+            self._episodes[i] = ep
+            self._reported[i] = False
+        return self.observe()
+
     def step(self, choices) -> DecisionBatch:
         if self._stale:
             raise RuntimeError("call observe() after restore() before step()")
         choices = np.asarray(choices).reshape(-1)
         if choices.shape[0] != len(self._rows):
             raise ValueError(f"expected {len(self._rows)} choices, got {choices.shape[0]}")
+        if choices.size and choices.dtype.kind not in "iu":
+            raise ValueError("choices must be integers")
+        for k, ((slot, node), c) in enumerate(zip(self._rows, choices)):
+            row = next(r for r in self._episodes[slot].pending if r["node"] == node)
+            if c != -1 and not (0 <= c < MAX_CANDIDATES and row["valid"][c]):
+                raise ValueError(f"row {k}: choice {c} is not -1 or a valid menu entry")
         applied = np.zeros(len(self._rows), np.int16)
         i = 0
         while i < len(self._rows):
@@ -897,16 +941,17 @@ class MockSplitEnv:
         self._stale = False
         b = len(rows)
         if b == 0:
-            return DecisionBatch.empty()
-        return DecisionBatch(
-            keys=np.array([[slot, r["asset"], r["seq"]] for slot, r in meta], np.uint64),
-            self_job=np.stack([r["self_job"] for r in rows]),
-            peers=np.stack([r["peers"] for r in rows]),
-            history=np.stack([r["history"] for r in rows]),
-            candidates=np.stack([r["candidates"] for r in rows]),
-            valid=np.stack([r["valid"] for r in rows]),
-            time_us=np.array([r["time"] for r in rows], np.int64),
-        )
+            return DecisionBatch.empty(self.shapes)
+        arrays = {"keys": np.array([[slot, r["asset"], r["seq"]] for slot, r in meta], np.uint64)}
+        for k in BLOCKS[1:]:
+            native = np.stack([r[k] for r in rows])
+            if native.shape[1:] == self.shapes[k]:
+                arrays[k] = native
+                continue
+            out = np.zeros((b, *self.shapes[k]), OBS_DTYPES[k])
+            out[(slice(None), *(slice(0, w) for w in native.shape[1:]))] = native
+            arrays[k] = out
+        return DecisionBatch(**arrays, time_us=np.array([r["time"] for r in rows], np.int64))
 
     def outcomes(self) -> dict[str, np.ndarray]:
         out = []
@@ -922,7 +967,7 @@ class MockSplitEnv:
         recs = []
         for i in idx:
             rec = {"schema": OBS_SCHEMA, "backend": "mock", "time_us": int(batch.time_us[i])}
-            for name, cols in FEATURE_NAMES.items():
+            for name, cols in self.feature_names.items():
                 arr = getattr(batch, name)[i]
                 if arr.ndim == 1:
                     rec[name] = {c: round(float(v), 6) for c, v in zip(cols, arr)}
@@ -967,7 +1012,6 @@ def _stack_outcomes(out: list[dict]) -> dict[str, np.ndarray]:
         ("hard_violations", np.int64),
         ("digest", "U64"),
         ("abstentions", np.int64),
-        ("invalid_choices", np.int64),
         ("finished_in_isolation", np.float64),
         ("duplicates", np.int64),
         ("reserve_crossings", np.int64),

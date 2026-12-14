@@ -14,6 +14,8 @@ use oal_core::{AttemptId, Engine, JobId, RecordKind, Subject};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod labels;
+
 /// The scored outcome of one episode.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Summary {

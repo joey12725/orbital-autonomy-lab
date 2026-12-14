@@ -511,7 +511,7 @@ impl Kernel {
             let p = inj.probability_ppm;
             if p >= oal_contract::PPM
                 || crate::rng::unit_ppm(
-                    self.seed,
+                    self.draw_seed(),
                     "injection",
                     msg.sender.0 as u64,
                     i as u64,

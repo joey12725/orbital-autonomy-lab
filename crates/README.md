@@ -17,6 +17,7 @@ One headless Rust event loop owns causality at every scale. This page fixes the 
 | `crates/oal-conformance` | all | Golden fixtures, digests and cross-crate invariants. |
 | `crates/oal-cli` | all | The `oal` binary. |
 | `crates/oal-py` | all | `oal_engine`, the batched Python environment (PyO3, built with maturin). |
+| `crates/oal-batch` | contract, core, scenario, policy, eval | The Rust core of `oal_engine.BatchEnv`: one engine per episode slot, advanced in parallel on a private rayon pool. Tested with the workspace; `oal-py` is a thin binding over it. |
 | `experiments/fleet` | — | The existing hardware sampler, used as a library and left a standalone package. |
 | `python/oal` | `oal_engine` | Experiment design, learners, datasets, statistics, reports. |
 | `scenarios/` | — | Versioned manifests. |
@@ -105,6 +106,27 @@ env.feature_names; env.schema_digest; env.num_episodes
 ```
 
 `step` applies the submitted choices, then advances every unfinished episode to its next decision barrier or its end, in parallel across episodes and with the GIL released. Rows are sorted by episode, time, node and sequence. Nodes that are not `controlled` are decided inside Rust by the manifest's rule policy. `outcomes()` returns at least `episode`, `seed`, `split_share`, `on_time_share`, `offered_value`, `decisions`, `fallbacks`, `hard_violations` and `digest`. No reward is visible before an episode ends.
+
+**As built.** The constructor also takes `overrides`, a dict of dotted manifest keys to values (`{"scenario.params.return_window_s": 12, "policy.default": "local_only"}`); `manifest` may be a path or TOML text. `controlled=[]` leaves every node to the rule policy, so a whole episode runs inside Rust during `reset`. A choice is `-1` or the index of a valid menu entry of its row; anything else, or a wrong number of choices, raises `ValueError` before any episode changes. `step` after `restore` without `observe` raises `RuntimeError`. An engine error or panic in one episode marks that slot done without an outcome and raises `RuntimeError` after every other episode has advanced. Results do not depend on `workers`. Uncontrolled nodes are answered at the same barrier, from the same pre-action state and through the same `submit` call as controlled ones; rule-policy instances keep no memory, so a snapshot of the engine is the whole episode.
+
+Extensions the Python learners use:
+
+| Name | Meaning |
+|---|---|
+| `batch.time_us` | `i64[B]`, each row's node-local observation time in µs. Harness metadata, not a model input. |
+| `keys[:, 0]`, `outcomes()["episode"]` | The slot index `0..E-1`. A snapshot restored into another slot reports the new slot. |
+| `env.shapes` | Block name to the shape of one row without the batch axis, from the `oal-contract` tensor constants. Learners size themselves from it. |
+| `env.feature_names` | Block name to its column names, in layout order. |
+| `env.last_applied` | `i16` per row of the batch passed to the last `step`: the menu index applied after revalidation and fallback, or `-1` when no menu entry was applied (rejected as stale, fallback action not on the menu, or the episode ended first). A row whose application is still pending when `step` returns, because the decision delay outlasts the gap to the next barrier, carries the index that will be applied unless revalidation rejects it. |
+| `env.observe()` | The current batch without advancing. Required after `restore`. |
+| `env.reset_episodes(indices, seeds)` | Restarts the listed slots and returns the whole current batch, so a trainer can keep every slot busy. |
+| `env.reseed_future(episode, salt)` | Re-keys every exogenous random draw that slot makes from now on (`Engine::reseed_future`). Draws already made and the ledger so far are untouched. Salt 0 is the episode's own future; the same salt gives the same future. |
+| `env.rule_choices(name=None)` | `i16[B]`, what a rule policy (named, or the manifest's per role) chooses on each row. |
+| `outcomes()["end_time_us"]` | Engine time at the end of the episode. |
+| `outcomes()["decision_outcomes"]` | Per finished episode, `{(node asset ID, node-local seq): (qualifying on-time receipt for that decision's job, the executing node crossed its reserve)}`, computed from the ledger after the episode by `oal_eval::labels`. Never readable before the end. |
+| other outcome keys | `abstentions`, `stale_choices`, `timed_out`, `split_delivered`, `on_time_cohort`, `cohort_jobs`, `duplicate_receipts`. `hard_violations` counts failed end-of-episode invariant checks (0 or 1). |
+| `env.rust_seconds`, `env.workers`, `env.physics_digest` | Wall seconds spent in the core with the GIL released; pool size; the manifest's physics digest. |
+| `oal_engine.rule_policies()`, `oal_engine.shapes()`, `oal_engine.feature_names()` | Module-level metadata. |
 
 ## Ledger, digest and capture
 

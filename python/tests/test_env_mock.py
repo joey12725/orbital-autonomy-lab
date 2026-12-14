@@ -11,8 +11,7 @@ import pytest
 import torch
 
 from oal.env import (
-    MAX_CANDIDATES,
-    OBS_SHAPES,
+    BLOCKS,
     REQUIRED_OUTCOME_KEYS,
     AbstainPolicy,
     BatchEnv,
@@ -48,8 +47,7 @@ def test_protocol_and_metadata():
     assert env.num_episodes == 3
     assert env.schema_digest.startswith("mock-")
     for name in ("self_job", "peers", "history", "candidates"):
-        cols = [c for c in env.feature_names if c.startswith(name + ".")]
-        assert len(cols) == OBS_SHAPES[name][0][-1]
+        assert len(env.feature_names[name]) == env.shapes[name][-1]
 
 
 def test_make_env_falls_back_to_mock_when_native_missing():
@@ -69,7 +67,7 @@ def test_shapes_dtypes_and_mask_semantics():
     batches, _ = run(env, RandomValidPolicy(0), np.arange(8))
     for b in batches[:-1]:
         assert isinstance(b, DecisionBatch)
-        b.validate()
+        b.validate(env.shapes)
         assert b.keys.dtype == np.uint64 and b.valid.dtype == np.bool_
         assert b.valid.any(axis=1).all(), "every row offers at least one valid entry"
         assert not b.valid[:, SLOT_DEFER + 1 :].any(), "padding is false"
@@ -77,7 +75,7 @@ def test_shapes_dtypes_and_mask_semantics():
         assert np.all(np.abs(b.self_job) < 50) and np.all(np.abs(b.candidates) < 50)
     last = batches[-1]
     assert len(last) == 0
-    last.validate()
+    last.validate(env.shapes)
 
 
 def test_row_ordering_and_barriers():
@@ -109,20 +107,23 @@ def test_outcomes_keys_and_once_only():
     assert len(env.outcomes()["episode"]) == 0, "each episode is reported once"
 
 
-def test_invalid_and_abstain_choices_fall_back_to_rule():
+def test_invalid_choices_raise_and_abstentions_fall_back_to_rule():
     env = MockSplitEnv(1)
     b = env.reset([7])
-    bad = np.full(len(b), 7, np.int16)  # slot 7 is padding, never valid
-    env.step(bad)
+    bad = np.full(len(b), env.shapes["valid"][0] - 1, np.int16)  # the last slot is padding
+    with pytest.raises(ValueError):
+        env.step(bad)
+    again = env.observe()
+    assert np.array_equal(again.self_job, b.self_job), "a refused step changes nothing"
+    env.step(np.full(len(b), -1, np.int16))
     applied = env.last_applied
-    assert np.all((applied >= 0) & (applied < MAX_CANDIDATES))
+    assert np.all((applied >= 0) & (applied < env.shapes["valid"][0]))
     assert all(b.valid[i, a] for i, a in enumerate(applied))
     while len(b := env.observe()):
         env.step(np.full(len(b), -1, np.int16))
     o = env.outcomes()
-    assert o["invalid_choices"][0] >= 1
     assert o["abstentions"][0] >= 1
-    assert o["fallbacks"][0] == o["invalid_choices"][0] + o["abstentions"][0]
+    assert o["fallbacks"][0] == o["abstentions"][0]
 
 
 def test_step_length_checked():
@@ -163,7 +164,7 @@ def test_snapshot_restore_is_deterministic():
     with pytest.raises(RuntimeError):
         env.step(np.zeros(len(obs_at_snapshot), np.int16))
     again = env.observe()
-    for k in OBS_SHAPES:
+    for k in BLOCKS:
         assert np.array_equal(getattr(again, k), getattr(obs_at_snapshot, k))
     pol.rng.bit_generator.state = state
     second = finish(env, again)
@@ -183,7 +184,7 @@ def test_hidden_future_is_not_observable():
     b0 = env.reset([5])
     env.reseed_future(0, 99)  # redraws the hidden reconnection time and window
     b1 = env.observe()
-    for k in OBS_SHAPES:
+    for k in BLOCKS:
         assert np.array_equal(getattr(b0, k), getattr(b1, k))
 
 
@@ -267,6 +268,7 @@ class _FakeNativeBatchEnv:
         self.num_episodes = num_episodes
         self.feature_names = self._m.feature_names
         self.schema_digest = self._m.schema_digest
+        self.shapes = self._m.shapes
 
     @property
     def done(self):
@@ -274,7 +276,7 @@ class _FakeNativeBatchEnv:
 
     @staticmethod
     def _plain(b):
-        return SimpleNamespace(**{k: getattr(b, k) for k in OBS_SHAPES})
+        return SimpleNamespace(**{k: getattr(b, k) for k in BLOCKS})
 
     def reset(self, seeds):
         return self._plain(self._m.reset(seeds))

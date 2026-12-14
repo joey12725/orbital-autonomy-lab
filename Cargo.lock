@@ -227,6 +227,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oal-batch"
+version = "0.1.0"
+dependencies = [
+ "oal-conformance",
+ "oal-contract",
+ "oal-core",
+ "oal-eval",
+ "oal-policy",
+ "oal-scenario",
+ "rayon",
+]
+
+[[package]]
 name = "oal-cli"
 version = "0.1.0"
 dependencies = [
@@ -300,13 +313,9 @@ name = "oal-py"
 version = "0.1.0"
 dependencies = [
  "numpy",
+ "oal-batch",
  "oal-contract",
- "oal-core",
- "oal-eval",
- "oal-policy",
- "oal-scenario",
  "pyo3",
- "rayon",
 ]
 
 [[package]]

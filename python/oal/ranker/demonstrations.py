@@ -42,13 +42,14 @@ from typing import Any
 import numpy as np
 
 from oal.env import (
-    MAX_CANDIDATES,
+    OBS_DTYPES,
     OBS_FIELDS,
     AbstainPolicy,
     DecisionBatch,
     EnvFactory,
     RandomValidPolicy,
     as_act_fn,
+    obs_shapes,
     outcome_rows,
 )
 from oal.mock_env import keyed_uniform
@@ -228,12 +229,13 @@ def generate_demonstrations(
                             float(trouble),
                             float(o["split_share"]),
                         )
-                    tgt = {name: np.full(MAX_CANDIDATES, np.nan, np.float32) for name in TARGETS}
+                    menu = batch.valid.shape[1]
+                    tgt = {name: np.full(menu, np.nan, np.float32) for name in TARGETS}
                     tgt["ontime"][slots] = on.mean(1)
                     tgt["trouble"][slots] = tr.mean(1)
                     tgt["share"][slots] = sh.mean(1)
                     tgt["share_std"][slots] = sh.std(1)
-                    forked = np.zeros(MAX_CANDIDATES, bool)
+                    forked = np.zeros(menu, bool)
                     forked[slots] = True
                     for k in OBS_FIELDS:
                         rows[k].append(getattr(batch, k)[i])
@@ -256,7 +258,7 @@ def generate_demonstrations(
         if v:
             arrays[k] = np.stack(v) if isinstance(v[0], np.ndarray) else np.array(v, dtypes[k])
         else:
-            arrays[k] = _empty(k)
+            arrays[k] = _empty(k, obs_shapes(main))
     meta = {
         "config": asdict(config),
         "num_seeds": len(list(seeds)),
@@ -269,14 +271,12 @@ def generate_demonstrations(
     return DemoDataset(**arrays, meta=meta)
 
 
-def _empty(k: str) -> np.ndarray:
-    from oal.env import OBS_SHAPES
-
-    if k in OBS_SHAPES:
-        shape, dt = OBS_SHAPES[k]
-        return np.zeros((0, *shape), dt)
+def _empty(k: str, shapes) -> np.ndarray:
+    menu = shapes["valid"][0]
+    if k in OBS_FIELDS:
+        return np.zeros((0, *shapes[k]), OBS_DTYPES[k])
     if k in ("forked",):
-        return np.zeros((0, MAX_CANDIDATES), bool)
+        return np.zeros((0, menu), bool)
     if k in TARGETS:
-        return np.zeros((0, MAX_CANDIDATES), np.float32)
+        return np.zeros((0, menu), np.float32)
     return np.zeros(0, np.int64 if k == "time_us" else np.uint64)

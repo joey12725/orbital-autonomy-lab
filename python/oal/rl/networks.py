@@ -7,23 +7,27 @@ other rows share its batch.
 
 Structure:
   context   = MLP(self_job, flattened peers, history encoding)     two 64-unit layers
-  history   = flattened 8x8 window, or a GRU (32 units) run over the same
+  history   = flattened event window, or a GRU (32 units) run over the same
               window from a zero state for every row (reset per window). The GRU
               skips absent slots using the `history.present` column, located by
               name in the engine's `feature_names` (columns are otherwise opaque)
+
+Every width comes from the environment's `shapes` (block -> per-row shape), so
+the network follows the engine's layout without edits.
   score_i   = MLP([context, candidate_i])                           one per menu slot
   value     = Linear(context)                                       scalar critic head
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
+from typing import Any
 
 import numpy as np
 import torch
 from torch import nn
 
-from oal.env import CAND_DIM, HIST_DIM, HIST_LEN, MAX_PEERS, OBS_FIELDS, PEER_DIM, SELF_DIM
+from oal.env import OBS_FIELDS, Shapes, candidate_dim, context_dim, flat_feature_names, obs_shapes
 
 NEG_INF = -1e9
 
@@ -41,18 +45,20 @@ def to_tensors(obs: Mapping[str, np.ndarray]) -> dict[str, torch.Tensor]:
 PRESENCE_FEATURE = "history.present"
 
 
-def history_presence_column(feature_names: Sequence[str]) -> int:
+def history_presence_column(feature_names: Any, shapes: Shapes | None = None) -> int:
     """Index of the presence flag within a history event, found by name.
 
-    `feature_names` is the engine's flat `array.column` list in layout order.
-    Raises ValueError when the history block has the wrong width or no
-    presence column, rather than gating the GRU on an arbitrary feature.
+    `feature_names` is the engine's mapping of block -> column names (or the flat
+    `array.column` list). Raises ValueError when the history block does not
+    match the width in `shapes` (when given) or has no presence column, rather
+    than gating the GRU on an arbitrary feature.
     """
     if feature_names is None:
         raise ValueError("feature_names are required to locate the history presence column")
-    hist = [str(n) for n in feature_names if str(n).startswith("history.")]
-    if len(hist) != HIST_DIM:
-        raise ValueError(f"expected {HIST_DIM} history columns, found {len(hist)}")
+    hist = [n for n in flat_feature_names(feature_names) if n.startswith("history.")]
+    if shapes is not None and len(hist) != obs_shapes(shapes)["history"][-1]:
+        width = obs_shapes(shapes)["history"][-1]
+        raise ValueError(f"expected {width} history columns, found {len(hist)}")
     if PRESENCE_FEATURE not in hist:
         raise ValueError(f"feature_names has no {PRESENCE_FEATURE!r} column")
     return hist.index(PRESENCE_FEATURE)
@@ -61,32 +67,34 @@ def history_presence_column(feature_names: Sequence[str]) -> int:
 class CandidateScorer(nn.Module):
     def __init__(
         self,
+        shapes: Shapes,
         hidden: int = 64,
         recurrent: bool = False,
         gru_hidden: int = 32,
         presence_col: int | None = None,
     ):
         super().__init__()
+        self.shapes = obs_shapes(shapes)
         self.recurrent = recurrent
+        hist_dim = self.shapes["history"][1]
         if recurrent:
-            if presence_col is None or not 0 <= presence_col < HIST_DIM:
+            if presence_col is None or not 0 <= presence_col < hist_dim:
                 raise ValueError(
                     "the recurrent encoder needs the history presence column; "
                     "pass history_presence_column(env.feature_names)"
                 )
-            self.gru = nn.GRUCell(HIST_DIM, gru_hidden)
+            self.gru = nn.GRUCell(hist_dim, gru_hidden)
             # Saved with the weights, so a checkpoint carries the column it was trained on.
             self.register_buffer("presence_col", torch.tensor(int(presence_col)))
-            hist_out = gru_hidden
+            ctx_in = context_dim(self.shapes, history_out=gru_hidden)
         else:
             self.gru = None
-            hist_out = HIST_LEN * HIST_DIM
-        ctx_in = SELF_DIM + MAX_PEERS * PEER_DIM + hist_out
+            ctx_in = context_dim(self.shapes)
         self.context = nn.Sequential(
             nn.Linear(ctx_in, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
         )
         self.scorer = nn.Sequential(
-            nn.Linear(hidden + CAND_DIM, hidden), nn.Tanh(), nn.Linear(hidden, 1)
+            nn.Linear(hidden + candidate_dim(self.shapes), hidden), nn.Tanh(), nn.Linear(hidden, 1)
         )
         self.critic = nn.Linear(hidden, 1)
 
@@ -120,19 +128,24 @@ def build_net(
     hidden: int,
     recurrent: bool,
     gru_hidden: int,
-    feature_names: Sequence[str] | None = None,
+    feature_names: Any = None,
     presence_col: int | None = None,
+    shapes: Shapes | None = None,
 ) -> CandidateScorer:
     """Initialize from a private stream so the global torch RNG is left untouched.
 
-    A recurrent net needs `feature_names` (or an explicit `presence_col`, e.g.
+    `shapes` is the environment's per-row block shapes (`env.shapes`). A
+    recurrent net needs `feature_names` (or an explicit `presence_col`, e.g.
     from a checkpoint) to locate the history presence column.
     """
+    if shapes is None:
+        raise ValueError("build_net needs the environment's shapes (env.shapes)")
     if recurrent and presence_col is None:
-        presence_col = history_presence_column(feature_names)
+        presence_col = history_presence_column(feature_names, shapes)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         return CandidateScorer(
+            shapes,
             hidden=hidden,
             recurrent=recurrent,
             gru_hidden=gru_hidden,

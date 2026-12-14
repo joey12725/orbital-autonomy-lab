@@ -22,7 +22,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from oal.env import OBS_FIELDS, OBS_SHAPES, EnvFactory, Transitions, nstep_targets
+from oal.env import (
+    OBS_DTYPES,
+    OBS_FIELDS,
+    EnvFactory,
+    Shapes,
+    Transitions,
+    nstep_targets,
+    obs_shapes,
+)
 from oal.rl.common import TrainConfig, Trainer, run_training
 from oal.rl.networks import masked_argmax, to_tensors
 
@@ -46,15 +54,15 @@ class DDQNConfig(TrainConfig):
 class Replay:
     """Fixed-capacity ring buffer of n-step items, stored as numpy arrays."""
 
-    def __init__(self, capacity: int):
+    def __init__(self, capacity: int, shapes: Shapes):
         self.capacity = capacity
         self.size = 0
         self.ptr = 0
         self.data: dict[str, np.ndarray] = {}
+        s = obs_shapes(shapes)
         for k in OBS_FIELDS:
-            shape, dt = OBS_SHAPES[k]
-            self.data[k] = np.zeros((capacity, *shape), dt)
-            self.data["boot_" + k] = np.zeros((capacity, *shape), dt)
+            self.data[k] = np.zeros((capacity, *s[k]), OBS_DTYPES[k])
+            self.data["boot_" + k] = np.zeros((capacity, *s[k]), OBS_DTYPES[k])
         self.data["action"] = np.zeros(capacity, np.int64)
         self.data["ret"] = np.zeros(capacity, np.float32)
         self.data["disc"] = np.zeros(capacity, np.float32)  # 0 when the chain ended
@@ -128,7 +136,7 @@ class DDQNTrainer(Trainer):
         super().__init__(env_factory, config, seed)
         self.target = self.build_net()
         self.target.load_state_dict(self.net.state_dict())
-        self.replay = Replay(config.replay_capacity)
+        self.replay = Replay(config.replay_capacity, obs_shapes(self.env))
 
     def epsilon(self) -> float:
         c = self.config

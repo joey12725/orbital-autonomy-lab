@@ -127,6 +127,7 @@ impl Engine {
             finished: false,
             cycle: CycleCheck::default(),
             overflow,
+            future_salt: 0,
         };
         k.ledger.set_sink(None, capture);
         Ok(Engine { k, started: false })
@@ -394,6 +395,19 @@ impl Engine {
 
     pub fn seed(&self) -> u64 {
         self.k.seed
+    }
+
+    /// Re-keys every exogenous random draw the engine makes from now on by `salt`, so several
+    /// forks of one snapshot can follow different hidden futures. Draws already made, and so
+    /// everything already in the ledger, are untouched. Salt 0 restores the episode's own
+    /// stream; the same salt always gives the same future. The salt is part of a snapshot.
+    pub fn reseed_future(&mut self, salt: u64) {
+        self.k.future_salt = salt;
+    }
+
+    /// The salt set by [`Engine::reseed_future`]; 0 when none is set.
+    pub fn future_salt(&self) -> u64 {
+        self.k.future_salt
     }
 
     /// Credited results, by job ID.
