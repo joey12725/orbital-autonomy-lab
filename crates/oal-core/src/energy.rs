@@ -126,6 +126,14 @@ impl IlluminationSource for PeriodicSunlight {
     }
 }
 
+/// Exit margin above a reserve that manifests bind by default (`payload_margin`, `bus_margin`),
+/// ppm of capacity. Synthetic.
+pub const DEFAULT_MARGIN_PPM: u32 = 50_000;
+
+/// How long an exit level must hold before a latch clears, as manifests bind by default
+/// (`dwell_s`). Synthetic.
+pub const DEFAULT_DWELL: Dur = Dur(60_000_000);
+
 /// Battery and protective-load parameters for one node. Integer units; synthetic unless the
 /// manifest says otherwise.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,8 +160,11 @@ pub struct PowerParams {
 }
 
 impl PowerParams {
-    /// Parameters derived from sampled hardware alone: a full, lossless store with the
-    /// hardware's payload reserve, no cap, no bus latch, no margin and no dwell.
+    /// Parameters derived from sampled hardware alone, the fallback for a node without an
+    /// energy spec: a full, lossless store with the hardware's payload reserve, no cap, and the
+    /// manifest defaults for margins and dwell ([`DEFAULT_MARGIN_PPM`], [`DEFAULT_DWELL`]). The
+    /// bus latch stays off, since a hardware reserve may lie below any default bus reserve. The
+    /// payload margin is cut to what fits under full charge.
     pub fn from_hardware(hw: &crate::scenario::Hardware) -> PowerParams {
         PowerParams {
             capacity_uj: hw.battery_uj,
@@ -162,10 +173,10 @@ impl PowerParams {
             discharge_eff_ppm: PPM,
             discharge_cap_mw: 0,
             payload_reserve_ppm: hw.reserve_ppm,
-            payload_margin_ppm: 0,
+            payload_margin_ppm: DEFAULT_MARGIN_PPM.min(PPM.saturating_sub(hw.reserve_ppm)),
             bus_reserve_ppm: 0,
-            bus_margin_ppm: 0,
-            dwell: Dur::ZERO,
+            bus_margin_ppm: DEFAULT_MARGIN_PPM,
+            dwell: DEFAULT_DWELL,
         }
     }
 
@@ -192,6 +203,16 @@ impl PowerParams {
         }
         if self.dwell.0 < 0 {
             return Err(format!("node {who}: negative dwell"));
+        }
+        // With neither a margin nor a dwell a latch leaves at the level it entered and, once
+        // its load is restored, enters again: it would chatter every microsecond.
+        if self.dwell.0 == 0
+            && ((self.payload_reserve_ppm > 0 && self.payload_margin_ppm == 0)
+                || (self.bus_reserve_ppm > 0 && self.bus_margin_ppm == 0))
+        {
+            return Err(format!(
+                "node {who}: a reserve needs an exit margin or a dwell"
+            ));
         }
         Ok(())
     }

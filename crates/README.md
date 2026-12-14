@@ -52,7 +52,7 @@ A consequence at the same instant that targets an already-processed phase enters
 
 ## State
 
-Integer wherever a quantity is conserved: time in µs, bytes, work in micro-units of reference service, energy in microjoules with `i128` intermediates, power in milliwatts. Heat-store temperature is `f64` with a closed-form first-order solution and is quantized to millikelvin in every record. Integration is segment-additive, so a digest cannot depend on where commits fall.
+Integer wherever a quantity is conserved: time in µs, bytes, work in micro-units of reference service, energy in microjoules with `i128` intermediates, power in milliwatts. Heat-store temperature is `f64` with a closed-form first-order solution and is quantized to millikelvin in every record. Integer integration is segment-additive. The heat store's closed form is not bit-exact under subdivision, so a node's energy and heat stores settle, and its latches are evaluated, only at that node's own input changes and edges; every other read projects without committing. A digest therefore cannot depend on where another node's events fall. Energy used per node accumulates in `u128` nanojoules and never saturates.
 
 ## The decision boundary
 
@@ -252,7 +252,9 @@ Trace export `oal.trace/1` is a directory: `header.json` (schema, units, time or
 
 A manifest has five independently versioned and digested blocks: `scenario` (mission, contacts, jobs, faults, ground, treatments), `population`, `fidelity`, `policy`, `capture`. The physics digest covers the first four. Capture is excluded. Interventions and hidden causes live under `scenario.private` and never reach a record.
 
-Validation rejects a negative duration by field name before the run (decision delay and timeout, link delay, control airtime and acquisition, protocol timers, injection delay and duplicate offset, reboot time), and a forecast issued after the window it predicts opens.
+Validation rejects a negative duration by field name before the run (decision delay and timeout, link delay, control airtime and acquisition, protocol timers, injection delay and duplicate offset, reboot time), and a forecast issued after the window it predicts opens. It also rejects an energy reserve (payload or bus) with neither an exit margin nor a dwell, which would let the latch chatter. A node without an energy spec takes the manifest defaults (5 % margin, 60 s dwell).
+
+The power latches are engine code (`oal-core/src/power.rs` holds the table). A payload shed pauses only the node's bulk sends, and only while supply is below its load with the payload off (`BulkPaused`, then `BulkResumed` as soon as supply covers that load or the shed clears). Links, terminals and control traffic stay. Restricting the radio to the command path and releasing other terminals belong to bus safe and discharge-cap level 2. No latch leaves and re-enters in one instant.
 
 Turning a constraint off is a scenario treatment, never a fidelity setting. The two acceptance fixtures declare `power = "unconstrained"` and `thermal = "unconstrained"`.
 
@@ -262,7 +264,7 @@ Turning a constraint off is a scenario treatment, never a fidelity setting. The 
 2. Bytes, energy and work are conserved. Terminals are exclusive. One credit per job ID. Every finished result is accounted for at every barrier: received at ground, held by a node, in flight, or dropped with a logged reason (`Engine::custody`).
 3. The local decision record at minute 25 is byte-identical across the three hidden causes.
 4. Changing hidden traffic on the far side of a cut leaves the island's records and actions identical until a causal message arrives. Changing hidden truth on the island itself (a peer's queue, a neighbour's fault, a realized contact, a dropped receipt) leaves a node's records identical until information about it can reach that node.
-5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent. For the embedding the run digest cannot be equal, because it chains every record of the parent; the suite (`oal-conformance/tests/embedding.rs`) checks instead that the roles' decision records, a BLAKE3 chain over the ledger projected onto the roles, and their outcomes are byte-identical alone and in the parent, and that each role has the same peer aliases in both for several seeds (the alias permutation depends only on the seed, the node and its neighbour set, which a slice keeps through its stubs).
+5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent. For the embedding the run digest cannot be equal, because it chains every record of the parent; the suite (`oal-conformance/tests/embedding.rs`) checks instead that the roles' decision records, a BLAKE3 chain over the ledger projected onto the roles, and their outcomes are byte-identical alone and in the parent, and that each role has the same peer aliases in both for several seeds (the alias permutation depends only on the seed, the node and its neighbour set, which a slice keeps through its stubs). With modelled power and heat on every satellite, the roles' energy and heat stores are bit-identical too.
 6. A stale-generation command has no effect. A current-generation command in a healthy control succeeds.
 
 ## Checks

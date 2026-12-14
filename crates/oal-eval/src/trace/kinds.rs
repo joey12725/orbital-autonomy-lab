@@ -21,7 +21,7 @@ pub struct KindInfo {
 }
 
 /// Every kind this exporter describes, in canonical code order.
-const KNOWN: [RecordKind; 93] = [
+const KNOWN: [RecordKind; 94] = [
     RecordKind::EpisodeStart,
     RecordKind::EpisodeEnd,
     RecordKind::JobReleased,
@@ -115,6 +115,7 @@ const KNOWN: [RecordKind; 93] = [
     RecordKind::WindowSkipped,
     RecordKind::ForecastReceived,
     RecordKind::PeerUnaliased,
+    RecordKind::BulkResumed,
 ];
 
 /// The snake-case name of a kind.
@@ -206,7 +207,7 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::IlluminationChanged => ("sunlit fraction, parts per million", "none", "A node's illumination changed."),
         K::PayloadShed => ("stored energy, uJ", "none", "The payload-reserve latch engaged and the payload was shed."),
         K::PayloadRestored => ("stored energy, uJ", "none", "The payload-reserve latch cleared after its dwell."),
-        K::BulkPaused => ("stored energy, uJ", "none", "Bulk transmit paused: payload shed and still net-negative."),
+        K::BulkPaused => ("stored energy, uJ", "none", "Bulk sends paused: payload shed and still net-negative with the payload off. Links, terminals and control traffic stay."),
         K::BusSafeEntered => ("stored energy, uJ", "none", "The bus-reserve latch engaged."),
         K::BusSafeCleared => ("stored energy, uJ", "none", "The bus-reserve latch cleared after its dwell."),
         K::DischargeCapped => ("shedding level: 0 none, 1 payload, 2 payload and radio", "none", "The discharge-cap shedding level changed."),
@@ -225,6 +226,7 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::WindowSkipped => ("window index", "none", "A zero-length window, or one wholly before the episode start, carried nothing."),
         K::ForecastReceived => ("contacts in the issue, contacts", "none", "Ground's forecast issue for one station (peer) reached the node at its issue time. It replaces the node's earlier forecasts of that station."),
         K::PeerUnaliased => ("neighbours beyond the alias space, nodes", "none", "A node has more neighbours than peer aliases can name. They get no alias and are never named by another peer's."),
+        K::BulkResumed => ("stored energy, uJ", "none", "Bulk sends resumed: supply covers the load with the payload off, or the payload shed cleared."),
     };
     KindInfo {
         name: kind_name(k),
@@ -262,7 +264,7 @@ mod tests {
         }
         assert_eq!(
             KNOWN.last().copied(),
-            Some(RecordKind::PeerUnaliased),
+            Some(RecordKind::BulkResumed),
             "a kind was appended to RecordKind; describe it here"
         );
         let table = kind_table(&BTreeSet::new());
