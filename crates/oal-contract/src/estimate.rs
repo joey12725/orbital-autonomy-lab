@@ -5,6 +5,25 @@
 //! an estimate cannot use anything the node does not know. The estimates assume the peer serves
 //! its queue in arrival order, that unknown jobs ahead of this one need the same service as this
 //! one, and that offers are accepted at once. They are exact for the 24-job fixture.
+//!
+//! Estimation is total: every function here returns for every record, and all time arithmetic
+//! is checked. A span the engine reports as `Dur::MAX` (a paused, shed or stalled worker's
+//! `service` and `backlog`, own or advertised) is unbounded, and anything derived from it is
+//! absent (`None`), never a time near the end of the representable range. What the menu shows:
+//!
+//! - **Paused self** (compute scale 0 in nominal mode, for example a `Throttle` to 0 or a payload
+//!   shed at the power reserve): `RunLocal` stays on the menu, because committing the job to the
+//!   local queue is still physically allowed and it runs when the scale returns. Its `finish`,
+//!   `staged` and `slack` are absent. Its energy saturates at `u64::MAX` when the payload draw
+//!   is nonzero: unbounded service at that draw. In limited or safe mode `RunLocal` is not
+//!   offered at all.
+//! - **Paused peer** (an advert with unbounded `service` or `backlog`, for example a neighbour in
+//!   safe mode): the offer stays on the menu while the advert shows workers, because the peer
+//!   can still accept and buffer the input. Its `finish`, `staged` and `slack` are absent; its
+//!   `info_age` and transfer energy are present.
+//! - **Undeliverable**: `slack` is absent when no ground route is known, or when the route is
+//!   the node's own contacts and the result would be staged too late for every known contact to
+//!   carry it before it closes.
 
 use crate::decision::{Action, Candidate, Estimate};
 use crate::ids::PeerAlias;
@@ -181,25 +200,35 @@ fn staged_at_peer(r: &LocalRecord, p: &PeerView, finish: Time) -> Option<Time> {
     }
 }
 
-/// Deadline minus the estimated ground receipt of a result staged at `staged`.
+/// When a result staged at this node at `staged` reaches ground over one of the node's own
+/// forecast contacts: the end of its transfer in the contact that finishes it earliest, among
+/// the contacts that hold the whole transfer between `max(staged, opens)` and their close. A
+/// transfer that would end exactly at the close counts. `None` when no known contact can carry
+/// it, including a contact with no forecast rate. The estimate never assumes a transfer resumes
+/// across contacts: whether it may is a protocol setting the record does not carry.
+fn own_delivery(r: &LocalRecord, staged: Time) -> Option<Time> {
+    r.forecasts
+        .iter()
+        .filter_map(|f| {
+            let end = staged
+                .max(f.opens)
+                .checked_add(xfer(r.job.result_bytes, f.rate)?)?;
+            (end <= f.closes).then_some(end)
+        })
+        .min()
+}
+
+/// Deadline minus the estimated ground receipt of a result staged at `staged`. `None` means
+/// undeliverable on current knowledge: no route is known, or the route is this node's own
+/// contacts and none of them can still carry the result. A neighbour's advertised return carries
+/// an opening time and no close, so a result handed to it is assumed to go at that opening.
 fn slack(r: &LocalRecord, staged: Option<Time>) -> Option<Dur> {
     let staged = staged?;
-    let rt = route(r);
-    let eta = rt.eta()?;
-    let mut delivery = staged.max(eta);
-    if let Route::Local { .. } = rt {
-        // Own contact: add the time to send one result at the forecast rate.
-        let rate = r
-            .forecasts
-            .iter()
-            .filter(|f| f.closes >= delivery)
-            .map(|f| f.rate)
-            .next()
-            .unwrap_or(0);
-        if let Some(d) = xfer(r.job.result_bytes, rate) {
-            delivery = delivery.checked_add(d)?;
-        }
-    }
+    let delivery = match route(r) {
+        Route::Local { .. } => own_delivery(r, staged)?,
+        Route::Peer { eta, .. } => staged.max(eta),
+        Route::Unknown => return None,
+    };
     r.job.deadline.checked_since(delivery)
 }
 
@@ -603,6 +632,188 @@ mod tests {
             ..r.clone()
         };
         assert_eq!(last_feasible_start(&only_unbounded), None);
+    }
+
+    #[test]
+    fn slack_is_absent_when_the_result_is_staged_after_the_only_contact_closes() {
+        // Idle at 560 s, 95 s of service: staged at 655 s. The only contact is 600-630 s.
+        let mut r = sample_record();
+        r.now = Time::secs(560);
+        r.own.busy = 0;
+        r.own.backlog = Dur::ZERO;
+        r.job.deadline = Time::secs(700);
+        let e = estimate(&r, &Action::RunLocal);
+        assert_eq!(e.staged, Some(Time::secs(655)));
+        assert_eq!(e.slack, None);
+        // A later contact that can carry it gives the slack to that contact: 700 - 701 s.
+        r.forecasts.push(crate::record::ContactForecast {
+            issued: Time::ZERO,
+            opens: Time::secs(700),
+            closes: Time::secs(730),
+            rate: 1_000_000,
+        });
+        assert_eq!(estimate(&r, &Action::RunLocal).slack, Some(Dur::secs(-1)));
+    }
+
+    #[test]
+    fn slack_counts_a_transfer_that_ends_exactly_at_the_close() {
+        // Staged at 629 s, one second to send: received at 630 s, the close and the deadline.
+        let mut r = sample_record();
+        r.now = Time::secs(534);
+        r.own.busy = 0;
+        r.own.backlog = Dur::ZERO;
+        let e = estimate(&r, &Action::RunLocal);
+        assert_eq!(e.staged, Some(Time::secs(629)));
+        assert_eq!(e.slack, Some(Dur::ZERO));
+        // One microsecond later the result no longer fits in the contact.
+        r.now = Time(534_000_001);
+        assert_eq!(estimate(&r, &Action::RunLocal).slack, None);
+        // A result larger than the contact can carry is undeliverable, however early.
+        let mut r = sample_record();
+        r.job.result_bytes = 31_000_000;
+        assert_eq!(estimate(&r, &Action::RunLocal).slack, None);
+        // So is one over a contact whose rate is not forecast.
+        let mut r = sample_record();
+        r.forecasts[0].rate = 0;
+        assert_eq!(estimate(&r, &Action::RunLocal).slack, None);
+    }
+
+    #[test]
+    fn a_paused_self_keeps_run_local_on_the_menu_with_no_estimate() {
+        // Compute scale 0 in nominal mode (a throttle to zero or a payload shed): the engine
+        // reports unbounded service and backlog, busy or idle.
+        for busy in [1, 0] {
+            let mut r = sample_record();
+            r.now = Time::secs(20);
+            r.own.busy = busy;
+            r.own.throttle_ppm = 0;
+            r.own.service = Dur::MAX;
+            r.own.backlog = Dur::MAX;
+            let (menu, _) = placement_menu(&r);
+            let local = menu
+                .iter()
+                .find(|c| c.action == Action::RunLocal)
+                .expect("run_local stays on the menu");
+            let e = &local.estimate;
+            assert_eq!((e.finish, e.staged, e.slack), (None, None, None));
+            assert_eq!(e.info_age, Some(Dur::ZERO));
+            assert_eq!(e.energy_uj, u64::MAX);
+            // The offers are unaffected.
+            let offer = &menu[1].estimate;
+            assert_eq!(offer.finish, Some(Time::secs(85)));
+        }
+        // A paused self in safe mode has no RunLocal at all.
+        let mut r = sample_record();
+        r.own.mode = Mode::Safe;
+        r.own.throttle_ppm = 0;
+        r.own.service = Dur::MAX;
+        r.own.backlog = Dur::MAX;
+        assert!(placement_menu(&r)
+            .0
+            .iter()
+            .all(|c| c.action != Action::RunLocal));
+    }
+
+    #[test]
+    fn a_paused_peer_keeps_its_offer_on_the_menu_with_no_estimate() {
+        // A neighbour in safe mode, or throttled to zero, advertises unbounded service.
+        let mut r = sample_record();
+        r.now = Time::secs(50);
+        let a = r.peers[0].advert.as_mut().unwrap();
+        a.sampled = Time::secs(45);
+        a.service = Dur::MAX;
+        a.backlog = Dur::MAX;
+        let (menu, _) = placement_menu(&r);
+        let offer = menu
+            .iter()
+            .find(|c| c.action.peer() == Some(PeerAlias(0)))
+            .expect("the offer stays on the menu");
+        let e = &offer.estimate;
+        assert_eq!((e.finish, e.staged, e.slack), (None, None, None));
+        assert_eq!(e.info_age, Some(Dur::secs(5)));
+        // Five seconds of input at the radio draw.
+        assert_eq!(e.energy_uj, 50_000_000);
+        // Unbounded backlog alone is enough.
+        let mut r = sample_record();
+        r.peers[0].advert.as_mut().unwrap().backlog = Dur::MAX;
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!(e.finish, None);
+    }
+
+    #[test]
+    fn estimation_is_total_on_extreme_records() {
+        // Every combination of extreme times, spans, rates and sizes: no panic, and nothing
+        // derived from an unbounded span is reported as a time.
+        let times = [
+            Time(i64::MIN),
+            Time(-1),
+            Time::ZERO,
+            Time::secs(3600),
+            Time::MAX,
+        ];
+        let spans = [
+            Dur::ZERO,
+            Dur(1),
+            Dur::secs(95),
+            Dur(i64::MAX - 1),
+            Dur::MAX,
+        ];
+        let sizes = [0u64, 1, 5_000_000, u64::MAX];
+        let rates = [0u64, 1, 1_000_000, u64::MAX];
+        for &now in &times {
+            for &span in &spans {
+                for &size in &sizes {
+                    for &rate in &rates {
+                        let mut r = sample_record();
+                        r.now = now;
+                        r.due = now;
+                        r.own.service = span;
+                        r.own.backlog = span;
+                        r.own.busy = u8::from(size % 2 == 0);
+                        r.own.payload_mw = u32::MAX;
+                        r.job.input_bytes = size;
+                        r.job.result_bytes = size;
+                        r.job.work = size;
+                        r.job.deadline = times[(size % 5) as usize];
+                        r.forecasts[0].opens = now;
+                        r.forecasts[0].closes = Time::MAX;
+                        r.forecasts[0].rate = rate;
+                        for p in &mut r.peers {
+                            p.rate_out = rate;
+                            p.rate_in = rate;
+                            p.delay = span;
+                            p.inflight = 3;
+                            p.pending = 2;
+                            p.out_queue_bytes = size;
+                            p.pending_bytes = size;
+                            let a = p.advert.as_mut().unwrap();
+                            a.sampled = now;
+                            a.service = span;
+                            a.backlog = span;
+                            a.reserved = u8::MAX;
+                            a.ground_eta = Some(now);
+                        }
+                        r.peers[1].advert.as_mut().unwrap().ground_hops = MAX_ROUTE_HOPS - 1;
+                        let (menu, _) = placement_menu(&r);
+                        let _ = last_feasible_start(&r);
+                        for c in &menu {
+                            if span == Dur::MAX && c.action == Action::RunLocal {
+                                assert_eq!(c.estimate.finish, None);
+                            }
+                        }
+                        r.candidates = menu;
+                        let _ = crate::to_tensors(&r);
+                        let _ = crate::to_text(&r);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

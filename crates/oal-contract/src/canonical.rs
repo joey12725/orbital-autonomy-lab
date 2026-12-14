@@ -3,7 +3,9 @@
 //! Integers are fixed width. An `Option` is a tag byte (0 or 1) and the value. A sequence is a
 //! `u16` length and its items. An enum is a `u8` code, then its fields. The layout begins with
 //! the magic `OALR` and the schema number. Two records are equal exactly when their canonical
-//! bytes are equal, so the bytes serve for byte-identity tests and hashing.
+//! bytes are equal, so the bytes serve for byte-identity tests and hashing. Every struct is
+//! destructured with every field named, so a field added to the record is a compile error here
+//! until it has a place in the layout.
 
 use crate::decision::{Action, Candidate, Estimate};
 use crate::ids::{AssetId, JobAlias, PeerAlias};
@@ -107,97 +109,172 @@ canon_unit_enum!(
 
 impl Canon for OwnState {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.mode.canon(out);
-        self.config_gen.canon(out);
-        self.workers.canon(out);
-        self.busy.canon(out);
-        self.queue_len.canon(out);
-        self.backlog.canon(out);
-        self.service.canon(out);
-        self.throttle_ppm.canon(out);
-        self.soc_ppm.canon(out);
-        self.reserve_ppm.canon(out);
-        self.temp_mk.canon(out);
-        self.hot_limit_mk.canon(out);
-        self.storage_free.canon(out);
-        self.terminals_free.canon(out);
-        self.staged_results.canon(out);
-        self.unplaced.canon(out);
-        self.lease.canon(out);
-        self.payload_mw.canon(out);
-        self.radio_mw.canon(out);
+        let OwnState {
+            mode,
+            config_gen,
+            workers,
+            busy,
+            queue_len,
+            backlog,
+            service,
+            throttle_ppm,
+            soc_ppm,
+            reserve_ppm,
+            temp_mk,
+            hot_limit_mk,
+            storage_free,
+            terminals_free,
+            staged_results,
+            unplaced,
+            lease,
+            payload_mw,
+            radio_mw,
+        } = self;
+        mode.canon(out);
+        config_gen.canon(out);
+        workers.canon(out);
+        busy.canon(out);
+        queue_len.canon(out);
+        backlog.canon(out);
+        service.canon(out);
+        throttle_ppm.canon(out);
+        soc_ppm.canon(out);
+        reserve_ppm.canon(out);
+        temp_mk.canon(out);
+        hot_limit_mk.canon(out);
+        storage_free.canon(out);
+        terminals_free.canon(out);
+        staged_results.canon(out);
+        unplaced.canon(out);
+        lease.canon(out);
+        payload_mw.canon(out);
+        radio_mw.canon(out);
     }
 }
 
 impl Canon for JobInHand {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.alias.canon(out);
-        self.value.canon(out);
-        self.deadline.canon(out);
-        self.input_bytes.canon(out);
-        self.result_bytes.canon(out);
-        self.work.canon(out);
-        self.held_since.canon(out);
-        self.copies_outstanding.canon(out);
+        let JobInHand {
+            alias,
+            value,
+            deadline,
+            input_bytes,
+            result_bytes,
+            work,
+            held_since,
+            copies_outstanding,
+        } = self;
+        alias.canon(out);
+        value.canon(out);
+        deadline.canon(out);
+        input_bytes.canon(out);
+        result_bytes.canon(out);
+        work.canon(out);
+        held_since.canon(out);
+        copies_outstanding.canon(out);
     }
 }
 
 impl Canon for AttemptView {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.peer.canon(out);
-        self.sent.canon(out);
-        self.state.canon(out);
-        self.evidence_at.canon(out);
-        self.query_pending.canon(out);
+        let AttemptView {
+            peer,
+            sent,
+            state,
+            evidence_at,
+            query_pending,
+        } = self;
+        peer.canon(out);
+        sent.canon(out);
+        state.canon(out);
+        evidence_at.canon(out);
+        query_pending.canon(out);
     }
 }
 
 impl Canon for Advert {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.sampled.canon(out);
-        self.received.canon(out);
-        self.workers.canon(out);
-        self.spare_slots.canon(out);
-        self.queue.canon(out);
-        self.reserved.canon(out);
-        self.backlog.canon(out);
-        self.service.canon(out);
-        self.ground_eta.canon(out);
-        self.ground_hops.canon(out);
+        let Advert {
+            sampled,
+            received,
+            workers,
+            spare_slots,
+            queue,
+            reserved,
+            backlog,
+            service,
+            ground_eta,
+            ground_hops,
+        } = self;
+        sampled.canon(out);
+        received.canon(out);
+        workers.canon(out);
+        spare_slots.canon(out);
+        queue.canon(out);
+        reserved.canon(out);
+        backlog.canon(out);
+        service.canon(out);
+        ground_eta.canon(out);
+        ground_hops.canon(out);
     }
 }
 
 impl Canon for PeerView {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.alias.canon(out);
-        self.link.canon(out);
-        self.rate_out.canon(out);
-        self.rate_in.canon(out);
-        self.delay.canon(out);
-        self.out_queue_bytes.canon(out);
-        self.inflight.canon(out);
-        self.pending.canon(out);
-        self.pending_bytes.canon(out);
-        self.advert.canon(out);
-        self.last_heard.canon(out);
+        let PeerView {
+            alias,
+            link,
+            rate_out,
+            rate_in,
+            delay,
+            out_queue_bytes,
+            inflight,
+            pending,
+            pending_bytes,
+            advert,
+            last_heard,
+        } = self;
+        alias.canon(out);
+        link.canon(out);
+        rate_out.canon(out);
+        rate_in.canon(out);
+        delay.canon(out);
+        out_queue_bytes.canon(out);
+        inflight.canon(out);
+        pending.canon(out);
+        pending_bytes.canon(out);
+        advert.canon(out);
+        last_heard.canon(out);
     }
 }
 
 impl Canon for ContactForecast {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.issued.canon(out);
-        self.opens.canon(out);
-        self.closes.canon(out);
-        self.rate.canon(out);
+        let ContactForecast {
+            issued,
+            opens,
+            closes,
+            rate,
+        } = self;
+        issued.canon(out);
+        opens.canon(out);
+        closes.canon(out);
+        rate.canon(out);
     }
 }
 
 impl Canon for LocalEvent {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.at.canon(out);
-        self.kind.canon(out);
-        self.peer.canon(out);
-        self.job.canon(out);
+        let LocalEvent {
+            at,
+            kind,
+            peer,
+            job,
+        } = self;
+        at.canon(out);
+        kind.canon(out);
+        peer.canon(out);
+        job.canon(out);
     }
 }
 
@@ -225,37 +302,64 @@ impl Canon for Action {
 
 impl Canon for Estimate {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.finish.canon(out);
-        self.staged.canon(out);
-        self.slack.canon(out);
-        self.info_age.canon(out);
-        self.energy_uj.canon(out);
-        self.displaces_local.canon(out);
+        let Estimate {
+            finish,
+            staged,
+            slack,
+            info_age,
+            energy_uj,
+            displaces_local,
+        } = self;
+        finish.canon(out);
+        staged.canon(out);
+        slack.canon(out);
+        info_age.canon(out);
+        energy_uj.canon(out);
+        displaces_local.canon(out);
     }
 }
 
 impl Canon for Candidate {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.id.canon(out);
-        self.action.canon(out);
-        self.estimate.canon(out);
+        let Candidate {
+            id,
+            action,
+            estimate,
+        } = self;
+        id.canon(out);
+        action.canon(out);
+        estimate.canon(out);
     }
 }
 
 impl Canon for LocalRecord {
     fn canon(&self, out: &mut Vec<u8>) {
-        self.schema.canon(out);
-        self.kind.canon(out);
-        self.trigger.canon(out);
-        self.now.canon(out);
-        self.due.canon(out);
-        self.own.canon(out);
-        self.job.canon(out);
-        self.attempts.canon(out);
-        self.peers.canon(out);
-        self.forecasts.canon(out);
-        self.history.canon(out);
-        self.candidates.canon(out);
+        let LocalRecord {
+            schema,
+            kind,
+            trigger,
+            now,
+            due,
+            own,
+            job,
+            attempts,
+            peers,
+            forecasts,
+            history,
+            candidates,
+        } = self;
+        schema.canon(out);
+        kind.canon(out);
+        trigger.canon(out);
+        now.canon(out);
+        due.canon(out);
+        own.canon(out);
+        job.canon(out);
+        attempts.canon(out);
+        peers.canon(out);
+        forecasts.canon(out);
+        history.canon(out);
+        candidates.canon(out);
     }
 }
 

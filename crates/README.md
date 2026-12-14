@@ -75,20 +75,115 @@ impl Engine {
 }
 ```
 
-### Tensor layout `oal.obs/1`
+### What the menu shows when a worker is paused
 
-One row per pending decision. Trailing dimensions are fixed. Values are finite `f32`, scaled to order one. Column names are exported by the engine (`feature_names`) and learners must treat columns as opaque.
+The estimator is total: it returns for every record, its time arithmetic is checked, and a span the engine reports as `Dur::MAX` (a paused, shed or stalled worker's `service` and `backlog`, own or advertised) is unbounded, so everything derived from it is absent.
+
+- **Paused self** (compute scale 0 in nominal mode: a throttle to 0, or the payload shed at the power reserve). `RunLocal` stays on the menu, because committing to the local queue is still allowed and the job runs when the scale returns. Its `finish`, `staged` and `slack` are absent, and its energy estimate saturates when the payload draw is nonzero. Limited and safe modes never offer `RunLocal`.
+- **Paused peer** (an advert with unbounded `service` or `backlog`, for example a neighbour in safe mode). The offer stays on the menu while the advert shows workers, because the peer can still accept and buffer the input. Its `finish`, `staged` and `slack` are absent; `info_age` and transfer energy are present.
+- **Undeliverable.** `slack` is absent when no ground route is known, or when the route is the node's own contacts and no known contact can carry the whole result between its staging time and the contact's close. A transfer ending exactly at the close counts. A transfer is never assumed to resume across contacts. A neighbour's advertised return has an opening and no close, so a result handed to it is assumed to go at that opening.
+
+### Tensor layout `oal.obs/2`
+
+One row per pending decision. Trailing dimensions are fixed. Every value is a finite `f32` in [-1, 1]. Each column has a name, a one-line meaning and a scale; the layout as built is exported by `oal_contract::tensor::layout_json` and committed as [`oal-contract/fixtures/layout.json`](oal-contract/fixtures/layout.json). Learners must treat columns as opaque.
 
 | Array | Shape, dtype | Contents |
 |---|---|---|
 | `keys` | `[B,3] u64` | Episode index, node asset ID, node-local decision sequence. Routing only. |
-| `self_job` | `[B,32] f32` | Local clock features, deadline slack, own queue and worker, energy and thermal margins, mode, the job in hand |
-| `peers` | `[B,4,12] f32` | Per neighbor alias: link state, dated advertisement, ages, presence bits |
-| `history` | `[B,8,8] f32` | Recent local events, newest last, with presence bit |
-| `candidates` | `[B,8,12] f32` | Per menu entry: action type one-hot, target alias, locally estimated finish, staging and delivery slack, information age, cost |
+| `self_job` | `[B,105] f32` | Squashed clock and time to answer, trigger one-hot, mode one-hot, own queue and workers, own backlog and service with `*_bounded` bits, energy and thermal state with presence bits, provisioned draws, the best known ground route, the job in hand, two forecast slots (opening, close, length, rate, issued age) and four attempt slots (worker, sent age, state one-hot, evidence age, query pending), each with a presence bit |
+| `peers` | `[B,4,27] f32` | Per neighbour alias: link one-hot, rates, delay, own outbound queue, last heard, and the dated advert (sampled and received ages, workers, spare slots, queue, reserved, backlog and service with `*_bounded` bits, ground return and hops), with presence bits |
+| `history` | `[B,8,29] f32` | Recent local events, newest last: age, kind one-hot, peer and job with presence bits |
+| `candidates` | `[B,8,18] f32` | Per menu entry: action one-hot, target alias, duplicate, procedure number, estimated finish, staging and slack each with a presence bit, information age with a presence bit, energy, displaces local work |
 | `valid` | `[B,8] bool` | Eligible menu entries. Padding is false. |
 
-A choice is a menu index in `0..8`, or `-1` to abstain. Overflow beyond four peers or eight candidates is logged, never silently dropped from the physical world.
+Scales: a flag is 0 or 1; a signed quantity `x` (times are taken relative to the decision time) is `x/(|x|+k)`; a count or size `n` is `n/(n+k)`; a fraction in parts per million is clamped to [0, 1]; an alias `a` is `(a+1)/4`, 0 for none. Each column's `k` is in the layout. A value column is 0 whenever its presence or `*_bounded` column is 0, so absent and zero never collide. The schema digest covers the layout name, every block shape and every column name and scale.
+
+A choice is a menu index in `0..8`, or `-1` to abstain. Overflow beyond four peers or eight candidates is logged, never silently dropped from the physical world. The current menu rules build at most `2 + 4` entries (run here, one offer or query per peer, defer), so the last two candidate rows are padding until procedures are offered.
+
+### The record in each codec
+
+Every field of a `LocalRecord`, by the JSON path `to_json` emits (use these names; `[]` is every element of a list), against the text and tensor codecs. JSON is derived from the record structs and the canonical bytes write every field in declaration order, so both carry every field. The canonical, text and tensor encoders name every field of every record struct, so a new field does not compile until each has a decision, and `oal-contract/tests/codec_parity.rs` checks that this table covers every field and that changing a field changes the text and the tensor columns listed. The routing key (`DecisionKey`) is in no codec. Machine-readable fixtures for consumers outside Rust, with the field names to use, are in [`oal-contract/fixtures/`](oal-contract/fixtures/README.md).
+
+<!-- record-codec-table:begin (generated by crates/oal-contract/tests/codec_parity.rs) -->
+
+| JSON field | Text | Tensor |
+|---|---|---|
+| `schema` | `oal.record/N` header | none: fixed by the layout version; `validate` admits one schema |
+| `kind` | header word (`placement`) | none: one kind; a second kind needs its own layout |
+| `trigger` | `trigger=` | `self_job.trigger_*` |
+| `now` | `now=`; every age is taken from it | `self_job.clock` |
+| `due` | `due=` | `self_job.due_in` |
+| `own.mode` | `self mode=` | `self_job.mode_*` |
+| `own.config_gen` | `gen=` | `self_job.config_gen` |
+| `own.workers` | `self workers=` | `self_job.workers` |
+| `own.busy` | `busy=` | `self_job.busy` |
+| `own.queue_len` | `self queue=` | `self_job.queue_len` |
+| `own.backlog` | `self backlog=` (`unbounded` when paused) | `self_job.backlog_bounded`, `self_job.backlog` |
+| `own.service` | `self service=` (`unbounded` when paused) | `self_job.service_bounded`, `self_job.service` |
+| `own.throttle_ppm` | `throttle=` | `self_job.throttle` |
+| `own.soc_ppm` | `soc=` (`-` when not sensed) | `self_job.soc_present`, `self_job.soc` |
+| `own.reserve_ppm` | `reserve=` | `self_job.reserve` |
+| `own.temp_mk` | `temp=` (`-` when not sensed) | `self_job.temp_present`, `self_job.temp_margin` |
+| `own.hot_limit_mk` | `hot_limit=` | `self_job.hot_limit`, `self_job.temp_margin` |
+| `own.storage_free` | `storage_free=` | `self_job.storage_free` |
+| `own.terminals_free` | `terminals_free=` | `self_job.terminals_free` |
+| `own.staged_results` | `staged=` | `self_job.staged_results` |
+| `own.unplaced` | `unplaced=` | `self_job.unplaced` |
+| `own.lease` | `lease=` | `self_job.lease` |
+| `own.payload_mw` | `payload=` | `self_job.payload_power` |
+| `own.radio_mw` | `radio=` | `self_job.radio_power` |
+| `job.alias` | `job jN` | `history.is_job_in_hand` |
+| `job.value` | `value=` | `self_job.job_value` |
+| `job.deadline` | `deadline=` | `self_job.deadline_in` |
+| `job.input_bytes` | `input=` | `self_job.input_bytes` |
+| `job.result_bytes` | `result=` | `self_job.result_bytes` |
+| `job.work` | `work=` | `self_job.work` |
+| `job.held_since` | `held_since=` | `self_job.held_age` |
+| `job.copies_outstanding` | `copies=` | `self_job.copies_outstanding` |
+| `attempts[].peer` | `attempt at=` (`self` for local) | `self_job.attempt*_local`, `self_job.attempt*_peer` |
+| `attempts[].sent` | `sent=` | `self_job.attempt*_sent_age` |
+| `attempts[].state` | `state=` | `self_job.attempt*_unknown`, `self_job.attempt*_confirmed`, `self_job.attempt*_denied`, `self_job.attempt*_completed` |
+| `attempts[].evidence_at` | `evidence=` (`-` when none) | `self_job.attempt*_evidence_present`, `self_job.attempt*_evidence_age` |
+| `attempts[].query_pending` | `query_pending=` | `self_job.attempt*_query_pending` |
+| `peers[].alias` | `peer pN` | row index of `peers` |
+| `peers[].link` | `link=` | `peers.link_*` |
+| `peers[].rate_out` | `out=` | `peers.rate_out` |
+| `peers[].rate_in` | `in=` | `peers.rate_in` |
+| `peers[].delay` | `delay=` | `peers.delay` |
+| `peers[].out_queue_bytes` | `queued=` | `peers.out_queue_bytes` |
+| `peers[].inflight` | `inflight=` | `peers.inflight` |
+| `peers[].pending` | `pending=` | `peers.pending` |
+| `peers[].pending_bytes` | `pending_bytes=` | `peers.pending_bytes` |
+| `peers[].advert` | `advert(...)` or `advert=-` | `peers.advert_present` |
+| `peers[].advert.sampled` | `sampled=` and `age=` | `peers.advert_age` |
+| `peers[].advert.received` | `received=` | `peers.advert_received_age` |
+| `peers[].advert.workers` | advert `workers=` | `peers.workers` |
+| `peers[].advert.spare_slots` | `spare=` | `peers.spare_slots` |
+| `peers[].advert.queue` | advert `queue=` | `peers.queue` |
+| `peers[].advert.reserved` | `reserved=` | `peers.reserved` |
+| `peers[].advert.backlog` | advert `backlog=` (`unbounded` when paused) | `peers.backlog_bounded`, `peers.backlog` |
+| `peers[].advert.service` | advert `service=` (`unbounded` when paused) | `peers.service_bounded`, `peers.service` |
+| `peers[].advert.ground_eta` | `eta=` (`-` when none) | `peers.eta_present`, `peers.eta_in` |
+| `peers[].advert.ground_hops` | `hops=` | `peers.hops` |
+| `peers[].last_heard` | `heard=` (`-` when never) | `peers.heard_present`, `peers.heard_age` |
+| `forecasts[].issued` | `issued=` | `self_job.forecast*_issued_age` |
+| `forecasts[].opens` | `opens=` | `self_job.forecast*_opens_in`, `self_job.forecast*_length` |
+| `forecasts[].closes` | `closes=` | `self_job.forecast*_closes_in`, `self_job.forecast*_length` |
+| `forecasts[].rate` | `rate=` | `self_job.forecast*_rate` |
+| `history[].at` | `event at=` | `history.age` |
+| `history[].kind` | event kind word | `history.kind_*` |
+| `history[].peer` | event `pN` | `history.has_peer`, `history.peer` |
+| `history[].job` | event `jN` | `history.has_job`, `history.is_job_in_hand` |
+| `candidates[].id` | `option N` | row index of `candidates` |
+| `candidates[].action` | `option N <action>` | `candidates.run_local`, `candidates.offer`, `candidates.query`, `candidates.defer`, `candidates.procedure`, `candidates.target`, `candidates.duplicate`, `candidates.procedure_id` |
+| `candidates[].estimate.finish` | `finish=` (`-` when absent) | `candidates.finish_present`, `candidates.finish_in` |
+| `candidates[].estimate.staged` | `staged=` (`-` when absent) | `candidates.staged_present`, `candidates.staged_in` |
+| `candidates[].estimate.slack` | `slack=` (`-` when absent) | `candidates.slack_present`, `candidates.slack` |
+| `candidates[].estimate.info_age` | `age=` (`-` when absent) | `candidates.info_age_present`, `candidates.info_age` |
+| `candidates[].estimate.energy_uj` | `energy=` | `candidates.energy` |
+| `candidates[].estimate.displaces_local` | `displaces=` | `candidates.displaces_local` |
+
+<!-- record-codec-table:end -->
 
 ### Python environment `oal_engine.BatchEnv`
 

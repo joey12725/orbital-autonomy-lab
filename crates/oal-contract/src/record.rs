@@ -63,6 +63,23 @@ pub enum Trigger {
     Revalidate,
 }
 
+impl Trigger {
+    /// Every trigger, in declaration order: the order of the tensor one-hot columns.
+    pub const ALL: [Trigger; 11] = [
+        Trigger::Release,
+        Trigger::Advert,
+        Trigger::WorkerIdle,
+        Trigger::Deny,
+        Trigger::ReceiptTimeout,
+        Trigger::StatusReply,
+        Trigger::QueryTimeout,
+        Trigger::RetryDeadline,
+        Trigger::LinkChange,
+        Trigger::Continue,
+        Trigger::Revalidate,
+    ];
+}
+
 /// Operating mode of the node as it knows it.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -256,6 +273,33 @@ impl LocalEventKind {
     /// Number of kinds, for scaling ordinal codes.
     pub const COUNT: u8 = 23;
 
+    /// Every kind, in declaration order, so `ALL[k.code()] == k`.
+    pub const ALL: [LocalEventKind; LocalEventKind::COUNT as usize] = [
+        Self::Released,
+        Self::Started,
+        Self::Finished,
+        Self::OfferSent,
+        Self::Accepted,
+        Self::Denied,
+        Self::InputSent,
+        Self::InputCommitted,
+        Self::Receipt,
+        Self::ReceiptTimeout,
+        Self::QuerySent,
+        Self::StatusReply,
+        Self::QueryTimeout,
+        Self::RetryDeadline,
+        Self::ResultStaged,
+        Self::ResultSent,
+        Self::ResultReceived,
+        Self::LinkUp,
+        Self::LinkDown,
+        Self::Advert,
+        Self::ModeChange,
+        Self::Throttle,
+        Self::Decided,
+    ];
+
     /// A stable ordinal code.
     pub fn code(self) -> u8 {
         self as u8
@@ -341,7 +385,12 @@ impl LocalRecord {
         {
             return Err("record exceeds a fixed bound".into());
         }
-        if self.peers.iter().any(|p| p.alias.0 as usize >= MAX_PEERS) {
+        let outside = |a: Option<PeerAlias>| a.is_some_and(|a| a.0 as usize >= MAX_PEERS);
+        if self.peers.iter().any(|p| outside(Some(p.alias)))
+            || self.attempts.iter().any(|a| outside(a.peer))
+            || self.history.iter().any(|e| outside(e.peer))
+            || self.candidates.iter().any(|c| outside(c.action.peer()))
+        {
             return Err("peer alias outside the record".into());
         }
         if self.peers.windows(2).any(|w| w[0].alias >= w[1].alias) {
@@ -356,5 +405,68 @@ impl LocalRecord {
             return Err("candidate id must equal its index".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new variant fails to compile here until it is placed in `ALL` and, through `ALL`, in
+    /// the tensor one-hot columns.
+    fn trigger_index(t: Trigger) -> usize {
+        match t {
+            Trigger::Release => 0,
+            Trigger::Advert => 1,
+            Trigger::WorkerIdle => 2,
+            Trigger::Deny => 3,
+            Trigger::ReceiptTimeout => 4,
+            Trigger::StatusReply => 5,
+            Trigger::QueryTimeout => 6,
+            Trigger::RetryDeadline => 7,
+            Trigger::LinkChange => 8,
+            Trigger::Continue => 9,
+            Trigger::Revalidate => 10,
+        }
+    }
+
+    fn event_index(k: LocalEventKind) -> usize {
+        use LocalEventKind::*;
+        match k {
+            Released => 0,
+            Started => 1,
+            Finished => 2,
+            OfferSent => 3,
+            Accepted => 4,
+            Denied => 5,
+            InputSent => 6,
+            InputCommitted => 7,
+            Receipt => 8,
+            ReceiptTimeout => 9,
+            QuerySent => 10,
+            StatusReply => 11,
+            QueryTimeout => 12,
+            RetryDeadline => 13,
+            ResultStaged => 14,
+            ResultSent => 15,
+            ResultReceived => 16,
+            LinkUp => 17,
+            LinkDown => 18,
+            Advert => 19,
+            ModeChange => 20,
+            Throttle => 21,
+            Decided => 22,
+        }
+    }
+
+    #[test]
+    fn enum_lists_are_complete_and_in_declaration_order() {
+        for (i, t) in Trigger::ALL.iter().enumerate() {
+            assert_eq!(trigger_index(*t), i);
+        }
+        for (i, k) in LocalEventKind::ALL.iter().enumerate() {
+            assert_eq!(event_index(*k), i);
+            assert_eq!(k.code() as usize, i);
+        }
     }
 }

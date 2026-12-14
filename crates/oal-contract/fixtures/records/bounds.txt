@@ -1,0 +1,24 @@
+oal.record/1 placement trigger=receipt_timeout now=185.000000s due=185.000000s
+self mode=nominal gen=1 workers=1 busy=0 queue=0 backlog=0.000000s service=95.000000s throttle=1.000000 soc=- reserve=0.000000 temp=- hot_limit=0mK storage_free=9995000000B terminals_free=0 staged=0 unplaced=1 lease=2 payload=0mW radio=0mW
+job j0 value=1 deadline=630.000000s input=5000000B result=1000000B work=1.000000 held_since=30.000000s copies=1
+attempt at=p0 sent=40.000000s state=unknown evidence=120.000000s query_pending=0
+peer p0 link=up out=1000000B/s in=1000000B/s delay=40.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=80.000000s age=105.000000s received=120.000000s workers=1 spare=1 queue=0 reserved=1 backlog=0.000000s service=60.000000s eta=- hops=0) heard=120.000000s
+peer p1 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=0.000000s age=185.000000s received=0.000000s workers=1 spare=2 queue=0 reserved=0 backlog=0.000000s service=60.000000s eta=- hops=0) heard=0.000000s
+peer p2 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=0.000000s age=185.000000s received=0.000000s workers=1 spare=2 queue=0 reserved=0 backlog=0.000000s service=60.000000s eta=- hops=0) heard=0.000000s
+peer p3 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=0.000000s age=185.000000s received=0.000000s workers=1 spare=2 queue=0 reserved=0 backlog=0.000000s service=60.000000s eta=- hops=0) heard=0.000000s
+forecast opens=600.000000s closes=630.000000s rate=1000000B/s issued=0.000000s
+forecast opens=660.000000s closes=690.000000s rate=1000000B/s issued=0.000000s
+event at=30.000000s decided j0
+event at=40.000000s advert p0
+event at=40.000000s offer_sent p0 j0
+event at=40.000000s decided p0 j0
+event at=120.000000s advert p0
+event at=120.000000s accepted p0 j0
+event at=125.000000s input_sent p0 j0
+event at=185.000000s receipt_timeout p0 j0
+option 0 run_local finish=280.000000s staged=280.000000s slack=29.000000s age=0.000000s energy=0uJ displaces=0
+option 1 offer p1 duplicate finish=250.000000s staged=251.000000s slack=29.000000s age=185.000000s energy=0uJ displaces=0
+option 2 offer p2 duplicate finish=250.000000s staged=251.000000s slack=29.000000s age=185.000000s energy=0uJ displaces=0
+option 3 offer p3 duplicate finish=250.000000s staged=251.000000s slack=29.000000s age=185.000000s energy=0uJ displaces=0
+option 4 query p0 finish=- staged=- slack=- age=65.000000s energy=0uJ displaces=0
+option 5 defer finish=- staged=- slack=- age=- energy=0uJ displaces=0

@@ -11,7 +11,7 @@
 //! - [`canonical_bytes`]: stable binary, for byte-identity tests and hashing;
 //! - [`to_json`] / [`from_json`]: serde JSON that round-trips;
 //! - [`to_text`]: compact prompt text using aliases only;
-//! - [`to_tensors`]: the fixed `oal.obs/1` arrays, with [`feature_names`] and [`schema_digest`].
+//! - [`to_tensors`]: the fixed `oal.obs/2` arrays, with [`feature_names`] and [`schema_digest`].
 
 pub mod canonical;
 pub mod decision;

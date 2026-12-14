@@ -1,0 +1,10 @@
+oal.record/1 placement trigger=release now=10.000000s due=10.000000s
+self mode=nominal gen=1 workers=1 busy=0 queue=0 backlog=0.000000s service=95.000000s throttle=1.000000 soc=- reserve=0.000000 temp=- hot_limit=0mK storage_free=9995000000B terminals_free=3 staged=0 unplaced=1 lease=2 payload=0mW radio=0mW
+job j0 value=1 deadline=630.000000s input=5000000B result=1000000B work=1.000000 held_since=10.000000s copies=0
+peer p0 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=0.000000s age=10.000000s received=0.000000s workers=1 spare=2 queue=0 reserved=0 backlog=0.000000s service=60.000000s eta=- hops=0) heard=0.000000s
+event at=0.000000s link_up p0
+event at=0.000000s advert p0
+event at=10.000000s released j0
+option 0 run_local finish=105.000000s staged=- slack=- age=0.000000s energy=0uJ displaces=0
+option 1 offer p0 finish=75.000000s staged=- slack=- age=10.000000s energy=0uJ displaces=0
+option 2 defer finish=- staged=- slack=- age=- energy=0uJ displaces=0
