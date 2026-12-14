@@ -76,12 +76,14 @@ def test_ranker_demonstrations_fork_the_native_env():
     assert np.all((on >= 0) & (on <= 1))
 
 
+# Wider than the contract layout (oal.obs/2: self 105, peers 4x27, history 8x29,
+# candidates 8x18) in every block.
 WIDE = {
     "keys": (3,),
-    "self_job": (40,),
-    "peers": (6, 15),
-    "history": (10, 9),
-    "candidates": (11, 14),
+    "self_job": (110,),
+    "peers": (6, 30),
+    "history": (10, 31),
+    "candidates": (11, 20),
     "valid": (11,),
 }
 
@@ -91,7 +93,7 @@ def test_learners_size_themselves_from_a_wider_layout():
     assert obs_shapes(env) == WIDE
     b = env.reset([1, 2])
     b.validate(env.shapes)
-    assert b.self_job.shape[1:] == (40,) and b.candidates.shape[1:] == (11, 14)
+    assert b.self_job.shape[1:] == (110,) and b.candidates.shape[1:] == (11, 20)
     assert not b.valid[:, 8:].any(), "padding is never valid"
     for recurrent in (False, True):
         net = build_net(0, 32, recurrent, 16, feature_names=env.feature_names, shapes=env.shapes)
@@ -102,12 +104,12 @@ def test_learners_size_themselves_from_a_wider_layout():
         return MockSplitEnv(n, shapes=WIDE)
 
     ddqn = DDQNTrainer(wide_factory, DDQNConfig(episodes_per_wave=2, learning_starts=8), 0)
-    assert ddqn.replay.data["candidates"].shape[1:] == (11, 14)
+    assert ddqn.replay.data["candidates"].shape[1:] == (11, 20)
     assert ddqn.iteration()["transitions"] > 0
     assert IPPOTrainer(wide_factory, IPPOConfig(episodes_per_wave=2), 0).iteration()
     cfg = DemoConfig(k_continuations=2, sample_prob=0.5, seed=0, max_samples_per_episode=1)
     ds = generate_demonstrations(wide_factory, [3, 4], cfg)
-    assert ds.candidates.shape[1:] == (11, 14) and ds.forked.shape[1] == 11
+    assert ds.candidates.shape[1:] == (11, 20) and ds.forked.shape[1] == 11
     ens, _ = train_ranker(ds, RankerConfig(epochs=2, hidden=8, members=2), seed=0)
     choices = RankerPolicy(ens).act(b)
     assert choices.shape == (len(b),)

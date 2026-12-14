@@ -26,7 +26,9 @@ from .request import (
     ABSTAIN,
     build_request,
     cache_key,
+    contract_record_text,
     input_token_bound,
+    is_contract_record,
     menu_validity,
     parse_action,
     request_hash,
@@ -268,6 +270,15 @@ class HostedClient:
         self.now = now
 
     def request_for(self, record_text: str) -> dict:
+        """The request for one record. Anything claiming to be an engine record is checked
+        first (`contract_record_text`): the engine's field names, and no routing key, asset
+        ID or seed anywhere in it."""
+        try:
+            parsed = json.loads(record_text)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if is_contract_record(parsed):
+            record_text = contract_record_text(record_text)
         return build_request(
             self.model,
             record_text,

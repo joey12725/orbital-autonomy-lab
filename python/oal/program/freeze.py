@@ -1,0 +1,269 @@
+"""The program freeze record (protocol section 1.3; decision record, amendment 1).
+
+    python -m oal.program.freeze --mode eval [--runs runs/program] [--oal-bin PATH]
+
+Writes ``<runs>/freeze.json`` (``freeze-dev.json`` for a development run) before any scored
+row. It records the git revision, the lock-file hashes, the native module and binary hashes,
+the observation schema digest, the seed registry hash, the frozen policy files, the protocol
+hash, the analysis code hash and the machine. The evaluation freeze refuses a dirty work tree
+(``OAL_ALLOW_DIRTY=1`` overrides and the record then says ``frozen: false``).
+
+Every run and resumed shard is bound to one fingerprint: the hash of everything above except
+the machine and the times. A second call with the same fingerprint records a resume; a call
+with a different fingerprint is refused (exit 3), so a run is never silently resumed against a
+different build, schema, seed registry, policy or protocol.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+SCHEMA = "oal.program.freeze/1"
+ANALYSIS_CODE = (
+    "python/oal/program",
+    "python/oal/stats",
+    "python/oal/report",
+)
+FROZEN_FILES = (
+    "experiments/program/seeds.toml",
+    "experiments/program/a_policies.toml",
+    "experiments/program/frozen",
+    "scenarios/families/prereg-a",
+    "scenarios/families/prereg-b-light.toml",
+    "scenarios/families/prereg-b-heavy.toml",
+    "scenarios/mission-e.toml",
+)
+
+
+class FreezeError(RuntimeError):
+    """The freeze cannot be written: dirty tree, mismatched schema or changed inputs."""
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree_hash(root: Path, rel: str) -> dict[str, str]:
+    """sha256 of every file under ``rel`` (a file or a directory), by repository path."""
+    p = root / rel
+    if p.is_file():
+        return {rel: _sha(p)}
+    if not p.is_dir():
+        return {}
+    return {
+        str(f.relative_to(root)): _sha(f)
+        for f in sorted(p.rglob("*"))
+        if f.is_file() and "__pycache__" not in f.parts
+    }
+
+
+def digest(mapping: Mapping[str, str]) -> str:
+    """One sha256 over a sorted path → hash mapping."""
+    h = hashlib.sha256()
+    for k in sorted(mapping):
+        h.update(f"{k}\0{mapping[k]}\n".encode())
+    return h.hexdigest()
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def dirty_paths(root: Path) -> list[str]:
+    """Uncommitted changes of the work tree (untracked files included)."""
+    return [ln for ln in git(root, "status", "--porcelain").splitlines() if ln.strip()]
+
+
+def native_module() -> dict:
+    """Hash and schema digest of the importable native module ``oal_engine``, or the reason
+    it is unavailable."""
+    spec = importlib.util.find_spec("oal_engine")
+    if spec is None or not spec.origin:
+        return {"available": False, "reason": "oal_engine is not importable"}
+    out: dict = {"available": True, "path": spec.origin, "sha256": _sha(Path(spec.origin))}
+    try:
+        from ..env import native_layout
+
+        out["schema_digest"] = native_layout().get("schema_digest")
+    except Exception as e:  # noqa: BLE001 - recorded, and checked by the caller
+        out["schema_error"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def machine() -> dict:
+    info = {
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+        "python": platform.python_version(),
+    }
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                info["cpu_model"] = line.split(":", 1)[1].strip()
+                break
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith(("MemTotal", "MemAvailable")):
+                k, v = line.split(":")
+                info[k.strip().lower() + "_kib"] = int(v.split()[0])
+    except OSError:
+        pass
+    return info
+
+
+def build_record(
+    mode: str,
+    *,
+    root: Path = REPO,
+    oal_bin: Path | None = None,
+    allow_dirty: bool = False,
+    decision_record: Path | None = None,
+    workers: int | None = None,
+) -> dict:
+    """The freeze record for ``mode`` (dev or eval). Raises :class:`FreezeError` when the
+    evaluation tree is dirty or the native schema differs from the committed layout."""
+    if mode not in ("dev", "eval"):
+        raise ValueError("mode is dev or eval")
+    dirty = dirty_paths(root)
+    if dirty and mode == "eval" and not allow_dirty:
+        raise FreezeError(
+            f"the evaluation freeze needs a clean work tree; {len(dirty)} uncommitted change(s), "
+            f"first: {dirty[0].strip()}"
+        )
+    layout = json.loads((root / "crates/oal-contract/fixtures/layout.json").read_text())
+    native = native_module()
+    if native.get("schema_digest") and native["schema_digest"] != layout.get("schema_digest"):
+        raise FreezeError(
+            f"native schema {native['schema_digest']} differs from the committed layout "
+            f"{layout.get('schema_digest')}"
+        )
+    if mode == "eval" and not native.get("schema_digest"):
+        raise FreezeError(f"the evaluation freeze needs the native module: {native}")
+    frozen: dict[str, str] = {}
+    for rel in FROZEN_FILES:
+        frozen.update(tree_hash(root, rel))
+    code: dict[str, str] = {}
+    for rel in ANALYSIS_CODE:
+        code.update({k: v for k, v in tree_hash(root, rel).items() if k.endswith(".py")})
+    binaries = {}
+    if oal_bin is not None:
+        for name in ("oal", "oal-mission"):
+            p = Path(oal_bin).parent / name
+            if p.exists():
+                binaries[name] = _sha(p)
+    inputs = {
+        "git_revision": git(root, "rev-parse", "HEAD"),
+        "cargo_lock_sha256": _sha(root / "Cargo.lock"),
+        "uv_lock_sha256": _sha(root / "python" / "uv.lock"),
+        "native_module_sha256": native.get("sha256"),
+        "binaries_sha256": binaries,
+        "schema_digest": layout.get("schema_digest"),
+        "layout_sha256": _sha(root / "crates/oal-contract/fixtures/layout.json"),
+        "seed_registry_sha256": _sha(root / "experiments/program/seeds.toml"),
+        "frozen_files": frozen,
+        "frozen_files_digest": digest(frozen),
+        "protocol_sha256": _sha(root / "docs/preregistration.md"),
+        "analysis_code_digest": digest(code),
+        "decision_record_sha256": _sha(decision_record) if decision_record else None,
+    }
+    fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return {
+        "schema": SCHEMA,
+        "protocol": "OAL-CPU-01",
+        "mode": mode,
+        "frozen": mode == "eval" and not dirty,
+        "work_tree_clean": not dirty,
+        "dirty_paths": dirty[:50],
+        **inputs,
+        "native_module": native,
+        "fingerprint": fingerprint,
+        "machine": machine(),
+        "workers": workers,
+        "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "resumes": [],
+    }
+
+
+def freeze_path(runs: Path, mode: str) -> Path:
+    return runs / ("freeze.json" if mode == "eval" else "freeze-dev.json")
+
+
+def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
+    """Write the record, or record a resume when the same fingerprint is already frozen.
+    Raises :class:`FreezeError` on a different fingerprint. Returns the path and
+    ``"written"`` or ``"resumed"``."""
+    path = freeze_path(runs, record["mode"])
+    runs.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        old = json.loads(path.read_text())
+        if old.get("fingerprint") != record["fingerprint"]:
+            changed = sorted(
+                k
+                for k in record
+                if k in old
+                and k not in ("machine", "created_utc", "resumes", "fingerprint", "workers")
+                and old[k] != record[k]
+            )
+            if record["mode"] == "dev":
+                old_path = path.with_name(f"freeze-dev.{old.get('created_utc', 'old')}.json")
+                path.rename(old_path)
+            else:
+                raise FreezeError(
+                    f"{path} was frozen with fingerprint {old.get('fingerprint', '?')[:16]}; "
+                    f"this build differs ({', '.join(changed) or 'inputs'}). A held-out run is "
+                    "never resumed against a different build."
+                )
+        else:
+            old.setdefault("resumes", []).append(
+                {"utc": record["created_utc"], "machine": record["machine"]}
+            )
+            path.write_text(json.dumps(old, indent=2) + "\n")
+            return path, "resumed"
+    path.write_text(json.dumps(record, indent=2) + "\n")
+    return path, "written"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mode", choices=("dev", "eval"), required=True)
+    ap.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
+    ap.add_argument("--oal-bin", type=Path, default=None)
+    ap.add_argument("--decision-record", type=Path, default=None)
+    ap.add_argument("--workers", type=int, default=None)
+    args = ap.parse_args(argv)
+    try:
+        rec = build_record(
+            args.mode,
+            oal_bin=args.oal_bin,
+            allow_dirty=os.environ.get("OAL_ALLOW_DIRTY") == "1",
+            decision_record=args.decision_record,
+            workers=args.workers,
+        )
+        path, how = write_freeze(args.runs, rec)
+    except FreezeError as e:
+        print(f"freeze refused: {e}", file=sys.stderr)
+        return 3
+    print(f"{how} {path}: commit {rec['git_revision'][:12]}, fingerprint {rec['fingerprint'][:16]}")
+    if not rec["frozen"]:
+        print("   not frozen: development run or dirty work tree", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

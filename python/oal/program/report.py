@@ -1,0 +1,1449 @@
+"""The evidence package of protocol OAL-CPU-01: one self-contained HTML report.
+
+    python -m oal.program.report --runs runs/program --out runs/program/report.html
+
+Reads, and never writes into, the run directories ``<runs>/<letter>/<dev|eval>/`` of
+Experiments A to F, the freeze manifest (``freeze.json``, or ``freeze-dev.json`` for a
+development run), the run plan (``plan.json`` / ``plan-dev.json``), the gate record
+(``gates.json`` / ``gates-dev.json``) and the protocol (docs/preregistration.md). Writes one
+HTML file with no network reference and no external asset.
+
+Each experiment is asked for the study interface of :mod:`oal.program` (status, tables,
+figures, claims, limits). A, B and E already analyse their runs under other names;
+:class:`AStudy`, :class:`BStudy` and :class:`EStudy` are thin shims over their written
+outputs. C, D and F are imported as ``oal.program.c_judgment``, ``d_rl`` and
+``f_corpus`` when they exist and implement the interface; otherwise they are reported as
+not run, with the reason.
+
+Statuses follow the author's not-available table (decision record, "Conditions for
+not-available verdicts") literally: an absent runner or an unmet entry gate means **not
+run** for evaluation; development seeds alone mean **development only**; missing assigned
+rows mean **incomplete**. A section that is not complete shows no confirmatory verdict.
+Mock-environment rows are refused by the loader: the report will not build while any run
+directory holds a row whose ``backend`` is ``mock``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import importlib
+import io
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from html import escape
+from pathlib import Path
+from typing import ClassVar
+
+from ..report.html import CSS
+from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
+
+REPO = Path(__file__).resolve().parents[3]
+PROTOCOL = REPO / "docs" / "preregistration.md"
+LETTERS = ("a", "b", "c", "d", "e", "f")
+SPLITS = ("eval", "dev")
+EVIDENCE_TEXT = {
+    "measured": "Measured on this machine: elapsed time, throughput, memory.",
+    "simulated": "Simulated: outcomes of completed native-engine episodes under the declared "
+    "synthetic scenario distribution.",
+    "illustrative": "Illustrative: arithmetic fixtures, authored incidents, hypothetical "
+    "resource assumptions and planning calculations.",
+    "pilot": "Pilot / harness check: limited training, integration or feasibility runs that "
+    "do not support comparative performance claims.",
+}
+STATE_TEXT = {
+    "not_run": "Not run",
+    "development": "Development only",
+    "incomplete": "Incomplete",
+    "complete": "Complete",
+}
+# Entry gates (protocol section 1.2) each experiment needs before evaluation.
+GATES = {
+    "a": ("G0", "G1"),
+    "b": ("G0", "G2"),
+    "c": ("G0", "G3", "G4"),
+    "d": ("G0", "G3"),
+    "e": ("G0", "G5"),
+    "f": ("G0", "G4"),
+}
+
+
+class MockRowsError(ValueError):
+    """A run directory holds mock-environment rows. Mock numbers are harness checks and
+    never enter the report."""
+
+
+# ----------------------------------------------------------------------------- loading
+
+
+def _is_mock(obj: object) -> bool:
+    if not isinstance(obj, Mapping):
+        return False
+    for k in ("backend", "evidence", "env_backend"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip().lower() == "mock":
+            return True
+    return obj.get("is_mock") is True
+
+
+def read_rows(path: str | Path) -> list[dict]:
+    """Every JSON row of a JSONL file. Raises :class:`MockRowsError` on a mock row. A final
+    line cut short by an interrupted write is skipped, as the runners do."""
+    path = Path(path)
+    rows: list[dict] = []
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                continue
+            raise ValueError(f"{path}:{i + 1}: not JSON") from None
+        if _is_mock(row):
+            raise MockRowsError(
+                f"{path}:{i + 1}: mock-environment row; mock numbers are not results"
+            )
+        rows.append(row)
+    return rows
+
+
+def scan_rows(path: str | Path) -> int:
+    """Count the rows of a JSONL file without keeping them, refusing mock rows. Only lines
+    that mention ``mock`` are parsed, so a large file scans at disk speed."""
+    n = 0
+    with Path(path).open("rb") as fh:
+        for i, line in enumerate(fh, start=1):
+            if not line.strip():
+                continue
+            n += 1
+            if b"mock" in line:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if _is_mock(row):
+                    raise MockRowsError(
+                        f"{path}:{i}: mock-environment row; mock numbers are not results"
+                    )
+    return n
+
+
+def check_run_dir(run_dir: Path) -> int:
+    """Refuse a run directory holding any mock row or mock run manifest. Returns the number
+    of JSONL rows scanned. Trace directories are skipped (they hold engine records only)."""
+    total = 0
+    if not run_dir.is_dir():
+        return 0
+    for p in sorted(run_dir.rglob("*")):
+        if "traces" in p.relative_to(run_dir).parts or not p.is_file():
+            continue
+        if p.suffix == ".jsonl":
+            total += scan_rows(p)
+        elif p.suffix == ".json" and p.stat().st_size < 64 << 20:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if _is_mock(doc):
+                raise MockRowsError(f"{p}: mock-environment run manifest")
+    return total
+
+
+def _json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------------- protocol
+
+
+@dataclass(frozen=True)
+class ProtocolSection:
+    letter: str
+    number: int
+    title: str
+    question: str
+    evidence: str
+    cannot: str
+
+
+def protocol_sections(text: str) -> dict[str, ProtocolSection]:
+    """Experiment sections of the protocol by lower-case letter: the question and
+    hypothesis block, the ``**Evidence:**`` line and the ``**Cannot establish:**`` line."""
+    out: dict[str, ProtocolSection] = {}
+    heads = list(re.finditer(r"^## (\d+)\. Experiment ([A-F]) — (.+)$", text, flags=re.MULTILINE))
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        nxt = re.search(r"^## ", text[m.end() : end], flags=re.MULTILINE)
+        body = text[m.end() : m.end() + nxt.start()] if nxt else text[m.end() : end]
+        q = re.search(
+            r"^### Question and hypothesis\n(.*?)(?=^### |\Z)", body, flags=re.MULTILINE | re.DOTALL
+        )
+        ev = re.search(r"^\*\*Evidence:\*\*\s*(.+)$", body, flags=re.MULTILINE)
+        cn = re.search(r"^\*\*Cannot establish:\*\*\s*(.+)$", body, flags=re.MULTILINE)
+        out[m.group(2).lower()] = ProtocolSection(
+            letter=m.group(2),
+            number=int(m.group(1)),
+            title=m.group(3).strip(),
+            question=q.group(1).strip() if q else "",
+            evidence=ev.group(1).strip() if ev else "",
+            cannot=cn.group(1).strip() if cn else "",
+        )
+    return out
+
+
+@dataclass(frozen=True)
+class DeviationLog:
+    """Section 12 of the protocol: its preamble, and its table (header and rows) when
+    entries have been appended, else its plain paragraphs."""
+
+    preamble: str
+    header: tuple[str, ...] = ()
+    rows: tuple[tuple[str, ...], ...] = ()
+    paragraphs: tuple[str, ...] = ()
+
+
+def _cells(line: str) -> tuple[str, ...]:
+    return tuple(c.strip() for c in line.strip().strip("|").split("|"))
+
+
+def parse_deviation_log(text: str) -> DeviationLog:
+    """Parse section 12 ("Deviation log") of the protocol. Entries appended as a Markdown
+    table (the decision record's form) become rows; anything else stays paragraphs."""
+    m = re.search(r"^## 12\. Deviation log\s*$(.*)", text, flags=re.MULTILINE | re.DOTALL)
+    if not m:
+        raise ValueError("the protocol has no section 12 (Deviation log)")
+    body = m.group(1)
+    nxt = re.search(r"^## ", body, flags=re.MULTILINE)
+    if nxt:
+        body = body[: nxt.start()]
+    lines = body.strip().splitlines()
+    table_start = next((i for i, ln in enumerate(lines) if ln.lstrip().startswith("|")), None)
+    if table_start is None:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
+        return DeviationLog(preamble=paras[0] if paras else "", paragraphs=tuple(paras[1:]))
+    preamble = " ".join(ln.strip() for ln in lines[:table_start] if ln.strip())
+    header = _cells(lines[table_start])
+    rows = []
+    for ln in lines[table_start + 2 :]:
+        if not ln.lstrip().startswith("|"):
+            break
+        cells = _cells(ln)
+        rows.append(cells + ("",) * (len(header) - len(cells)))
+    trailing = [ln.strip() for ln in lines[table_start + 2 + len(rows) :] if ln.strip()]
+    return DeviationLog(
+        preamble=preamble, header=header, rows=tuple(rows), paragraphs=tuple(trailing)
+    )
+
+
+def inline_md(text: str) -> str:
+    """Escape, then render the protocol's inline Markdown: bold, italics, code, and
+    ``\\(...\\)`` maths as plain text."""
+    t = escape(text)
+    t = re.sub(r"\\\((.+?)\\\)", r"\1", t)
+    t = re.sub(r"`([^`]+)`", r"<code>\1</code>", t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
+    t = re.sub(r"(?<![*\w])\*([^*]+)\*(?!\*)", r"<em>\1</em>", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", t)
+    return t
+
+
+# ----------------------------------------------------------------------------- studies
+
+# The pre-registered decision rules, quoted in short from the protocol's analysis sections.
+DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "a": (
+        (
+            "Primary hypothesis (section 2)",
+            (
+                "A method qualifies as a useful near-best rule when its mean gain is at least 5 "
+                "points over local-only and over static placement, both Bonferroni-adjusted "
+                "(1 − 0.05/15) paired lower bounds exceed zero, it has zero hard violations, and "
+                "its adjusted lower bound against the highest-mean eligible rule is at least −2 "
+                "points. Supported when at least one adaptive rule qualifies."
+            ),
+        ),
+    ),
+    "b": (
+        (
+            "Demonstrated ranges (section 3)",
+            (
+                "Per policy × workload × relay × deadline mode, walk the gaps 0, 10, 30, 60, 120 "
+                "and 240 minutes from zero. A gap passes when its exact two-sided Clopper–Pearson "
+                "lower bound at family size 192 is at least 95% (≥627/640). The range stops at the "
+                "first failure; if zero fails, no demonstrated range. Fixed deadlines are "
+                "principal."
+            ),
+        ),
+        (
+            "Primary hypothesis (section 3)",
+            (
+                "Deadline-aware querying maintains a longer demonstrated service range than "
+                "unconditional trust or ordinary querying in at least one stressed regime. "
+                "Differing endpoints alone do not establish superiority."
+            ),
+        ),
+    ),
+    "c": (
+        (
+            "Useful judgment (section 4)",
+            (
+                "All of: contrast 1 (full ranker − R*age) meets the 5-point improvement rule; "
+                "contrasts 2 (full − no freshness) and 3 (full − no neighbour messages) have lower "
+                "bounds above zero; contrast 4 (stale misleading cells) and contrast 5 (difference "
+                "in advantage, stale misleading − fresh accurate) are positive with lower bounds "
+                "above zero; no hard violations. 99% simultaneous paired intervals per contrast."
+            ),
+        ),
+    ),
+    "d": (
+        (
+            "Pilot report (section 5)",
+            (
+                "No preregistered ordering hypothesis. Three methods × trainer seeds 3101–3103 at "
+                "1,000,000 submitted decisions each; initial and final greedy evaluation and R* on "
+                "the same 256 parents; descriptive 95% intervals. No ranking."
+            ),
+        ),
+    ),
+    "e": (
+        (
+            "Storage effect, primary (section 6)",
+            (
+                "Nominal periodic 1.25 − 1.00: a positive storage effect requires a positive "
+                "98.33% (1 − 0.05/3) paired-parent lower bound, with every arm converged on all "
+                "64 evaluation parents. Whether the estimate reaches 5 points is reported as "
+                "engineering relevance."
+            ),
+        ),
+        (
+            "Storage 1.00 − 0.75 and the storage-by-cooling interaction (section 6)",
+            (
+                "Same rule for 1.00 − 0.75. A negative 98.33% upper bound for the interaction "
+                "supports attenuation under tighter cooling; a mechanism also needs observed "
+                "thermal throttling or lost thermal service."
+            ),
+        ),
+    ),
+    "f": (
+        (
+            "CPU go/no-go (section 7)",
+            (
+                "The rental is eligible only when every dataset, pipeline and rental-control check "
+                "of section 7 passes. Unattempted checks are unverified, failed checks failed; "
+                "both mean no-go under G6. No GPU and no paid API tonight."
+            ),
+        ),
+    ),
+}
+# Evidence label of each experiment's outcomes.
+EVIDENCE_OF = {"a": "simulated", "b": "simulated", "c": "simulated", "d": "pilot"}
+EVIDENCE_OF.update({"e": "simulated", "f": "measured"})
+RUNNERS = {letter: f"run_{letter}.sh" for letter in LETTERS}
+MODULES = {
+    "a": "a_rules",
+    "b": "b_gaps",
+    "c": "c_judgment",
+    "d": "d_rl",
+    "e": "e_mission",
+    "f": "f_corpus",
+}
+
+
+def not_available(letter: str, status: Status, why: str | None = None) -> list[Claim]:
+    label = STATE_TEXT[status.state].lower()
+    return [
+        Claim(
+            decision=d,
+            rule=r,
+            outcome=NOT_AVAILABLE,
+            evidence=EVIDENCE_OF[letter],
+            study_status=status.state,
+            detail=why or f"{label}: {status.reason}",
+        )
+        for d, r in DECISIONS[letter]
+    ]
+
+
+def _svg_fragment(path: Path, caption: str, evidence: str, state: str) -> Fragment | None:
+    try:
+        svg = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    svg = re.sub(r"<\?xml[^>]*\?>", "", svg).strip()
+    if not svg.startswith("<svg"):
+        return None
+    return Fragment("figure", svg, caption, evidence, state)
+
+
+def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) -> str:
+    th = "".join(
+        f"<th scope=col{' class=num' if i in numeric else ''}>{escape(str(h))}</th>"
+        for i, h in enumerate(header)
+    )
+    body = "".join(
+        "<tr>"
+        + "".join(
+            f"<td{' class=num' if i in numeric else ''}>{escape(str(c))}</td>"
+            for i, c in enumerate(r)
+        )
+        + "</tr>"
+        for r in rows
+    )
+    return f"<table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>"
+
+
+class _Base:
+    letter = ""
+    protocol_text: str = ""
+
+    def __init__(self, protocol_text: str | None = None):
+        self.protocol_text = protocol_text if protocol_text is not None else _protocol_text()
+
+    def limits(self) -> str:
+        sec = protocol_sections(self.protocol_text).get(self.letter)
+        return sec.cannot if sec else ""
+
+
+class AStudy(_Base):
+    """Experiment A from ``run_a.sh`` output: ``rows.jsonl`` and ``analysis/summary.json``
+    (python/oal/program/a_rules.py)."""
+
+    letter = "a"
+
+    def _summary(self, run_dir: Path) -> dict | None:
+        return _json(run_dir / "analysis" / "summary.json")
+
+    def status(self, run_dir: Path) -> Status:
+        rows = run_dir / "rows.jsonl"
+        if not rows.exists():
+            return Status("not_run", {}, "no rows")
+        s = self._summary(run_dir)
+        n_rows = scan_rows(rows)
+        if s is None:
+            return Status("incomplete", {"rows": n_rows}, "rows present but no analysis written")
+        counts = {
+            "parents_planned": int(s.get("parents_planned", 0)),
+            "parents_present": int(s.get("parents_complete", 0)),
+            "rows": n_rows,
+            "missing_cells": int(s.get("missing_cells", 0)),
+        }
+        if s.get("rows_sha256") and s["rows_sha256"] != sha256_file(rows):
+            return Status(
+                "incomplete", counts, "the analysis does not match rows.jsonl", ("stale",)
+            )
+        if s.get("mode") == "development":
+            return Status("development", counts, "development parents (split_dev) only")
+        if s.get("confirmatory") and s.get("mode") == "evaluation":
+            return Status("complete", counts, "complete held-out matrix")
+        q = ("pilot", "archival prefix") if (run_dir / "archive.json").exists() else ("pilot",)
+        return Status("incomplete", counts, str(s.get("status", "incomplete matrix")), q)
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        path = run_dir / "analysis" / "table_a1.csv"
+        if not path.exists():
+            return []
+        rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+        agg = [r for r in rows if r.get("condition", "").startswith("PRIMARY")]
+        cols = (
+            ("policy", "policy"),
+            ("parents", "parents"),
+            ("mean_split_share", "split share"),
+            ("mean_on_time_share", "on-time share"),
+            ("vs_local_pp", "vs local (pp)"),
+            ("vs_static_pp", "vs static (pp)"),
+            ("vs_rstar_pp", "vs R* (pp)"),
+            ("p5_split_share", "p5"),
+            ("bottom5_mean_split_share", "bottom 5%"),
+            ("hard_violations", "violations"),
+            ("reserve_crossings", "reserve crossings"),
+        )
+        html = _table(
+            [c[1] for c in cols],
+            [[r.get(k, "") for k, _ in cols] for r in agg],
+            numeric=set(range(1, len(cols))),
+        )
+        cap = (
+            f"Table A1, primary aggregate (nine ample conditions, weight 1/9 each). Intervals "
+            f"are Bonferroni-adjusted over 15 comparisons. {len(rows)} rows in "
+            f"analysis/table_a1.csv include every condition."
+        )
+        return [Fragment("table", html, cap, "simulated", st)]
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        d = run_dir / "analysis"
+        out = []
+        for name, cap in (
+            ("fig_a1_vs_local.svg", "Figure A1: paired differences against local-only."),
+            ("fig_a1_vs_static.svg", "Figure A1: paired differences against static placement."),
+            ("fig_a3_vs_local.svg", "Figure A3: distribution of paired outcomes, vs local."),
+            ("fig_a3_uncut.svg", "Figure A3: the uncut comparison, shown separately."),
+        ):
+            f = _svg_fragment(d / name, cap, "simulated", st)
+            if f:
+                out.append(f)
+        return out
+
+    def figure_a2_note(self, run_dir: Path) -> str:
+        s = self._summary(run_dir) or {}
+        check = s.get("staging_inclusion") or s.get("a2_nesting")
+        if isinstance(check, Mapping) and check.get("passed") is True:
+            return ""
+        return (
+            "Figure A2 (finished, staged and accepted shares) is withheld: the analysis records "
+            "no passing accepted ⊆ staged ⊆ finished inclusion check by attempt (amendment 5). "
+            "Missing staging evidence blocks Figure A2 independently of the other outputs."
+        )
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("a", st)
+        s = self._summary(run_dir) or {}
+        q = s.get("qualification", {})
+        qual = q.get("qualifying", [])
+        outcome = (
+            "supported: " + ", ".join(qual)
+            if q.get("primary_hypothesis_supported")
+            else "not supported"
+        )
+        d, r = DECISIONS["a"][0]
+        return [Claim(d, r, outcome, "simulated", st.state, str(s.get("verdict", "")))]
+
+    def cost(self, run_dir: Path) -> dict | None:
+        s = self._summary(run_dir) or {}
+        c = s.get("cost")
+        if not c or not c.get("worker_seconds_per_scored_row"):
+            return None
+        return {
+            "seconds_per_unit": float(c["worker_seconds_per_scored_row"]),
+            "unit": "scored row",
+            "threads": int(c.get("workers") or 0),
+            "label": c.get("label", "measured"),
+        }
+
+    def underpowered(self, dev_dir: Path) -> list[str]:
+        """Decisions flagged underpowered before opening: the development sizing (1.34 ×
+        pilot SD) requires more than the 1,024 planned parents."""
+        s = self._summary(dev_dir) or {}
+        ss = s.get("sample_size") or {}
+        out = []
+        for p, v in (ss.get("per_policy") or {}).items():
+            if int(v.get("n", 0)) > 1024:
+                out.append(f"{p} (requires {v['n']} parents)")
+        return out
+
+
+class BStudy(_Base):
+    """Experiment B from ``run_b.sh`` output: ``rows.jsonl`` and ``report/summary.json``
+    (python/oal/program/b_gaps.py)."""
+
+    letter = "b"
+    planned_rows: ClassVar[dict[str, int]] = {"dev": 30 * 192, "eval": 640 * 192}
+
+    def _summary(self, run_dir: Path) -> dict | None:
+        return _json(run_dir / "report" / "summary.json")
+
+    def status(self, run_dir: Path) -> Status:
+        rows = run_dir / "rows.jsonl"
+        if not rows.exists():
+            return Status("not_run", {}, "no rows")
+        n_rows = scan_rows(rows)
+        s = self._summary(run_dir)
+        split = run_dir.name
+        planned = self.planned_rows.get(split, 0)
+        counts = {"rows": n_rows, "rows_planned": planned}
+        if s is None:
+            return Status("incomplete", counts, "rows present but no analysis written")
+        if int(s.get("rows", -1)) != n_rows:
+            return Status(
+                "incomplete", counts, "the analysis does not match rows.jsonl", ("stale",)
+            )
+        if s.get("split") == "dev":
+            return Status("development", counts, "development parents (incident_dev) only")
+        if s.get("split") == "eval" and s.get("complete") and n_rows == planned:
+            return Status("complete", counts, "all 122,880 held-out episodes")
+        q = ("pilot", "archival prefix") if (run_dir / "archive.json").exists() else ("pilot",)
+        return Status("incomplete", counts, str(s.get("completeness", "incomplete")), q)
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        s = self._summary(run_dir)
+        if not s:
+            return []
+        rng = [
+            [
+                r["policy"],
+                r["workload"],
+                r["relay"],
+                r["deadline_mode"],
+                r["statement"],
+                r.get("reason", ""),
+            ]
+            for r in s.get("ranges", [])
+            if r.get("deadline_mode") == "fixed"
+        ]
+        html = _table(
+            ("policy", "workload", "relay", "deadline", "demonstrated range", "first failure"),
+            rng,
+        )
+        cap = (
+            f"Longest demonstrated gap per curve, fixed deadlines (principal). "
+            f"{escape(str(s.get('label', '')))} Table B1 with every cell is in report/table_b1.*"
+        )
+        out = [Fragment("table", html, cap, "simulated", st)]
+        cap_rows = [
+            [
+                c.get("workload", ""),
+                reg.get("relay", ""),
+                f"{reg.get('offered_load_ratio', float('nan')):.3f}",
+                reg.get("available_bytes_per_contact", ""),
+            ]
+            for c in s.get("capacity") or []
+            for reg in c.get("regimes", [])
+        ]
+        if cap_rows:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        ("workload", "relay", "offered-load ratio", "bytes per contact"),
+                        cap_rows,
+                        numeric={2, 3},
+                    ),
+                    "Return capacity and offered-load ratio of every regime (from the run "
+                    "manifest; scenario inputs, not outcomes).",
+                    "illustrative",
+                    st,
+                )
+            )
+        return out
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        d = run_dir / "report"
+        out = []
+        for name, cap in (
+            ("figure_b1.svg", "Figure B1: unassisted success by gap, fixed deadlines."),
+            ("figure_b2.svg", "Figure B2: return-aligned deadlines, kept separate."),
+            ("figure_b3.svg", "Figure B3: failure components by gap."),
+        ):
+            f = _svg_fragment(d / name, cap, "simulated", st)
+            if f:
+                out.append(f)
+        return out
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("b", st)
+        s = self._summary(run_dir) or {}
+        fixed = [r for r in s.get("ranges", []) if r.get("deadline_mode") == "fixed"]
+        out = []
+        d, rule = DECISIONS["b"][0]
+        for r in fixed:
+            out.append(
+                Claim(
+                    f"{d}: {r['policy']}, {r['workload']}/{r['relay']}",
+                    rule,
+                    r["statement"],
+                    "simulated",
+                    st.state,
+                    r.get("reason", ""),
+                )
+            )
+        g = {
+            (r["policy"], r["workload"], r["relay"]): r.get("longest_demonstrated_gap_min")
+            for r in fixed
+        }
+
+        def longer(a, b):
+            return a is not None and (b is None or a > b)
+
+        regimes = sorted({(w, rel) for _, w, rel in g})
+        hits = [
+            f"{w}/{rel}"
+            for w, rel in regimes
+            if longer(g.get(("query_deadline", w, rel)), g.get(("trust", w, rel)))
+            and longer(g.get(("query_deadline", w, rel)), g.get(("query_first", w, rel)))
+        ]
+        d2, r2 = DECISIONS["b"][1]
+        out.append(
+            Claim(
+                d2,
+                r2,
+                ("longer demonstrated range in " + ", ".join(hits)) if hits else "not observed",
+                "simulated",
+                st.state,
+                "A difference between two ranges does not by itself establish superiority.",
+            )
+        )
+        return out
+
+    def cost(self, run_dir: Path) -> dict | None:
+        s = self._summary(run_dir) or {}
+        t = s.get("throughput_measured")
+        if not t or not t.get("cpu_s_per_episode"):
+            return None
+        return {
+            "seconds_per_unit": float(t["cpu_s_per_episode"]),
+            "unit": "episode",
+            "threads": int(t.get("workers") or 0),
+            "label": "measured",
+        }
+
+
+class EStudy(_Base):
+    """Experiment E from ``run_e.sh`` output: ``rows.jsonl``, ``run.json`` and
+    ``analysis.json`` (python/oal/program/e_mission.py)."""
+
+    letter = "e"
+    planned: ClassVar[dict[str, int]] = {"dev": 8, "eval": 64}
+
+    def _analysis(self, run_dir: Path) -> dict | None:
+        return _json(run_dir / "analysis.json")
+
+    def arms_planned(self, run_dir: Path) -> list[str]:
+        run = _json(run_dir / "run.json") or {}
+        return list(run.get("arms") or [])
+
+    def status(self, run_dir: Path) -> Status:
+        rows = run_dir / "rows.jsonl"
+        if not rows.exists():
+            return Status("not_run", {}, "no rows")
+        rs = read_rows(rows)
+        a = self._analysis(run_dir)
+        split = run_dir.name
+        parents = sorted({int(r["seed"]) for r in rs})
+        arms = self.arms_planned(run_dir)
+        counts = {
+            "parents_planned": self.planned.get(split, 0),
+            "parents_present": len(parents),
+            "rows": len(rs),
+            "arms_planned": len(arms),
+        }
+        if a is None:
+            return Status("incomplete", counts, "rows present but no analysis written")
+        q: list[str] = []
+        cm = a.get("convergence_matrix") or {}
+        if not cm or not all(v.get("at_incident") for p in cm.values() for v in p.values()):
+            q.append("finite-duration only")
+        if arms and len(arms) < 12:
+            q.append(f"reduced tier ({len(arms)} of 12 arms)")
+        if split == "dev":
+            why = "development parents (mission_dev) only"
+            if len(parents) < counts["parents_planned"]:
+                why += f"; {len(parents)} of {counts['parents_planned']} development parents"
+            return Status("development", counts, why, tuple(q))
+        v = a.get("verdict") or {}
+        if v.get("confirmatory") and len(parents) == counts["parents_planned"]:
+            return Status("complete", counts, "scored held-out run", tuple(q))
+        return Status("incomplete", counts, str(v.get("reason", "incomplete")), ("pilot", *q))
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        a = self._analysis(run_dir)
+        if not a:
+            return []
+        out = []
+        for key, cap in (
+            ("all_parents", "Confirmatory contrasts computed over every parent, descriptive."),
+            ("sensitivity", "Cold-start sensitivities, never averaged into the periodic outcome."),
+        ):
+            rows = []
+            for name, e in (a.get(key) or {}).items():
+                if e is None:
+                    rows.append([name, "unavailable", "", "", ""])
+                    continue
+                rows.append(
+                    [
+                        e.get("label", name),
+                        e.get("parents", ""),
+                        f"{e['estimate']:+.2f}",
+                        "[{:+.2f}, {:+.2f}]".format(*e["adjusted"]),
+                        "[{:+.2f}, {:+.2f}]".format(*e["nominal"]),
+                    ]
+                )
+            if rows:
+                html = _table(
+                    ("contrast", "parents", "estimate (points)", "98.33%", "95%"),
+                    rows,
+                    numeric={1, 2, 3, 4},
+                )
+                out.append(Fragment("table", html, cap, "simulated", st))
+        cm = a.get("convergence_matrix") or {}
+        arms = sorted({arm for p in cm.values() for arm in p})
+        if cm:
+            rows = [
+                [seed]
+                + [
+                    "converged"
+                    if cm[seed].get(arm, {}).get("at_incident")
+                    else (cm[seed].get(arm, {}).get("reason") or "missing")
+                    for arm in arms
+                ]
+                for seed in sorted(cm, key=int)
+            ]
+            out.append(
+                Fragment(
+                    "table",
+                    _table(["parent", *arms], rows),
+                    "Convergence of every E1 arm at the incident (cycles 22–24 within tolerance).",
+                    "simulated",
+                    st,
+                )
+            )
+        return out
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        try:
+            from . import e_mission as em
+        except ImportError:
+            return []
+        rows = read_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else []
+        if not rows:
+            return []
+        shares = em.share_table(rows)
+        out = []
+        for cooling in ("nominal", "tight"):
+            svg = em.storage_plot(shares, cooling)
+            if svg:
+                out.append(
+                    Fragment(
+                        "figure",
+                        svg,
+                        f"Paired storage-factor plot, E1 {cooling} cooling.",
+                        "simulated",
+                        st,
+                    )
+                )
+        svg = em.bottleneck_plot(em.diagnostics(rows))
+        if svg:
+            out.append(Fragment("figure", svg, "Bottleneck decomposition by arm.", "simulated", st))
+        return out
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("e", st)
+        a = self._analysis(run_dir) or {}
+        conf = a.get("confirmatory") or {}
+        out = []
+        for (d, r), keys in zip(
+            DECISIONS["e"], (("storage_125_vs_100",), ("storage_100_vs_075", "interaction"))
+        ):
+            for k in keys:
+                e = conf.get(k)
+                if e is None:
+                    out.append(
+                        Claim(f"{d}: {k}", r, NOT_AVAILABLE, "simulated", st.state, "not converged")
+                    )
+                    continue
+                lo, hi = e["adjusted"]
+                if k == "interaction":
+                    outcome = "attenuation supported" if hi < 0 else "attenuation not supported"
+                else:
+                    outcome = "positive storage effect" if lo > 0 else "not demonstrated"
+                out.append(
+                    Claim(
+                        f"{d}: {e.get('label', k)}",
+                        r,
+                        outcome,
+                        "simulated",
+                        st.state,
+                        f"{e['estimate']:+.2f} points, 98.33% [{lo:+.2f}, {hi:+.2f}], "
+                        f"n = {e.get('parents')}",
+                    )
+                )
+        return out
+
+    def cost(self, run_dir: Path) -> dict | None:
+        a = self._analysis(run_dir) or {}
+        c = a.get("cost") or {}
+        if "E1" not in c:
+            return None
+        return {
+            "seconds_per_unit": float(c["E1"]["cpu_s_mean"]),
+            "seconds_per_cold_arm": float((c.get("E2/E3") or {}).get("cpu_s_mean") or 0.0),
+            "unit": "E1 arm",
+            "peak_rss_mib": c.get("peak_rss_mib"),
+            "threads": int((a.get("run") or {}).get("workers") or 0),
+            "label": "measured",
+        }
+
+
+class AbsentStudy(_Base):
+    """An experiment whose module or runner does not exist (or does not implement the
+    study interface): reported as not run, with the reason."""
+
+    def __init__(self, letter: str, reason: str, protocol_text: str | None = None):
+        super().__init__(protocol_text)
+        self.letter = letter
+        self.reason = reason
+
+    def status(self, run_dir: Path) -> Status:
+        return Status("not_run", {}, self.reason)
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        return []
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        return []
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        return not_available(self.letter, self.status(run_dir))
+
+
+def study_for(letter: str, protocol_text: str | None = None) -> Study:
+    """The study interface for one experiment: the shim over A, B or E, the module itself
+    when it implements :class:`Study`, else :class:`AbsentStudy`."""
+    if letter == "a":
+        return AStudy(protocol_text)
+    if letter == "b":
+        return BStudy(protocol_text)
+    if letter == "e":
+        return EStudy(protocol_text)
+    name = MODULES[letter]
+    try:
+        mod = importlib.import_module(f"oal.program.{name}")
+    except ImportError:
+        runner = REPO / "experiments" / "program" / RUNNERS[letter]
+        why = "runner absent" if not runner.exists() else "analysis module absent"
+        return AbsentStudy(letter, f"{why} (oal.program.{name}, {RUNNERS[letter]})", protocol_text)
+    if not isinstance(mod, Study):
+        return AbsentStudy(
+            letter, f"oal.program.{name} does not implement the study interface", protocol_text
+        )
+    return mod
+
+
+# ----------------------------------------------------------------------------- context
+
+
+def _protocol_text() -> str:
+    return PROTOCOL.read_text(encoding="utf-8")
+
+
+def git_state(repo: Path = REPO) -> tuple[str, bool | None]:
+    try:
+        rev = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+    except OSError:
+        return "unknown", None
+    return rev or "unknown", (bool(dirty) if rev else None)
+
+
+def run_revision(letter: str, run_dir: Path) -> str | None:
+    """The commit a run directory records, when it records one."""
+    if letter == "a":
+        return (_json(run_dir / "freeze.json") or {}).get("git_revision")
+    if letter == "b":
+        c = run_dir / "COMMIT"
+        return c.read_text().split()[-1] if c.exists() and c.read_text().split() else None
+    if letter == "e":
+        return (_json(run_dir / "run.json") or {}).get("revision")
+    return (_json(run_dir / "freeze.json") or {}).get("git_revision")
+
+
+@dataclass
+class Section:
+    letter: str
+    title: str
+    question: str
+    status: Status
+    split: str
+    dev_status: Status | None
+    claims: list[Claim]
+    tables: list[Fragment]
+    figures: list[Fragment]
+    limits: str
+    notes: list[str] = field(default_factory=list)
+
+
+def _gate_ok(
+    gates: Mapping | None, names: Sequence[str], freeze: Mapping | None = None
+) -> tuple[bool, str]:
+    if not gates:
+        return False, "no gate record (gates.json)"
+    if freeze and gates.get("git_revision") != freeze.get("git_revision"):
+        return False, "the gate record is not for the frozen commit"
+    res = gates.get("gates") or {}
+    bad = [g for g in names if (res.get(g) or {}).get("status") != "passed"]
+    if bad:
+        return False, "entry gate " + ", ".join(bad) + " not passed on the frozen build"
+    return True, ""
+
+
+def collect(
+    runs: Path, protocol_text: str, studies: Mapping[str, Study] | None = None
+) -> tuple[list[Section], dict]:
+    """Ask every experiment for its interface and apply the not-available table."""
+    freeze = _json(runs / "freeze.json")
+    gates = _json(runs / "gates.json")
+    secs = protocol_sections(protocol_text)
+    out = []
+    for letter in LETTERS:
+        study = (studies or {}).get(letter) or study_for(letter, protocol_text)
+        eval_dir, dev_dir = runs / letter / "eval", runs / letter / "dev"
+        for d in (eval_dir, dev_dir):
+            check_run_dir(d)
+        ev = study.status(eval_dir)
+        dv = study.status(dev_dir)
+        notes: list[str] = []
+        if ev.state != "not_run":
+            split, st, run_dir = "eval", ev, eval_dir
+            ok, why = _gate_ok(gates, GATES[letter], freeze)
+            rev = run_revision(letter, eval_dir)
+            if not ok:
+                st = Status("not_run", ev.counts, f"{why}; held-out rows present", ev.qualifiers)
+            elif freeze is None:
+                st = Status(
+                    "incomplete", ev.counts, "no freeze manifest", (*ev.qualifiers, "unverified")
+                )
+            elif rev and rev != freeze.get("git_revision"):
+                st = Status(
+                    "incomplete",
+                    ev.counts,
+                    f"run commit {rev[:12]} differs from the frozen commit",
+                    (*ev.qualifiers, "mixed provenance"),
+                )
+        elif dv.state != "not_run":
+            split, st, run_dir = "dev", dv, dev_dir
+            if st.state != "development":
+                st = Status("development", st.counts, st.reason, st.qualifiers)
+        else:
+            split, st, run_dir = "none", ev if ev.reason else dv, eval_dir
+        if letter == "a" and isinstance(study, AStudy):
+            under = study.underpowered(dev_dir)
+            if under:
+                notes.append(
+                    "Flagged underpowered before opening (development sizing exceeds 1,024 "
+                    "parents): " + "; ".join(under)
+                )
+            if split != "none":
+                note = study.figure_a2_note(run_dir)
+                if note:
+                    notes.append(note)
+        claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
+        tables = study.tables(run_dir) if split != "none" else []
+        figures = study.figures(run_dir) if split != "none" else []
+        for f in (*tables, *figures):
+            _check_fragment(f)
+        sec = secs.get(letter)
+        out.append(
+            Section(
+                letter=letter,
+                title=sec.title if sec else letter.upper(),
+                question=sec.question if sec else "",
+                status=st,
+                split=split,
+                dev_status=dv if split == "eval" else None,
+                claims=claims,
+                tables=tables,
+                figures=figures,
+                limits=study.limits(),
+                notes=notes,
+            )
+        )
+    ctx = {
+        "freeze": freeze,
+        "freeze_dev": _json(runs / "freeze-dev.json"),
+        "plan": _json(runs / "plan.json") or _json(runs / "plan-dev.json"),
+        "gates": gates or _json(runs / "gates-dev.json"),
+        "timings": _json(runs / "timings.json") or _json(runs / "timings-dev.json"),
+        "studies": {letter: (studies or {}).get(letter) for letter in LETTERS},
+    }
+    return out, ctx
+
+
+_FORBIDDEN = re.compile(
+    r"<script|\bhref\s*=\s*[\"']?(?:https?:)?//|\bsrc\s*=|@import|url\(", re.IGNORECASE
+)
+
+
+def _check_fragment(f: Fragment) -> None:
+    """A fragment must be self-contained: no script, no external link or asset."""
+    if _FORBIDDEN.search(f.html):
+        raise ValueError(f"fragment {f.caption!r} references an external asset or script")
+
+
+# ----------------------------------------------------------------------------- render
+
+EXTRA_CSS = """
+.state{font-weight:600}.state-not_run,.state-development{color:var(--ink2)}
+.state-incomplete{color:var(--illustrative)}.state-complete{color:var(--simulated)}
+.ev-pilot{color:var(--s7)}
+.first{font-size:1rem;margin:4px 0 8px}
+.claim{border-left:3px solid var(--axis);padding:4px 10px;margin:6px 0}
+.limits{border-top:1px solid var(--grid);margin-top:12px;padding-top:8px}
+figure .chart-box{overflow-x:auto}figure svg{max-width:100%;height:auto}
+nav ol{margin:4px 0;padding-left:20px}
+details summary{cursor:pointer;color:var(--ink2)}
+"""
+
+
+def _ev(label: str) -> str:
+    return f"<span class='ev ev-{escape(label)}'>{escape(label)}</span>"
+
+
+def _status_line(sec: Section) -> str:
+    st = sec.status
+    label = STATE_TEXT[st.state]
+    counts = ", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in st.counts.items())
+    quals = "".join(f" · {escape(q)}" for q in st.qualifiers)
+    split = {"eval": "held-out evaluation", "dev": "development seeds", "none": "no run"}[sec.split]
+    return (
+        f"<p class=first><span class='state state-{st.state}'>{escape(label)}.</span> "
+        f"{escape(st.reason)}{quals}. <span class=muted>({escape(split)}"
+        f"{'; ' + escape(counts) if counts else ''})</span></p>"
+    )
+
+
+def render_section(sec: Section, number: int) -> str:
+    st = sec.status
+    parts = [f"<section id='exp-{sec.letter}' aria-labelledby='h-{sec.letter}'>"]
+    parts.append(
+        f"<h2 id='h-{sec.letter}'>Experiment {sec.letter.upper()} — {escape(sec.title)}</h2>"
+    )
+    parts.append(_status_line(sec))
+    if sec.dev_status is not None and sec.dev_status.state != "not_run":
+        parts.append(
+            f"<p class=notes>Development run: {escape(STATE_TEXT[sec.dev_status.state])}, "
+            f"{escape(sec.dev_status.reason)}.</p>"
+        )
+    if sec.question:
+        q = "".join(
+            f"<p>{inline_md(p)}</p>" for p in re.split(r"\n\s*\n", sec.question) if p.strip()
+        )
+        parts.append(f"<h3>Question</h3>{q}")
+    parts.append("<h3>Pre-registered decision rule and result</h3>")
+    if st.state != "complete":
+        parts.append(
+            f"<p><strong>No confirmatory verdict.</strong> The study is "
+            f"{escape(STATE_TEXT[st.state].lower())}; every decision below is "
+            f"<em>{NOT_AVAILABLE}</em>.</p>"
+        )
+    for c in sec.claims:
+        parts.append(
+            f"<div class=claim><p><strong>{escape(c.decision)}</strong> {_ev(c.evidence)}</p>"
+            f"<p class=notes>{escape(c.rule)}</p>"
+            f"<p>Result: <strong>{escape(c.outcome)}</strong>"
+            f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
+        )
+    for n in sec.notes:
+        parts.append(f"<p class=notes>{escape(n)}</p>")
+    if sec.tables or sec.figures:
+        lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
+        parts.append(f"<h3>{lab}</h3>")
+        if st.state != "complete":
+            parts.append(
+                "<p class=notes>These describe the run as it stands. They are not evidence "
+                "for any pre-registered decision.</p>"
+            )
+    for i, f in enumerate(sec.tables, start=1):
+        parts.append(
+            f"<figure><figcaption>{_ev(f.evidence)} Table {sec.letter.upper()}.{i}. "
+            f"{escape(f.caption)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
+        )
+    for i, f in enumerate(sec.figures, start=1):
+        parts.append(
+            f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
+            f"Figure {sec.letter.upper()}.{i}. {escape(f.caption)}</figcaption></figure>"
+        )
+    if sec.limits:
+        parts.append(
+            f"<div class=limits><h3>What it cannot establish</h3><p>{inline_md(sec.limits)}</p>"
+            "</div>"
+        )
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
+    rows = []
+    for letter, study in (("a", AStudy()), ("b", BStudy()), ("e", EStudy())):
+        for split in SPLITS:
+            c = study.cost(runs / letter / split)
+            if c:
+                extra = f"; peak RSS {c['peak_rss_mib']:,.0f} MiB" if c.get("peak_rss_mib") else ""
+                spu = c["seconds_per_unit"]
+                per = f"{spu:,.1f} s" if spu >= 1 else f"{spu * 1000:,.2f} ms"
+                rows.append(
+                    [
+                        f"Experiment {letter.upper()} ({split})",
+                        f"{per} CPU per {c['unit']}",
+                        f"{c.get('threads') or '?'} workers{extra}",
+                    ]
+                )
+    a_cost = ((_json(runs / "a" / "dev" / "analysis" / "summary.json") or {}).get("cost")) or {}
+    if a_cost.get("wall_s"):
+        rows.append(
+            [
+                "Experiment A sweep (dev)",
+                f"{a_cost['wall_s']:.1f} s wall for {a_cost.get('rows', 0):,} rows",
+                f"{a_cost.get('engine_runs', 0):,} engine runs",
+            ]
+        )
+    b_t = (
+        (_json(runs / "b" / "dev" / "report" / "summary.json") or {}).get("throughput_measured")
+    ) or {}
+    if b_t.get("wall_s"):
+        rows.append(
+            [
+                "Experiment B sweep (dev)",
+                f"{b_t['wall_s']:.2f} s wall for {b_t.get('episodes', 0):,} episodes",
+                f"{b_t.get('episodes_per_wall_s', 0):,.0f} episodes per wall second",
+            ]
+        )
+    proj = (((_json(runs / "e" / "dev" / "analysis.json") or {}).get("cost")) or {}).get(
+        "projection"
+    ) or {}
+    if proj.get("wall_minutes_ideal"):
+        w = proj["wall_minutes_ideal"]
+        rows.append(
+            [
+                "Experiment E full held-out run (projected from dev)",
+                f"{proj.get('core_minutes', 0):,.0f} core-minutes",
+                "; ".join(f"{k} threads {v:,.0f} min ideal" for k, v in sorted(w.items())),
+            ]
+        )
+    t = ctx.get("timings") or {}
+    for step in t.get("steps", []):
+        rows.append(
+            [
+                f"run_all step {step.get('name')}",
+                f"{step.get('wall_s', 0):,.1f} s wall",
+                f"exit {step.get('exit')}, {step.get('threads', '?')} threads",
+            ]
+        )
+    parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
+    parts.append(
+        f"<p>{_ev('measured')} On this machine, at the commits named in each run's own "
+        "record. Host timings describe the machine under its load at the time; they are not "
+        "policy costs and support no policy comparison. Geometry measurements belong here only "
+        "(amendment 9) and none are recorded in the run directories.</p>"
+    )
+    if rows:
+        parts.append(
+            "<div class=table-wrap>" + _table(("what", "measured", "context"), rows) + "</div>"
+        )
+    else:
+        parts.append("<p>No measurements recorded.</p>")
+    plan = ctx.get("plan")
+    if plan:
+        prow = [
+            [
+                e.upper(),
+                p.get("tier", ""),
+                p.get("threads", ""),
+                p.get("cap_minutes", ""),
+                p.get("projected_minutes", ""),
+                p.get("reason", ""),
+            ]
+            for e, p in sorted((plan.get("experiments") or {}).items())
+        ]
+        parts.append(
+            "<h3>Run plan</h3>"
+            f"<p class=notes>{escape(str(plan.get('mode', '')))} plan written "
+            f"{escape(str(plan.get('created_utc', '')))}, budget "
+            f"{escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
+            f"{escape(str(plan.get('workers', '')))} threads. Tiers are frozen from measured "
+            "development throughput with 20% headroom before any held-out row.</p>"
+            "<div class=table-wrap>"
+            + _table(
+                ("exp", "tier", "threads", "cap (min)", "projected (min)", "reason"),
+                prow,
+                numeric={2, 3, 4},
+            )
+            + "</div>"
+        )
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _deviation_section(log: DeviationLog) -> str:
+    parts = ["<section id=deviations><h2>Deviation log (protocol section 12)</h2>"]
+    if log.preamble:
+        parts.append(f"<p>{inline_md(log.preamble)}</p>")
+    if log.rows:
+        parts.append(
+            "<div class=table-wrap><table><thead><tr>"
+            + "".join(f"<th scope=col>{inline_md(h)}</th>" for h in log.header)
+            + "</tr></thead><tbody>"
+            + "".join(
+                "<tr>" + "".join(f"<td>{inline_md(c)}</td>" for c in r) + "</tr>" for r in log.rows
+            )
+            + "</tbody></table></div>"
+        )
+    for p in log.paragraphs:
+        parts.append(f"<p>{inline_md(p)}</p>")
+    if not log.rows:
+        parts.append(
+            "<p class=notes>No deviation table has been appended to the protocol yet. The "
+            "rulings and amendments made before evaluation are archived with the freeze; "
+            "until section 12 carries them, this log is the protocol's own text.</p>"
+        )
+    parts.append("</section>")
+    return "".join(parts)
+
+
+def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
+    items = []
+    for s in sections:
+        if s.status.state != "complete":
+            items.append(
+                f"<li><strong>Experiment {s.letter.upper()}</strong>: "
+                f"{escape(STATE_TEXT[s.status.state].lower())} — {escape(s.status.reason)}"
+                f"{''.join(' · ' + escape(q) for q in s.status.qualifiers)}.</li>"
+            )
+        for n in s.notes:
+            if "withheld" in n:
+                items.append(f"<li>Experiment {s.letter.upper()}: {escape(n)}</li>")
+    if not ctx.get("freeze"):
+        items.append("<li>No freeze manifest (runs/program/freeze.json): no scored run.</li>")
+    gates = (ctx.get("gates") or {}).get("gates") or {}
+    for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6"):
+        st = (gates.get(g) or {}).get("status")
+        if st != "passed":
+            items.append(f"<li>Gate {g}: {escape(st or 'not recorded')}.</li>")
+    items.append(
+        "<li>Forecast-sensitivity exploration (amendment 3) and the geometric engineering "
+        "appendix: not run by this program.</li>"
+    )
+    return (
+        "<section id=not-run><h2>Everything not run</h2><ul>" + "".join(items) + "</ul></section>"
+    )
+
+
+def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text: str) -> str:
+    rev, dirty = git_state()
+    freeze = ctx.get("freeze")
+    fdev = ctx.get("freeze_dev")
+    if freeze:
+        fz = f"{sha256_file(runs / 'freeze.json')} (runs/program/freeze.json)"
+        fz_note = f"frozen commit {freeze.get('git_revision', '?')}"
+    elif fdev:
+        fz = f"{sha256_file(runs / 'freeze-dev.json')} (development freeze, not a scored run)"
+        fz_note = f"development commit {fdev.get('git_revision', '?')}"
+    else:
+        fz, fz_note = "none: no freeze manifest", "no scored run"
+    machine = (freeze or fdev or {}).get("machine") or {
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+    }
+    plan = ctx.get("plan") or {}
+    threads = plan.get("workers") or (freeze or fdev or {}).get("workers") or "not recorded"
+    meta = [
+        ("Protocol", "OAL-CPU-01, docs/preregistration.md"),
+        ("Report commit", f"{rev}{' (work tree has uncommitted changes)' if dirty else ''}"),
+        ("Freeze manifest SHA-256", fz),
+        ("Freeze", fz_note),
+        (
+            "Machine",
+            f"{machine.get('platform', '?')}; {machine.get('cpus', '?')} hardware threads"
+            + (f"; {machine['cpu_model']}" if machine.get("cpu_model") else ""),
+        ),
+        ("Thread cap", str(threads)),
+    ]
+    toc = "".join(
+        f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "
+        f"{escape(STATE_TEXT[s.status.state])}</li>"
+        for s in sections
+    )
+    header = (
+        "<header><h1>OAL-CPU-01 evidence package</h1>"
+        "<p class=muted>One report for the pre-registered CPU experiment program. Every number "
+        "carries its evidence label. A study that is not complete shows no confirmatory "
+        "verdict. Mock-environment numbers are refused by the loader and appear nowhere.</p>"
+        "<dl>"
+        + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
+        + "</dl><h3>Evidence labels</h3><ul class=legend>"
+        + "".join(f"<li>{_ev(k)} <span>{escape(v)}</span></li>" for k, v in EVIDENCE_TEXT.items())
+        + f"</ul><nav aria-label='Contents'><ol>{toc}"
+        "<li><a href='#engineering'>Engineering measurements</a></li>"
+        "<li><a href='#deviations'>Deviation log</a></li>"
+        "<li><a href='#not-run'>Everything not run</a></li></ol></nav></header>"
+    )
+    body = header + "".join(render_section(s, i) for i, s in enumerate(sections, start=1))
+    body += _engineering(sections, ctx, runs)
+    body += _deviation_section(parse_deviation_log(protocol_text))
+    body += _not_run_section(sections, ctx)
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
+        f"<title>OAL-CPU-01 evidence package</title><style>{CSS}{EXTRA_CSS}</style></head>"
+        f"<body><main>{body}</main></body></html>\n"
+    )
+
+
+def build_report(
+    runs: Path,
+    out: Path | None = None,
+    *,
+    protocol: Path = PROTOCOL,
+    studies: Mapping[str, Study] | None = None,
+) -> tuple[str, list[Section]]:
+    """Collect every experiment and render the page; write it to ``out`` when given.
+    Returns the page and the sections it was built from."""
+    text = protocol.read_text(encoding="utf-8")
+    sections, ctx = collect(runs, text, studies)
+    html = render(sections, ctx, runs, text)
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(html, encoding="utf-8")
+    return html, sections
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
+    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--protocol", type=Path, default=PROTOCOL)
+    args = ap.parse_args(argv)
+    out = args.out or args.runs / "report.html"
+    try:
+        _, sections = build_report(args.runs, out, protocol=args.protocol)
+    except MockRowsError as e:
+        print(f"report refused: {e}", file=sys.stderr)
+        return 3
+    for s in sections:
+        print(f"{s.letter.upper()}: {STATE_TEXT[s.status.state]} — {s.status.reason}")
+    print(f"wrote {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

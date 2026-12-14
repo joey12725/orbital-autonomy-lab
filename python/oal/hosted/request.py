@@ -26,15 +26,21 @@ INSTRUCTIONS = (
     "You choose one action for one satellite in a simulated constellation.\n"
     "The user message is that satellite's local decision record in JSON. It holds the "
     "satellite's own clock, resources and queue, dated messages it has actually received, "
-    "and a menu of candidate actions numbered from 0. It is everything this satellite "
-    "knows. Other satellites' state, the ground's view and future events are not "
-    "available, and information in the record may be stale.\n"
-    "Pick the menu entry most likely to get the greatest value of distinct valid results "
+    "and a menu of candidate actions. It is everything this satellite knows. Other "
+    "satellites' state, the ground's view and future events are not available, and "
+    "information in the record may be stale.\n"
+    "Every time and duration is an integer count of microseconds from the scenario epoch; "
+    "the decision time is `now`. Neighbours and jobs appear only under local aliases. The "
+    "menu is `candidates`: each entry has an `id`, an `action` and an `estimate` whose "
+    "null fields mean no estimate (a null `slack` means not deliverable on current "
+    "knowledge).\n"
+    "Pick the candidate most likely to get the greatest value of distinct valid results "
     "to ground by their deadlines without exceeding an energy, thermal or storage limit. "
-    "Only entries the record marks as valid can be chosen.\n"
-    "Reply with: action, the chosen menu index, or -1 to abstain and let the satellite's "
-    "local fallback decide; evidence, the record field names or message IDs the choice "
-    "relies on; confidence, your probability that the choice delivers on time, or null."
+    "Only an `id` listed in `candidates` can be chosen.\n"
+    "Reply with: action, the chosen candidate `id`, or -1 to abstain and let the "
+    "satellite's local fallback decide; evidence, the record field names or message IDs the "
+    "choice relies on; confidence, your probability that the choice delivers on time, or "
+    "null."
 )
 
 ACTION_SCHEMA: dict = {
@@ -61,6 +67,129 @@ ACTION_SCHEMA: dict = {
 
 SCHEMA_NAME = "oal_action"
 MAX_EVIDENCE = 8
+
+# The local decision record as the engine writes it (`LocalRecord::to_json`, the
+# fixtures in crates/oal-contract/fixtures/records): `"schema": 1`, `"kind":
+# "placement"`, the decision time `now`, the response deadline `due`, and the menu
+# `candidates`, a list of `{"id", "action", "estimate"}` whose `id` equals its index.
+RECORD_SCHEMA = 1
+RECORD_KIND = "placement"
+# Names the provisional record used before the contract was built. A record carrying
+# them is not the engine's record and is refused.
+PROVISIONAL_KEYS = frozenset({"now_us", "menu"})
+# Keys that would put routing, identity or randomness into a prompt: the routing key
+# (`episode`, `node`, `seq`) travels beside the record, never inside it, and asset IDs
+# and seeds never reach a policy.
+FORBIDDEN_KEYS = frozenset(
+    {
+        "episode",
+        "node",
+        "node_id",
+        "seq",
+        "key",
+        "keys",
+        "routing",
+        "routing_key",
+        "decision_key",
+        "asset",
+        "asset_id",
+        "assets",
+        "seed",
+        "seeds",
+        "salt",
+        "parent",
+        "parent_seed",
+    }
+)
+
+
+class RecordError(ValueError):
+    """A record that is not the engine's local decision record, or that would leak a
+    routing key, asset ID or seed into a prompt."""
+
+
+def _keys(obj: object, path: str = "") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out.append((f"{path}.{k}" if path else str(k), str(k)))
+            out.extend(_keys(v, f"{path}.{k}" if path else str(k)))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out.extend(_keys(v, f"{path}[{i}]"))
+    return out
+
+
+def is_contract_record(rec: object) -> bool:
+    """True for anything claiming to be an engine record (an integer `schema` and a
+    `kind`), which :func:`contract_record_text` then checks in full."""
+    return (
+        isinstance(rec, dict)
+        and isinstance(rec.get("schema"), int)
+        and not isinstance(rec.get("schema"), bool)
+        and "kind" in rec
+    )
+
+
+def contract_record_text(record: str | Mapping) -> str:
+    """The prompt text of one engine record, checked.
+
+    Accepts the JSON string `BatchEnv.records_json()` returns (kept byte for byte, so the
+    request hash is the record's) or the parsed object (written compactly in its own key
+    order). Raises :class:`RecordError` unless the record has the engine's schema and kind,
+    integer `now` and `due`, and a `candidates` list whose every `id` equals its index, and
+    unless no key anywhere names a routing key, an asset ID or a seed, or uses a
+    provisional field name (`now_us`, `menu`).
+    """
+    if isinstance(record, str):
+        text = record
+        try:
+            rec = json.loads(record)
+        except json.JSONDecodeError as e:
+            raise RecordError(f"record is not JSON: {e.msg}") from None
+    else:
+        rec = dict(record)
+        text = json.dumps(rec, separators=(",", ":"), ensure_ascii=False)
+    if not isinstance(rec, dict):
+        raise RecordError("record is not a JSON object")
+    keys = _keys(rec)
+    provisional = sorted({p for p, k in keys if k in PROVISIONAL_KEYS})
+    if provisional:
+        raise RecordError(
+            f"provisional field names {provisional}: the engine record uses `now` and "
+            "`candidates[].id`"
+        )
+    leaked = sorted({p for p, k in keys if k.lower() in FORBIDDEN_KEYS})
+    if leaked:
+        raise RecordError(f"record carries routing, identity or seed fields: {leaked}")
+    if rec.get("schema") != RECORD_SCHEMA or rec.get("kind") != RECORD_KIND:
+        raise RecordError(
+            f"expected schema {RECORD_SCHEMA} and kind {RECORD_KIND!r}, got "
+            f"{rec.get('schema')!r} and {rec.get('kind')!r}"
+        )
+    for name in ("now", "due"):
+        v = rec.get(name)
+        if isinstance(v, bool) or not isinstance(v, int):
+            raise RecordError(f"`{name}` must be an integer count of microseconds")
+    cands = rec.get("candidates")
+    if not isinstance(cands, list) or len(cands) > MENU_SIZE:
+        raise RecordError(f"`candidates` must be a list of at most {MENU_SIZE} entries")
+    for i, c in enumerate(cands):
+        if not isinstance(c, dict) or type(c.get("id")) is not int or c["id"] != i:
+            raise RecordError(f"candidates[{i}].id must equal its index {i}")
+        if "action" not in c or not isinstance(c.get("estimate"), dict):
+            raise RecordError(f"candidates[{i}] needs `action` and `estimate`")
+    return text
+
+
+def build_record_request(
+    model: str, record: str | Mapping, *, effort: str, max_output_tokens: int
+) -> dict:
+    """:func:`build_request` for one engine record, after :func:`contract_record_text`
+    has checked it."""
+    return build_request(
+        model, contract_record_text(record), effort=effort, max_output_tokens=max_output_tokens
+    )
 
 
 def build_request(model: str, record_text: str, *, effort: str, max_output_tokens: int) -> dict:
