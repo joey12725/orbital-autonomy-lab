@@ -32,6 +32,9 @@ pub enum TimerKind {
     /// The advert last heard from a peer has expired, so routes and waiting offers through it
     /// no longer count.
     AdvertExpired { alias: u8 },
+    /// The back-off from a peer that denied an offer while advertising spare slots has ended:
+    /// send the offers waiting for it.
+    OfferBackoff { alias: u8 },
     /// Reserved for later subsystems (operations, power, heat).
     Custom(u32),
     /// Operations: protective controller, recovery procedure, return-window plan and ground

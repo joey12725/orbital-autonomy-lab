@@ -11,9 +11,12 @@
 //! | `incident` | node to station    | control |
 //!
 //! [`ReturnPlan::link_slots`] turns a plan into the half-duplex slots of the link's windows, so
-//! the link enforces the plan. The satellite times its own sends from its provisioned forecast
+//! the link enforces the plan. The satellite times its own sends from its own current forecasts
 //! of the contact: it measures health and sends the health report and its command status when
-//! the health slot opens, and sends the incident record when the incident slot opens.
+//! the health slot opens, and sends the incident record when the incident slot opens. The sends
+//! are armed from the forecasts provisioned at the epoch and armed again whenever a forecast
+//! ground issues later changes them; a send timed from a forecast the node no longer holds is
+//! cancelled, and one that fires anyway does nothing.
 
 use crate::ids::NodeIx;
 use crate::kernel::Kernel;
@@ -124,30 +127,67 @@ impl Kernel {
             .cloned()
     }
 
-    /// Arms node `n`'s sends for every forecast contact with the plan's station.
-    pub(crate) fn plan_arm(&mut self, n: NodeIx, plan: &ReturnPlan) {
-        let opens: Vec<Time> = self.w.nodes[n]
+    /// Openings of node `n`'s current forecasts of contacts with `station`.
+    fn plan_opens(&self, n: NodeIx, station: AssetId) -> Vec<Time> {
+        self.w.nodes[n]
             .know
             .forecasts
             .iter()
-            .filter(|f| f.station == plan.station)
+            .filter(|f| f.station == station)
             .map(|f| f.opens)
-            .collect();
-        let now = self.now();
-        for o in opens {
-            if let Some(s) = plan.slot(SlotUse::Health) {
-                let at = o.saturating_add(s.from);
-                if at >= now {
-                    self.set_timer(n, at, TimerKind::Ops(OpsTimer::PlanHealth { opens: o }));
-                }
-            }
-            if let Some(s) = plan.slot(SlotUse::Incident) {
-                let at = o.saturating_add(s.from);
-                if at >= now {
-                    self.set_timer(n, at, TimerKind::Ops(OpsTimer::PlanIncident { opens: o }));
+            .collect()
+    }
+
+    /// Arms node `n`'s sends for every forecast contact with the plan's station that has no
+    /// send armed yet. Sends armed for a contact the node no longer forecasts are cancelled.
+    pub(crate) fn plan_arm(&mut self, n: NodeIx, plan: &ReturnPlan) {
+        let opens = self.plan_opens(n, plan.station);
+        let mut armed = Vec::new();
+        let mut stale = Vec::new();
+        for (id, k) in self.w.nodes[n].timers.live.iter() {
+            if let TimerKind::Ops(
+                t @ (OpsTimer::PlanHealth { opens: o } | OpsTimer::PlanIncident { opens: o }),
+            ) = k
+            {
+                if opens.contains(o) {
+                    armed.push(*t);
+                } else {
+                    stale.push(*id);
                 }
             }
         }
+        for id in stale {
+            self.cancel_timer(n, id);
+        }
+        let now = self.now();
+        for o in opens {
+            let sends = [
+                (SlotUse::Health, OpsTimer::PlanHealth { opens: o }),
+                (SlotUse::Incident, OpsTimer::PlanIncident { opens: o }),
+            ];
+            for (purpose, timer) in sends {
+                let Some(s) = plan.slot(purpose) else {
+                    continue;
+                };
+                let at = o.saturating_add(s.from);
+                if at >= now && !armed.contains(&timer) {
+                    self.set_timer(n, at, TimerKind::Ops(timer));
+                }
+            }
+        }
+    }
+
+    /// Node `n`'s forecasts changed (a forecast ground issued after the epoch arrived): arm its
+    /// return-plan sends again from the forecasts it now holds.
+    pub(crate) fn plan_rearm(&mut self, n: NodeIx) {
+        if let Some(plan) = self.plan_for(n) {
+            self.plan_arm(n, &plan);
+        }
+    }
+
+    /// The node still forecasts a contact with `station` opening at `opens`.
+    fn plan_holds(&self, n: NodeIx, station: AssetId, opens: Time) -> bool {
+        self.plan_opens(n, station).contains(&opens)
     }
 
     fn plan_station(&self, plan: &ReturnPlan) -> Option<NodeIx> {
@@ -156,8 +196,11 @@ impl Kernel {
 
     /// The health slot opens: measure, verify completed commands against the measurement and
     /// report health and command status.
-    pub(crate) fn plan_health(&mut self, n: NodeIx, _opens: Time) {
+    pub(crate) fn plan_health(&mut self, n: NodeIx, opens: Time) {
         let Some(plan) = self.plan_for(n) else { return };
+        if !self.plan_holds(n, plan.station, opens) {
+            return;
+        }
         let Some(g) = self.plan_station(&plan) else {
             return;
         };
@@ -196,8 +239,11 @@ impl Kernel {
     }
 
     /// The incident slot opens: send the record of the current incident, if there is one.
-    pub(crate) fn plan_incident(&mut self, n: NodeIx, _opens: Time) {
+    pub(crate) fn plan_incident(&mut self, n: NodeIx, opens: Time) {
         let Some(plan) = self.plan_for(n) else { return };
+        if !self.plan_holds(n, plan.station, opens) {
+            return;
+        }
         let Some(g) = self.plan_station(&plan) else {
             return;
         };

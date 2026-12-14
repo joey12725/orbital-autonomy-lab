@@ -44,6 +44,9 @@ pub struct Ops {
     /// Work preserved across a reboot in progress. `Some` while the payload computer is down.
     #[serde(default)]
     pub rebooting: Option<Vec<Task>>,
+    /// When the reboot in progress ends. A reboot during a reboot moves it to the later end.
+    #[serde(default)]
+    pub reboot_until: Option<Time>,
     /// Incidents and their recovery procedures, oldest first. The last one is current.
     #[serde(default)]
     pub incidents: Vec<Procedure>,
@@ -76,6 +79,7 @@ impl Ops {
             payload: PayloadCell::Serving,
             stall: None,
             rebooting: None,
+            reboot_until: None,
             incidents: Vec::new(),
             reviews: Vec::new(),
             commands: SortedMap::new(),

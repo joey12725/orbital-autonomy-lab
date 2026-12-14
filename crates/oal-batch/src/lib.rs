@@ -212,7 +212,7 @@ impl Slot {
         self.advance(sh)?;
         let e = self.engine.as_ref().expect("engine present");
         let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
-        for r in &e.ledger().records()[mark..] {
+        for r in e.ledger().records().slice(mark..) {
             if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
                 (r.kind, r.subject, r.actor)
             {
@@ -276,6 +276,11 @@ pub struct BatchEnv {
     /// Rows changed since the last batch was emitted (after `restore`); `step` refuses.
     stale: bool,
     last_applied: Vec<i16>,
+    /// The last blob `restore` parsed and the engine it gave, untouched since. Invariant:
+    /// `Engine::restore` is a pure function of the blob's bytes and a clone of an engine
+    /// continues exactly as the original, so restoring the same bytes again may clone this
+    /// engine instead of parsing (a fork loop restores one blob into many slots).
+    restored: Option<(Vec<u8>, Engine)>,
 }
 
 impl BatchEnv {
@@ -333,6 +338,7 @@ impl BatchEnv {
             pool,
             stale: false,
             last_applied: Vec::new(),
+            restored: None,
         })
     }
 
@@ -632,8 +638,15 @@ impl BatchEnv {
     /// changes, so call [`BatchEnv::observe`] before the next `step`.
     pub fn restore(&mut self, episode: usize, blob: &[u8]) -> Result<(), BatchError> {
         self.check_slot(episode)?;
-        let mut e = Engine::restore(&Snapshot(blob.to_vec()))
-            .map_err(|x| BatchError::Invalid(x.to_string()))?;
+        let mut e = match &self.restored {
+            Some((bytes, cached)) if bytes.as_slice() == blob => cached.clone(),
+            _ => {
+                let snap = Snapshot(blob.to_vec());
+                let e = Engine::restore(&snap).map_err(|x| BatchError::Invalid(x.to_string()))?;
+                self.restored = Some((snap.0, e.clone()));
+                e
+            }
+        };
         e.set_episode(episode as u32);
         let reported = e.is_terminal();
         let slot = &mut self.slots[episode];
