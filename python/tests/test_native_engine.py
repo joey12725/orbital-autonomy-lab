@@ -50,7 +50,47 @@ def test_rule_only_episodes_match_the_conformance_counts():
                 assert r["on_time_cohort"] == min(cap, w), (policy, w)
                 assert r["split_share"] == pytest.approx(min(cap, w) / 24)
                 assert r["fallbacks"] == 0 and r["hard_violations"] == 0
-            assert len({r["digest"] for r in rows}) == 1, "split24 draws nothing from the seed"
+            # split24 makes no random draws, but a node's peer aliases are a
+            # permutation keyed by the seed, so digests may differ by seed while
+            # every score is the same. Each seed's digest is reproducible.
+            again = rule_outcomes(
+                SPLIT24, policy, [0, 1, 2], {"scenario.params.return_window_s": w}, workers=1
+            )
+            assert [r["digest"] for r in again] == [r["digest"] for r in rows]
+            keys = ("split_share", "on_time_share", "split_delivered", "decisions")
+            assert len({tuple(r[k] for k in keys) for r in rows}) == 1
+
+
+LAYOUT = (
+    Path(__file__).resolve().parents[2] / "crates" / "oal-contract" / "fixtures" / "layout.json"
+)
+
+
+def test_shapes_names_and_digest_come_from_the_contract_layout():
+    import json
+
+    import oal_engine
+
+    from oal.env import KEY_COLUMNS, OBS_SCHEMA, native_layout
+
+    doc = json.loads(LAYOUT.read_text())
+    assert native_layout() == doc, "the committed layout fixture is the engine's layout"
+    assert oal_engine.OBS_SCHEMA == OBS_SCHEMA == doc["schema"]
+    env = native(1)
+    assert env.layout == doc
+    assert env.schema_digest == oal_engine.schema_digest() == doc["schema_digest"]
+    blocks = {b["name"]: b for b in doc["blocks"]}
+    assert tuple(blocks) == BLOCKS
+    assert env.shapes == {k: tuple(b["shape"]) for k, b in blocks.items()}
+    assert oal_engine.shapes() == env.shapes
+    assert tuple(c["name"] for c in blocks["keys"]["columns"]) == KEY_COLUMNS
+    names = {k: [c["name"] for c in b["columns"]] for k, b in blocks.items()}
+    assert env.feature_names == {k: names[k] for k in env.feature_names}
+    assert set(env.feature_names) == {"self_job", "peers", "history", "candidates"}
+    b = env.reset([0])
+    for k in BLOCKS:
+        assert getattr(b, k).shape[1:] == env.shapes[k]
+    assert np.all(np.abs(b.self_job) <= 1) and np.all(np.abs(b.candidates) <= 1)
 
 
 def test_rule_choices_through_python_reproduce_the_rule_run():

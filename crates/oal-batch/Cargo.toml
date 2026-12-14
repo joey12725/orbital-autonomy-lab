@@ -15,4 +15,5 @@ oal-eval.workspace = true
 rayon.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 oal-conformance = { path = "../oal-conformance" }

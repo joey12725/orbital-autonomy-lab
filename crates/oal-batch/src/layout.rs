@@ -1,15 +1,21 @@
-//! The `oal.obs/1` batch layout: block shapes, column names, and the one fill from records into
-//! flat row-major buffers.
+//! The batch layout (`oal_contract::tensor::OBS_SCHEMA`, currently `oal.obs/2`): block shapes,
+//! column names, and the one fill from records into flat row-major buffers.
 //!
-//! Every dimension comes from the contract's tensor constants, so a wider layout in
-//! `oal-contract` changes these buffers without an edit here.
+//! Every dimension, name and digest comes from the contract: the tensor constants, the column
+//! tables behind [`oal_contract::feature_names`], [`oal_contract::schema_digest`] and
+//! [`oal_contract::tensor::layout_json`]. A wider layout in `oal-contract` changes these buffers
+//! without an edit here, and a test checks that what this module reports is the layout document.
 
 use oal_contract::record::{MAX_CANDIDATES, MAX_HISTORY, MAX_PEERS};
-use oal_contract::tensor::{CANDIDATE_WIDTH, HISTORY_WIDTH, PEER_WIDTH, SELF_JOB_WIDTH};
+use oal_contract::tensor::{
+    CANDIDATE_WIDTH, HISTORY_WIDTH, KEY_COLUMNS, PEER_WIDTH, SELF_JOB_WIDTH,
+};
 use oal_contract::{to_tensors, DecisionRequest};
 
+pub use oal_contract::tensor::OBS_SCHEMA;
+
 /// Columns of `keys`: episode slot, node asset ID, node-local decision sequence.
-pub const KEY_WIDTH: usize = 3;
+pub const KEY_WIDTH: usize = KEY_COLUMNS.len();
 /// Floats per row of `self_job`.
 pub const SELF_LEN: usize = SELF_JOB_WIDTH;
 /// Floats per row of `peers`.
@@ -44,6 +50,18 @@ pub fn feature_names() -> Vec<(String, Vec<String>)> {
         }
     }
     out
+}
+
+/// The layout as built, as JSON: schema name, schema digest, value range, and for every block
+/// its dtype, shape without the batch axis and ordered columns with meaning and scale
+/// (`crates/oal-contract/fixtures/layout.json`).
+pub fn layout_json() -> String {
+    oal_contract::tensor::layout_json()
+}
+
+/// The digest of the layout: name, every block shape, every column name and scale.
+pub fn schema_digest() -> String {
+    oal_contract::schema_digest()
 }
 
 /// Eligible menu entries of a request: indices `0..valid_count`.
@@ -166,6 +184,44 @@ mod tests {
             assert_eq!(cols.len(), *width(b).last().unwrap(), "{b}");
         }
         assert!(names[2].1.iter().any(|c| c == "present"));
+    }
+
+    /// Shapes and names agree with the contract's layout document, block for block, including
+    /// `keys` and `valid`, and the digest is the document's.
+    #[test]
+    fn shapes_and_names_are_the_layout_document() {
+        let doc: serde_json::Value = serde_json::from_str(&layout_json()).unwrap();
+        assert_eq!(doc["schema"], OBS_SCHEMA);
+        assert_eq!(doc["schema_digest"], schema_digest());
+        let blocks = doc["blocks"].as_array().unwrap();
+        let from_doc: Vec<(String, Vec<usize>)> = blocks
+            .iter()
+            .map(|b| {
+                let shape = b["shape"].as_array().unwrap();
+                (
+                    b["name"].as_str().unwrap().to_string(),
+                    shape.iter().map(|x| x.as_u64().unwrap() as usize).collect(),
+                )
+            })
+            .collect();
+        let ours: Vec<(String, Vec<usize>)> = shapes()
+            .into_iter()
+            .map(|(n, s)| (n.to_string(), s))
+            .collect();
+        assert_eq!(ours, from_doc);
+        let names = feature_names();
+        for (block, cols) in &names {
+            let b = blocks.iter().find(|b| b["name"] == block.as_str()).unwrap();
+            let doc_cols: Vec<&str> = b["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(cols, &doc_cols, "{block}");
+        }
+        let keys = blocks.iter().find(|b| b["name"] == "keys").unwrap();
+        assert_eq!(keys["columns"].as_array().unwrap().len(), KEY_WIDTH);
     }
 
     #[test]

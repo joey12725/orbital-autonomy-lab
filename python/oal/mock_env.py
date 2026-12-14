@@ -1,6 +1,7 @@
 """A pure-numpy stand-in for `oal_engine.BatchEnv` on a simplified six-satellite split.
 
-`MockSplitEnv` implements the `oal.obs/1` tensor layout and the `BatchEnv` step
+`MockSplitEnv` implements its own narrow tensor layout (`MOCK_SCHEMA`, the
+`oal.obs/1` widths) and the `BatchEnv` step
 semantics from crates/README.md so learners, collectors and evaluation code can
 be written and tested before the native module exists. It is a contract test
 double and a learner smoke-test bed. **It is not the engine, and no number it
@@ -61,13 +62,16 @@ from pathlib import Path
 
 import numpy as np
 
-from oal.env import BLOCKS, OBS_DTYPES, OBS_SCHEMA, DecisionBatch, Shapes, obs_shapes
+from oal.env import BLOCKS, OBS_DTYPES, DecisionBatch, Shapes, obs_shapes
 
 US = 1_000_000
 
-# The mock's own layout. It mirrors the first `oal.obs/1` widths, but nothing
-# outside this module may rely on it: learners read `env.shapes`, and
-# `MockSplitEnv(shapes=...)` pads every block to a wider layout to prove it.
+# The mock's own layout. It mirrors the first `oal.obs/1` widths, not the
+# engine's current layout (`oal.env.OBS_SCHEMA`), and its records name it as
+# `MOCK_SCHEMA`. Nothing outside this module may rely on it: learners read
+# `env.shapes`, and `MockSplitEnv(shapes=...)` pads every block to a wider
+# layout to prove it.
+MOCK_SCHEMA = "oal.obs/1"
 SELF_DIM = 32
 MAX_PEERS = 4
 PEER_DIM = 12
@@ -856,7 +860,7 @@ class MockSplitEnv:
         }
         blob = json.dumps(
             {
-                "schema": OBS_SCHEMA,
+                "schema": MOCK_SCHEMA,
                 "names": self.feature_names,
                 "shapes": self.shapes,
                 "backend": "mock",
@@ -966,7 +970,7 @@ class MockSplitEnv:
         idx = range(len(batch)) if rows is None else rows
         recs = []
         for i in idx:
-            rec = {"schema": OBS_SCHEMA, "backend": "mock", "time_us": int(batch.time_us[i])}
+            rec = {"schema": MOCK_SCHEMA, "backend": "mock", "time_us": int(batch.time_us[i])}
             for name, cols in self.feature_names.items():
                 arr = getattr(batch, name)[i]
                 if arr.ndim == 1:

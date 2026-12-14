@@ -47,7 +47,7 @@ fn block<T: Element>(py: Python<'_>, rows: usize, name: &str, v: Vec<T>) -> PyRe
     array(py, v, shape)
 }
 
-/// One decision batch in `oal.obs/1` layout, plus `time_us`, the node-local observation time
+/// One decision batch in the contract's tensor layout (`OBS_SCHEMA`), plus `time_us`, the node-local observation time
 /// of each row in microseconds (harness metadata, not a model input).
 #[pyclass(module = "oal_engine", name = "Batch", frozen)]
 struct PyBatch {
@@ -444,7 +444,13 @@ impl PyBatchEnv {
 
     #[getter]
     fn schema_digest(&self) -> String {
-        oal_contract::schema_digest()
+        layout::schema_digest()
+    }
+
+    /// The layout document as JSON (`oal_contract::tensor::layout_json`).
+    #[getter]
+    fn layout_json(&self) -> String {
+        layout::layout_json()
     }
 
     /// Column names per float block: `{"self_job": [...], "peers": [...], ...}`.
@@ -550,16 +556,29 @@ fn rule_policies() -> Vec<&'static str> {
     oal_batch::rule_policies().to_vec()
 }
 
-/// Column names per float block of `oal.obs/1`.
+/// Column names per float block of the layout, in layout order.
 #[pyfunction]
 fn feature_names(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     feature_dict(py)
 }
 
-/// Shape of one row of each block of `oal.obs/1`, without the batch axis.
+/// Shape of one row of each block of the layout, without the batch axis.
 #[pyfunction]
 fn shapes(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     shape_dict(py)
+}
+
+/// The tensor layout as built, as JSON: schema, digest, value range, and every block's dtype,
+/// shape and ordered columns with meaning and scale.
+#[pyfunction]
+fn layout_json() -> String {
+    layout::layout_json()
+}
+
+/// The digest of the tensor layout.
+#[pyfunction]
+fn schema_digest() -> String {
+    layout::schema_digest()
 }
 
 #[pymodule]
@@ -569,7 +588,9 @@ fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rule_policies, m)?)?;
     m.add_function(wrap_pyfunction!(feature_names, m)?)?;
     m.add_function(wrap_pyfunction!(shapes, m)?)?;
-    m.add("OBS_SCHEMA", oal_contract::tensor::OBS_SCHEMA)?;
+    m.add_function(wrap_pyfunction!(layout_json, m)?)?;
+    m.add_function(wrap_pyfunction!(schema_digest, m)?)?;
+    m.add("OBS_SCHEMA", layout::OBS_SCHEMA)?;
     m.add("ABSTAIN", oal_batch::ABSTAIN)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())

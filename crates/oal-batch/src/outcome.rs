@@ -71,7 +71,7 @@ impl EpisodeOutcome {
             on_time_cohort: s.on_time_cohort as u64,
             cohort_jobs: s.cohort_jobs as u64,
             duplicate_receipts: s.duplicate_receipts,
-            decision_outcomes: decision_labels(e),
+            decision_outcomes: decision_labels(e, &s.cohort),
         }
     }
 

@@ -8,13 +8,15 @@
 //! and from the same pre-action state.
 //!
 //! Episodes never share state, so results do not depend on the worker count. A choice is a menu
-//! index of its row or [`ABSTAIN`]; anything else is refused before any episode changes,
-//! because [`Engine::submit`] is not atomic. No outcome or label is readable before its
-//! episode has ended.
+//! index of its row or [`ABSTAIN`]; anything else is refused before any episode changes.
+//! [`Engine::submit`] is atomic for one engine, but a batch spans many, so the whole batch is
+//! validated first and a bad choice in one slot cannot let another slot advance. No outcome or
+//! label is readable before its episode has ended.
 //!
 //! An engine panic or error in one episode marks that slot failed (it reports `done`, has no
 //! rows and no outcome) and is returned as [`BatchError::Episodes`] after every other episode
-//! has advanced; [`BatchEnv::reset_episodes`] reuses the slot.
+//! has advanced; [`BatchEnv::reset_episodes`] reuses the slot. No known input makes the engine
+//! panic; the isolation is defence in depth.
 
 pub mod layout;
 pub mod outcome;

@@ -166,7 +166,15 @@ fn a_window_that_closes_during_acquisition_leaves_the_link_down() {
 
 /// Whether D's receipt to E is lost, for one seed.
 fn receipt_lost(sc: &Scenario, seed: u64) -> bool {
+    receipt_lost_salted(sc, seed, None)
+}
+
+/// Whether D's receipt to E is lost, for one seed, with the future salted from the start.
+fn receipt_lost_salted(sc: &Scenario, seed: u64, salt: Option<u64>) -> bool {
     let mut e = Engine::new(sc, seed, Capture::Off).unwrap();
+    if let Some(s) = salt {
+        e.reseed_future(s);
+    }
     e.run(|_| {
         Box::new(FnPolicy(|r: &LocalRecord| {
             if r.attempts.is_empty() {
@@ -185,6 +193,64 @@ fn receipt_lost(sc: &Scenario, seed: u64) -> bool {
 /// it. Draws are keyed by the message and the injection's content, never by list position.
 #[test]
 fn an_unrelated_injection_does_not_change_another_injections_draws() {
+    let (alone, behind, after) = probe_scenarios();
+    let mut changed = Vec::new();
+    let mut lost = 0;
+    for seed in 0..32u64 {
+        let a = receipt_lost(&alone, seed);
+        lost += usize::from(a);
+        for sc in [&behind, &after] {
+            if receipt_lost(sc, seed) != a {
+                changed.push(seed);
+            }
+        }
+    }
+    assert!(changed.is_empty(), "fates changed for seeds {changed:?}");
+    // The draw is still a draw: some seeds lose the receipt and some do not.
+    assert!((4..=28).contains(&lost), "{lost} of 32 lost");
+}
+
+/// The future salt (`Engine::reseed_future`) enters the injection draws without changing their
+/// keying. On the reviewer's 32-seed probe: salt 0 is the identity; a salt gives the same fates
+/// every time; a salt moves some fates; and under a salt an unrelated injection, before or after
+/// the target in the list, still changes no fate.
+#[test]
+fn the_future_salt_rekeys_injection_draws_and_keeps_their_keying() {
+    let (alone, behind, after) = probe_scenarios();
+    for salt in [5u64, 0xDEAD_BEEF] {
+        let mut changed = Vec::new();
+        let mut moved = 0;
+        for seed in 0..32u64 {
+            let own = receipt_lost(&alone, seed);
+            assert_eq!(
+                receipt_lost_salted(&alone, seed, Some(0)),
+                own,
+                "salt 0 is the identity (seed {seed})"
+            );
+            let salted = receipt_lost_salted(&alone, seed, Some(salt));
+            assert_eq!(
+                receipt_lost_salted(&alone, seed, Some(salt)),
+                salted,
+                "the same salt gives the same future (seed {seed})"
+            );
+            moved += usize::from(salted != own);
+            for sc in [&behind, &after] {
+                if receipt_lost_salted(sc, seed, Some(salt)) != salted {
+                    changed.push(seed);
+                }
+            }
+        }
+        assert!(
+            changed.is_empty(),
+            "salt {salt}: fates changed for seeds {changed:?}"
+        );
+        assert!(moved > 0, "salt {salt} enters the draw");
+    }
+}
+
+/// The probe's three scenario lists: the target injection alone, an unrelated one listed before
+/// it, and the unrelated one listed after it.
+fn probe_scenarios() -> (Scenario, Scenario, Scenario) {
     let h = Time::secs(700);
     let all = [(Time::ZERO, h)];
     let mut b = Builder::new("pair", h);
@@ -225,18 +291,5 @@ fn an_unrelated_injection_does_not_change_another_injections_draws() {
     behind.private.injections = vec![unrelated.clone(), target.clone()];
     let mut after = alone.clone();
     after.private.injections = vec![target, unrelated];
-    let mut changed = Vec::new();
-    let mut lost = 0;
-    for seed in 0..32u64 {
-        let a = receipt_lost(&alone, seed);
-        lost += usize::from(a);
-        for sc in [&behind, &after] {
-            if receipt_lost(sc, seed) != a {
-                changed.push(seed);
-            }
-        }
-    }
-    assert!(changed.is_empty(), "fates changed for seeds {changed:?}");
-    // The draw is still a draw: some seeds lose the receipt and some do not.
-    assert!((4..=28).contains(&lost), "{lost} of 32 lost");
+    (alone, behind, after)
 }

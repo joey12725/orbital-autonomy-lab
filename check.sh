@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# One gate for the whole repository: format, lint, Rust tests, Python lint and tests.
+# One gate for the whole repository: format, lint, Rust tests (workspace, fleet sampler and
+# release conformance), the native Python module, Python lint and tests.
 # CPU only. No GPU, model download, credential or network service is needed once
-# dependencies are fetched. Pass --fast to skip the release-mode and slow suites.
+# dependencies are fetched. Pass --fast to skip the release-mode suite.
+#
+# The native module is built into python/.venv, which is shared by every checkout of this
+# repository on the machine: run the full gate from the checkout whose module you mean to test.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -10,11 +14,20 @@ fast=0
 
 step() { printf '\n== %s\n' "$*"; }
 
+py="$PWD/python/.venv/bin/python"
+if [[ ! -x $py ]]; then
+    echo 'python/.venv missing: run `uv sync --all-extras` in python/ to enable the Python checks' >&2
+    exit 1
+fi
+
 step 'rust: format'
 cargo fmt --all -- --check
 
 step 'rust: lint'
 cargo clippy --workspace --exclude oal-py --all-targets -- -D warnings
+
+step 'rust: lint the Python binding (oal-py, against python/.venv)'
+PYO3_PYTHON="$py" cargo clippy -p oal-py --all-targets -- -D warnings
 
 step 'rust: tests'
 cargo test --workspace --exclude oal-py
@@ -27,21 +40,14 @@ if (( ! fast )); then
     cargo test --release -p oal-conformance
 fi
 
-if [[ -x python/.venv/bin/python ]]; then
-    step 'python: native module'
-    if [[ -f crates/oal-py/src/lib.rs ]] && grep -q pymodule crates/oal-py/src/lib.rs; then
-        (cd python && .venv/bin/maturin develop --release --quiet \
-            --manifest-path ../crates/oal-py/Cargo.toml)
-    else
-        echo 'oal-py has no module yet; skipping'
-    fi
-    step 'python: lint'
-    (cd python && .venv/bin/ruff check . && .venv/bin/ruff format --check .)
-    step 'python: tests'
-    (cd python && .venv/bin/pytest)
-else
-    echo 'python/.venv missing: run `uv sync --all-extras` in python/ to enable the Python checks' >&2
-    exit 1
-fi
+step 'python: native module (oal_engine, installed into python/.venv)'
+(cd python && PYO3_PYTHON="$py" .venv/bin/maturin develop --release --quiet \
+    --manifest-path ../crates/oal-py/Cargo.toml)
+
+step 'python: lint'
+(cd python && .venv/bin/ruff check . ../jobs/lambda && .venv/bin/ruff format --check . ../jobs/lambda)
+
+step 'python: tests (the whole suite in one process)'
+(cd python && .venv/bin/python -m pytest -q)
 
 printf '\nall checks passed\n'

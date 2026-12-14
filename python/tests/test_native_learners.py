@@ -1,6 +1,6 @@
 """Learners on the native environment (smoke tests: they run end to end; no
-learning result is claimed) and on a mock whose blocks are wider than oal.obs/1's
-first layout, to show every learner sizes itself from `env.shapes`."""
+learning result is claimed) and on a mock whose blocks are wider than its own
+narrow layout, to show every learner sizes itself from `env.shapes`."""
 
 from pathlib import Path
 

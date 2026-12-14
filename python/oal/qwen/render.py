@@ -24,7 +24,7 @@ Identical facts. `facts()` returns every rendered leaf in text order with the
 same value and precision as the text. A numerical learner that builds its
 tensor row from `numeric_view()` sees the same fields at the same precision as
 the language model, which is what the policy comparison requires. The engine's
-own `oal.obs/1` tensors are scaled differently; a comparison that claims
+own tensors (the `oal.obs/2` layout) are scaled differently; a comparison that claims
 identical inputs must use this view or show that the engine tensors carry the
 same fields.
 """

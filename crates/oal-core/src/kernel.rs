@@ -81,13 +81,22 @@ impl Kernel {
     /// The seed every exogenous random draw is keyed by. It is the episode seed until
     /// `Engine::reseed_future` sets a nonzero salt; from then on draws come from a stream keyed
     /// by the seed and the salt, so forks of one snapshot can differ in their hidden future
-    /// while every draw already made stays as it was.
+    /// while every draw already made stays as it was. Only the seed changes: each draw keeps its
+    /// own semantic key, so under any salt one draw cannot shift another.
     pub(crate) fn draw_seed(&self) -> u64 {
         if self.future_salt == 0 {
             self.seed
         } else {
             crate::rng::draw(self.seed, "future-salt", self.future_salt, 0, 0)
         }
+    }
+
+    /// An exogenous draw in `0..1_000_000` made during the run, keyed by `(domain, a, b, c)`
+    /// under [`Kernel::draw_seed`]. Every random draw the kernel makes after the epoch goes
+    /// through here, so the future salt reaches all of them. (Draws made while the world is
+    /// built, such as the peer-alias permutation, use the episode seed and are not exogenous.)
+    pub(crate) fn exogenous_ppm(&self, domain: &str, a: u64, b: u64, c: u64) -> u32 {
+        crate::rng::unit_ppm(self.draw_seed(), domain, a, b, c)
     }
 
     pub(crate) fn asset(&self, n: NodeIx) -> AssetId {

@@ -548,8 +548,7 @@ impl Kernel {
             }
             let p = inj.probability_ppm;
             if p >= oal_contract::PPM
-                || crate::rng::unit_ppm(
-                    self.draw_seed(),
+                || self.exogenous_ppm(
                     "injection",
                     msg.sender.0 as u64,
                     injection_key(inj),

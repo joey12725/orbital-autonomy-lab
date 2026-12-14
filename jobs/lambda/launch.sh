@@ -220,6 +220,13 @@ PY
   exit "$rc"
 }
 trap finish EXIT
+# Catch the terminating signals explicitly and turn each into an ordinary exit, which runs
+# finish(). Left to bash's default handling, a signal that lands while a foreground child is
+# being reaped can kill the shell without its EXIT trap (seen under heavy load), skipping the
+# final export and terminate-confirm.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log "4/8 launch $(jget "$RENTAL" instance_type) as $RUN_NAME"
 LAUNCH_JSON="$("${API[@]}" launch --name "$RUN_NAME" --region "$(jget "$RENTAL" region)" \

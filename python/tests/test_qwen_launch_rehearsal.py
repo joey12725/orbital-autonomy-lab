@@ -238,7 +238,7 @@ def test_hangup_or_terminate_mid_run_still_terminates(tmp_path, frozen_inputs, s
                 time.sleep(0.2)
             assert log is not None, "launch.sh never reached the export loop"
             os.killpg(proc.pid, sig)
-            proc.communicate(timeout=120)
+            out, _ = proc.communicate(timeout=120)
         finally:
             if proc.poll() is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -247,7 +247,7 @@ def test_hangup_or_terminate_mid_run_still_terminates(tmp_path, frozen_inputs, s
     stop_rehearsal_job(run_dir)
     assert proc.returncode != 0
     summary_path = run_dir / "summary.json"
-    assert summary_path.exists(), (run_dir / "launch.log").read_text()[-3000:]
+    assert summary_path.exists(), (run_dir / "launch.log").read_text()[-3000:] + out[-3000:]
     summary = json.loads(summary_path.read_text())
     (inst,) = snap["instances"].values()
     assert summary["termination_confirmed"] is True and inst["status"] == "terminated"

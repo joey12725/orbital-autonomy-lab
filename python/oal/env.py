@@ -1,13 +1,16 @@
 """The Python side of the decision boundary.
 
 This module fixes how learners talk to `oal_engine.BatchEnv` (crates/README.md,
-"Tensor layout oal.obs/1" and "Python environment"):
+"Tensor layout" and "Python environment"):
 
-- `DecisionBatch`: one row per pending decision, with the six `oal.obs/1` arrays.
+- `DecisionBatch`: one row per pending decision, with the six layout arrays.
 - `BatchEnv`: the Protocol both the native module and `MockSplitEnv` satisfy.
 - `obs_shapes`: the per-row block shapes an environment exposes as `env.shapes`.
   Learners size themselves from these, never from fixed widths, so a wider
-  layout in the engine needs no edit here.
+  layout in the engine needs no edit here. The native shapes, column names and
+  schema digest all come from the Rust contract (`oal_contract::tensor`);
+  `native_layout()` returns its layout document
+  (crates/oal-contract/fixtures/layout.json).
 - `make_env`: the native environment when `oal_engine` imports, otherwise the mock.
 - `rule_outcomes`: episodes decided entirely by one of the engine's rule policies.
 - `collect_episodes`: turns event-driven decisions into per-node semi-Markov
@@ -29,6 +32,7 @@ Credit assignment, stated once and implemented in `collect_episodes`:
 
 from __future__ import annotations
 
+import json
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -37,7 +41,11 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 
-OBS_SCHEMA = "oal.obs/1"
+# The layout the native engine speaks. Only the name is fixed here; every width,
+# column name and the schema digest come from the engine (`env.shapes`,
+# `env.feature_names`, `env.schema_digest`, `native_layout()`), and the native
+# contract tests check this name against `oal_engine.OBS_SCHEMA`.
+OBS_SCHEMA = "oal.obs/2"
 ABSTAIN = -1
 
 # Block names in layout order and their dtypes. Shapes are not fixed here: every
@@ -53,7 +61,10 @@ OBS_DTYPES = {
     "candidates": np.float32,
     "valid": np.bool_,
 }
-KEY_WIDTH = 3  # episode slot, node asset ID, node-local decision sequence
+# Routing columns of `keys`, never model input: episode slot, node asset ID,
+# node-local decision sequence. Code here indexes them by position.
+KEY_COLUMNS = ("episode", "node", "seq")
+KEY_WIDTH = len(KEY_COLUMNS)
 REQUIRED_OUTCOME_KEYS = (
     "episode",
     "seed",
@@ -71,9 +82,9 @@ Shapes = dict[str, tuple[int, ...]]
 
 def obs_shapes(source: Any) -> Shapes:
     """The per-row block shapes of an environment (its `shapes` attribute) or of a
-    shapes mapping, checked for the structure `oal.obs/1` fixes: `keys` has three
-    columns, `peers`, `history` and `candidates` are two-dimensional, and `valid`
-    has one flag per candidate row."""
+    shapes mapping, checked for the structure every layout fixes: `keys` has the
+    routing columns, `peers`, `history` and `candidates` are two-dimensional, and
+    `valid` has one flag per candidate row. Widths are whatever the source says."""
     raw = getattr(source, "shapes", source)
     if raw is None:
         raise ValueError("the environment exposes no `shapes`")
@@ -125,7 +136,8 @@ def flat_feature_names(names: Any) -> list[str]:
 
 @dataclass(frozen=True, eq=False)
 class DecisionBatch:
-    """Rows of pending decisions in `oal.obs/1` layout, sorted by episode, time, node, sequence.
+    """Rows of pending decisions in the environment's layout, sorted by episode, time, node,
+    sequence.
 
     `time_us` is an extension: the node-local observation time of each row in
     microseconds (harness metadata, not a model input), or None when the backend
@@ -176,8 +188,8 @@ class DecisionBatch:
         return {k: tuple(getattr(self, k).shape[1:]) for k in BLOCKS}
 
     def validate(self, shapes: Shapes | None = None) -> None:
-        """Check shapes, dtypes and finiteness against `oal.obs/1`, and against
-        `shapes` (usually `env.shapes`) when given. Raise ValueError."""
+        """Check shapes, dtypes and finiteness against the layout structure, and
+        against `shapes` (usually `env.shapes`) when given. Raise ValueError."""
         b = len(self)
         expected = obs_shapes(self.shapes() if shapes is None else shapes)
         for name in BLOCKS:
@@ -285,6 +297,11 @@ class NativeEnv:
     def schema_digest(self) -> str:
         return str(self._inner.schema_digest)
 
+    @property
+    def layout(self) -> dict[str, Any]:
+        """The engine's tensor layout document (see `native_layout`)."""
+        return json.loads(self._inner.layout_json)
+
     def records_json(self, rows=None) -> list[str]:
         return list(self._inner.records_json(rows))
 
@@ -366,6 +383,15 @@ def env_factory(
             )
 
     return f
+
+
+def native_layout() -> dict[str, Any]:
+    """The native engine's tensor layout document: schema, schema digest, value
+    range, and for each block its dtype, per-row shape and ordered columns with
+    meaning and scale. The same JSON as crates/oal-contract/fixtures/layout.json."""
+    import oal_engine
+
+    return json.loads(oal_engine.layout_json())
 
 
 def rule_policies() -> tuple[str, ...]:

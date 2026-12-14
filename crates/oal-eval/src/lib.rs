@@ -139,46 +139,104 @@ pub fn frozen_cohort(e: &Engine) -> Vec<JobId> {
     cohort.into_iter().collect()
 }
 
+/// When and where every attempt started and finished, and when each job was first staged for
+/// return, read from the ledger.
+struct Work {
+    started: BTreeMap<AttemptId, (Time, oal_contract::AssetId)>,
+    finished: Vec<(AttemptId, Time, oal_contract::AssetId)>,
+    staged: BTreeMap<JobId, Time>,
+}
+
+impl Work {
+    fn of(e: &Engine) -> Work {
+        let mut w = Work {
+            started: BTreeMap::new(),
+            finished: Vec::new(),
+            staged: BTreeMap::new(),
+        };
+        for r in e.ledger().records() {
+            let Subject::Attempt(a) = r.subject else {
+                continue;
+            };
+            match r.kind {
+                RecordKind::WorkStarted => {
+                    if let Some(actor) = r.actor {
+                        w.started.insert(a, (r.time, actor));
+                    }
+                }
+                RecordKind::WorkFinished => {
+                    if let Some(actor) = r.actor {
+                        w.finished.push((a, r.time, actor));
+                    }
+                }
+                RecordKind::ResultStaged => {
+                    w.staged.entry(a.job).or_insert(r.time);
+                }
+                _ => {}
+            }
+        }
+        w
+    }
+
+    /// The split rule for one finish: an island node started the attempt at or after the cut
+    /// start and that same node finished it at or before the cut end.
+    fn in_cut(
+        &self,
+        s: &oal_core::Scoring,
+        island: &BTreeSet<oal_contract::AssetId>,
+        a: &AttemptId,
+        done: Time,
+        actor: oal_contract::AssetId,
+    ) -> bool {
+        island.contains(&actor)
+            && done <= s.cut_end
+            && self
+                .started
+                .get(a)
+                .is_some_and(|(t, who)| *t >= s.cut_start && *who == actor)
+    }
+
+    /// A credit qualifies: it is on time and its attempt finished inside the cut.
+    fn qualifies(
+        &self,
+        s: &oal_core::Scoring,
+        island: &BTreeSet<oal_contract::AssetId>,
+        credit: &oal_core::Credit,
+    ) -> bool {
+        credit.on_time
+            && self
+                .finished
+                .iter()
+                .any(|(a, t, actor)| *a == credit.attempt && self.in_cut(s, island, a, *t, *actor))
+    }
+}
+
+/// The jobs of `cohort` (normally [`Summary::cohort`]) whose result qualifies under the rule
+/// [`summarize`] counts in `split_delivered`: credited on time, from an attempt an island node
+/// started and finished inside the cut. For the frozen cohort its length is `split_delivered`.
+pub fn qualifying_jobs(e: &Engine, cohort: &[JobId]) -> BTreeSet<JobId> {
+    let s = &e.scenario().scoring;
+    let island: BTreeSet<_> = s.island.iter().copied().collect();
+    let work = Work::of(e);
+    let cohort: BTreeSet<JobId> = cohort.iter().copied().collect();
+    e.credits()
+        .filter(|c| cohort.contains(&c.job) && work.qualifies(s, &island, c))
+        .map(|c| c.job)
+        .collect()
+}
+
 /// Scores a finished episode.
 pub fn summarize(e: &Engine) -> Summary {
     let sc = e.scenario();
     let s = &sc.scoring;
     let island: BTreeSet<_> = s.island.iter().copied().collect();
     let role_of: BTreeMap<_, _> = sc.nodes.iter().map(|n| (n.asset, n.role.clone())).collect();
-    let ledger = e.ledger();
 
     // Attempt start and finish times, and who ran them.
-    let mut started: BTreeMap<AttemptId, (Time, oal_contract::AssetId)> = BTreeMap::new();
-    let mut finished: Vec<(AttemptId, Time, oal_contract::AssetId)> = Vec::new();
-    let mut staged: BTreeMap<JobId, Time> = BTreeMap::new();
-    for r in ledger.records() {
-        let Subject::Attempt(a) = r.subject else {
-            continue;
-        };
-        match r.kind {
-            RecordKind::WorkStarted => {
-                if let Some(actor) = r.actor {
-                    started.insert(a, (r.time, actor));
-                }
-            }
-            RecordKind::WorkFinished => {
-                if let Some(actor) = r.actor {
-                    finished.push((a, r.time, actor));
-                }
-            }
-            RecordKind::ResultStaged => {
-                staged.entry(a.job).or_insert(r.time);
-            }
-            _ => {}
-        }
-    }
-
+    let work = Work::of(e);
+    let (started, finished, staged) = (&work.started, &work.finished, &work.staged);
     let in_cut = |a: &AttemptId, done: Time, actor: oal_contract::AssetId| {
-        island.contains(&actor)
-            && done <= s.cut_end
-            && started
-                .get(a)
-                .is_some_and(|(t, who)| *t >= s.cut_start && *who == actor)
+        work.in_cut(s, &island, a, done, actor)
     };
     let cohort: BTreeMap<JobId, u32> = frozen_cohort(e)
         .into_iter()
@@ -197,10 +255,7 @@ pub fn summarize(e: &Engine) -> Summary {
         };
         on_time_cohort += 1;
         value_accepted += *value as u64;
-        let qualifies = finished
-            .iter()
-            .any(|(a, t, actor)| *a == c.attempt && in_cut(a, *t, *actor));
-        if qualifies {
+        if work.qualifies(s, &island, c) {
             split_delivered += 1;
             split_value += *value as u64;
         }
@@ -209,7 +264,7 @@ pub fn summarize(e: &Engine) -> Summary {
     let mut value_finished = 0u64;
     let mut finished_by_role: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for (a, t, actor) in &finished {
+    for (a, t, actor) in finished {
         if cohort.contains_key(&a.job) && in_cut(a, *t, *actor) && seen.insert(a.job) {
             value_finished += cohort[&a.job] as u64;
             *finished_by_role
@@ -227,7 +282,7 @@ pub fn summarize(e: &Engine) -> Summary {
     let mut per_job: BTreeMap<JobId, usize> = BTreeMap::new();
     let mut duplicate = 0f64;
     let mut wasted = 0f64;
-    for (a, t, _) in &finished {
+    for (a, t, _) in finished {
         let dur = started
             .get(a)
             .map_or(0.0, |(st, _)| secs(t.saturating_since(*st)));

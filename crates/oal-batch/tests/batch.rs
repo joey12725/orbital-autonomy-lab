@@ -2,10 +2,12 @@
 
 use oal_batch::layout::{KEY_WIDTH as K, VALID_LEN as V};
 use oal_batch::{load_manifest, Batch, BatchEnv, BatchError, Controlled, ABSTAIN};
-use oal_conformance::{run, split24_path, split24_with};
+use oal_conformance::{split24_path, split24_with};
 use oal_contract::{AssetId, Dur};
 use oal_core::message::MsgKind;
-use oal_core::{Injection, InjectionEffect, MsgIdent};
+use oal_core::{
+    Capture, Engine, FaultEffect, FaultSpec, Injection, InjectionEffect, MsgIdent, Scenario,
+};
 use oal_scenario::Loaded;
 use std::collections::BTreeSet;
 
@@ -64,6 +66,16 @@ fn splitmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// `Engine::run` of `sc` with `seed` and one rule policy on every node. The seed matters for
+/// the digest even with no random draws: a node's peer aliases are a permutation keyed by the
+/// seed, so each episode is compared with the run of its own seed.
+fn run_seeded(sc: &Scenario, seed: u64, policy: &str) -> Engine {
+    let mut e = Engine::new(sc, seed, Capture::Off).unwrap();
+    e.run(|_| oal_policy::by_name(policy).unwrap()).unwrap();
+    e.check_invariants().unwrap();
+    e
+}
+
 /// Runs every slot to the end with `policy`; returns the digests by slot and the batches seen.
 fn play(
     e: &mut BatchEnv,
@@ -90,8 +102,10 @@ fn rule_controlled_episodes_match_the_conformance_counts() {
             let b = e.reset(&[7, 8, 9]).unwrap();
             assert_eq!(b.rows, 0, "no node is controlled");
             assert!(e.done().iter().all(|d| *d));
-            let want = run(&split24_with(w, 95, 600), p).digest().to_string();
             for o in e.outcomes() {
+                let want = run_seeded(&split24_with(w, 95, 600), o.seed, p)
+                    .digest()
+                    .to_string();
                 assert_eq!(o.split_delivered as usize, cap.min(w as usize), "{p} W={w}");
                 assert_eq!(o.on_time_cohort as usize, cap.min(w as usize), "{p} W={w}");
                 assert_eq!(o.cohort_jobs, 24);
@@ -124,9 +138,9 @@ fn rule_choices_through_the_batch_reproduce_the_rule_run() {
             steps += 1;
         }
         assert!(steps > 0);
-        let want = run(&split24_with(30, 95, 600), p);
         for o in e.outcomes() {
-            assert_eq!(o.digest, want.digest().to_string(), "{p}");
+            let want = run_seeded(&split24_with(30, 95, 600), o.seed, p);
+            assert_eq!(o.digest, want.digest().to_string(), "{p} seed {}", o.seed);
             assert_eq!(o.split_delivered as usize, cap);
             assert_eq!(o.fallbacks, 0);
         }
@@ -448,4 +462,39 @@ fn manifest_errors_are_reported() {
         BatchEnv::new(l, 1, none(), 1),
         Err(BatchError::Invalid(_))
     ));
+}
+
+/// A node throttled to zero (compute scale 0) once aborted the engine while its record was built
+/// ("time overflow"), and the batch could only isolate the slot. The estimator is now total: every
+/// slot runs to its end, and the paused node's rows say `service` is unbounded.
+#[test]
+fn a_node_throttled_to_zero_runs_to_the_end_in_every_slot() {
+    let mut l = split24(30, "greedy_pull");
+    for (at, node) in [(1, 42), (1, 999), (60, 1)] {
+        l.scenario.private.faults.push(FaultSpec {
+            at: oal_contract::Time::secs(at),
+            node: AssetId(node),
+            effect: FaultEffect::Throttle { ppm: 0 },
+        });
+    }
+    let names = oal_batch::feature_names();
+    let col = |c: &str| names[0].1.iter().position(|n| n == c).unwrap();
+    let (throttle, bounded) = (col("throttle"), col("service_bounded"));
+    let w = oal_batch::layout::SELF_LEN;
+    let mut e = env(l, 4, Controlled::All, 2);
+    let mut b = e.reset(&[1, 2, 3, 4]).unwrap();
+    let mut paused_rows = 0;
+    while b.rows > 0 {
+        for i in 0..b.rows {
+            let row = &b.self_job[i * w..(i + 1) * w];
+            if row[throttle] == 0.0 && row[bounded] == 0.0 {
+                paused_rows += 1;
+            }
+        }
+        b = e.step(&random_valid(&b, 3)).expect("no slot fails");
+    }
+    assert!(paused_rows > 0, "some decision saw its own node paused");
+    let out = e.outcomes();
+    assert_eq!(out.len(), 4, "every slot ends with an outcome");
+    assert!(out.iter().all(|o| o.hard_violations == 0));
 }
