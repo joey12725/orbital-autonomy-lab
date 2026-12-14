@@ -6,5 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+# serde_json is the serde family's JSON format, needed for the `to_json` / `from_json` codec.
+# Nothing here may depend on oal-core: the conformance suite checks it.
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true

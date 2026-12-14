@@ -9,7 +9,10 @@ publish.workspace = true
 [dependencies]
 oal-contract.workspace = true
 oal-core.workspace = true
-oal-orbit.workspace = true
 oal-scenario.workspace = true
 oal-policy.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
 oal-eval.workspace = true
+serde_json.workspace = true

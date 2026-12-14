@@ -230,10 +230,8 @@ dependencies = [
 name = "oal-cli"
 version = "0.1.0"
 dependencies = [
- "oal-contract",
  "oal-core",
  "oal-eval",
- "oal-orbit",
  "oal-policy",
  "oal-scenario",
  "serde",
@@ -247,9 +245,10 @@ dependencies = [
  "oal-contract",
  "oal-core",
  "oal-eval",
- "oal-orbit",
  "oal-policy",
  "oal-scenario",
+ "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -257,6 +256,7 @@ name = "oal-contract"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -266,7 +266,9 @@ dependencies = [
  "blake3",
  "libm",
  "oal-contract",
+ "oal-policy",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -311,11 +313,12 @@ dependencies = [
 name = "oal-scenario"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fleet-sample",
  "oal-contract",
  "oal-core",
- "oal-orbit",
  "serde",
+ "serde_json",
  "toml",
 ]
 

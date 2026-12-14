@@ -1,1 +1,219 @@
-//! Scoring from the ledger: split delivery share, diagnostics and incident scores.
+//! Scoring from the ledger: split delivery share and diagnostics.
+//!
+//! Everything here reads the finished engine: its ledger, its ground credits, its byte counters
+//! and the scenario's scoring block. Nothing feeds back into a run.
+//!
+//! - Cohort **J**: jobs held on the isolated side (holder in `scoring.island`), released by the
+//!   end of the cut, with no finished result at the cut start.
+//! - A result **qualifies** when its attempt started and finished on an island node inside the
+//!   cut, is valid, and was credited at ground by the deadline.
+//! - **Split delivery share** is the value of qualifying distinct job IDs over the value of J.
+
+use oal_contract::Time;
+use oal_core::{AttemptId, Engine, JobId, RecordKind, Subject};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The scored outcome of one episode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub scenario: String,
+    pub seed: u64,
+    pub digest: String,
+    pub cohort_jobs: usize,
+    pub cohort_value: u64,
+    /// Qualifying distinct job IDs from J.
+    pub split_delivered: usize,
+    pub split_value: u64,
+    /// `split_value / cohort_value`; 0 for an empty cohort, which is an invalid trial.
+    pub split_share: f64,
+    /// On-time credits from J regardless of where or when the work was done.
+    pub on_time_cohort: usize,
+    /// On-time credits for every job in the scenario.
+    pub on_time_all: usize,
+    pub late_all: usize,
+    /// Value of J finished on the island during the cut.
+    pub value_finished: u64,
+    /// Value of J staged for return (at a node holding the ground contact) by the cut end.
+    pub value_staged: u64,
+    /// Value of J accepted at ground on time.
+    pub value_accepted: u64,
+    /// Island nodes' completed jobs from J during the cut, by role.
+    pub finished_by_role: BTreeMap<String, usize>,
+    /// Second and later completions of a job, in compute-seconds.
+    pub duplicate_compute_s: f64,
+    /// Duplicates plus completed work whose job was never credited on time.
+    pub wasted_compute_s: f64,
+    pub control_bytes: u64,
+    pub bulk_bytes: u64,
+    /// Control bytes per on-time result; `None` when nothing was delivered.
+    pub control_bytes_per_useful_result: Option<f64>,
+    /// First ground credit at or after the cut end, seconds after the cut end.
+    pub time_to_first_receipt_s: Option<f64>,
+    pub duplicate_receipts: u64,
+    pub decisions: u64,
+    pub fallbacks: u64,
+    pub stale_choices: u64,
+    pub invalid: bool,
+}
+
+fn secs(t: oal_contract::Dur) -> f64 {
+    t.0 as f64 / 1e6
+}
+
+/// Scores a finished episode.
+pub fn summarize(e: &Engine) -> Summary {
+    let sc = e.scenario();
+    let s = &sc.scoring;
+    let island: BTreeSet<_> = s.island.iter().copied().collect();
+    let role_of: BTreeMap<_, _> = sc.nodes.iter().map(|n| (n.asset, n.role.clone())).collect();
+    let ledger = e.ledger();
+
+    // Attempt start and finish times, and who ran them.
+    let mut started: BTreeMap<AttemptId, (Time, oal_contract::AssetId)> = BTreeMap::new();
+    let mut finished: Vec<(AttemptId, Time, oal_contract::AssetId)> = Vec::new();
+    let mut staged: BTreeMap<JobId, Time> = BTreeMap::new();
+    for r in ledger.records() {
+        let Subject::Attempt(a) = r.subject else {
+            continue;
+        };
+        match r.kind {
+            RecordKind::WorkStarted => {
+                if let Some(actor) = r.actor {
+                    started.insert(a, (r.time, actor));
+                }
+            }
+            RecordKind::WorkFinished => {
+                if let Some(actor) = r.actor {
+                    finished.push((a, r.time, actor));
+                }
+            }
+            RecordKind::ResultStaged => {
+                staged.entry(a.job).or_insert(r.time);
+            }
+            _ => {}
+        }
+    }
+
+    let in_cut = |a: &AttemptId, done: Time, actor: oal_contract::AssetId| {
+        island.contains(&actor)
+            && done <= s.cut_end
+            && started
+                .get(a)
+                .is_some_and(|(t, who)| *t >= s.cut_start && *who == actor)
+    };
+    let finished_before_cut: BTreeSet<JobId> = finished
+        .iter()
+        .filter(|(_, t, _)| *t < s.cut_start)
+        .map(|(a, _, _)| a.job)
+        .collect();
+    let cohort: BTreeMap<JobId, u32> = sc
+        .jobs
+        .iter()
+        .filter(|j| {
+            island.contains(&j.holder)
+                && j.release <= s.cut_end
+                && !finished_before_cut.contains(&j.id)
+        })
+        .map(|j| (j.id, j.value))
+        .collect();
+    let cohort_value: u64 = cohort.values().map(|v| *v as u64).sum();
+
+    let credits: BTreeMap<JobId, &oal_core::Credit> = e.credits().map(|c| (c.job, c)).collect();
+    let mut split_delivered = 0;
+    let mut split_value = 0u64;
+    let mut on_time_cohort = 0;
+    let mut value_accepted = 0u64;
+    for (job, value) in &cohort {
+        let Some(c) = credits.get(job).filter(|c| c.on_time) else {
+            continue;
+        };
+        on_time_cohort += 1;
+        value_accepted += *value as u64;
+        let qualifies = finished
+            .iter()
+            .any(|(a, t, actor)| *a == c.attempt && in_cut(a, *t, *actor));
+        if qualifies {
+            split_delivered += 1;
+            split_value += *value as u64;
+        }
+    }
+
+    let mut value_finished = 0u64;
+    let mut finished_by_role: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (a, t, actor) in &finished {
+        if cohort.contains_key(&a.job) && in_cut(a, *t, *actor) && seen.insert(a.job) {
+            value_finished += cohort[&a.job] as u64;
+            *finished_by_role
+                .entry(role_of.get(actor).cloned().unwrap_or_default())
+                .or_default() += 1;
+        }
+    }
+    let value_staged: u64 = cohort
+        .iter()
+        .filter(|(j, _)| staged.get(*j).is_some_and(|t| *t <= s.cut_end))
+        .map(|(_, v)| *v as u64)
+        .sum();
+
+    // Waste: second and later completions per job, and completions never credited on time.
+    let mut per_job: BTreeMap<JobId, usize> = BTreeMap::new();
+    let mut duplicate = 0f64;
+    let mut wasted = 0f64;
+    for (a, t, _) in &finished {
+        let dur = started
+            .get(a)
+            .map_or(0.0, |(st, _)| secs(t.saturating_since(*st)));
+        let n = per_job.entry(a.job).or_default();
+        *n += 1;
+        if *n > 1 {
+            duplicate += dur;
+            wasted += dur;
+        } else if !credits.get(&a.job).is_some_and(|c| c.on_time) {
+            wasted += dur;
+        }
+    }
+
+    let on_time_all = credits.values().filter(|c| c.on_time).count();
+    let late_all = credits.values().filter(|c| !c.on_time).count();
+    let bytes = e.bytes();
+    let first = credits
+        .values()
+        .filter(|c| c.at >= s.cut_end)
+        .map(|c| c.at)
+        .min();
+    let st = e.stats();
+    Summary {
+        scenario: sc.name.clone(),
+        seed: e.seed(),
+        digest: e.digest().to_string(),
+        cohort_jobs: cohort.len(),
+        cohort_value,
+        split_delivered,
+        split_value,
+        split_share: if cohort_value == 0 {
+            0.0
+        } else {
+            split_value as f64 / cohort_value as f64
+        },
+        on_time_cohort,
+        on_time_all,
+        late_all,
+        value_finished,
+        value_staged,
+        value_accepted,
+        finished_by_role,
+        duplicate_compute_s: duplicate,
+        wasted_compute_s: wasted,
+        control_bytes: bytes.control_sent,
+        bulk_bytes: bytes.bulk_sent,
+        control_bytes_per_useful_result: (on_time_all > 0)
+            .then(|| bytes.control_sent as f64 / on_time_all as f64),
+        time_to_first_receipt_s: first.map(|t| secs(t.saturating_since(s.cut_end))),
+        duplicate_receipts: e.duplicate_receipts(),
+        decisions: st.decisions,
+        fallbacks: st.fallbacks,
+        stale_choices: st.stale_choices,
+        invalid: cohort.is_empty(),
+    }
+}

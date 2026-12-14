@@ -1,0 +1,574 @@
+//! The local estimator and the placement menu.
+//!
+//! Every function here is a pure function of a [`LocalRecord`]. The engine builds the menu by
+//! calling [`placement_menu`] on the record it has just assembled from the node's knowledge, so
+//! an estimate cannot use anything the node does not know. The estimates assume the peer serves
+//! its queue in arrival order, that unknown jobs ahead of this one need the same service as this
+//! one, and that offers are accepted at once. They are exact for the 24-job fixture.
+
+use crate::decision::{Action, Candidate, Estimate};
+use crate::ids::PeerAlias;
+use crate::record::{
+    AttemptState, LinkState, LocalRecord, Mode, PeerView, MAX_CANDIDATES, REFERENCE_JOB_WORK,
+};
+use crate::time::{Dur, Time};
+
+/// Where a node would send a finished result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// This node holds the earliest ground contact it knows of.
+    Local { eta: Time },
+    /// A neighbour advertises an earlier return.
+    Peer {
+        alias: PeerAlias,
+        eta: Time,
+        hops: u8,
+    },
+    /// No ground return is known.
+    Unknown,
+}
+
+impl Route {
+    /// The expected ground contact time, if any.
+    pub fn eta(&self) -> Option<Time> {
+        match *self {
+            Route::Local { eta } | Route::Peer { eta, .. } => Some(eta),
+            Route::Unknown => None,
+        }
+    }
+}
+
+/// Longest route, in hops, a node accepts. Routes are distance vectors; with poisoned reverse
+/// and this bound a stale route dies out in a bounded number of advert exchanges.
+pub const MAX_ROUTE_HOPS: u8 = 16;
+
+/// The fixed result routing rule, shared by the engine and the estimator: the earliest known
+/// ground return, then the fewest hops, then the node itself, then the lowest alias.
+/// `peers` yields `(alias, advertised eta, advertised hops)` for neighbours with a dated advert.
+/// A route longer than [`MAX_ROUTE_HOPS`] is ignored.
+pub fn choose_route(
+    own_eta: Option<Time>,
+    peers: impl IntoIterator<Item = (PeerAlias, Time, u8)>,
+) -> Route {
+    let mut best = match own_eta {
+        Some(eta) => Route::Local { eta },
+        None => Route::Unknown,
+    };
+    let key = |r: &Route| match *r {
+        Route::Local { eta } => Some((eta, 0u16, 0u16)),
+        Route::Peer { alias, eta, hops } => Some((eta, hops as u16, 1 + alias.0 as u16)),
+        Route::Unknown => None,
+    };
+    for (alias, eta, hops) in peers {
+        if hops >= MAX_ROUTE_HOPS {
+            continue;
+        }
+        let cand = Route::Peer {
+            alias,
+            eta,
+            hops: hops + 1,
+        };
+        match (key(&cand), key(&best)) {
+            (Some(c), Some(b)) if c < b => best = cand,
+            (Some(_), None) => best = cand,
+            _ => {}
+        }
+    }
+    best
+}
+
+/// The opening time of the node's earliest ground contact that has not closed. This is the
+/// value a node advertises as its own `ground_eta`; it is not clamped to `now`, so a node in
+/// its contact and a neighbour that learned the same contact from an advert compare equal and
+/// the hop count decides.
+pub fn own_eta(r: &LocalRecord) -> Option<Time> {
+    r.forecasts
+        .iter()
+        .filter(|f| f.closes >= r.now)
+        .map(|f| f.opens)
+        .min()
+}
+
+/// The routing decision this node would make now.
+pub fn route(r: &LocalRecord) -> Route {
+    choose_route(
+        own_eta(r),
+        r.peers.iter().filter_map(|p| {
+            let a = p.advert.as_ref()?;
+            Some((p.alias, a.ground_eta?, a.ground_hops))
+        }),
+    )
+}
+
+/// Service time for `work` units at `per_ref` per reference job, rounded up.
+pub fn service_for(work: u64, per_ref: Dur) -> Dur {
+    let us = (work as u128 * per_ref.0.max(0) as u128).div_ceil(REFERENCE_JOB_WORK as u128);
+    Dur(i64::try_from(us).unwrap_or(i64::MAX))
+}
+
+/// `d / k` rounded up, for a non-negative span and a positive divisor.
+fn ceil_div(d: Dur, k: i64) -> Dur {
+    let (a, k) = (d.0.max(0), k.max(1));
+    Dur(a / k + i64::from(a % k != 0))
+}
+
+fn xfer(bytes: u64, rate: u64) -> Option<Dur> {
+    Dur::for_bytes(bytes, rate)
+}
+
+fn energy_uj(mw: u32, d: Dur) -> u64 {
+    // mW x us = nJ; divide by 1000 for uJ, rounding up.
+    (mw as u128 * d.0.max(0) as u128).div_ceil(1000) as u64
+}
+
+/// True for an attempt that still counts as an outstanding copy.
+pub fn is_live(state: AttemptState) -> bool {
+    matches!(state, AttemptState::Unknown | AttemptState::Confirmed)
+}
+
+/// Staging time for a result finished at this node at `finish`.
+fn staged_here(r: &LocalRecord, finish: Time) -> Option<Time> {
+    match route(r) {
+        Route::Local { .. } => Some(finish),
+        Route::Peer { alias, .. } => {
+            let p = r.peer(alias)?;
+            Some(finish + xfer(r.job.result_bytes, p.rate_out)? + p.delay)
+        }
+        Route::Unknown => None,
+    }
+}
+
+/// Staging time for a result finished at peer `p` at `finish`.
+fn staged_at_peer(r: &LocalRecord, p: &PeerView, finish: Time) -> Option<Time> {
+    let mine = route(r);
+    let theirs = p
+        .advert
+        .as_ref()
+        .and_then(|a| Some((a.ground_eta?, a.ground_hops)));
+    let mine_key = match mine {
+        Route::Local { eta } => Some((eta, 0u8)),
+        Route::Peer { eta, hops, .. } => Some((eta, hops)),
+        Route::Unknown => None,
+    };
+    match (theirs, mine_key) {
+        // The peer's own route is at least as good: the result stays on its side.
+        (Some((eta, hops)), m)
+            if m.is_none_or(|(me, mh)| (eta, hops) < (me, mh.saturating_add(1))) =>
+        {
+            let per_hop = xfer(r.job.result_bytes, p.rate_in)? + p.delay;
+            Some(finish + per_hop.checked_mul(hops as i64)?)
+        }
+        // The result comes back through this node.
+        (_, Some(_)) => {
+            let back = finish + xfer(r.job.result_bytes, p.rate_in)? + p.delay;
+            staged_here(r, back)
+        }
+        _ => None,
+    }
+}
+
+/// Deadline minus the estimated ground receipt of a result staged at `staged`.
+fn slack(r: &LocalRecord, staged: Option<Time>) -> Option<Dur> {
+    let staged = staged?;
+    let rt = route(r);
+    let eta = rt.eta()?;
+    let mut delivery = staged.max(eta);
+    if let Route::Local { .. } = rt {
+        // Own contact: add the time to send one result at the forecast rate.
+        let rate = r
+            .forecasts
+            .iter()
+            .filter(|f| f.closes >= delivery)
+            .map(|f| f.rate)
+            .next()
+            .unwrap_or(0);
+        if let Some(d) = xfer(r.job.result_bytes, rate) {
+            delivery = delivery + d;
+        }
+    }
+    r.job.deadline.checked_since(delivery)
+}
+
+/// Estimates one action from the record alone.
+pub fn estimate(r: &LocalRecord, action: &Action) -> Estimate {
+    match *action {
+        Action::RunLocal => {
+            let own = &r.own;
+            let idle = own.busy < own.workers && own.queue_len == 0;
+            let start = if idle {
+                r.now
+            } else {
+                r.now + ceil_div(own.backlog, own.workers.max(1) as i64)
+            };
+            let finish = start + own.service;
+            let staged = staged_here(r, finish);
+            Estimate {
+                finish: Some(finish),
+                staged,
+                slack: slack(r, staged),
+                info_age: Some(Dur::ZERO),
+                energy_uj: energy_uj(own.payload_mw, own.service),
+                displaces_local: !idle,
+            }
+        }
+        Action::Offer { peer, .. } => offer_estimate(r, peer),
+        Action::Query { peer } => {
+            let age = r
+                .attempts
+                .iter()
+                .filter(|a| a.peer == Some(peer))
+                .map(|a| r.now.saturating_since(a.evidence_at.unwrap_or(a.sent)))
+                .min();
+            Estimate {
+                info_age: age,
+                ..Estimate::default()
+            }
+        }
+        Action::Defer | Action::Procedure(_) => Estimate::default(),
+    }
+}
+
+fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
+    let Some(p) = r.peer(alias) else {
+        return Estimate::default();
+    };
+    let mut est = Estimate {
+        energy_uj: xfer(r.job.input_bytes, p.rate_out).map_or(0, |d| energy_uj(r.own.radio_mw, d)),
+        ..Estimate::default()
+    };
+    let Some(adv) = p.advert.as_ref() else {
+        return est;
+    };
+    est.info_age = Some(r.now.saturating_since(adv.sampled));
+    let calc = || -> Option<Time> {
+        let w = adv.workers.max(1) as i64;
+        let svc = service_for(r.job.work, adv.service);
+        let step = ceil_div(svc, w);
+        let handshake = p.delay.checked_mul(2)?;
+        let mut free = r.now.max(adv.sampled + ceil_div(adv.backlog, w));
+        let others = adv.reserved.saturating_sub(p.inflight) as i64;
+        free = free + step.checked_mul(others)?;
+        let mut link = r.now;
+        let queue = |link: &mut Time, free: &mut Time, n: u8, total: u64, hs: Dur| -> Option<()> {
+            if n == 0 {
+                return Some(());
+            }
+            let per = total / n as u64;
+            let first = per + total % n as u64;
+            for k in 0..n {
+                let bytes = if k == 0 { first } else { per };
+                *link = *link + hs + xfer(bytes, p.rate_out)?;
+                let start = (*link + p.delay).max(*free);
+                *free = start + step;
+            }
+            Some(())
+        };
+        queue(
+            &mut link,
+            &mut free,
+            p.inflight,
+            p.out_queue_bytes,
+            Dur::ZERO,
+        )?;
+        queue(&mut link, &mut free, p.pending, p.pending_bytes, handshake)?;
+        link = link + handshake + xfer(r.job.input_bytes, p.rate_out)?;
+        let start = (link + p.delay).max(free);
+        Some(start + svc)
+    };
+    if let Some(finish) = calc() {
+        est.finish = Some(finish);
+        est.staged = staged_at_peer(r, p, finish);
+        est.slack = slack(r, est.staged);
+    }
+    est
+}
+
+/// The latest time this node could start sending the job in hand to a peer that has no live
+/// attempt for it and still have the result staged by the ground contact it expects. `None`
+/// when no such peer or no contact is known. The engine sets its retry-deadline timer from this.
+pub fn last_feasible_start(r: &LocalRecord) -> Option<Time> {
+    let eta = route(r).eta()?;
+    let mut best: Option<Time> = None;
+    for p in &r.peers {
+        if p.link != LinkState::Up || has_live_attempt(r, p.alias) {
+            continue;
+        }
+        let Some(adv) = p.advert.as_ref() else {
+            continue;
+        };
+        let svc = service_for(r.job.work, adv.service);
+        let Some(to) = xfer(r.job.input_bytes, p.rate_out) else {
+            continue;
+        };
+        let Some(back) = xfer(r.job.result_bytes, p.rate_in) else {
+            continue;
+        };
+        let lead = p
+            .delay
+            .checked_mul(3)
+            .and_then(|d| d.checked_add(to))
+            .and_then(|d| d.checked_add(svc));
+        let Some(lead) = lead
+            .and_then(|d| d.checked_add(back))
+            .and_then(|d| d.checked_add(p.delay))
+        else {
+            continue;
+        };
+        let Some(latest) = eta.checked_sub(lead) else {
+            continue;
+        };
+        best = Some(best.map_or(latest, |b| b.max(latest)));
+    }
+    best
+}
+
+fn has_live_attempt(r: &LocalRecord, alias: PeerAlias) -> bool {
+    r.attempts
+        .iter()
+        .any(|a| a.peer == Some(alias) && is_live(a.state))
+}
+
+/// The placement menu for a record, in a fixed order: run here, offers by alias (to linked
+/// peers with a valid advert showing workers and no live attempt for the job), queries by
+/// alias, defer. Returns the candidates (estimates filled in) and how many entries did not fit.
+/// `Defer` is always present.
+pub fn placement_menu(r: &LocalRecord) -> (Vec<Candidate>, usize) {
+    let copies = r.job.copies_outstanding;
+    let under_lease = copies < r.own.lease;
+    let local_live = r
+        .attempts
+        .iter()
+        .any(|a| a.peer.is_none() && is_live(a.state));
+    let mut actions = Vec::new();
+    if r.own.workers > 0 && r.own.mode != Mode::Safe && under_lease && !local_live {
+        actions.push(Action::RunLocal);
+    }
+    if under_lease {
+        for p in &r.peers {
+            // Offers go only to peers that advertise workers: the protocol sends an offer only
+            // against advertised capacity.
+            let workers = p.advert.as_ref().is_some_and(|a| a.workers > 0);
+            if p.link == LinkState::Up && workers && !has_live_attempt(r, p.alias) {
+                actions.push(Action::Offer {
+                    peer: p.alias,
+                    duplicate: copies > 0,
+                });
+            }
+        }
+    }
+    let mut queried = Vec::new();
+    for a in &r.attempts {
+        let Some(peer) = a.peer else { continue };
+        let up = r.peer(peer).is_some_and(|p| p.link == LinkState::Up);
+        if a.state == AttemptState::Unknown && !a.query_pending && up && !queried.contains(&peer) {
+            queried.push(peer);
+            actions.push(Action::Query { peer });
+        }
+    }
+    let overflow = (actions.len() + 1).saturating_sub(MAX_CANDIDATES);
+    actions.truncate(MAX_CANDIDATES - 1);
+    actions.push(Action::Defer);
+    let menu = actions
+        .into_iter()
+        .enumerate()
+        .map(|(i, action)| Candidate {
+            id: i as u8,
+            estimate: estimate(r, &action),
+            action,
+        })
+        .collect();
+    (menu, overflow)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::sample_record;
+
+    #[test]
+    fn local_estimate_waits_for_own_backlog() {
+        let r = sample_record();
+        let e = estimate(&r, &Action::RunLocal);
+        // Busy until 95 s, then 95 s of service. E holds the return contact.
+        assert_eq!(e.finish, Some(Time::secs(190)));
+        assert_eq!(e.staged, Some(Time::secs(190)));
+        // Delivery at 600 + 1 s against a 630 s deadline.
+        assert_eq!(e.slack, Some(Dur::secs(29)));
+        assert!(e.displaces_local);
+    }
+
+    #[test]
+    fn offer_estimate_queues_behind_inflight_work() {
+        let mut r = sample_record();
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        // Idle peer: input at 5 s, 60 s of service, 1 s back to this node.
+        assert_eq!(e.finish, Some(Time::secs(65)));
+        assert_eq!(e.staged, Some(Time::secs(66)));
+        assert_eq!(e.info_age, Some(Dur::ZERO));
+        // One accepted transfer already on the link: second input at 10 s, peer busy until 65 s.
+        r.peers[0].inflight = 1;
+        r.peers[0].out_queue_bytes = 5_000_000;
+        r.peers[0].advert.as_mut().unwrap().reserved = 1;
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!(e.finish, Some(Time::secs(125)));
+        assert_eq!(e.staged, Some(Time::secs(126)));
+        // The same job pending in the outbox instead gives the same answer with no delay.
+        r.peers[0].inflight = 0;
+        r.peers[0].out_queue_bytes = 0;
+        r.peers[0].advert.as_mut().unwrap().reserved = 0;
+        r.peers[0].pending = 1;
+        r.peers[0].pending_bytes = 5_000_000;
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!(e.finish, Some(Time::secs(125)));
+    }
+
+    #[test]
+    fn offer_estimate_uses_dated_backlog() {
+        let mut r = sample_record();
+        r.now = Time::secs(485);
+        let a = r.peers[0].advert.as_mut().unwrap();
+        a.sampled = Time::secs(485);
+        a.received = Time::secs(485);
+        a.backlog = Dur::secs(60);
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!(e.finish, Some(Time::secs(605)));
+        assert_eq!(e.staged, Some(Time::secs(606)));
+        assert_eq!(e.slack, Some(Dur::secs(23)));
+    }
+
+    #[test]
+    fn menu_has_fixed_order_and_defer() {
+        let r = sample_record();
+        let (menu, overflow) = placement_menu(&r);
+        assert_eq!(overflow, 0);
+        let actions: Vec<_> = menu.iter().map(|c| c.action).collect();
+        assert_eq!(
+            actions,
+            vec![
+                Action::RunLocal,
+                Action::Offer {
+                    peer: PeerAlias(0),
+                    duplicate: false
+                },
+                Action::Offer {
+                    peer: PeerAlias(1),
+                    duplicate: false
+                },
+                Action::Defer
+            ]
+        );
+        assert!(menu.iter().enumerate().all(|(i, c)| c.id as usize == i));
+    }
+
+    #[test]
+    fn menu_offers_query_and_duplicate_after_missing_receipt() {
+        let mut r = sample_record();
+        r.attempts.push(crate::record::AttemptView {
+            peer: Some(PeerAlias(0)),
+            sent: Time::secs(15 * 60),
+            state: AttemptState::Unknown,
+            evidence_at: None,
+            query_pending: false,
+        });
+        r.job.copies_outstanding = 1;
+        let (menu, _) = placement_menu(&r);
+        let actions: Vec<_> = menu.iter().map(|c| c.action).collect();
+        assert!(actions.contains(&Action::Query { peer: PeerAlias(0) }));
+        assert!(actions.contains(&Action::Offer {
+            peer: PeerAlias(1),
+            duplicate: true
+        }));
+        assert!(!actions.contains(&Action::Offer {
+            peer: PeerAlias(0),
+            duplicate: true
+        }));
+        // The lease of two copies blocks a third.
+        r.job.copies_outstanding = 2;
+        let (menu, _) = placement_menu(&r);
+        assert!(menu
+            .iter()
+            .all(|c| !matches!(c.action, Action::Offer { .. } | Action::RunLocal)));
+    }
+
+    #[test]
+    fn menu_skips_peers_without_workers_or_advert() {
+        let mut r = sample_record();
+        r.peers[0].advert.as_mut().unwrap().workers = 0;
+        r.peers[1].advert = None;
+        let (menu, _) = placement_menu(&r);
+        assert!(menu
+            .iter()
+            .all(|c| !matches!(c.action, Action::Offer { .. })));
+    }
+
+    #[test]
+    fn last_feasible_start_matches_the_job_42_arithmetic() {
+        // Contact at minute 120, 5 min transfer, 70 min service, 1 min return: minute 44.
+        let mut r = sample_record();
+        r.now = Time::mins(25);
+        r.forecasts[0].opens = Time::mins(120);
+        r.forecasts[0].closes = Time::mins(120) + Dur::secs(30);
+        r.job.input_bytes = 300_000_000;
+        r.job.result_bytes = 60_000_000;
+        r.job.deadline = Time::mins(120) + Dur::secs(30);
+        for p in &mut r.peers {
+            p.advert.as_mut().unwrap().service = Dur::mins(70);
+        }
+        r.attempts.push(crate::record::AttemptView {
+            peer: Some(PeerAlias(0)),
+            sent: Time::mins(15),
+            state: AttemptState::Unknown,
+            evidence_at: None,
+            query_pending: false,
+        });
+        assert_eq!(last_feasible_start(&r), Some(Time::mins(44)));
+    }
+
+    #[test]
+    fn route_prefers_earlier_eta_then_fewer_hops_then_self() {
+        let a = PeerAlias(0);
+        let b = PeerAlias(1);
+        assert_eq!(choose_route(None, []), Route::Unknown);
+        assert_eq!(
+            choose_route(Some(Time::secs(10)), [(a, Time::secs(10), 0)]),
+            Route::Local {
+                eta: Time::secs(10)
+            }
+        );
+        assert_eq!(
+            choose_route(
+                Some(Time::secs(20)),
+                [(a, Time::secs(10), 2), (b, Time::secs(10), 0)]
+            ),
+            Route::Peer {
+                alias: b,
+                eta: Time::secs(10),
+                hops: 1
+            }
+        );
+    }
+}

@@ -1,0 +1,214 @@
+# The 24-job network split (docs/network-split.md).
+#
+# E holds 24 jobs and is the only node of the island {D, E, F} with a ground contact. The cut
+# lasts from 0 to 600 s; the return link from E to the ground station G opens at 600 s for
+# `return_window_s` seconds at one result per second. Every job is due at 630 s, inclusive.
+# D and F take 60 s per job and hold one input in a buffer; E takes `e_seconds_per_job`.
+# Moving one input takes 5 s including control, one result 1 s.
+#
+# The far side {A, B, C, R} is causally disjoint from the island until the cut ends: A holds six
+# jobs and returns results through the external relay R. The C-D link has no windows.
+#
+# Uncut control: `--set scenario.params.return_open_s=0` opens the return link from time 0.
+
+[scenario]
+version = 1
+name = "split24"
+horizon_s = 700
+
+[scenario.params]
+return_window_s = 30
+return_open_s = 600
+e_seconds_per_job = 95
+
+[scenario.treatments]
+power = "unconstrained"
+thermal = "unconstrained"
+
+[scenario.protocol]
+control_bytes = 64
+advert_ttl_s = 600
+advert_refresh_s = 300
+receipt_timeout_s = 60
+query_timeout_s = 60
+lease = 2
+resume = true
+retry_margin_s = 60
+
+# Island links. Control airtime is zero: the 5 s per input already includes control.
+[[scenario.links]]
+a = "E"
+b = "D"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.links]]
+a = "E"
+b = "F"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.links]]
+a = "E"
+b = "G"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [["$return_open_s", "600 + $return_window_s"]]
+
+# The cut: no contact between the island and the far side.
+[[scenario.links]]
+a = "C"
+b = "D"
+rate = 1_000_000
+control_airtime_s = 0
+windows = []
+
+# Far side.
+[[scenario.links]]
+a = "A"
+b = "B"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.links]]
+a = "B"
+b = "C"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.links]]
+a = "A"
+b = "R"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.links]]
+a = "R"
+b = "G"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [[0, 700]]
+
+[[scenario.jobs]]
+holder = "E"
+first_id = 1
+count = 24
+release_s = 0
+deadline_s = 630
+input_bytes = 5_000_000
+result_bytes = 1_000_000
+work = 1.0
+value = 1
+
+[[scenario.jobs]]
+holder = "A"
+first_id = 101
+count = 6
+release_s = 0
+deadline_s = 630
+input_bytes = 5_000_000
+result_bytes = 1_000_000
+work = 1.0
+value = 1
+
+[[scenario.forecasts]]
+node = "E"
+station = "G"
+opens_s = "$return_open_s"
+closes_s = "600 + $return_window_s"
+rate = 1_000_000
+
+[[scenario.forecasts]]
+node = "R"
+station = "G"
+opens_s = 0
+closes_s = 700
+rate = 1_000_000
+
+[scenario.private]
+faults = []
+injections = []
+
+[scenario.scoring]
+cut_s = [0, 600]
+island = ["D", "E", "F"]
+
+[population]
+version = 1
+fleet = "../experiments/fleet/mixed.toml"
+
+[[population.roles]]
+role = "A"
+asset = 0
+kind = "compute"
+seconds_per_job = 60
+buffer_slots = 1
+
+[[population.roles]]
+role = "B"
+asset = 7
+kind = "compute"
+seconds_per_job = 60
+buffer_slots = 1
+
+[[population.roles]]
+role = "C"
+asset = 113
+kind = "compute"
+seconds_per_job = 60
+buffer_slots = 1
+
+[[population.roles]]
+role = "D"
+asset = 999
+kind = "compute"
+seconds_per_job = 60
+buffer_slots = 1
+
+[[population.roles]]
+role = "E"
+asset = 42
+kind = "compute"
+seconds_per_job = "$e_seconds_per_job"
+buffer_slots = 1
+
+[[population.roles]]
+role = "F"
+asset = 1
+kind = "compute"
+seconds_per_job = 60
+buffer_slots = 1
+
+# External nodes have no fleet entry.
+[[population.roles]]
+role = "R"
+asset = 0xF000_0001
+kind = "relay"
+
+[[population.roles]]
+role = "G"
+asset = 0xF000_0000
+kind = "ground"
+terminals = 8
+
+[fidelity]
+version = 1
+contacts = "scripted"
+round_ceiling = 4096
+cycle_check_after = 64
+
+[policy]
+version = 1
+default = "greedy_pull"
+fallback = "defer"
+delay_s = 0
+cost_mw = 0
+
+[capture]
+version = 1
+level = "off"

@@ -1,1 +1,60 @@
 //! Engine kernel: one event loop for motion, communications, power, heat, compute and operations.
+//!
+//! | Module | What it owns |
+//! |---|---|
+//! | [`scenario`] | The resolved scenario, the [`ContactSource`] trait and scripted contacts |
+//! | [`event`] | Typed events, the total order key and the queue |
+//! | [`kernel`] | Kernel state and the helpers every subsystem uses |
+//! | [`world`] | Nodes, links, ground credits; construction from a scenario |
+//! | [`compute`] | Workers, the FIFO queue, exact rational service, the compute-scale cell |
+//! | [`comms`] | Windows, terminals, per-direction FIFO channels, transfers, injections |
+//! | [`protocol`] | Adverts, offers, inputs, receipts, queries, result routing |
+//! | [`knowledge`] | Per-node knowledge, changed only by observations |
+//! | [`record`] | Local sensors and the record builder |
+//! | [`decision`] | Raising requests at the barrier, revalidation, fallback, application |
+//! | [`timers`] | Node-local timers |
+//! | [`loads`], [`power`], [`thermal`], [`ops`] | Load registry, energy, heat, mode and cells |
+//! | [`ledger`] | Records, the BLAKE3 chain, capture sinks |
+//! | [`engine`] | The public API |
+//!
+//! Ground validation lives in `ground`, keyed draws in [`rng`], zero-time cycle detection in
+//! `cycle`.
+
+pub mod comms;
+pub mod compute;
+mod cycle;
+pub mod decision;
+pub mod engine;
+pub mod event;
+#[doc(hidden)]
+pub mod fixture;
+mod ground;
+pub mod ids;
+pub mod kernel;
+pub mod knowledge;
+pub mod ledger;
+pub mod loads;
+pub mod message;
+pub mod ops;
+pub mod power;
+pub mod protocol;
+pub mod record;
+pub mod rng;
+pub mod scenario;
+pub mod thermal;
+pub mod timers;
+pub mod world;
+
+pub use engine::{Boundary, Engine, EngineError, NodeInfo, Snapshot};
+pub use ids::{AttemptId, JobId};
+pub use ledger::{
+    Capture, DecisionTrace, Digest, FallbackReason, Ledger, Outcome, Record, RecordKind, Sink,
+    Subject,
+};
+pub use scenario::{
+    Constraint, ContactSource, ContactWindow, DecisionProfile, DirSpec, FaultEffect, FaultSpec,
+    ForecastSpec, Hardware, Injection, InjectionEffect, JobSpec, Limits, LinkSpec, MsgIdent,
+    NodeKind, NodeSpec, Private, ProtocolParams, Scenario, Scoring, ScriptedContacts, ServiceRate,
+    Slot, SlotDir, Treatments,
+};
+pub use world::Credit;

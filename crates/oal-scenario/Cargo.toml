@@ -9,7 +9,8 @@ publish.workspace = true
 [dependencies]
 oal-contract.workspace = true
 oal-core.workspace = true
-oal-orbit.workspace = true
 fleet-sample.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
+blake3.workspace = true
