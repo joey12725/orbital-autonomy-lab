@@ -9,6 +9,15 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 LAMBDA_DIR = REPO / "jobs" / "lambda"
+# Environment for the launch kit in rehearsal that keeps these tests independent of the host
+# (jobs/lambda/launch.sh documents both): the stand-in instance runs this interpreter, not the
+# checkout's own python/.venv (a git worktree has none), and the preflight's export check sees a
+# fixed free space instead of whatever the machine's temporary disk has left. A real launch
+# ignores both.
+REHEARSAL_HOST_ENV = {
+    "OAL_PYTHON": sys.executable,
+    "OAL_REHEARSAL_EXPORT_FREE_BYTES": str(64 * 1024**3),
+}
 EXAMPLE_RECORD = {
     "schema": "oal.record/1", "kind": "placement", "trigger": "peer_advert",
     "now_us": 1500000000, "due_us": 1500000000,
