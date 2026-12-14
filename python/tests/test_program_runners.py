@@ -18,6 +18,8 @@ from oal.program import b_gaps, e_mission, seeds
 REPO = Path(__file__).resolve().parents[2]
 PROGRAM = REPO / "experiments" / "program"
 RUNNERS = {"a": "run_a.sh", "b": "run_b.sh", "e": "run_e.sh"}
+# The caller's OAL_RUNS would move the default output root these tests check.
+_HOST_ENV = {k: v for k, v in os.environ.items() if k != "OAL_RUNS"}
 
 
 def _init(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -29,7 +31,7 @@ def _init(args: list[str], env: dict[str, str] | None = None) -> subprocess.Comp
         ["bash", "-c", script, "runner", *args],
         capture_output=True,
         text=True,
-        env={**os.environ, "OAL_PYTHON": sys.executable, **(env or {})},
+        env={**_HOST_ENV, "OAL_PYTHON": sys.executable, **(env or {})},
         check=False,
     )
 

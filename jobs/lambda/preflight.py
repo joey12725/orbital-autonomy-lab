@@ -32,6 +32,10 @@ from lambda_api import API_KEY_ENV, LambdaAPI, check_base
 
 TODO_MARK = "TODO-PIN"
 MIN_EXPORT_FREE_BYTES = 5 * 1024**3
+# Rehearsal only: the free space the export check sees, in bytes, instead of the host's. The
+# tests set it so their outcome does not depend on how full the machine's temporary disk is.
+# A real launch ignores it and always measures the export directory.
+REHEARSAL_FREE_ENV = "OAL_REHEARSAL_EXPORT_FREE_BYTES"
 
 
 class Checklist:
@@ -200,9 +204,14 @@ def main(argv: list[str] | None = None) -> int:
         probe.write_text("ok")
         probe.unlink()
         free = shutil.disk_usage(d).free
+        note = ""
+        injected = os.environ.get(REHEARSAL_FREE_ENV)
+        if args.rehearsal and injected:
+            free = int(injected)
+            note = f" ({REHEARSAL_FREE_ENV}, rehearsal)"
         ctx["export_dir"] = str(d)
         ok = free >= MIN_EXPORT_FREE_BYTES
-        return ok, f"{d} writable, {free / 1024**3:.1f} GiB free (need 5)"
+        return ok, f"{d} writable, {free / 1024**3:.1f} GiB free (need 5){note}"
 
     cl.check("off-instance export target", export_dir)
 
