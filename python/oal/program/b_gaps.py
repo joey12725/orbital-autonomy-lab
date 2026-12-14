@@ -8,14 +8,19 @@ Reads the rows written by ``oal gaps run`` (one JSON line per episode) and produ
   policy, the 95% target and a marker at the end of each demonstrated range (SVG).
 - **Figure B2**: the same for return-aligned deadlines (SVG).
 - **Figure B3**: failure components by gap; a failed parent may count under several causes.
-- The longest demonstrated gap per policy, workload, relay and deadline mode.
+- The longest demonstrated gap per policy, workload, relay and deadline mode
+  (:func:`demonstrated_range`).
 - The exact planning checks of the protocol and the statement of what is not licensed.
 
 A **cell** is one (policy, workload, relay, deadline mode, gap); there are
 4 x 2 x 2 x 2 x 6 = 192. Each cell gets a two-sided exact Clopper-Pearson interval at
 familywise confidence 0.95 with Bonferroni family size 192
-(:func:`oal.stats.gaps.simultaneous_bands`), and the range rule is
-:func:`oal.stats.gaps.longest_demonstrated_gap` at target 0.95.
+(:func:`oal.stats.gaps.simultaneous_bands`). The range rule (:func:`demonstrated_range`)
+walks each policy x workload x relay x deadline mode from gap zero and stops permanently at
+the first cell that does not pass; a passing cell has its lower bound at or above 0.95 and at
+least 627 successes of all 640 held-out parents. If gap zero fails the curve has no
+demonstrated range; if only gap zero passes it is demonstrated at 0 minutes only. Durations
+that were not tested are never classified.
 
 Development parents (seeds 200,000-200,029) are for integration and timing only. Their output
 is labelled as development throughout and is not a result of the study.
@@ -41,9 +46,9 @@ import numpy as np
 from oal.program import seeds as seed_registry
 from oal.stats.gaps import (
     DEMONSTRATED,
+    NOT_DEMONSTRATED,
     GapRange,
     clopper_pearson_interval,
-    longest_demonstrated_gap,
     simultaneous_bands,
 )
 
@@ -71,6 +76,10 @@ REASONS = (
 FAMILY_SIZE = 192
 CONFIDENCE = 0.95
 TARGET = 0.95
+# A passing cell has at least this many successes of all the held-out parents: 627 of 640 is
+# the smallest count whose simultaneous lower bound clears the target (planning rows below).
+PASS_TRIALS = 640
+PASS_SUCCESSES = 627
 # The parents come from the seed registry (experiments/program/seeds.toml), the one source of
 # truth for every namespace; the generator compiles the same file in.
 _REGISTRY = seed_registry.load()
@@ -292,7 +301,7 @@ def analyse(rows: Sequence[dict]) -> tuple[list[Cell], list[Curve]]:
                     bands = simultaneous_bands(
                         np.array(gaps), k, n, CONFIDENCE, family_size=FAMILY_SIZE
                     )
-                    rng = longest_demonstrated_gap(bands.gaps, bands.lower, TARGET)
+                    rng = demonstrated_range(bands.gaps, bands.successes, bands.trials, bands.lower)
                     row_cells = []
                     for i, g in enumerate(bands.gaps.tolist()):
                         grp = groups[(p, w, rel, m, g)]
@@ -331,6 +340,75 @@ def analyse(rows: Sequence[dict]) -> tuple[list[Cell], list[Curve]]:
                     cells.extend(row_cells)
                     curves.append(Curve(p, w, rel, m, rng, row_cells))
     return cells, curves
+
+
+def passes(successes: int, trials: int, lower: float) -> bool:
+    """A cell passes when its simultaneous lower bound clears the target with at least
+    627 successes of all 640 held-out parents. A smaller or partial cell never passes."""
+    return (
+        int(trials) == PASS_TRIALS and int(successes) >= PASS_SUCCESSES and float(lower) >= TARGET
+    )
+
+
+def demonstrated_range(
+    gaps: Sequence[float], successes: Sequence[int], trials: Sequence[int], lower: Sequence[float]
+) -> GapRange:
+    """The range rule for one policy x workload x relay x deadline mode.
+
+    The walk starts at gap zero and stops permanently at the first tested gap whose cell
+    does not pass (:func:`passes`); later gaps are ``not demonstrated`` even if they pass.
+    If gap zero was not tested or fails there is no demonstrated range (``longest`` is
+    ``None``). Only tested gaps are in ``status``: any other duration classifies as
+    unclassified.
+    """
+    g = [float(x) for x in gaps]
+    if not (len(g) == len(successes) == len(trials) == len(lower)):
+        raise ValueError("gaps, successes, trials and lower must have equal lengths")
+    order = sorted(range(len(g)), key=lambda i: g[i])
+    tested = tuple(g[i] for i in order)
+    status: dict[float, str] = {}
+    if not order:
+        return GapRange(None, status, "no tested gaps", tested)
+    if tested[0] != 0.0:
+        for x in tested:
+            status[x] = NOT_DEMONSTRATED
+        return GapRange(None, status, "gap 0 was not tested", tested)
+    longest = None
+    reason = "every tested gap passes"
+    stopped = False
+    for i in order:
+        x, k, n, lo = g[i], int(successes[i]), int(trials[i]), float(lower[i])
+        if not stopped and passes(k, n, lo):
+            status[x] = DEMONSTRATED
+            longest = x
+            continue
+        if not stopped:
+            why = (
+                f"{k}/{n} with lower bound {lo:.4f}"
+                + (f" < target {TARGET}" if lo < TARGET else "")
+                + (
+                    f", fewer than {PASS_SUCCESSES}/{PASS_TRIALS}"
+                    if n != PASS_TRIALS or k < PASS_SUCCESSES
+                    else ""
+                )
+            )
+            reason = (
+                f"gap {x:g} does not pass ({why})"
+                if longest is not None
+                else f"gap 0 does not pass ({why})"
+            )
+            stopped = True
+        status[x] = NOT_DEMONSTRATED
+    return GapRange(longest, status, reason, tested)
+
+
+def range_statement(r: GapRange) -> str:
+    """The printed verdict of one curve."""
+    if r.longest is None:
+        return "no demonstrated range"
+    if r.longest == 0.0:
+        return "0 minutes only"
+    return f"demonstrated from 0 to {r.longest:g} minutes"
 
 
 def lower_bound(k: int, n: int, family_size: int = FAMILY_SIZE) -> float:
@@ -623,7 +701,7 @@ def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -
                     body.append(
                         f'<circle cx="{ex:.1f}" cy="{pan.y(end.lower):.1f}" r="6" fill="none" '
                         f'stroke="{color}" stroke-width="2"><title>'
-                        f"{html.escape(POLICY_LABELS[p])}: demonstrated to {end.gap:g} min"
+                        f"{html.escape(POLICY_LABELS[p])}: {range_statement(cv.range)}"
                         "</title></circle>"
                     )
     title = f"Figure {number}. Unassisted success by gap, {MODE_LABELS[mode]}"
@@ -689,11 +767,7 @@ def ranges_table(curves: Sequence[Curve]) -> list[dict]:
             "relay": c.relay,
             "deadline_mode": c.mode,
             "longest_demonstrated_gap_min": c.range.longest,
-            "statement": (
-                "no demonstrated range"
-                if c.range.longest is None
-                else f"demonstrated to {c.range.longest:g} minutes"
-            ),
+            "statement": range_statement(c.range),
             "reason": c.range.reason,
             "demonstrated": [g for g, s in c.range.status.items() if s == DEMONSTRATED],
         }
