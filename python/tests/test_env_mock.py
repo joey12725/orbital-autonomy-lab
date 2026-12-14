@@ -245,7 +245,7 @@ def test_controlled_subset_and_records():
     recs = env2.records_json()
     assert len(recs) == len(b)
     rec = json.loads(recs[0])
-    assert rec["schema"] == "oal.obs/1" and len(rec["peers"]) == 4
+    assert rec["schema"] == "oal.obs/2" and len(rec["peers"]) == 4
     assert "split_share" not in json.dumps(rec), "no reward or outcome in a record"
 
 

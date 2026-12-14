@@ -320,3 +320,88 @@ The pilot runs R* on the 256 RL-evaluation parents, the checkpoint restart check
 three-method block per trainer seed. Each run checkpoints every 50 waves and resumes on rerun
 after its fingerprint is checked. A run still training at the cap is checkpointed, marked
 incomplete and never evaluated on the 256 parents.
+
+## The whole program and the evidence report
+
+```sh
+experiments/program/run_all.sh dev  --workers 8                      # development, every runner present
+experiments/program/run_all.sh eval --workers 20 --budget-minutes 120 # held-out, the author's run plan
+experiments/program/run_all.sh eval --workers 20 --dry-run            # print the plan, run nothing
+python -m oal.program.report --runs runs/program --out runs/program/report.html   # from python/
+```
+
+`run_all.sh` runs, in priority order:
+
+1. `freeze.sh` writes `runs/program/freeze.json` (`freeze-dev.json` for dev) before any scored
+   row: git revision, `Cargo.lock` and `uv.lock` hashes, native module and binary hashes, the
+   `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
+   policy and family files, the protocol hash, the analysis-code hash and the machine. The
+   evaluation freeze refuses a dirty tree, and refuses to resume against a different
+   fingerprint (amendment 1). `OAL_DECISION_RECORD` adds the decision record's hash.
+2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
+   and Python tests that demonstrate each) write `gates.json`. Always for `eval`; `--gates` for
+   `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**.
+3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
+   scored row; an evaluation plan is never re-planned once held-out rows exist.
+4. A, then B, E, F, C, then D. An absent runner (`run_<x>.sh`) is skipped with the reason.
+   Without `--budget-minutes` each runs at its full tier, one after another. With it they run
+   concurrently, an experiment starting once its threads fit within `--workers`, each under
+   `timeout` at the end of its window. A and B are protected: at their cap
+   `python -m oal.program.plan archive` keeps complete consecutive 64-parent blocks
+   (`archive.json`, `rows.archived.jsonl`). Finished steps are skipped on a rerun (`--fresh`
+   reruns them); every runner resumes its own work. Step times go to `timings[-dev].json`.
+5. The report.
+
+**The run plan** (decision record, "Run plan" and "Drop order"). Offsets from the start, caps and
+threads at 20 threads (scaled by `workers / 20`): A 0-25 min, 8 threads, protected (1,024 x
+216); B 0-25, 4, protected (640 x 192); F 0-45, 8; E 10-55, up to 8; C 45-105, 6; D 45-105, 6;
+the last 15 minutes are kept for the report. With a budget, each cap is min(author cap, budget -
+15 - start). Each tier is the largest whose projected wall time (measured development CPU
+seconds per unit x units / threads x 1.2) fits its cap; nothing held-out is read. Tiers:
+
+| Exp | Tiers, in drop order | Passed to the runner as |
+| --- | --- | --- |
+| E | 64 x 12 arms; 64 x six E1 arms; 64 x E1 nominal 1.00 and 1.25; omit | `OAL_E_ARMS` (reduced tiers call `oal-mission run --arms` directly, because `run_e.sh` always runs every arm) |
+| D | trainer blocks 3101-3103; 3101-3102; 3101; checkpoint and stop | `OAL_D_SEEDS` |
+| C | 1,024; 512; 256 consecutive parents from 310000, x 8 cells x 15 runs; omit | `OAL_C_PARENTS` |
+| F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128 | `OAL_F_QUOTAS` |
+
+E workers are also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) /
+the measured peak RSS per concurrent arm (the `VmHWM` of each `oal-mission` batch over its
+workers), at most 8. A budgeted experiment with no measured development cost is omitted, never
+guessed; A and B run regardless. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
+thread variables are set to the planned values for every runner.
+
+**The report** (`python/oal/program/report.py`) is one self-contained HTML file: no script, no
+network reference, system fonts, light and dark, phone width, tabular numerals (the stylesheet
+of `oal.report.html`). Its header gives the commit, the freeze manifest hash, the machine and
+thread cap, and the four evidence labels. Then one section per experiment, A to F, in protocol
+order: status first, the question, the pre-registered decision rule and its result, tables
+and figures, and what it cannot establish (from the protocol). Then the engineering
+measurements (measured), the deviation log rendered from section 12 of the protocol, and
+everything not run. The loader refuses any run directory holding a row or run manifest whose
+`backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 3).
+
+Statuses follow the author's not-available table literally: no rows or an absent runner is
+**not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
+**not run**; development seeds only are **development only**; missing assigned rows, a stale
+analysis, or a run commit that differs from the freeze are **incomplete**. Only **complete**
+shows a confirmatory verdict; every other state shows *not available* for every decision.
+
+### The study interface (`python/oal/program/__init__.py`)
+
+Each experiment is asked, by run directory (`runs/program/<x>/<dev|eval>`), for:
+
+| Method | Returns |
+| --- | --- |
+| `status(run_dir)` | `Status(state, counts, reason, qualifiers)`; state is `not_run`, `development`, `incomplete` or `complete` |
+| `tables(run_dir)`, `figures(run_dir)` | `Fragment(kind, html, caption, evidence, study_status)`: self-contained HTML or SVG with a caption |
+| `claims(run_dir)` | `Claim(decision, rule, outcome, evidence, study_status, detail)`, one per pre-registered decision |
+| `limits()` | the protocol's "Cannot establish" text |
+| `cost(run_dir)` (optional) | measured development cost for the plan and the engineering section |
+
+A, B and E are adapted by thin shims in `report.py` (`AStudy`, `BStudy`, `EStudy`) over the
+files their runners write. C, D and F are imported as `oal.program.c_judgment`, `d_rl` and
+`f_corpus`: a module that implements the interface is used as is; a missing module or runner is
+reported as not run. A runner that wants a budgeted tier writes its measured development cost
+to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit.

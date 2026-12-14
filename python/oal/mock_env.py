@@ -1,7 +1,7 @@
 """A pure-numpy stand-in for `oal_engine.BatchEnv` on a simplified six-satellite split.
 
-`MockSplitEnv` implements its own narrow tensor layout (`MOCK_SCHEMA`, the
-`oal.obs/1` widths) and the `BatchEnv` step
+`MockSplitEnv` speaks the engine's tensor layout (`oal.obs/2`, read from
+crates/oal-contract/fixtures/layout.json at import) and the `BatchEnv` step
 semantics from crates/README.md so learners, collectors and evaluation code can
 be written and tested before the native module exists. It is a contract test
 double and a learner smoke-test bed. **It is not the engine, and no number it
@@ -62,31 +62,35 @@ from pathlib import Path
 
 import numpy as np
 
-from oal.env import BLOCKS, OBS_DTYPES, DecisionBatch, Shapes, obs_shapes
+from oal.env import (
+    BLOCKS,
+    OBS_DTYPES,
+    DecisionBatch,
+    LayoutEncoder,
+    Shapes,
+    contract_layout,
+    layout_feature_names,
+    layout_shapes,
+    obs_shapes,
+)
 
 US = 1_000_000
 
-# The mock's own layout. It mirrors the first `oal.obs/1` widths, not the
-# engine's current layout (`oal.env.OBS_SCHEMA`), and its records name it as
-# `MOCK_SCHEMA`. Nothing outside this module may rely on it: learners read
-# `env.shapes`, and `MockSplitEnv(shapes=...)` pads every block to a wider
-# layout to prove it.
-MOCK_SCHEMA = "oal.obs/1"
-SELF_DIM = 32
-MAX_PEERS = 4
-PEER_DIM = 12
-HIST_LEN = 8
-HIST_DIM = 8
-MAX_CANDIDATES = 8
-CAND_DIM = 12
-MOCK_SHAPES: Shapes = {
-    "keys": (3,),
-    "self_job": (SELF_DIM,),
-    "peers": (MAX_PEERS, PEER_DIM),
-    "history": (HIST_LEN, HIST_DIM),
-    "candidates": (MAX_CANDIDATES, CAND_DIM),
-    "valid": (MAX_CANDIDATES,),
-}
+# The mock speaks the engine's tensor layout, read from the committed layout
+# document crates/oal-contract/fixtures/layout.json (or, when the package is not
+# run from a checkout, from the native module) at import, so its block shapes,
+# column names and scales cannot drift from the contract. Columns the mock has no
+# counterpart for stay 0, which every scale reads as "absent" or "none".
+# Nothing outside this module may rely on the widths: learners read `env.shapes`,
+# and `MockSplitEnv(shapes=...)` pads every block to a wider layout to prove it.
+LAYOUT = contract_layout()
+MOCK_SCHEMA = LAYOUT["schema"]
+_LAYOUT_SHAPES = layout_shapes(LAYOUT)
+SELF_DIM = _LAYOUT_SHAPES["self_job"][0]
+MAX_PEERS, PEER_DIM = _LAYOUT_SHAPES["peers"]
+HIST_LEN, HIST_DIM = _LAYOUT_SHAPES["history"]
+MAX_CANDIDATES, CAND_DIM = _LAYOUT_SHAPES["candidates"]
+MOCK_SHAPES: Shapes = dict(_LAYOUT_SHAPES)
 
 # ----------------------------------------------------------------------------
 # Stateless keyed random draws, keyed by (seed, process, subject..., index).
@@ -147,74 +151,23 @@ SLOT_DEFER = 3
 ROLES = ("D", "E", "F")
 ASSET_IDS = (3, 4, 5)  # parent asset IDs bound to roles D, E, F in the mock
 
-SELF_NAMES = [
-    "clock",
-    "reconnect_forecast_slack",
-    "window_forecast",
-    "run_queue",
-    "undecided_jobs",
-    "busy_remaining",
-    "service_time_sensed",
-    "service_time_nominal",
-    "energy_margin",
-    "thermal_margin",
-    "protective_mode",
-    "completed_local",
-    "transfers_in_flight",
-    "transfers_accepted_open",
-    "job_attempt",
-    "job_value",
-    "bridge_forecast",
-    "peers_present",
-    "rejections_total",
-    "receipts_total",
-] + [f"reserved_{i}" for i in range(20, SELF_DIM)]
-PEER_NAMES = [
-    "present",
-    "link_up",
-    "adv_queue",
-    "adv_service_time",
-    "adv_energy_margin",
-    "adv_sample_age",
-    "adv_receipt_age",
-    "my_open_jobs",
-    "transfer_time",
-    "rejections",
-    "bridge_forecast",
-    "receipts",
-]
-HIST_NAMES = [
-    "present",
-    "age",
-    "decided_local",
-    "decided_offer_alias",
-    "decided_defer",
-    "job_finished",
-    "offer_result",
-    "advert_received_alias",
-]
-CAND_NAMES = [
-    "is_run_local",
-    "is_offer",
-    "is_defer",
-    "target_alias",
-    "est_finish",
-    "staging_slack",
-    "delivery_slack",
-    "info_age",
-    "transfer_cost",
-    "energy_cost",
-    "queue_ahead",
-    "present",
-]
-assert len(SELF_NAMES) == SELF_DIM and len(PEER_NAMES) == PEER_DIM
-assert len(HIST_NAMES) == HIST_DIM and len(CAND_NAMES) == CAND_DIM
+# Column names per feature block, in layout order (the form `env.feature_names` takes).
+FEATURE_NAMES = layout_feature_names(LAYOUT)
+_ENCODE = LayoutEncoder(LAYOUT)
 
-FEATURE_NAMES = {
-    "self_job": SELF_NAMES,
-    "peers": PEER_NAMES,
-    "history": HIST_NAMES,
-    "candidates": CAND_NAMES,
+# A nominal input size, so a mock transfer time can be stated as a link rate.
+MOCK_INPUT_BYTES = 10_000_000
+
+# How the mock's history events map onto the layout's event kinds.
+#   H_LOCAL: decided (job committed here)    H_DEFER: decided (no job named)
+#   H_OFFER: offer_sent (peer, job)          H_OFFER_RESULT: accepted (+1) / denied (-1)
+#   H_FINISHED: finished (job)               H_AD: advert (peer)
+_HIST_KIND = {
+    H_LOCAL: "kind_decided",
+    H_DEFER: "kind_decided",
+    H_OFFER: "kind_offer_sent",
+    H_FINISHED: "kind_finished",
+    H_AD: "kind_advert",
 }
 
 
@@ -558,103 +511,145 @@ class _Episode:
         return self._peers_of(n).index(peer)
 
     def _observe(self, n: _Node, t: int) -> dict:
+        """One decision row in the contract layout (`LAYOUT`). Raw values are in the
+        units each column's scale names (microseconds, jobs, ppm, ...) and are encoded
+        by that scale; the menu estimates and the rule's choice use the raw values."""
         c = self.cfg
-        s600 = 600.0 * US
         _, attempt = n.undecided[0]
         peers = self._peers_of(n)
-        open_inflight = sum(v == "inflight" for p in peers for v in n.open_jobs[p].values())
-        open_accepted = sum(v == "accepted" for p in peers for v in n.open_jobs[p].values())
+        open_inflight = {p: sum(v == "inflight" for v in n.open_jobs[p].values()) for p in peers}
+        open_accepted = {p: sum(v == "accepted" for v in n.open_jobs[p].values()) for p in peers}
         busy_rem = (n.busy_until - t) if n.busy is not None else 0
-        sj = np.zeros(SELF_DIM, np.float32)
-        sj[:20] = [
-            t / s600,
-            (self.t_fc - t) / s600,
-            self.window_fc / 30.0,
-            len(n.run_queue) / 10.0,
-            len(n.undecided) / 20.0,
-            busy_rem / (100.0 * US),
-            n.service_us / (100.0 * US),
-            n.nominal_us / (100.0 * US),
-            n.energy,
-            1.0,
-            float(n.protective),
-            n.completed / 20.0,
-            open_inflight / 10.0,
-            open_accepted / 10.0,
-            attempt / 3.0,
-            1.0,
-            float(self.bridge == n.idx),
-            len(peers) / MAX_PEERS,
-            sum(n.rejections.values()) / 5.0,
-            sum(n.receipts.values()) / 10.0,
-        ]
-        pe = np.zeros((MAX_PEERS, PEER_DIM), np.float32)
+        slot_us = int(c.result_slot_s * US)
+        window_us = self.window_fc * slot_us
         hop = int(c.result_hop_s * US)
+        own_hop = 0 if self.bridge == n.idx else hop
+        sj = _ENCODE.row(
+            "self_job",
+            {
+                "clock": t,
+                "due_in": 0,
+                "trigger_continue": True,
+                "mode_nominal": not n.protective,
+                "mode_limited": n.protective,
+                "workers": 1,
+                "busy": int(n.busy is not None),
+                "queue_len": len(n.run_queue),
+                "backlog_bounded": True,
+                "backlog": busy_rem + len(n.run_queue) * n.service_us,
+                "service_bounded": True,
+                "service": n.service_us,
+                "throttle": 1e6 * n.nominal_us / max(n.service_us, 1),
+                "soc_present": True,
+                "soc": 1e6 * n.energy,
+                "reserve": 0,
+                "staged_results": n.completed,
+                "unplaced": len(n.undecided),
+                "route_known": True,
+                "route_via_peer": self.bridge != n.idx,
+                "route_hops": 0 if self.bridge == n.idx else 1,
+                "route_eta_in": self.t_fc - t + own_hop,
+                "job_value": 1,
+                "deadline_in": self.t_fc + window_us - t,
+                "copies_outstanding": attempt,
+                "forecast0_present": True,
+                "forecast0_opens_in": self.t_fc - t,
+                "forecast0_closes_in": self.t_fc + window_us - t,
+                "forecast0_length": window_us,
+            },
+        )
+        pe = np.zeros((MAX_PEERS, PEER_DIM), np.float32)
         cand = np.zeros((MAX_CANDIDATES, CAND_DIM), np.float32)
         valid = np.zeros(MAX_CANDIDATES, bool)
         # Run here.
         local_ahead = len(n.run_queue) + (n.busy is not None)
         local_finish = t + busy_rem + len(n.run_queue) * n.service_us + n.service_us
-        local_hop = 0 if self.bridge == n.idx else hop
-        est = {SLOT_LOCAL: (local_finish, local_hop, 0.0, 0.0, c.run_energy, local_ahead)}
+        est = {SLOT_LOCAL: (local_finish, own_hop, None, c.run_energy)}
         valid[SLOT_LOCAL] = True
         for a, p in enumerate(peers):
-            sampled, received, load, service, energy = n.ads[p]
+            sampled, received, load, service, _energy = n.ads[p]
             up = self.link_up[(n.idx, p)]
             mine = len(n.open_jobs[p])
-            pe[a] = [
-                1.0,
-                float(up),
-                load / 10.0,
-                service / (100.0 * US),
-                energy,
-                (t - sampled) / (300.0 * US),
-                (t - received) / (300.0 * US),
-                mine / 10.0,
-                self.tx_us[(n.idx, p)] / (10.0 * US),
-                n.rejections[p] / 5.0,
-                float(self.bridge == p),
-                n.receipts[p] / 10.0,
-            ]
+            tx = self.tx_us[(n.idx, p)]
+            rate = MOCK_INPUT_BYTES / (tx / US)
+            pe[a] = _ENCODE.row(
+                "peers",
+                {
+                    "present": True,
+                    "link_up": up,
+                    "link_down": not up,
+                    "rate_out": rate,
+                    "rate_in": rate,
+                    "inflight": open_inflight[p],
+                    "pending": open_accepted[p],
+                    "heard_present": True,
+                    "heard_age": t - received,
+                    "advert_present": True,
+                    "advert_age": t - sampled,
+                    "advert_received_age": t - received,
+                    "workers": 1,
+                    "queue": load,
+                    "backlog_bounded": True,
+                    "backlog": load * service,
+                    "service_bounded": True,
+                    "service": service,
+                    "eta_present": self.bridge == p,
+                    "eta_in": self.t_fc - t if self.bridge == p else None,
+                    "hops": 0 if self.bridge == p else 1,
+                },
+            )
             age = t - sampled
-            start = max(t, n.link_free_at[p]) + self.tx_us[(n.idx, p)]
+            start = max(t, n.link_free_at[p]) + tx
             backlog = max(0, load * service - age)
             finish = start + backlog + mine * service + service
             slot = SLOT_OFFER0 + a
-            est[slot] = (
-                finish,
-                0 if self.bridge == p else hop,
-                age,
-                self.tx_us[(n.idx, p)],
-                c.send_energy,
-                load + mine,
-            )
+            est[slot] = (finish, 0 if self.bridge == p else hop, age, c.send_energy)
             valid[slot] = up
         defer_us = int(c.defer_s * US)
-        est[SLOT_DEFER] = (local_finish + defer_us, local_hop, 0.0, 0.0, 0.0, local_ahead)
+        est[SLOT_DEFER] = (local_finish + defer_us, own_hop, None, 0.0)
         valid[SLOT_DEFER] = t + defer_us < self.t_fc
-        for slot, (finish, rhop, age, txu, energy, ahead) in est.items():
-            kind_cols = [0.0, 0.0, 0.0]
-            kind_cols[0 if slot == SLOT_LOCAL else 2 if slot == SLOT_DEFER else 1] = 1.0
-            alias_col = (slot - SLOT_OFFER0 + 1) / MAX_PEERS if 0 < slot < SLOT_DEFER else 0.0
-            cand[slot] = kind_cols + [
-                alias_col,
-                (finish - t) / s600,
-                (self.t_fc - finish) / s600,
-                (self.t_fc + self.window_fc * c.result_slot_s * US - finish - rhop) / s600,
-                age / (300.0 * US),
-                txu / (10.0 * US),
-                energy * 10.0,
-                ahead / 10.0,
-                1.0,
-            ]
+        for slot, (finish, rhop, age, energy) in est.items():
+            offer = 0 < slot < SLOT_DEFER
+            cand[slot] = _ENCODE.row(
+                "candidates",
+                {
+                    "run_local": slot == SLOT_LOCAL,
+                    "offer": offer,
+                    "defer": slot == SLOT_DEFER,
+                    "target": slot - SLOT_OFFER0 if offer else None,
+                    "finish_present": True,
+                    "finish_in": finish - t,
+                    "staged_present": True,
+                    "staged_in": finish + rhop - t,
+                    "slack_present": True,
+                    "slack": self.t_fc + window_us - finish - rhop,
+                    "info_age_present": age is not None,
+                    "info_age": age,
+                    # The mock's energy fraction of a notional 10 kJ store, in uJ.
+                    "energy": energy * 1e10,
+                    "displaces_local": slot == SLOT_LOCAL and local_ahead > 0,
+                },
+            )
         hist = np.zeros((HIST_LEN, HIST_DIM), np.float32)
         events = list(n.history)
         offset = HIST_LEN - len(events)
         for i, (ht, htype, value) in enumerate(events):
-            hist[offset + i, 0] = 1.0
-            hist[offset + i, 1] = (t - ht) / (300.0 * US)
-            hist[offset + i, 2 + htype] = value
+            if htype == H_OFFER_RESULT:
+                kind = "kind_accepted" if value > 0 else "kind_denied"
+            else:
+                kind = _HIST_KIND[htype]
+            alias = round(value * MAX_PEERS) - 1 if htype in (H_OFFER, H_AD) else None
+            hist[offset + i] = _ENCODE.row(
+                "history",
+                {
+                    "present": True,
+                    "age": t - ht,
+                    kind: True,
+                    "has_peer": alias is not None,
+                    "peer": alias,
+                    "has_job": htype not in (H_AD, H_DEFER),
+                },
+            )
         # The manifest rule used for uncontrolled nodes, abstentions and invalid
         # choices: earliest locally estimated finish among run and offer entries.
         best, best_finish = SLOT_DEFER, None
@@ -999,6 +994,16 @@ class MockSplitEnv:
         """Redraw hidden future quantities of one episode (fork continuations)."""
         self._episodes[episode].reseed(salt)
         self._stale = True
+
+    @property
+    def layout(self) -> dict:
+        """The tensor layout document the mock encodes with (the engine's, from
+        crates/oal-contract/fixtures/layout.json), as `NativeEnv.layout` gives it."""
+        return json.loads(self.layout_json)
+
+    @property
+    def layout_json(self) -> str:
+        return json.dumps(LAYOUT)
 
     def config_dict(self) -> dict:
         return {"backend": "mock", "controlled": sorted(self._controlled), **asdict(self.config)}

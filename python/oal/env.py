@@ -130,6 +130,103 @@ def flat_feature_names(names: Any) -> list[str]:
 
 
 # ----------------------------------------------------------------------------
+# The contract's layout document
+# ----------------------------------------------------------------------------
+
+# The committed layout document (`oal_contract::tensor::layout_json`), kept current by
+# crates/oal-contract/tests/fixtures.rs. Its `blocks` list gives each block's name,
+# dtype, per-row shape and ordered columns with a meaning and a scale.
+LAYOUT_FIXTURE = (
+    Path(__file__).resolve().parents[2] / "crates" / "oal-contract" / "fixtures" / "layout.json"
+)
+# Blocks whose columns are model features (`env.feature_names` keys), in layout order.
+FEATURE_BLOCKS = ("self_job", "peers", "history", "candidates")
+
+
+def contract_layout(path: str | Path | None = None) -> dict[str, Any]:
+    """The tensor layout document: `path`, else the committed fixture
+    crates/oal-contract/fixtures/layout.json, else (when the package runs outside a
+    checkout) the native module's own copy."""
+    p = Path(path) if path is not None else LAYOUT_FIXTURE
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    if path is None and native_available():
+        return native_layout()
+    raise FileNotFoundError(f"no layout document at {p} and no native module to ask")
+
+
+def layout_shapes(layout: dict[str, Any]) -> Shapes:
+    """`env.shapes` of a layout document: block name to the shape of one row."""
+    shapes = {b["name"]: tuple(int(x) for x in b["shape"]) for b in layout["blocks"]}
+    shapes.setdefault("valid", shapes["candidates"][:1])
+    return obs_shapes(shapes)
+
+
+def layout_feature_names(layout: dict[str, Any]) -> dict[str, list[str]]:
+    """`env.feature_names` of a layout document: feature block to its column names, in
+    layout order (the form the native module gives)."""
+    cols = {b["name"]: [c["name"] for c in b["columns"]] for b in layout["blocks"]}
+    return {k: list(cols[k]) for k in FEATURE_BLOCKS}
+
+
+def column_scale(scale: str) -> Callable[[Any], float]:
+    """The encoder of one column from its declared scale (crates/README.md, "Tensor
+    layout"): a flag is 0 or 1; a signed quantity `x` is `x/(|x|+k)`; a count or size `n`
+    is `n/(n+k)`; parts per million are clamped to [0, 1]; an alias `a` is `(a+1)/m`, 0
+    for none. `None` encodes as 0, which every scale reads as absent."""
+    import re
+
+    s = scale.strip()
+    if s == "0 or 1":
+        return lambda v: 1.0 if v else 0.0
+    if s == "raw":
+        return lambda v: 0.0 if v is None else float(v)
+    m = re.fullmatch(r"x/\(\|x\|\+k\), x in \S+, k = (\d+) \S+", s)
+    if m:
+        k = float(m.group(1))
+        return lambda v: 0.0 if v is None else float(v) / (abs(float(v)) + k)
+    m = re.fullmatch(r"n/\(n\+k\), n in .+, k = (\d+) .+", s)
+    if m:
+        k = float(m.group(1))
+        return lambda v: 0.0 if v is None else max(float(v), 0.0) / (max(float(v), 0.0) + k)
+    m = re.fullmatch(r"ppm/1e6, clamped to \[0, 1\]", s)
+    if m:
+        return lambda v: 0.0 if v is None else min(max(float(v) / 1e6, 0.0), 1.0)
+    m = re.fullmatch(r"\(alias\+1\)/(\d+); 0 when absent", s)
+    if m:
+        d = float(m.group(1))
+        return lambda v: 0.0 if v is None else (float(v) + 1.0) / d
+    raise ValueError(f"unknown column scale {scale!r}")
+
+
+class LayoutEncoder:
+    """Encodes named raw values into one block row of a layout document. Columns not
+    given stay 0. Unknown names raise, so an encoder cannot write a column the layout
+    does not have."""
+
+    def __init__(self, layout: dict[str, Any]):
+        self._cols: dict[str, dict[str, tuple[int, Callable[[Any], float]]]] = {}
+        for b in layout["blocks"]:
+            if b["name"] in FEATURE_BLOCKS:
+                self._cols[b["name"]] = {
+                    c["name"]: (i, column_scale(c["scale"])) for i, c in enumerate(b["columns"])
+                }
+
+    def width(self, block: str) -> int:
+        return len(self._cols[block])
+
+    def row(self, block: str, values: dict[str, Any]) -> np.ndarray:
+        cols = self._cols[block]
+        out = np.zeros(len(cols), np.float32)
+        for name, v in values.items():
+            if name not in cols:
+                raise KeyError(f"{block} has no column {name!r}")
+            i, enc = cols[name]
+            out[i] = enc(v)
+        return out
+
+
+# ----------------------------------------------------------------------------
 # Batches
 # ----------------------------------------------------------------------------
 
