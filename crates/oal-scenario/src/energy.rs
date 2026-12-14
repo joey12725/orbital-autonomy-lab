@@ -100,6 +100,9 @@ pub struct KindConstants {
     pub external_kw: f64,
     /// Compute scale while throttled.
     pub throttle_factor: f64,
+    /// Multiplies this kind's sampled cooling on top of the block's `cooling_factor`, so a
+    /// thermal family can tighten one kind (compute) and leave another (relay) unchanged.
+    pub cooling_factor: f64,
 }
 
 impl Default for KindConstants {
@@ -121,6 +124,7 @@ impl Default for KindConstants {
             initial_k: 293.15,
             external_kw: 0.0,
             throttle_factor: 0.5,
+            cooling_factor: 1.0,
         }
     }
 }
@@ -288,6 +292,13 @@ pub fn bind(
     if !(block.cooling_factor.is_finite() && block.cooling_factor > 0.0) {
         return Err("cooling_factor must be positive".into());
     }
+    if block
+        .kinds
+        .values()
+        .any(|c| !(c.cooling_factor.is_finite() && c.cooling_factor > 0.0))
+    {
+        return Err("a kind's cooling_factor must be positive".into());
+    }
     let power = sc.treatments.power == Constraint::Modelled;
     let thermal = sc.treatments.thermal == Constraint::Modelled;
     if !power && !thermal {
@@ -317,7 +328,8 @@ pub fn bind(
             None
         };
         let t = if thermal {
-            hw.cooling_mw = (hw.cooling_mw as f64 * block.cooling_factor).round() as u64;
+            hw.cooling_mw =
+                (hw.cooling_mw as f64 * block.cooling_factor * c.cooling_factor).round() as u64;
             let t = thermal_params(c)?;
             hw.hot_limit_mk = t.hot_mk;
             Some(t)

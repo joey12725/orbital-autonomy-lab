@@ -1,0 +1,98 @@
+# A hand-checkable mission parent for the conformance tests: two planes of three over the
+# constant fleet in mission-small-fleet.toml. Synthetic. Not used by the experiment.
+#
+# Hand check (plane 0, E2, battery factor 0.75, radio 0): the store is full at eclipse entry
+# (t = 3600 s; it starts at 90% and the sunlit surplus refills it in 45 s). From entry the
+# node draws bus 10 kW + payload 120 kW, its first burst job running from 2850 s to 4275 s.
+# Capacity 0.75 x 30 kWh = 81 MJ; payload reserve 20% = 16.2 MJ; 64.8 MJ / 130 kW = 498.4615 s,
+# so the payload sheds at t = 4098.4615 s.
+
+[mission]
+version = 1
+name = "mission-small"
+label = "scripted periodic illumination"
+fleet = "mission-small-fleet.toml"
+planes = 2
+per_plane = 3
+cross_plane_wrap = false
+# Slot g = 3 p + s is a relay when g mod 3 is 1: one relay and two compute nodes per plane.
+relay_modulus = 3
+relay_residues = [1]
+# The whole plane is the affected arc.
+neighbourhood = 3
+period_s = 5700
+sunlit_s = 3600
+burst_s = 2850
+burst_lead_s = 750
+duty_ppm = 500000
+burst_job_s = 1425
+offburst_slot_s = 650
+service_s = 300
+result_bytes = 10_000_000
+input_ratio = 5
+isl_delay_us = 5000
+gateway_rate = 50_000_000
+gateway_window_s = 900
+ground_delay_us = 3000
+return_window_s = 300
+return_fraction_ppm = 900000
+post_s = 600
+background_deadline_s = 11400
+warm_cycles = 4
+warm_ladder = [4, 6]
+tick_s = 300
+incident_tick_s = 60
+decision_delay_us = 10000
+buffer_slots = 1
+terminals = 6
+storage_bytes = 100_000_000_000
+placement = "local_only"
+initial_fraction = 0.9
+equal_energy_fraction = 0.675
+battery_factors = [0.75, 1.0, 1.25]
+tight_compute_cooling_factor = 0.6875
+
+[mission.convergence]
+min_cycles = 4
+max_cycles = 6
+consecutive = 3
+soc_tol = 0.005
+temp_tol_k = 0.5
+pending_tol = 0.01
+backlog_tol = 0.01
+
+[energy.kinds.compute]
+radio_kw = 0.0
+discharge_cap_kw = 0.0
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.10
+bus_margin = 0.05
+dwell_s = 60.0
+heat_capacity_kj_per_k = 2000.0
+sink_k = 250.0
+hot_k = 330.0
+recover_k = 320.0
+crit_k = 345.0
+initial_k = 293.15
+external_kw = 0.0
+throttle_factor = 0.5
+
+[energy.kinds.relay]
+radio_kw = 0.0
+discharge_cap_kw = 0.0
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.10
+bus_margin = 0.05
+dwell_s = 60.0
+heat_capacity_kj_per_k = 600.0
+sink_k = 250.0
+hot_k = 330.0
+recover_k = 320.0
+crit_k = 345.0
+initial_k = 293.15
+external_kw = 0.0
+throttle_factor = 0.5

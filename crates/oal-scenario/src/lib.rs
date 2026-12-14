@@ -32,6 +32,7 @@ use toml::Value;
 pub mod cases;
 pub mod energy;
 pub mod families;
+pub mod mission_gen;
 mod ops;
 pub mod split_gen;
 
