@@ -110,7 +110,7 @@ env.feature_names; env.schema_digest; env.num_episodes
 
 Every committed change appends one record: sequence, time, phase, kind, actor, subject, cause, sampled and received times, bytes, resource deltas, outcome, and which nodes observed it. The run digest is a BLAKE3 chain over the canonical bytes of each record, computed before any sink sees the record. Capture level, batching and worker count cannot change it. A sink receives `&Record` and returns nothing.
 
-Trace export `oal.trace/1` is a directory: `header.json` (schema, units, time origin, manifest digests, chain head, label), `events.jsonl`, `decisions.jsonl` (record, menu, choice, delay, applied or fallback) and `segments.jsonl` for geometric runs. The four views read this and nothing else.
+Trace export `oal.trace/1` is a directory: `header.json` (schema, units, time origin, manifest digests, chain head, label), `events.jsonl`, `decisions.jsonl` (record, menu, choice, delay, applied or fallback) and `segments.jsonl` for geometric runs. The four views read this and nothing else. As built (`oal_eval::trace`, [views/README.md](../views/README.md)) it also holds `observations.jsonl` (each node's observation stream, passed to a sink at capture level full), `provision.json`, `jobs.json`, `kinds.json` and, for scripted contacts, `topology.json`. `oal trace verify DIR` recomputes the chain from the exported records.
 
 ## Manifests
 

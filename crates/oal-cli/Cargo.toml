@@ -13,6 +13,8 @@ oal-policy.workspace = true
 oal-eval.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Counts the parent fleet for the trace header's population description.
+fleet-sample.workspace = true
 
 [[bin]]
 name = "oal"

@@ -230,6 +230,7 @@ dependencies = [
 name = "oal-cli"
 version = "0.1.0"
 dependencies = [
+ "fleet-sample",
  "oal-core",
  "oal-eval",
  "oal-policy",
@@ -242,6 +243,7 @@ dependencies = [
 name = "oal-conformance"
 version = "0.1.0"
 dependencies = [
+ "fleet-sample",
  "oal-contract",
  "oal-core",
  "oal-eval",
@@ -275,9 +277,11 @@ dependencies = [
 name = "oal-eval"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "oal-contract",
  "oal-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

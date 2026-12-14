@@ -102,6 +102,9 @@ impl Kernel {
     /// Folds an observation into node `n`'s knowledge.
     pub(crate) fn observe(&mut self, n: NodeIx, obs: Obs) {
         let now = self.now();
+        // Passive: the ledger forwards it to a sink when capture is full, and returns nothing.
+        self.ledger
+            .trace_observation(self.w.nodes[n].asset, now, &obs);
         self.w.nodes[n].know.observe(now, obs);
     }
 

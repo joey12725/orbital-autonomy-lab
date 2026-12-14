@@ -10,3 +10,6 @@ publish.workspace = true
 oal-contract.workspace = true
 oal-core.workspace = true
 serde.workspace = true
+# The trace exporter writes JSON and checks record hashes and the ledger chain.
+serde_json.workspace = true
+blake3.workspace = true

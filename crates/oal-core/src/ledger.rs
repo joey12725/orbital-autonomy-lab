@@ -7,6 +7,7 @@
 
 use crate::event::Phase;
 use crate::ids::{AttemptId, JobId};
+use crate::knowledge::Obs;
 use crate::message::{Class, MsgKind, ReplyStatus};
 use oal_contract::canonical::Canon;
 use oal_contract::{Action, AssetId, Choice, DecisionKey, Dur, LocalRecord, Time};
@@ -358,10 +359,24 @@ pub struct DecisionTrace {
     pub outcome: Outcome,
 }
 
+/// One observation folded into a node's knowledge, as shown to a sink at capture level
+/// [`Capture::Full`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservationTrace<'a> {
+    /// The node whose knowledge changed.
+    pub node: AssetId,
+    pub at: Time,
+    /// Ledger length when the observation was folded: it follows record `after - 1` and
+    /// precedes record `after`.
+    pub after: u64,
+    pub obs: &'a Obs,
+}
+
 /// A passive observer of committed records. It cannot change the run.
 pub trait Sink: Send {
     fn record(&mut self, r: &Record);
     fn decision(&mut self, _d: &DecisionTrace) {}
+    fn observation(&mut self, _o: &ObservationTrace<'_>) {}
 }
 
 /// How much the engine hands to a sink.
@@ -432,6 +447,21 @@ impl Ledger {
         if self.capture == Capture::Full {
             if let Some(s) = self.sink.as_mut() {
                 s.decision(d);
+            }
+        }
+    }
+
+    /// Shows an observation to the sink at capture level `Full`. The caller folds it either way.
+    pub(crate) fn trace_observation(&mut self, node: AssetId, at: Time, obs: &Obs) {
+        if self.capture == Capture::Full {
+            let after = self.records.len() as u64;
+            if let Some(s) = self.sink.as_mut() {
+                s.observation(&ObservationTrace {
+                    node,
+                    at,
+                    after,
+                    obs,
+                });
             }
         }
     }
