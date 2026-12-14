@@ -3,12 +3,13 @@
 //! The deadline is computed from E's own record with the queue model of the offer estimate:
 //! a spare peer's advertised backlog and reservations push its finish later, exactly as they
 //! do in the menu E is shown. When no spare peer could still take the job in time, the armed
-//! timer is cancelled rather than left to announce a retry that cannot succeed. All times are
-//! simulated.
+//! timer is cancelled rather than left to announce a retry that cannot succeed, also after the
+//! attempt in doubt has been denied and the job is left open. All times are simulated.
 
-use oal_contract::{AssetId, Time};
+use oal_contract::{Action, AssetId, AttemptState, Choice, LocalRecord, Policy, Time};
 use oal_core::{AttemptId, Capture, Engine, JobId, RecordKind, Scenario, Subject};
 
+const D: AssetId = AssetId(999);
 const E: AssetId = AssetId(42);
 const F: AssetId = AssetId(1);
 const JOB: JobId = JobId(42);
@@ -25,11 +26,46 @@ fn load(sets: &[&str]) -> Scenario {
 }
 
 fn run(sc: &Scenario, policy: &str) -> Engine {
+    run_with(sc, || oal_policy::by_name(policy).expect("known policy"))
+}
+
+fn run_with(sc: &Scenario, policy: impl Fn() -> Box<dyn Policy>) -> Engine {
     let mut e = Engine::new(sc, 7, Capture::Off).expect("valid scenario");
-    e.run(|_| oal_policy::by_name(policy).expect("known policy"))
-        .expect("run completes");
+    e.run(|_| policy()).expect("run completes");
     e.check_invariants().unwrap();
     e
+}
+
+/// `query_deadline`, except that once a peer has denied a copy it defers instead of copying,
+/// so the job stays open with no attempt in doubt. A learned or ranking policy may do this; the
+/// shipped rules copy as soon as the denial arrives.
+struct DeferAfterDenial(Box<dyn Policy>);
+
+impl Policy for DeferAfterDenial {
+    fn name(&self) -> &str {
+        "defer_after_denial"
+    }
+    fn decide(&mut self, r: &LocalRecord) -> Choice {
+        let choice = self.0.decide(r);
+        let denied = r
+            .attempts
+            .iter()
+            .any(|a| a.peer.is_some() && a.state == AttemptState::Denied);
+        if !denied {
+            return choice;
+        }
+        let defer = r.candidates.iter().find(|c| c.action == Action::Defer);
+        Choice {
+            candidate: defer.map(|c| c.id),
+            confidence: None,
+        }
+    }
+}
+
+fn defer_after_denial() -> Box<dyn Policy> {
+    Box::new(DeferAfterDenial(
+        oal_policy::by_name("query_deadline").expect("known policy"),
+    ))
 }
 
 fn deadlines(e: &Engine) -> Vec<Time> {
@@ -55,15 +91,22 @@ fn copies_to_f(e: &Engine) -> Vec<(Time, AttemptId)> {
 /// F with a competing 70-minute job of its own released at `release`. F's adverts carry the
 /// backlog from then on.
 fn f_busy_from(release: Time) -> Scenario {
-    let mut sc = load(&["hidden=late"]);
-    let mut j = sc.jobs[0].clone();
-    j.id = JobId(50);
-    j.holder = F;
-    j.release = release;
-    j.deadline = min(200);
-    j.input_bytes = 1;
-    j.result_bytes = 1;
-    sc.jobs.push(j);
+    busy_from(load(&["hidden=late"]), release, &[F])
+}
+
+/// `sc` with a competing 70-minute job on each of `holders`, released at `release` (ids from
+/// 50). Each holder's adverts carry the backlog from then on.
+fn busy_from(mut sc: Scenario, release: Time, holders: &[AssetId]) -> Scenario {
+    for (i, holder) in holders.iter().enumerate() {
+        let mut j = sc.jobs[0].clone();
+        j.id = JobId(50 + i as u64);
+        j.holder = *holder;
+        j.release = release;
+        j.deadline = min(200);
+        j.input_bytes = 1;
+        j.result_bytes = 1;
+        sc.jobs.push(j);
+    }
     sc
 }
 
@@ -105,4 +148,30 @@ fn an_armed_retry_deadline_is_cancelled_when_no_spare_peer_remains_feasible() {
         "{:?}",
         copies_to_f(&e)
     );
+}
+
+/// With `hidden=lost`, D answers E's status query at minute 26 with `InputMissing`: the copy on
+/// D is denied and, under a policy that defers after the denial, job 42 stays open with no
+/// attempt in doubt. D and F are idle, so the deadline armed at the receipt timeout still stands
+/// and fires at minute 43: a denial alone neither cancels nor moves it.
+#[test]
+fn a_denied_attempt_keeps_a_feasible_retry_deadline() {
+    let e = run_with(&load(&["hidden=lost"]), defer_after_denial);
+    assert_eq!(deadlines(&e), vec![min(43)]);
+}
+
+/// As above, but D and F each take a 70-minute job of their own at minute 30, after the denial,
+/// and their adverts show the backlog. The armed deadline is re-evaluated as it would be for a
+/// job whose receipt is still in doubt, and cancelled because no spare peer could still take
+/// job 42 in time. Before the fix only jobs with an attempt in doubt were re-evaluated, so the
+/// stale timer kept minute 43 and fired.
+#[test]
+fn an_armed_retry_deadline_is_cancelled_after_a_denial_when_no_spare_peer_remains_feasible() {
+    let sc = busy_from(load(&["hidden=lost"]), min(30), &[D, F]);
+    let e = run_with(&sc, defer_after_denial);
+    assert_eq!(deadlines(&e), Vec::<Time>::new());
+    // The cancellation follows the estimate, not the denial: with only F busy, D (whose copy
+    // was denied, so it holds no live attempt) can still take the job by minute 44.
+    let sc = busy_from(load(&["hidden=lost"]), min(30), &[F]);
+    assert_eq!(deadlines(&run_with(&sc, defer_after_denial)), vec![min(43)]);
 }

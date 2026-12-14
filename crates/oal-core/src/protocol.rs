@@ -2088,14 +2088,19 @@ impl Kernel {
         self.w.nodes[n].proto.retry_armed.insert(job, (at, id));
     }
 
-    /// Re-arms the retry deadline of every open job with an attempt whose receipt is overdue.
+    /// Re-arms the retry deadline of every open job with an attempt whose receipt is overdue,
+    /// and re-evaluates every armed deadline of a job that is still open. An attempt that turns
+    /// from overdue to denied leaves its job open with the timer armed; without the second set
+    /// that timer would keep its old time and fire even after the node's own estimate had
+    /// become infeasible.
     fn rearm_retry_deadlines(&mut self, n: NodeIx) {
-        let jobs: Vec<JobId> = self.w.nodes[n]
-            .proto
+        let proto = &self.w.nodes[n].proto;
+        let jobs: Vec<JobId> = proto
             .out
             .values()
             .filter(|o| o.stage == Stage::Unknown)
             .map(|o| o.id.job)
+            .chain(proto.retry_armed.keys().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
