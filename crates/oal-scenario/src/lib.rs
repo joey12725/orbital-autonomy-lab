@@ -33,6 +33,7 @@ pub mod cases;
 pub mod energy;
 pub mod families;
 pub mod incident_gen;
+pub mod mission_gen;
 mod ops;
 pub mod split_gen;
 

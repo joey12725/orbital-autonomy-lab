@@ -29,6 +29,7 @@ pub mod diagnostics;
 pub mod endurance;
 pub mod incident;
 pub mod labels;
+pub mod mission;
 
 pub use bound::{feasibility_bound, Bound};
 pub use diagnostics::{diagnose, run_observed, Diagnostics, Observed, Paired};

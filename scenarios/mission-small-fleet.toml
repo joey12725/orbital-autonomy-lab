@@ -1,0 +1,33 @@
+# A degenerate fleet for the hand-checkable mission tests: every value is a constant, so every
+# compute node and every relay is the same. Synthetic, not a description of any hardware.
+seed = 271828
+population = 60
+
+[eclipse]
+minutes = 35.0
+initial_soc = 0.9
+battery_factors = [0.75, 1.0, 1.25]
+
+[[types]]
+name = "compute"
+weight = 2
+altitude_km = 560.0
+link_mbps = 1000.0
+solar_kw = 190.0
+battery_kwh = 30.0
+cooling_kw = 160.0
+bus_kw = 10.0
+payload_kw = 120.0
+reserve_fraction = 0.2
+
+[[types]]
+name = "relay"
+weight = 1
+altitude_km = 560.0
+link_mbps = 5000.0
+solar_kw = 50.0
+battery_kwh = 30.0
+cooling_kw = 48.0
+bus_kw = 6.0
+payload_kw = 30.0
+reserve_fraction = 0.25
