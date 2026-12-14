@@ -12,6 +12,11 @@ Every run and resumed shard is bound to one fingerprint: the hash of everything 
 the machine and the times. A second call with the same fingerprint records a resume; a call
 with a different fingerprint is refused (exit 3), so a run is never silently resumed against a
 different build, schema, seed registry, policy or protocol.
+
+Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
+through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
+DIR`` writes or resumes this one record and binds the run directory to its fingerprint
+(``freeze-binding.json``), refusing a held-out directory bound to another build.
 """
 
 from __future__ import annotations
@@ -239,6 +244,64 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
     return path, "written"
 
 
+BINDING = "freeze-binding.json"
+BINDING_SCHEMA = "oal.program.freeze.binding/1"
+
+
+def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path, str]:
+    """The one check every runner makes before it writes a row: write (or resume) the program
+    freeze with :func:`write_freeze`, then bind ``run_dir`` to it in ``freeze-binding.json``
+    (letter, mode, fingerprint, revision, freeze path). A run directory already bound to a
+    different fingerprint is refused for ``eval`` (a held-out shard is never resumed against
+    another build) and rebound for ``dev``, keeping the old binding beside it. Returns the
+    binding path and ``"bound"``, ``"resumed"`` or ``"rebound"``."""
+    freeze, how = write_freeze(runs, record)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / BINDING
+    entry = {"utc": record["created_utc"], "freeze": how}
+    if path.exists():
+        old = json.loads(path.read_text())
+        if old.get("fingerprint") == record["fingerprint"]:
+            old.setdefault("invocations", []).append(entry)
+            path.write_text(json.dumps(old, indent=2) + "\n")
+            return path, "resumed"
+        if record["mode"] == "eval":
+            raise FreezeError(
+                f"{run_dir} is bound to fingerprint {str(old.get('fingerprint'))[:16]}, this "
+                "build differs; a held-out run is never resumed against a different build"
+            )
+        path.rename(path.with_name(f"freeze-binding.{old.get('created_utc', 'old')}.json"))
+        how_bound = "rebound"
+    else:
+        how_bound = "bound"
+    path.write_text(
+        json.dumps(
+            {
+                "schema": BINDING_SCHEMA,
+                "experiment": letter,
+                "mode": record["mode"],
+                "fingerprint": record["fingerprint"],
+                "git_revision": record["git_revision"],
+                "frozen": record["frozen"],
+                "freeze": str(freeze),
+                "created_utc": record["created_utc"],
+                "invocations": [entry],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return path, how_bound
+
+
+def binding(run_dir: Path) -> dict | None:
+    """The freeze binding of a run directory, or None."""
+    try:
+        return json.loads((Path(run_dir) / BINDING).read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--mode", choices=("dev", "eval"), required=True)
@@ -246,7 +309,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--oal-bin", type=Path, default=None)
     ap.add_argument("--decision-record", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--bind", metavar="LETTER", default=None, help="bind a runner's run dir")
+    ap.add_argument("--run-dir", type=Path, default=None)
     args = ap.parse_args(argv)
+    if (args.bind is None) != (args.run_dir is None):
+        ap.error("--bind and --run-dir go together")
     try:
         rec = build_record(
             args.mode,
@@ -255,11 +322,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             decision_record=args.decision_record,
             workers=args.workers,
         )
-        path, how = write_freeze(args.runs, rec)
+        if args.bind:
+            path, how = bind_run(args.runs, rec, args.bind, args.run_dir)
+        else:
+            path, how = write_freeze(args.runs, rec)
     except FreezeError as e:
         print(f"freeze refused: {e}", file=sys.stderr)
         return 3
-    print(f"{how} {path}: commit {rec['git_revision'][:12]}, fingerprint {rec['fingerprint'][:16]}")
+    print(
+        f"{how} {path}: commit {rec['git_revision'][:12]}, fingerprint {rec['fingerprint'][:16]}",
+        file=sys.stderr if args.bind else sys.stdout,
+    )
     if not rec["frozen"]:
         print("   not frozen: development run or dirty work tree", file=sys.stderr)
     return 0

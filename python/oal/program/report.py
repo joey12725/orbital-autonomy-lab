@@ -9,11 +9,11 @@ development run), the run plan (``plan.json`` / ``plan-dev.json``), the gate rec
 HTML file with no network reference and no external asset.
 
 Each experiment is asked for the study interface of :mod:`oal.program` (status, tables,
-figures, claims, limits). A, B and E already analyse their runs under other names;
-:class:`AStudy`, :class:`BStudy` and :class:`EStudy` are thin shims over their written
-outputs. C, D and F are imported as ``oal.program.c_judgment``, ``d_rl`` and
-``f_corpus`` when they exist and implement the interface; otherwise they are reported as
-not run, with the reason.
+figures, claims, limits). A, B, D, E and F analyse their runs under other names;
+:class:`AStudy`, :class:`BStudy`, :class:`DStudy`, :class:`EStudy` and :class:`FStudy` are
+shims that call their modules' own functions over the outputs the runners write. C is
+imported as ``oal.program.c_judgment`` when it exists and implements the interface;
+otherwise it is reported as not run, with the reason.
 
 Statuses follow the author's not-available table (decision record, "Conditions for
 not-available verdicts") literally: an absent runner or an unmet entry gate means **not
@@ -40,7 +40,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
-from typing import ClassVar
 
 from ..report.html import CSS
 from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
@@ -451,9 +450,11 @@ class AStudy(_Base):
             return Status(
                 "incomplete", counts, "the analysis does not match rows.jsonl", ("stale",)
             )
-        if s.get("mode") == "development":
+        from . import a_rules
+
+        if s.get("mode") == a_rules.DEVELOPMENT:
             return Status("development", counts, "development parents (split_dev) only")
-        if s.get("confirmatory") and s.get("mode") == "evaluation":
+        if s.get("confirmatory") and s.get("mode") == a_rules.EVALUATION:
             return Status("complete", counts, "complete held-out matrix")
         q = ("pilot", "archival prefix") if (run_dir / "archive.json").exists() else ("pilot",)
         return Status("incomplete", counts, str(s.get("status", "incomplete matrix")), q)
@@ -560,7 +561,14 @@ class BStudy(_Base):
     (python/oal/program/b_gaps.py)."""
 
     letter = "b"
-    planned_rows: ClassVar[dict[str, int]] = {"dev": 30 * 192, "eval": 640 * 192}
+
+    @property
+    def planned_rows(self) -> dict[str, int]:
+        from . import b_gaps
+
+        cells = len(b_gaps.POLICIES) * len(b_gaps.WORKLOADS) * len(b_gaps.RELAYS)
+        cells *= len(b_gaps.MODES) * len(b_gaps.GAPS)
+        return {"dev": b_gaps.DEV_PARENTS * cells, "eval": b_gaps.EVAL_PARENTS * cells}
 
     def _summary(self, run_dir: Path) -> dict | None:
         return _json(run_dir / "report" / "summary.json")
@@ -716,24 +724,35 @@ class BStudy(_Base):
 
 class EStudy(_Base):
     """Experiment E from ``run_e.sh`` output: ``rows.jsonl``, ``run.json`` and
-    ``analysis.json`` (python/oal/program/e_mission.py)."""
+    ``analysis.json`` as :func:`oal.program.e_mission.analyse` writes them (amendment 7:
+    ``periodic``, ``unconditional``, ``sensitivity``, ``verdict``, ``cost``). Provenance is
+    checked with :func:`oal.program.e_mission.provenance_problems`."""
 
     letter = "e"
-    planned: ClassVar[dict[str, int]] = {"dev": 8, "eval": 64}
+
+    @property
+    def planned(self) -> dict[str, int]:
+        from . import e_mission as em
+
+        return {"dev": em.DEV_PARENTS, "eval": em.EVAL_PARENTS}
 
     def _analysis(self, run_dir: Path) -> dict | None:
-        return _json(run_dir / "analysis.json")
+        a = _json(run_dir / "analysis.json")
+        # An analysis written before amendment 7 has none of these keys: stale.
+        return a if a and "periodic" in a and "unconditional" in a else None
 
     def arms_planned(self, run_dir: Path) -> list[str]:
         run = _json(run_dir / "run.json") or {}
         return list(run.get("arms") or [])
 
     def status(self, run_dir: Path) -> Status:
+        from . import e_mission as em
+
         rows = run_dir / "rows.jsonl"
         if not rows.exists():
             return Status("not_run", {}, "no rows")
         rs = read_rows(rows)
-        a = self._analysis(run_dir)
+        run = _json(run_dir / "run.json") or {}
         split = run_dir.name
         parents = sorted({int(r["seed"]) for r in rs})
         arms = self.arms_planned(run_dir)
@@ -743,14 +762,25 @@ class EStudy(_Base):
             "rows": len(rs),
             "arms_planned": len(arms),
         }
+        problems = em.provenance_problems(run, rs)
+        if problems:
+            return Status(
+                "incomplete",
+                counts,
+                "mixed provenance: " + "; ".join(problems),
+                ("mixed provenance",),
+            )
+        a = self._analysis(run_dir)
         if a is None:
-            return Status("incomplete", counts, "rows present but no analysis written")
+            return Status(
+                "incomplete", counts, "no current analysis (run oal.program.e_mission)", ("stale",)
+            )
         q: list[str] = []
-        cm = a.get("convergence_matrix") or {}
-        if not cm or not all(v.get("at_incident") for p in cm.values() for v in p.values()):
+        periodic = a.get("periodic") or {}
+        if not periodic or not all(p.get("eligible") for p in periodic.values()):
             q.append("finite-duration only")
-        if arms and len(arms) < 12:
-            q.append(f"reduced tier ({len(arms)} of 12 arms)")
+        if arms and len(arms) < len(em.ALL_ARMS):
+            q.append(f"reduced tier ({len(arms)} of {len(em.ALL_ARMS)} arms)")
         if split == "dev":
             why = "development parents (mission_dev) only"
             if len(parents) < counts["parents_planned"]:
@@ -762,27 +792,66 @@ class EStudy(_Base):
         return Status("incomplete", counts, str(v.get("reason", "incomplete")), ("pilot", *q))
 
     def tables(self, run_dir: Path) -> list[Fragment]:
+        from . import e_mission as em
+
         st = self.status(run_dir).state
         a = self._analysis(run_dir)
         if not a:
             return []
         out = []
-        for key, cap in (
-            ("all_parents", "Confirmatory contrasts computed over every parent, descriptive."),
-            ("sensitivity", "Cold-start sensitivities, never averaged into the periodic outcome."),
+
+        def ci(x) -> str:
+            return "" if x is None else "[{:+.2f}, {:+.2f}]".format(*x)
+
+        prow = []
+        for c in em.CONFIRMATORY:
+            p = (a.get("periodic") or {}).get(c.name) or {}
+            e = p.get("estimate") or {}
+            prow.append(
+                [
+                    c.label,
+                    p.get("status", "unavailable"),
+                    e.get("parents", ""),
+                    f"{e['estimate']:+.2f}" if e.get("estimate") is not None else "",
+                    ci(e.get("adjusted")),
+                    p.get("reason", ""),
+                ]
+            )
+        out.append(
+            Fragment(
+                "table",
+                _table(
+                    ("contrast", "status", "parents", "estimate (points)", "98.33%", "reason"),
+                    prow,
+                    numeric={2, 3, 4},
+                ),
+                "Periodic-state contrasts (amendment 7): eligible only if every arm converged "
+                "on all eight development parents; a verdict only on all 64 evaluation parents.",
+                "simulated",
+                st,
+            )
+        )
+        for key, contrasts, cap in (
+            ("unconditional", em.CONFIRMATORY, str(a.get("unconditional_label", ""))),
+            (
+                "sensitivity",
+                em.SENSITIVITY,
+                "Cold-start sensitivities, never averaged into the periodic outcome.",
+            ),
         ):
             rows = []
-            for name, e in (a.get(key) or {}).items():
-                if e is None:
-                    rows.append([name, "unavailable", "", "", ""])
+            for c in contrasts:
+                e = (a.get(key) or {}).get(c.name)
+                if not e:
+                    rows.append([c.label, "unavailable", "", "", ""])
                     continue
                 rows.append(
                     [
-                        e.get("label", name),
+                        e.get("label", c.label),
                         e.get("parents", ""),
                         f"{e['estimate']:+.2f}",
-                        "[{:+.2f}, {:+.2f}]".format(*e["adjusted"]),
-                        "[{:+.2f}, {:+.2f}]".format(*e["nominal"]),
+                        ci(e.get("adjusted")),
+                        ci(e.get("nominal")),
                     ]
                 )
             if rows:
@@ -791,7 +860,7 @@ class EStudy(_Base):
                     rows,
                     numeric={1, 2, 3, 4},
                 )
-                out.append(Fragment("table", html, cap, "simulated", st))
+                out.append(Fragment("table", html, cap or key, "simulated", st))
         cm = a.get("convergence_matrix") or {}
         arms = sorted({arm for p in cm.values() for arm in p})
         if cm:
@@ -800,7 +869,7 @@ class EStudy(_Base):
                 + [
                     "converged"
                     if cm[seed].get(arm, {}).get("at_incident")
-                    else (cm[seed].get(arm, {}).get("reason") or "missing")
+                    else (", ".join(cm[seed].get(arm, {}).get("failing") or []) or "missing")
                     for arm in arms
                 ]
                 for seed in sorted(cm, key=int)
@@ -809,19 +878,33 @@ class EStudy(_Base):
                 Fragment(
                     "table",
                     _table(["parent", *arms], rows),
-                    "Convergence of every E1 arm at the incident (cycles 22–24 within tolerance).",
+                    "Convergence of every E1 arm at the incident (cycles 22-24 within "
+                    "tolerance); failing criteria otherwise.",
                     "simulated",
                     st,
                 )
             )
+        diag = a.get("diagnostics") or {}
+        if diag:
+            html = em.diagnostics_table(diag)
+            html = html.removeprefix("<div class=table-wrap>").removesuffix("</div>")
+            if html.startswith("<table>"):
+                out.append(
+                    Fragment(
+                        "table",
+                        html,
+                        "Power and heat diagnostics per arm, means over parents: time at "
+                        "reserve (any power latch) and time thermally throttled are separate.",
+                        "simulated",
+                        st,
+                    )
+                )
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
+        from . import e_mission as em
+
         st = self.status(run_dir).state
-        try:
-            from . import e_mission as em
-        except ImportError:
-            return []
         rows = read_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else []
         if not rows:
             return []
@@ -845,20 +928,32 @@ class EStudy(_Base):
         return out
 
     def claims(self, run_dir: Path) -> list[Claim]:
+        from . import e_mission as em
+
         st = self.status(run_dir)
         if st.state != "complete":
             return not_available("e", st)
         a = self._analysis(run_dir) or {}
-        conf = a.get("confirmatory") or {}
+        periodic = a.get("periodic") or {}
         out = []
+        by_name = {c.name: c for c in em.CONFIRMATORY}
         for (d, r), keys in zip(
             DECISIONS["e"], (("storage_125_vs_100",), ("storage_100_vs_075", "interaction"))
         ):
             for k in keys:
-                e = conf.get(k)
-                if e is None:
+                p = periodic.get(k) or {}
+                e = p.get("estimate")
+                label = by_name[k].label if k in by_name else k
+                if not e or p.get("status") != "verdict":
                     out.append(
-                        Claim(f"{d}: {k}", r, NOT_AVAILABLE, "simulated", st.state, "not converged")
+                        Claim(
+                            f"{d}: {label}",
+                            r,
+                            NOT_AVAILABLE,
+                            "simulated",
+                            st.state,
+                            str(p.get("reason", "not converged")),
+                        )
                     )
                     continue
                 lo, hi = e["adjusted"]
@@ -868,7 +963,7 @@ class EStudy(_Base):
                     outcome = "positive storage effect" if lo > 0 else "not demonstrated"
                 out.append(
                     Claim(
-                        f"{d}: {e.get('label', k)}",
+                        f"{d}: {label}",
                         r,
                         outcome,
                         "simulated",
@@ -880,16 +975,255 @@ class EStudy(_Base):
         return out
 
     def cost(self, run_dir: Path) -> dict | None:
+        from .plan import e_rss_per_worker
+
         a = self._analysis(run_dir) or {}
-        c = a.get("cost") or {}
-        if "E1" not in c:
+        per_arm = (a.get("cost") or {}).get("per_arm") or {}
+
+        def mean(prefix: tuple[str, ...]) -> float | None:
+            v = [
+                x["cpu_s_mean"]
+                for arm, x in per_arm.items()
+                if arm.startswith(prefix) and x.get("cpu_s_mean") is not None
+            ]
+            return sum(v) / len(v) if v else None
+
+        e1 = mean(("E1",))
+        if e1 is None:
+            return None
+        solo = [
+            x["solo_peak_rss_mib_max"] for x in per_arm.values() if x.get("solo_peak_rss_mib_max")
+        ]
+        return {
+            "seconds_per_unit": float(e1),
+            "seconds_per_cold_arm": float(mean(("E2", "E3")) or 0.0),
+            "unit": "E1 arm",
+            "peak_rss_mib": max(solo) if solo else None,
+            "peak_rss_mib_per_worker": max(solo) if solo else e_rss_per_worker(run_dir),
+            "threads": int((a.get("run") or {}).get("workers") or 0),
+            "label": "measured",
+        }
+
+
+class DStudy(_Base):
+    """Experiment D from ``run_d.sh`` output, through :mod:`oal.program.d_rl`: the pilot is
+    ``d/eval/pilot/``; development holds the harness check ``d/dev/harness/`` and the
+    calibration ``d/dev/calibrate/``. D is at most pilot evidence (ruling 7) and is never
+    ranked."""
+
+    letter = "d"
+
+    @staticmethod
+    def _root(run_dir: Path) -> Path:
+        return run_dir / ("pilot" if run_dir.name == "eval" else "harness")
+
+    def _report(self, run_dir: Path) -> dict | None:
+        return _json(self._root(run_dir) / "report" / "report.json")
+
+    def status(self, run_dir: Path) -> Status:
+        from . import d_rl
+
+        root = self._root(run_dir)
+        cal = run_dir / "calibrate" / "calibration.json"
+        if not (root / "plan.json").exists():
+            if run_dir.name == "dev" and cal.exists():
+                return Status("development", {}, "calibration only (weights discarded)")
+            return Status("not_run", {}, "no rows")
+        try:
+            data = d_rl.load(root)
+        except d_rl.AnalysisRefused as e:
+            return Status("incomplete", {}, f"analysis refused: {e}")
+        state = d_rl.completeness(data)
+        problems = d_rl.check_inputs(data)
+        counts = {
+            "runs_planned": int(state["runs_planned"]),
+            "runs_complete": int(state["runs_complete"]),
+            "parents_planned": d_rl.EVAL_PARENTS,
+            "parents_present": int(state["eval_parents"]),
+        }
+        if self._report(run_dir) is None:
+            return Status("incomplete", counts, "no analysis written (oal.program.d_rl)")
+        if run_dir.name == "dev":
+            return Status(
+                "development", counts, "harness check on integration parents", ("harness check",)
+            )
+        if problems:
+            return Status("incomplete", counts, "; ".join(problems), ("pilot",))
+        if state["full_pilot"]:
+            return Status("complete", counts, "full nine-run pilot", ("pilot",))
+        return Status(
+            "incomplete", counts, f"tier {state['tier']}: incomplete pilot", ("pilot", "incomplete")
+        )
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        rep = self._report(run_dir)
+        if not rep:
+            return []
+        ev = "pilot" if run_dir.name == "eval" else "simulated"
+        rows = rep.get("evaluation") or []
+        keys = [
+            k
+            for k in (
+                "policy",
+                "checkpoint",
+                "n_parents",
+                "mean_split_share",
+                "minus_init_pp",
+                "minus_rstar_pp",
+                "hard_violations",
+            )
+            if any(k in r for r in rows)
+        ]
+        out = []
+
+        def fmt(v: object) -> str:
+            return f"{v:.3f}" if isinstance(v, float) else ("" if v is None else str(v))
+
+        if rows and keys:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(keys, [[fmt(r.get(k)) for k in keys] for r in rows]),
+                    str(rep.get("caption", "")) + " " + str(rep.get("no_ordering", "")),
+                    ev,
+                    st,
+                )
+            )
+        return out
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        rep = self._report(run_dir) or {}
+        ev = "pilot" if run_dir.name == "eval" else "simulated"
+        f = _svg_fragment(
+            self._root(run_dir) / "report" / "training_curves.svg",
+            str(rep.get("caption", "Training curves against submitted decisions.")),
+            ev,
+            st,
+        )
+        return [f] if f else []
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        from . import d_rl
+
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("d", st)
+        d, r = DECISIONS["d"][0]
+        return [Claim(d, r, "pilot reported, no ranking", "pilot", st.state, d_rl.NO_ORDERING)]
+
+    def cost(self, run_dir: Path) -> dict | None:
+        c = _json(run_dir / "calibrate" / "calibration.json") or {}
+        runs = [x for x in c.get("runs") or [] if x.get("cpu_s") and x.get("budget_transitions")]
+        if not runs:
+            return None
+        spu = sum(x["cpu_s"] for x in runs) / sum(x["budget_transitions"] for x in runs)
+        return {
+            "seconds_per_unit": spu,
+            "unit": "trainer decision",
+            "threads": 6,
+            "label": str(c.get("label", "measured")),
+        }
+
+
+class FStudy(_Base):
+    """Experiment F from ``run_f.sh`` output: ``freeze.json`` as
+    :func:`oal.program.f_audit.audit_and_freeze` writes it (status, rental conditions and
+    corpus gates). The four-baseline table stays sealed (``sealed/baselines.json``) until
+    model lock: the report shows gate pass/fail and, for development, the gate values."""
+
+    letter = "f"
+
+    def _freeze(self, run_dir: Path) -> dict | None:
+        from . import f_audit
+
+        f = _json(run_dir / "freeze.json")
+        return f if f and f.get("schema") == f_audit.FREEZE_SCHEMA else None
+
+    def status(self, run_dir: Path) -> Status:
+        rows = run_dir / "rows.jsonl"
+        if not rows.exists():
+            return Status("not_run", {}, "no rows")
+        n = scan_rows(rows)
+        f = self._freeze(run_dir)
+        counts = {"rows": n}
+        if f is None:
+            return Status("incomplete", counts, "rows present but no freeze (f_corpus audit)")
+        q = tuple(f"shortfall: {s}" for s in (f.get("shortfall") or [])[:3])
+        if run_dir.name == "dev" or f.get("profile") != "production":
+            return Status(
+                "development",
+                counts,
+                f"development profile, tier {f.get('tier')}, freeze status {f.get('status')}",
+                q,
+            )
+        if f.get("status") == "frozen":
+            return Status("complete", counts, f"production corpus, tier {f.get('tier')}", q)
+        return Status("incomplete", counts, f"freeze status {f.get('status')}", q)
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        st = self.status(run_dir).state
+        f = self._freeze(run_dir)
+        if not f:
+            return []
+        rental = f.get("rental") or {}
+        gates = ((rental.get("corpus_gates") or {}).get("checks")) or {}
+        dev = run_dir.name == "dev"
+        rows = []
+        for name, g in gates.items():
+            need = g.get("required", g.get("min", g.get("max", "")))
+            rows.append(
+                [name, "pass" if g.get("pass") else "fail", g.get("value", "") if dev else "", need]
+            )
+        for name, ok in (rental.get("conditions") or {}).items():
+            rows.append([name, "pass" if ok else "fail", "", ""])
+        for u in rental.get("unverified") or []:
+            rows.append([u, "unverified", "", ""])
+        cap = (
+            f"Rental decision: {rental.get('decision', 'no-go')}. {rental.get('scope', '')} "
+            "The four-baseline table is sealed until model lock."
+        )
+        return [
+            Fragment(
+                "table",
+                _table(("gate or condition", "result", "value", "required"), rows),
+                cap,
+                "measured",
+                st,
+            )
+        ]
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        return []
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("f", st)
+        rental = (self._freeze(run_dir) or {}).get("rental") or {}
+        d, r = DECISIONS["f"][0]
+        return [
+            Claim(
+                d,
+                r,
+                str(rental.get("decision", "no-go")),
+                "measured",
+                st.state,
+                str(rental.get("scope", "")),
+            )
+        ]
+
+    def cost(self, run_dir: Path) -> dict | None:
+        f = self._freeze(run_dir) or {}
+        c = f.get("cost_measured") or {}
+        n = scan_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else 0
+        if not c.get("seconds_total") or not n:
             return None
         return {
-            "seconds_per_unit": float(c["E1"]["cpu_s_mean"]),
-            "seconds_per_cold_arm": float((c.get("E2/E3") or {}).get("cpu_s_mean") or 0.0),
-            "unit": "E1 arm",
-            "peak_rss_mib": c.get("peak_rss_mib"),
-            "threads": int((a.get("run") or {}).get("workers") or 0),
+            "seconds_per_unit": float(c["seconds_total"]) / n,
+            "unit": "corpus decision",
+            "threads": int(c.get("workers") or 0),
             "label": "measured",
         }
 
@@ -925,6 +1259,10 @@ def study_for(letter: str, protocol_text: str | None = None) -> Study:
         return BStudy(protocol_text)
     if letter == "e":
         return EStudy(protocol_text)
+    if letter == "d":
+        return DStudy(protocol_text)
+    if letter == "f":
+        return FStudy(protocol_text)
     name = MODULES[letter]
     try:
         mod = importlib.import_module(f"oal.program.{name}")
@@ -965,8 +1303,21 @@ def git_state(repo: Path = REPO) -> tuple[str, bool | None]:
     return rev or "unknown", (bool(dirty) if rev else None)
 
 
+def _binding(letter: str, run_dir: Path) -> dict | None:
+    """The run directory's binding to the program freeze (``program_freeze``)."""
+    from .freeze import binding
+
+    if letter == "d":
+        return binding(run_dir / ("pilot" if run_dir.name == "eval" else "calibrate"))
+    return binding(run_dir)
+
+
 def run_revision(letter: str, run_dir: Path) -> str | None:
-    """The commit a run directory records, when it records one."""
+    """The commit a run directory records, when it records one: its freeze binding, else the
+    runner's own older record."""
+    b = _binding(letter, run_dir)
+    if b and b.get("git_revision"):
+        return str(b["git_revision"])
     if letter == "a":
         return (_json(run_dir / "freeze.json") or {}).get("git_revision")
     if letter == "b":
@@ -1038,6 +1389,17 @@ def collect(
                     ev.counts,
                     f"run commit {rev[:12]} differs from the frozen commit",
                     (*ev.qualifiers, "mixed provenance"),
+                )
+            elif (b := _binding(letter, eval_dir)) is None or b.get("fingerprint") != freeze.get(
+                "fingerprint"
+            ):
+                st = Status(
+                    "incomplete",
+                    ev.counts,
+                    "the run is not bound to the program freeze's fingerprint"
+                    if b is None
+                    else "the run was bound to another build's freeze",
+                    (*ev.qualifiers, "mixed provenance" if b else "unverified"),
                 )
         elif dv.state != "not_run":
             split, st, run_dir = "dev", dv, dev_dir
@@ -1193,7 +1555,10 @@ def render_section(sec: Section, number: int) -> str:
 
 def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     rows = []
-    for letter, study in (("a", AStudy()), ("b", BStudy()), ("e", EStudy())):
+    for letter in LETTERS:
+        study = study_for(letter)
+        if not hasattr(study, "cost"):
+            continue
         for split in SPLITS:
             c = study.cost(runs / letter / split)
             if c:

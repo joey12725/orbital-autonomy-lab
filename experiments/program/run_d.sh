@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Experiment D: equal-interaction RL pilots (protocol OAL-CPU-01, section 5).
 #
+#   experiments/program/run_d.sh dev|eval [--workers N]                # the unified form (below)
 #   experiments/program/run_d.sh calibrate [--decisions 20000]        # setup measurement
 #   experiments/program/run_d.sh harness [--decisions N] [--eval-parents N]   # harness check
 #   experiments/program/run_d.sh pilot [--tier full|3101-3102|3101] [--cap-min 60]
@@ -21,6 +22,10 @@
 #   checkpointed, marked incomplete and never evaluated. Rerunning the same command resumes
 #   every run from its checkpoint after checking its fingerprint.
 #
+# dev and eval are the arguments every runner takes (run_all.sh calls them): dev is calibrate
+# (the development measurement the run plan sizes D from), eval is pilot, at the tier
+# OAL_D_SEEDS names (3101,3102,3103 full; 3101,3102; 3101) unless --tier is given.
+#
 # Output: $OAL_RUNS/program/d/dev/<calibrate|harness>/ and $OAL_RUNS/program/d/eval/pilot/
 # (default runs/, git-ignored). Environment as for every runner (experiments/program/common.sh):
 # OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS. --workers is not used: the thread budget is
@@ -31,6 +36,20 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 program_init d "calibrate harness pilot" "$@"
 mode=$PROGRAM_SPLIT
+case $mode in
+dev) mode=calibrate ;;
+eval)
+    mode=pilot
+    if [[ " ${PROGRAM_REST[*]-} " != *" --tier "* && -n ${OAL_D_SEEDS:-} ]]; then
+        case $OAL_D_SEEDS in
+        3101,3102,3103) PROGRAM_REST+=(--tier full) ;;
+        3101,3102) PROGRAM_REST+=(--tier 3101-3102) ;;
+        3101) PROGRAM_REST+=(--tier 3101) ;;
+        *) echo "OAL_D_SEEDS=$OAL_D_SEEDS is not a tier of the drop order" >&2; exit 2 ;;
+        esac
+    fi
+    ;;
+esac
 case $mode in
 calibrate | harness) PROGRAM_SPLIT=dev ;;
 pilot) PROGRAM_SPLIT=eval ;;
@@ -46,6 +65,7 @@ echo "== experiment D $mode, commit $commit, output $root" >&2
 
 program_build
 export OAL_BIN
+program_freeze "$root"
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 RAYON_NUM_THREADS=1
 
 case $mode in

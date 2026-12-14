@@ -136,29 +136,24 @@ def _json(path: Path) -> dict | None:
 
 def measured_cost(runs: Path, letter: str) -> dict | None:
     """Measured development cost of one unit of ``letter``: CPU seconds per unit, from the
-    development run's own record. None when nothing was measured."""
+    development run's own record, read through the experiment's study interface
+    (:func:`oal.program.report.study_for` ``.cost``), so the plan and the report read one
+    number. A study without a cost may write ``runs/program/<x>/dev/cost.json``
+    (``{"cpu_s_per_unit": ...}``). None when nothing was measured."""
+    from .report import study_for
+
     d = runs / letter / "dev"
-    if letter == "a":
-        c = ((_json(d / "analysis" / "summary.json") or {}).get("cost")) or {}
-        if c.get("worker_seconds_per_scored_row"):
-            return {"cpu_s_per_unit": float(c["worker_seconds_per_scored_row"]), "source": str(d)}
-    elif letter == "b":
-        t = ((_json(d / "report" / "summary.json") or {}).get("throughput_measured")) or {}
-        if t.get("cpu_s_per_episode"):
-            return {"cpu_s_per_unit": float(t["cpu_s_per_episode"]), "source": str(d)}
-    elif letter == "e":
-        c = ((_json(d / "analysis.json") or {}).get("cost")) or {}
-        if (c.get("E1") or {}).get("cpu_s_mean"):
-            return {
-                "cpu_s_per_unit": float(c["E1"]["cpu_s_mean"]),
-                "cold_cpu_s": float((c.get("E2/E3") or {}).get("cpu_s_mean") or 0.0),
-                "peak_rss_mib_per_worker": e_rss_per_worker(d),
-                "source": str(d),
-            }
-    else:
-        c = _json(d / "cost.json")
-        if c and c.get("cpu_s_per_unit"):
-            return {"cpu_s_per_unit": float(c["cpu_s_per_unit"]), "source": str(d / "cost.json")}
+    study = study_for(letter, protocol_text="")
+    c = study.cost(d) if hasattr(study, "cost") else None
+    if c and c.get("seconds_per_unit"):
+        out = {"cpu_s_per_unit": float(c["seconds_per_unit"]), "source": str(d)}
+        if letter == "e":
+            out["cold_cpu_s"] = float(c.get("seconds_per_cold_arm") or 0.0)
+            out["peak_rss_mib_per_worker"] = c.get("peak_rss_mib_per_worker")
+        return out
+    c = _json(d / "cost.json")
+    if c and c.get("cpu_s_per_unit"):
+        return {"cpu_s_per_unit": float(c["cpu_s_per_unit"]), "source": str(d / "cost.json")}
     return None
 
 

@@ -333,7 +333,9 @@ python -m oal.program.report --runs runs/program --out runs/program/report.html 
 `run_all.sh` runs, in priority order:
 
 1. `freeze.sh` writes `runs/program/freeze.json` (`freeze-dev.json` for dev) before any scored
-   row: git revision, `Cargo.lock` and `uv.lock` hashes, native module and binary hashes, the
+   row; every runner checks that one record again before it writes (`program_freeze` in
+   `common.sh`, which binds its run directory in `freeze-binding.json` and refuses a held-out
+   directory bound to another build): git revision, `Cargo.lock` and `uv.lock` hashes, native module and binary hashes, the
    `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
    policy and family files, the protocol hash, the analysis-code hash and the machine. The
    evaluation freeze refuses a dirty tree, and refuses to resume against a different
@@ -400,8 +402,10 @@ Each experiment is asked, by run directory (`runs/program/<x>/<dev|eval>`), for:
 | `limits()` | the protocol's "Cannot establish" text |
 | `cost(run_dir)` (optional) | measured development cost for the plan and the engineering section |
 
-A, B and E are adapted by thin shims in `report.py` (`AStudy`, `BStudy`, `EStudy`) over the
-files their runners write. C, D and F are imported as `oal.program.c_judgment`, `d_rl` and
-`f_corpus`: a module that implements the interface is used as is; a missing module or runner is
+A, B, D, E and F are adapted by shims in `report.py` (`AStudy`, `BStudy`, `DStudy`,
+`EStudy`, `FStudy`) that call their modules' own functions and constants (`a_rules`,
+`b_gaps`, `d_rl.load`/`completeness`, `e_mission.provenance_problems`/`diagnostics_table`,
+`f_audit`'s freeze record) over the files their runners write. C is imported as
+`oal.program.c_judgment` when it exists and implements the interface; until then it is
 reported as not run. A runner that wants a budgeted tier writes its measured development cost
 to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit.

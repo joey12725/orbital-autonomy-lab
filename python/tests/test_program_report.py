@@ -220,3 +220,61 @@ def test_external_fragments_are_refused():
     bad = rp.Fragment("figure", "<svg><image href='https://x/y.png'/></svg>", "c", "simulated")
     with pytest.raises(ValueError, match="external"):
         rp._check_fragment(bad)
+
+
+def test_every_present_experiment_module_is_adapted_by_a_shim_over_its_real_functions():
+    """A, B, D, E and F are in one tree: each is read through a shim over its own module;
+    C (not merged yet) is not run with the reason."""
+    kinds = {x: type(rp.study_for(x)).__name__ for x in rp.LETTERS}
+    assert kinds == {
+        "a": "AStudy",
+        "b": "BStudy",
+        "c": "AbsentStudy",
+        "d": "DStudy",
+        "e": "EStudy",
+        "f": "FStudy",
+    }
+    c = rp.study_for("c").status(Path("/nonexistent/c/eval"))
+    assert c.state == "not_run" and "c_judgment" in c.reason
+
+
+def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):
+    d = tmp_path / "e" / "dev"
+    d.mkdir(parents=True)
+    fp = {"schema": "oal.program.e.row/2", "revision": "abc", "tree_dirty": False, "binary": "b"}
+    row = {"seed": 500000, "arm": "E1-nominal-1.00", "split_share": 0.5, "fingerprint": fp}
+    (d / "rows.jsonl").write_text(json.dumps({**row, "evidence": FIXTURE}) + "\n")
+    run = {"split": "dev", "fingerprint": fp, "seeds": [500000], "arms": ["E1-nominal-1.00"]}
+    (d / "run.json").write_text(json.dumps(run))
+    (d / "analysis.json").write_text(json.dumps({"all_parents": {}, "confirmatory": {}}))
+    st = rp.EStudy("").status(d)
+    assert st.state == "incomplete" and "stale" in st.qualifiers
+
+
+def test_f_development_freeze_shows_gate_values_and_is_development(tmp_path):
+    from oal.program import f_audit
+
+    d = tmp_path / "f" / "dev"
+    d.mkdir(parents=True)
+    (d / "rows.jsonl").write_text(json.dumps({"evidence": FIXTURE}) + "\n")
+    gates = {"test_decisive": {"min": 150, "pass": False, "value": 58}}
+    (d / "freeze.json").write_text(
+        json.dumps(
+            {
+                "schema": f_audit.FREEZE_SCHEMA,
+                "status": "development",
+                "profile": "development",
+                "tier": "smoke",
+                "rental": {
+                    "decision": "no-go",
+                    "corpus_gates": {"checks": gates, "pass": False},
+                    "conditions": {"production_status_frozen": False},
+                    "unverified": ["token fit"],
+                },
+            }
+        )
+    )
+    s = rp.FStudy("")
+    assert s.status(d).state == "development"
+    (t,) = s.tables(d)
+    assert "test_decisive" in t.html and "58" in t.html and "no-go" in t.caption

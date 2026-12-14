@@ -115,8 +115,10 @@ def _dev_costs(runs: Path, e1_cpu_s: float, rss_mib: float = 3000.0, workers: in
     )
     e = runs / "e/dev"
     e.mkdir(parents=True)
+    # The shape oal.program.e_mission.analyse writes (cost.per_arm by arm label).
+    per_arm = {"E1-nominal-1.00": {"cpu_s_mean": e1_cpu_s}, "E2-nominal-1.00": {"cpu_s_mean": 1.0}}
     e.joinpath("analysis.json").write_text(
-        json.dumps({"cost": {"E1": {"cpu_s_mean": e1_cpu_s}, "E2/E3": {"cpu_s_mean": 1.0}}})
+        json.dumps({"periodic": {}, "unconditional": {}, "cost": {"per_arm": per_arm}})
     )
     e.joinpath("batches.jsonl").write_text(
         json.dumps({"peak_rss_mib": rss_mib * workers, "workers": workers, "arms_run": 12}) + "\n"

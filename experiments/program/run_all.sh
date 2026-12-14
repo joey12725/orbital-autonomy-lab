@@ -131,6 +131,7 @@ run_e_tier() (
     eval) seeds=$(program_seeds mission_eval); extra=(--scored) ;;
     esac
     program_build
+    program_freeze
     "$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms "$OAL_E_ARMS" --workers "$PROGRAM_WORKERS" \
         --out "$PROGRAM_OUT" "${extra[@]+"${extra[@]}"}"
     program_py -m oal.program.e_mission "$PROGRAM_OUT"
@@ -173,8 +174,12 @@ launch() {
     export OAL_C_PARENTS OAL_D_SEEDS OAL_F_QUOTAS OAL_E_ARMS
     case $x in
     a | b | c | d | f)
+        # Every runner takes the unified arguments (dev|eval, --workers N); A and B also take the
+        # development --parents; F's production tier is the plan's (development stays smoke);
+        # D reads its tier from OAL_D_SEEDS.
         local extra=()
         [[ $x == a || $x == b ]] && extra=("${PARENTS[@]+"${PARENTS[@]}"}")
+        [[ $x == f && $MODE == eval ]] && extra=(--tier "$tier")
         cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads" "${extra[@]+"${extra[@]}"}") ;;
     e)
         if [[ ${OAL_E_ARMS:-all} == all ]]; then

@@ -80,6 +80,7 @@ mkdir -p "$OUT"
 program_py -m oal.program.seeds --check >/dev/null
 program_build
 export OAL_BIN
+program_freeze
 
 T0=$(date +%s)
 rc=0

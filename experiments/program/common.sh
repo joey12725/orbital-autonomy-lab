@@ -20,7 +20,8 @@
 # Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b, e or f).
 #
 # The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
-# the one recorded.
+# the one recorded. Every runner checks the one program freeze record (program_freeze) before it
+# writes a row.
 
 PROGRAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PROGRAM_FROZEN=$PROGRAM_ROOT/experiments/program/frozen/rstar.json
@@ -32,6 +33,7 @@ PROGRAM_FROZEN=$PROGRAM_ROOT/experiments/program/frozen/rstar.json
 program_init() {
     local letter=$1 extra=$2
     shift 2
+    PROGRAM_LETTER=$letter
     PROGRAM_SPLIT=${1:-}
     case " dev eval $extra " in
     *" $PROGRAM_SPLIT "*) [[ -n $PROGRAM_SPLIT ]] || program_usage ;;
@@ -83,6 +85,22 @@ program_require_clean() {
         echo "eval runs on a frozen commit; the work tree has uncommitted changes" >&2
         exit 2
     fi
+}
+
+# The one freeze record of the program (python/oal/program/freeze.py), checked by every runner
+# before it writes a row: writes or resumes $OAL_RUNS/program/freeze.json (freeze-dev.json for
+# dev, smoke and other development modes) and binds the run directory (default PROGRAM_OUT) to
+# its fingerprint in freeze-binding.json. eval refuses a different build. Call after
+# program_build.
+program_freeze() {
+    local dir=${1:-$PROGRAM_OUT} mode=dev runs
+    [[ $PROGRAM_SPLIT == eval ]] && mode=eval
+    runs=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
+    local extra=()
+    if [[ -n ${OAL_DECISION_RECORD:-} ]]; then extra=(--decision-record "$(realpath "$OAL_DECISION_RECORD")"); fi
+    program_py -m oal.program.freeze --mode "$mode" --runs "$runs" --oal-bin "$OAL_BIN" \
+        --workers "$PROGRAM_WORKERS" --bind "$PROGRAM_LETTER" --run-dir "$(realpath -m "$dir")" \
+        "${extra[@]+"${extra[@]}"}"
 }
 
 program_usage() {

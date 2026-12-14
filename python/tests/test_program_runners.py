@@ -18,7 +18,7 @@ from oal.program import b_gaps, e_mission, seeds
 
 REPO = Path(__file__).resolve().parents[2]
 PROGRAM = REPO / "experiments" / "program"
-RUNNERS = {"a": "run_a.sh", "b": "run_b.sh", "e": "run_e.sh", "f": "run_f.sh"}
+RUNNERS = {"a": "run_a.sh", "b": "run_b.sh", "d": "run_d.sh", "e": "run_e.sh", "f": "run_f.sh"}
 # The caller's OAL_RUNS would move the default output root these tests check.
 _HOST_ENV = {k: v for k, v in os.environ.items() if k != "OAL_RUNS"}
 
@@ -112,3 +112,50 @@ def test_the_analyses_take_their_parents_from_the_registry():
         "incident_generator": "identity",
         "mission_generator": "identity",
     }
+
+
+def test_every_runner_checks_the_one_program_freeze_before_it_writes():
+    """One freeze record (python/oal/program/freeze.py), one checker (program_freeze in
+    common.sh), used by every runner: no runner writes a freeze record of its own."""
+    common = (PROGRAM / "common.sh").read_text()
+    assert "program_freeze()" in common and "--bind" in common
+    for name in RUNNERS.values():
+        text = (PROGRAM / name).read_text()
+        assert "program_freeze" in text, name
+        assert "oal.program.a.freeze" not in text, name
+    run_all = (PROGRAM / "run_all.sh").read_text()
+    assert '"$HERE/freeze.sh" "$MODE"' in run_all
+
+
+def test_run_all_calls_every_runner_with_the_unified_arguments():
+    text = (PROGRAM / "run_all.sh").read_text()
+    assert 'cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads"' in text
+    assert "ORDER=(a b e f c d)" in text
+    d = (PROGRAM / "run_d.sh").read_text()
+    assert "dev) mode=calibrate" in d and "mode=pilot" in d
+
+
+def test_the_freeze_binding_refuses_another_build_for_eval_and_rebinds_dev(tmp_path):
+    from oal.program import freeze as fz
+
+    def rec(mode: str, fp: str) -> dict:
+        return {
+            "mode": mode,
+            "fingerprint": fp,
+            "git_revision": "r" * 40,
+            "frozen": mode == "eval",
+            "created_utc": fp,
+            "machine": {},
+            "resumes": [],
+        }
+
+    runs, run_dir = tmp_path / "runs", tmp_path / "runs" / "b" / "eval"
+    assert fz.bind_run(runs, rec("eval", "f1"), "b", run_dir)[1] == "bound"
+    assert fz.bind_run(runs, rec("eval", "f1"), "b", run_dir)[1] == "resumed"
+    assert fz.binding(run_dir)["fingerprint"] == "f1"
+    with pytest.raises(fz.FreezeError):
+        fz.bind_run(runs, rec("eval", "f2"), "b", run_dir)
+    dev_dir = runs / "b" / "dev"
+    fz.bind_run(runs, rec("dev", "f1"), "b", dev_dir)
+    assert fz.bind_run(runs, rec("dev", "f2"), "b", dev_dir)[1] == "rebound"
+    assert fz.binding(dev_dir)["fingerprint"] == "f2"
