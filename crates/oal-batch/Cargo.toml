@@ -13,7 +13,8 @@ oal-scenario.workspace = true
 oal-policy.workspace = true
 oal-eval.workspace = true
 rayon.workspace = true
+serde_json.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 oal-conformance = { path = "../oal-conformance" }
