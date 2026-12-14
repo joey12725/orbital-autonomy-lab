@@ -8,15 +8,29 @@
 //!   accepts iff it has buffer room and storage; the input transfer starts on acceptance.
 //! - The receiver commits the input durably, then sends an application receipt. The sender keeps
 //!   a recoverable copy until the receipt, and starts a receipt timer when its last byte leaves.
-//! - Results travel hop by hop toward the earliest known ground return ([`choose_route`]), are
-//!   staged there and sent on the station link, which queues them until the contact opens. Each
-//!   hop acknowledges custody. A node forwards at most one result per job.
+//! - An offer that gets no answer within the query timeout, an accepted input that has not
+//!   left by the end of the worker's reservation lease, and an outbox attempt whose peer's
+//!   advert expires are withdrawn; the job reopens and the holder decides again. A worker
+//!   releases a reservation whose input has not arrived when its lease runs out, or when it
+//!   answers a status query with `InputMissing`. Attempts for a job whose result the holder
+//!   now holds are withdrawn before their input leaves.
+//! - Results travel hop by hop toward the earliest known ground return ([`choose_route`]) over
+//!   links that are up, are staged there and sent on the station link, which queues them until
+//!   the contact opens. A result queued but not yet on the air goes back to waiting when the
+//!   route changes, so it never waits on a dead link.
+//! - Custody of a result is conserved. A node acknowledges a result only when it keeps it, or
+//!   already holds the job's result, or a ground station has acknowledged the job's result to
+//!   it. A node short of storage refuses custody and the sender keeps its copy. The sender keeps
+//!   its copy until the receipt for that transfer arrives; when the receipt is overdue it sends
+//!   the result again ([`RecordKind::ResultRetransmitted`]). The receiver acknowledges a repeat
+//!   idempotently.
 //! - Every message has an owner-local sequence; every attempt is `(job, issuer, ordinal)`.
 //!
 //! Job ordering is fixed: the open job with the earliest deadline, then release, then ID, is the
 //! head; local queues are first in, first out. Placement is the only decision a policy owns.
 
 use crate::compute::Task;
+use crate::event::Event;
 use crate::ids::{AttemptId, JobId, NodeIx};
 use crate::kernel::Kernel;
 use crate::knowledge::Obs;
@@ -25,7 +39,7 @@ use crate::message::{AdvertMsg, Custody, JobMsg, Message, Payload, ReplyStatus};
 use crate::scenario::{JobSpec, NodeKind};
 use crate::timers::TimerKind;
 use oal_contract::estimate::{choose_route, Route};
-use oal_contract::{AssetId, AttemptState, LinkState, LocalEventKind, Time, Trigger};
+use oal_contract::{AssetId, AttemptState, Dur, LinkState, LocalEventKind, Time, Trigger};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
 
@@ -56,6 +70,7 @@ pub enum Stage {
     /// The receipt did not arrive in time.
     Unknown,
     Confirmed,
+    /// Declined by the peer, answered `InputMissing` or `Unknown`, or withdrawn by this node.
     Denied,
     /// Committed to this node's own queue.
     Local,
@@ -95,6 +110,8 @@ pub struct OutAttempt {
     pub receipt_timer: Option<u32>,
     /// Outstanding status query: query number and timer.
     pub query: Option<(u32, u32)>,
+    /// While offered: the answer timer. While accepted: the timer for the input to leave.
+    pub offer_timer: Option<u32>,
 }
 
 /// An attempt this node accepted as a worker.
@@ -105,6 +122,9 @@ pub enum InStatus {
     Committed,
     Running,
     Completed,
+    /// The worker told the holder the input is missing and released the reservation. A late
+    /// input for the attempt is not committed.
+    Abandoned,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +132,8 @@ pub struct InAttempt {
     pub from: NodeIx,
     pub job: JobMsg,
     pub status: InStatus,
+    /// The reservation lease timer, while reserved.
+    pub lease: Option<u32>,
 }
 
 /// Where a result in this node's custody is going.
@@ -139,6 +161,15 @@ pub struct Staged {
     pub checksum: u64,
     pub created: Time,
     pub state: StagedState,
+    /// The node-local number of the latest transfer. Only a receipt or refusal naming it
+    /// counts; a late receipt for an earlier transfer releases nothing.
+    pub transfer: u32,
+    /// The custody timer of the latest transfer, or the end of a refusal back-off.
+    pub timer: Option<u32>,
+    /// This node has transmitted this copy before, so another send is a retransmission.
+    pub transmitted: bool,
+    /// A next hop that refused custody, avoided until the time given.
+    pub refused: Option<(NodeIx, Time)>,
 }
 
 /// Key for occurrence counting of message identities.
@@ -160,7 +191,10 @@ pub struct Proto {
     pub reserved: u8,
     pub reserved_bytes: u64,
     pub results: crate::ids::SortedMap<AttemptId, Staged>,
-    pub seen_results: BTreeSet<JobId>,
+    /// Jobs whose result a ground station has acknowledged to this node: proof of delivery.
+    pub delivered: BTreeSet<JobId>,
+    /// Transfers of results sent by this node, for matching custody receipts.
+    pub next_transfer: u32,
     pub ordinals: crate::ids::SortedMap<JobId, u16>,
     pub next_query: u32,
     /// Per peer alias: the last advert sent, to send only changes.
@@ -169,6 +203,8 @@ pub struct Proto {
     /// Per job: the retry-deadline time currently armed and its timer.
     #[serde(default)]
     pub retry_armed: crate::ids::SortedMap<JobId, (Time, u32)>,
+    /// Per peer alias: the advert-expiry timer currently armed and when it fires.
+    pub advert_timers: Vec<Option<(Time, u32)>>,
 }
 
 impl Proto {
@@ -176,9 +212,26 @@ impl Proto {
         Proto {
             outbox: vec![VecDeque::new(); peers],
             last_advert: vec![None; peers],
+            advert_timers: vec![None; peers],
             ..Proto::default()
         }
     }
+}
+
+/// Where a finished result stands in the custody census. Each finished attempt is counted
+/// once, under the first of these that applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustodyState {
+    /// A ground station received it: credited, late, duplicate or invalid.
+    Ground,
+    /// A node holds it in custody.
+    Held,
+    /// A message carrying it is queued, on the air or propagating.
+    InFlight,
+    /// A node discarded a copy, logged with a reason, and another copy of the job's result is
+    /// held, in flight or at ground.
+    Dropped,
 }
 
 /// The checksum of a correct result: deterministic in job and model version.
@@ -287,6 +340,13 @@ impl Kernel {
     /// This node's routing choice: own earliest contact, or a neighbour's advertised route.
     /// For a local route also returns the station node.
     pub(crate) fn route(&self, n: NodeIx) -> (Route, Option<NodeIx>) {
+        self.route_avoiding(n, None)
+    }
+
+    /// The routing choice without the neighbour at alias `avoid`. A neighbour counts only while
+    /// the node senses its link up and holds a valid advert from it: nothing reaches a peer over
+    /// a link that is down, and the node knows no schedule for peer links.
+    fn route_avoiding(&self, n: NodeIx, avoid: Option<u8>) -> (Route, Option<NodeIx>) {
         let now = self.now();
         let k = &self.w.nodes[n].know;
         let own = k
@@ -295,6 +355,9 @@ impl Kernel {
             .filter(|f| f.closes >= now)
             .min_by_key(|f| (f.opens, f.closes, f.station));
         let peers = (0..k.peers.len()).filter_map(|i| {
+            if Some(i as u8) == avoid || k.peers[i].state != LinkState::Up {
+                return None;
+            }
             let (a, _) = k.valid_advert(i as u8, now)?;
             Some((
                 oal_contract::PeerAlias(i as u8),
@@ -338,6 +401,41 @@ impl Kernel {
     fn peer_alias(&self, n: NodeIx, other: NodeIx) -> Option<u8> {
         let asset = self.w.nodes[other].asset;
         self.w.nodes[n].know.alias_of_peer(asset)
+    }
+
+    /// The next hop for a result: the station of a local route, or the neighbour of a peer
+    /// route, never `avoid`.
+    fn next_hop(&self, n: NodeIx, avoid: Option<NodeIx>) -> Option<NodeIx> {
+        let alias = avoid.and_then(|x| self.peer_alias(n, x));
+        let (route, station) = self.route_avoiding(n, alias);
+        match route {
+            Route::Local { .. } => station,
+            Route::Peer { alias, .. } => self.w.nodes[n]
+                .know
+                .peers
+                .get(alias.0 as usize)
+                .map(|p| p.node),
+            Route::Unknown => None,
+        }
+    }
+
+    /// How long an input can take to arrive after the offer is accepted, as the node at `n`
+    /// knows the link to `peer`: the receipt timeout, the transfer, a status query and the
+    /// delay both ways. A worker holds a reservation this long; a holder withdraws an accepted
+    /// attempt whose input has not left by then.
+    fn input_lease(&self, n: NodeIx, peer: NodeIx, bytes: u64, outbound: bool) -> Dur {
+        let p = &self.sc.protocol;
+        let known = self.peer_alias(n, peer).map(|al| {
+            let k = &self.w.nodes[n].know.peers[al as usize];
+            (if outbound { k.rate_out } else { k.rate_in }, k.delay)
+        });
+        let (rate, delay) = known.unwrap_or((0, Dur::ZERO));
+        let xfer = Dur::for_bytes(bytes, rate).unwrap_or(Dur::ZERO);
+        p.receipt_timeout
+            .saturating_add(xfer)
+            .saturating_add(p.query_timeout)
+            .saturating_add(delay)
+            .saturating_add(delay)
     }
 
     fn next_attempt(&mut self, n: NodeIx, job: JobId) -> AttemptId {
@@ -420,6 +518,7 @@ impl Kernel {
                 sent: now,
                 receipt_timer: None,
                 query: None,
+                offer_timer: None,
             },
         );
         self.observe(n, Obs::Issued { id: a, peer: None });
@@ -462,6 +561,7 @@ impl Kernel {
                 sent: now,
                 receipt_timer: None,
                 query: None,
+                offer_timer: None,
             },
         );
         node.proto.outbox[alias as usize].push_back(a);
@@ -588,6 +688,15 @@ impl Kernel {
             };
             self.set_stage(n, a, Stage::Offered, false);
             self.send(n, peer, Payload::Offer { attempt: a, job }, 0);
+            let delay = self.w.nodes[n].know.peers[alias as usize].delay;
+            let at = now
+                .saturating_add(self.sc.protocol.query_timeout)
+                .saturating_add(delay)
+                .saturating_add(delay);
+            let id = self.set_timer(n, at, TimerKind::Offer { attempt: a });
+            if let Some(o) = self.w.nodes[n].proto.out.get_mut(&a) {
+                o.offer_timer = Some(id);
+            }
             self.local_event(n, LocalEventKind::OfferSent, Some(alias), Some(a.job));
         }
     }
@@ -609,7 +718,9 @@ impl Kernel {
             Payload::Offer { attempt, job } => self.on_offer(n, from, attempt, job),
             Payload::Accept { attempt, advert } => {
                 self.take_advert(n, alias, advert);
+                // An attempt withdrawn meanwhile sends nothing; the worker's lease frees the slot.
                 if self.stage(n, attempt) == Some(Stage::Offered) {
+                    self.cancel_offer_timer(n, attempt);
                     self.set_stage(n, attempt, Stage::Accepted, true);
                     self.local_event(n, LocalEventKind::Accepted, alias, Some(attempt.job));
                     if let Some(job) = self.w.nodes[n]
@@ -619,6 +730,13 @@ impl Kernel {
                         .map(|h| h.job.clone())
                     {
                         let bytes = job.input_bytes;
+                        let at = self
+                            .now()
+                            .saturating_add(self.input_lease(n, from, bytes, true));
+                        let id = self.set_timer(n, at, TimerKind::Offer { attempt });
+                        if let Some(o) = self.w.nodes[n].proto.out.get_mut(&attempt) {
+                            o.offer_timer = Some(id);
+                        }
                         self.send(n, from, Payload::Input { attempt, job }, bytes);
                     }
                 }
@@ -629,9 +747,11 @@ impl Kernel {
             Payload::Deny { attempt, advert } => {
                 self.take_advert(n, alias, advert);
                 if self.stage(n, attempt) == Some(Stage::Offered) {
+                    self.cancel_offer_timer(n, attempt);
                     self.set_stage(n, attempt, Stage::Denied, true);
                     self.local_event(n, LocalEventKind::Denied, alias, Some(attempt.job));
                     self.trigger(n, Trigger::Deny);
+                    self.rearm_retry_deadlines(n);
                 }
             }
             Payload::Input { attempt, job } => self.on_input(n, from, attempt, job),
@@ -639,22 +759,23 @@ impl Kernel {
                 if let Some(adv) = advert {
                     self.take_advert(n, alias, adv);
                 }
-                self.on_receipt(n, alias, custody);
+                self.on_receipt(n, from, alias, custody);
             }
             Payload::Result {
                 attempt,
                 model_version,
                 checksum,
                 created,
+                transfer,
             } => self.on_result(
                 n,
                 from,
                 attempt,
+                transfer,
                 msg.bytes,
-                model_version,
-                checksum,
-                created,
+                (model_version, checksum, created),
             ),
+            Payload::Refuse { attempt, transfer } => self.on_refuse(n, from, attempt, transfer),
             Payload::Query { attempt, query } => {
                 let status = match self.w.nodes[n]
                     .proto
@@ -662,7 +783,16 @@ impl Kernel {
                     .get(&attempt)
                     .map(|i| i.status)
                 {
-                    Some(InStatus::Reserved) => ReplyStatus::InputMissing,
+                    Some(InStatus::Reserved) => {
+                        // The holder now treats the attempt as failed: the slot is free again.
+                        self.release_reservation(
+                            n,
+                            attempt,
+                            Outcome::Status(ReplyStatus::InputMissing),
+                        );
+                        ReplyStatus::InputMissing
+                    }
+                    Some(InStatus::Abandoned) => ReplyStatus::InputMissing,
                     Some(InStatus::Committed) => ReplyStatus::Committed,
                     Some(InStatus::Running) => ReplyStatus::Running,
                     Some(InStatus::Completed) => ReplyStatus::Completed,
@@ -737,24 +867,58 @@ impl Kernel {
                 advert: adv,
             },
         );
+        if let Some(expires) = self.w.nodes[n]
+            .know
+            .valid_advert(al, now)
+            .map(|(a, _)| a.expires)
+        {
+            self.arm_advert_expiry(n, al, expires.saturating_add(Dur(1)));
+        }
         if changed {
             self.local_event(n, LocalEventKind::Advert, Some(al), None);
             self.trigger(n, Trigger::Advert);
             self.rearm_retry_deadlines(n);
             if self.route(n).0 != before {
-                // The route this node advertises changed: tell the neighbours, and send any
-                // result that was waiting for a route.
+                // The route this node advertises changed: tell the neighbours, and move any
+                // result that is waiting or not yet on the air.
                 self.advert_dirty.insert(n);
-                self.reroute_waiting(n);
+                self.revisit_results(n);
             }
         }
         self.pump_outbox(n, al);
     }
 
+    /// Moves the advert-expiry timer for `alias` to `at`, the first instant the advert no
+    /// longer counts.
+    fn arm_advert_expiry(&mut self, n: NodeIx, al: u8, at: Time) {
+        let armed = self.w.nodes[n]
+            .proto
+            .advert_timers
+            .get(al as usize)
+            .copied()
+            .flatten();
+        if armed.is_some_and(|(t, _)| t == at) {
+            return;
+        }
+        if let Some((_, id)) = armed {
+            self.cancel_timer(n, id);
+        }
+        let id = self.set_timer(n, at, TimerKind::AdvertExpired { alias: al });
+        if let Some(slot) = self.w.nodes[n].proto.advert_timers.get_mut(al as usize) {
+            *slot = Some((at, id));
+        }
+    }
+
     fn on_offer(&mut self, n: NodeIx, from: NodeIx, a: AttemptId, job: JobMsg) {
-        let known = self.w.nodes[n].proto.inbound.contains_key(&a);
+        let known = self.w.nodes[n]
+            .proto
+            .inbound
+            .get(&a)
+            .is_some_and(|i| i.status != InStatus::Abandoned);
+        let abandoned = self.w.nodes[n].proto.inbound.contains_key(&a) && !known;
         let ok = known
-            || (self.w.nodes[n].kind == NodeKind::Compute
+            || (!abandoned
+                && self.w.nodes[n].kind == NodeKind::Compute
                 && self.spare_slots(n) > 0
                 && self.storage_free(n) >= job.input_bytes);
         let mut rec = Record::new(
@@ -771,6 +935,10 @@ impl Kernel {
         let seq = self.log(rec);
         let prev = self.cause.replace(seq);
         if ok && !known {
+            let at = self
+                .now()
+                .saturating_add(self.input_lease(n, from, job.input_bytes, false));
+            let lease = self.set_timer(n, at, TimerKind::Lease { attempt: a });
             let p = &mut self.w.nodes[n].proto;
             p.inbound.insert(
                 a,
@@ -778,6 +946,7 @@ impl Kernel {
                     from,
                     job: job.clone(),
                     status: InStatus::Reserved,
+                    lease: Some(lease),
                 },
             );
             p.reserved += 1;
@@ -802,7 +971,11 @@ impl Kernel {
                 let p = &mut self.w.nodes[n].proto;
                 p.reserved -= 1;
                 p.reserved_bytes = p.reserved_bytes.saturating_sub(job.input_bytes);
+                if let Some(t) = p.inbound.get_mut(&a).and_then(|i| i.lease.take()) {
+                    self.cancel_timer(n, t);
+                }
             }
+            // A late input after the lease ran out commits if there is room.
             None if self.spare_slots(n) > 0 && self.storage_free(n) >= job.input_bytes => {
                 self.w.nodes[n].proto.inbound.insert(
                     a,
@@ -810,10 +983,12 @@ impl Kernel {
                         from,
                         job: job.clone(),
                         status: InStatus::Reserved,
+                        lease: None,
                     },
                 );
             }
-            None => return,
+            // No room, or the holder was told the input is missing: no receipt.
+            None | Some(InStatus::Abandoned) => return,
             Some(_) => {
                 // A repeated input for a committed attempt: acknowledge again, change nothing.
                 let advert = self.advert_for(n, from);
@@ -868,7 +1043,7 @@ impl Kernel {
         self.cause = prev;
     }
 
-    fn on_receipt(&mut self, n: NodeIx, alias: Option<u8>, custody: Custody) {
+    fn on_receipt(&mut self, n: NodeIx, from: NodeIx, alias: Option<u8>, custody: Custody) {
         match custody {
             Custody::Input(a) => {
                 let Some(stage) = self.stage(n, a) else {
@@ -895,16 +1070,31 @@ impl Kernel {
                 self.release_input_if_unneeded(n, a.job);
                 self.cause = prev;
             }
-            Custody::Result(a) => {
-                if let Some(s) = self.w.nodes[n].proto.results.remove(&a) {
-                    self.free_storage(n, s.bytes);
-                    let mut rec = Record::new(RecordKind::CustodyReleased, Subject::Attempt(a));
-                    rec.actor = Some(self.asset(n));
-                    rec.delta.storage = -(s.bytes as i64);
-                    rec.observers = vec![self.asset(n)];
-                    self.log(rec);
-                    self.advert_dirty.insert(n);
+            Custody::Result(a, transfer) => {
+                // Only the receipt for the transfer now outstanding to that node releases the
+                // copy. A late receipt for an earlier transfer, for example one sent before the
+                // result came back to this node, releases nothing.
+                let current = self.w.nodes[n].proto.results.get(&a).is_some_and(|s| {
+                    s.transfer == transfer && s.state == StagedState::Sent { to: from }
+                });
+                if !current {
+                    return;
                 }
+                let s = self.w.nodes[n].proto.results.remove(&a).expect("checked");
+                if let Some(t) = s.timer {
+                    self.cancel_timer(n, t);
+                }
+                if self.w.nodes[from].kind == NodeKind::Ground {
+                    self.w.nodes[n].proto.delivered.insert(a.job);
+                }
+                self.free_storage(n, s.bytes);
+                let mut rec = Record::new(RecordKind::CustodyReleased, Subject::Attempt(a));
+                rec.actor = Some(self.asset(n));
+                rec.peer = Some(self.asset(from));
+                rec.delta.storage = -(s.bytes as i64);
+                rec.observers = vec![self.asset(n)];
+                self.log(rec);
+                self.advert_dirty.insert(n);
             }
         }
     }
@@ -935,45 +1125,19 @@ impl Kernel {
         self.log(rec);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A result arrived. The node acknowledges custody only when it keeps the result, already
+    /// holds a result for the job, or holds a ground station's receipt for the job; a node
+    /// short of storage refuses, and the sender keeps its copy.
     fn on_result(
         &mut self,
         n: NodeIx,
         from: NodeIx,
         a: AttemptId,
+        transfer: u32,
         bytes: u64,
-        model_version: u32,
-        checksum: u64,
-        created: Time,
+        (model_version, checksum, created): (u32, u64, Time),
     ) {
         let alias = self.peer_alias(n, from);
-        let advert = alias.map(|_| self.advert_for(n, from));
-        self.send(
-            n,
-            from,
-            Payload::Receipt {
-                custody: Custody::Result(a),
-                advert,
-            },
-            0,
-        );
-        if a.issuer == self.asset(n) && self.stage(n, a).is_some() {
-            self.set_stage(n, a, Stage::Completed, true);
-            if let Some(h) = self.w.nodes[n].proto.held.get_mut(&a.job) {
-                h.completed = true;
-            }
-            self.release_input_if_unneeded(n, a.job);
-        }
-        self.local_event(n, LocalEventKind::ResultReceived, alias, Some(a.job));
-        let staged = Staged {
-            job: a.job,
-            attempt: a,
-            bytes,
-            model_version,
-            checksum,
-            created,
-            state: StagedState::Waiting,
-        };
         let mut rec = Record::new(RecordKind::ResultReceived, Subject::Attempt(a));
         rec.actor = Some(self.asset(n));
         rec.peer = Some(self.asset(from));
@@ -983,10 +1147,149 @@ impl Kernel {
         rec.observers = vec![self.asset(n)];
         let seq = self.log(rec);
         let prev = self.cause.replace(seq);
-        if self.accept_result(n, staged) {
-            self.route_result(n, a);
+        self.local_event(n, LocalEventKind::ResultReceived, alias, Some(a.job));
+        let p = &self.w.nodes[n].proto;
+        let mine = p
+            .results
+            .values()
+            .find(|s| s.job == a.job)
+            .map(|s| (s.attempt, s.state));
+        let delivered = p.delivered.contains(&a.job);
+        let issuer = a.issuer == self.asset(n) && self.stage(n, a).is_some();
+        if mine.is_none() && !delivered && self.storage_free(n) < bytes {
+            let mut rec = Record::new(RecordKind::CustodyRefused, Subject::Attempt(a));
+            rec.actor = Some(self.asset(n));
+            rec.peer = Some(self.asset(from));
+            rec.bytes = bytes;
+            rec.observers = vec![self.asset(n)];
+            self.log(rec);
+            self.send(
+                n,
+                from,
+                Payload::Refuse {
+                    attempt: a,
+                    transfer,
+                },
+                0,
+            );
+            if issuer {
+                // The holder knows a result exists but does not hold it; keep the job closed.
+                self.note_result_elsewhere(n, a);
+            }
+            self.cause = prev;
+            return;
+        }
+        let advert = alias.map(|_| self.advert_for(n, from));
+        self.send(
+            n,
+            from,
+            Payload::Receipt {
+                custody: Custody::Result(a, transfer),
+                advert,
+            },
+            0,
+        );
+        if issuer {
+            self.set_stage(n, a, Stage::Completed, true);
+            if let Some(h) = self.w.nodes[n].proto.held.get_mut(&a.job) {
+                h.completed = true;
+            }
+        }
+        match mine {
+            Some((held, state)) => {
+                self.discard_copy(n, a);
+                // The sender held the job's result, so this node's own transfer toward it is
+                // moot: take the copy back and route it afresh. A receipt for that transfer
+                // arriving later releases nothing.
+                if matches!(state, StagedState::Queued { to } | StagedState::Sent { to } if to == from)
+                    && self.recall(n, held)
+                {
+                    self.route_result(n, held);
+                }
+            }
+            None if delivered => self.discard_copy(n, a),
+            None => {
+                self.take_custody(
+                    n,
+                    Staged {
+                        job: a.job,
+                        attempt: a,
+                        bytes,
+                        model_version,
+                        checksum,
+                        created,
+                        state: StagedState::Waiting,
+                        transfer: 0,
+                        timer: None,
+                        transmitted: false,
+                        refused: None,
+                    },
+                );
+                self.route_result(n, a);
+            }
+        }
+        if issuer {
+            self.withdraw_unneeded(n, a.job);
         }
         self.cause = prev;
+    }
+
+    /// The holder learned that a result for its attempt exists elsewhere.
+    fn note_result_elsewhere(&mut self, n: NodeIx, a: AttemptId) {
+        if let Some(o) = self.w.nodes[n].proto.out.get_mut(&a) {
+            if o.stage != Stage::Completed {
+                o.stage = Stage::Confirmed;
+            }
+        }
+        self.observe(
+            n,
+            Obs::AttemptState {
+                id: a,
+                state: AttemptState::Completed,
+                evidence: true,
+            },
+        );
+    }
+
+    /// Logs a result copy this node acknowledged but does not keep, because it holds the job's
+    /// result or ground has acknowledged it.
+    fn discard_copy(&mut self, n: NodeIx, a: AttemptId) {
+        let mut rec = Record::new(RecordKind::ResultDiscarded, Subject::Attempt(a));
+        rec.actor = Some(self.asset(n));
+        rec.outcome = Outcome::Duplicate;
+        rec.observers = vec![self.asset(n)];
+        self.log(rec);
+    }
+
+    /// The next hop refused custody of a transfer: keep the copy and route it without that hop
+    /// until the back-off ends.
+    fn on_refuse(&mut self, n: NodeIx, from: NodeIx, a: AttemptId, transfer: u32) {
+        let current =
+            self.w.nodes[n].proto.results.get(&a).is_some_and(|s| {
+                s.transfer == transfer && s.state == StagedState::Sent { to: from }
+            });
+        if !current {
+            return;
+        }
+        let until = self.now().saturating_add(self.sc.protocol.receipt_timeout);
+        let id = self.set_timer(
+            n,
+            until,
+            TimerKind::Custody {
+                attempt: a,
+                transfer,
+            },
+        );
+        let old = {
+            let s = self.w.nodes[n].proto.results.get_mut(&a).expect("checked");
+            s.state = StagedState::Waiting;
+            s.refused = Some((from, until));
+            s.timer.replace(id)
+        };
+        if let Some(t) = old {
+            self.cancel_timer(n, t);
+        }
+        self.route_result(n, a);
     }
 
     fn on_reply(
@@ -1030,18 +1333,7 @@ impl Kernel {
                 _ => Stage::Denied,
             };
             if next == Stage::Completed {
-                // The holder knows a result exists but does not have it; keep the job closed.
-                if let Some(o) = self.w.nodes[n].proto.out.get_mut(&a) {
-                    o.stage = Stage::Confirmed;
-                }
-                self.observe(
-                    n,
-                    Obs::AttemptState {
-                        id: a,
-                        state: AttemptState::Completed,
-                        evidence: true,
-                    },
-                );
+                self.note_result_elsewhere(n, a);
             } else {
                 self.set_stage(n, a, next, true);
             }
@@ -1055,6 +1347,7 @@ impl Kernel {
             }
         }
         self.trigger(n, Trigger::StatusReply);
+        self.rearm_retry_deadlines(n);
         self.cause = prev;
     }
 
@@ -1065,6 +1358,7 @@ impl Kernel {
         match &msg.payload {
             Payload::Input { attempt, .. } => {
                 if self.stage(n, *attempt) == Some(Stage::Accepted) {
+                    self.cancel_offer_timer(n, *attempt);
                     self.set_stage(n, *attempt, Stage::Sent, false);
                     let at = self.now().saturating_add(self.sc.protocol.receipt_timeout);
                     let id = self.set_timer(n, at, TimerKind::Receipt { attempt: *attempt });
@@ -1075,11 +1369,31 @@ impl Kernel {
                     self.local_event(n, LocalEventKind::InputSent, alias, Some(attempt.job));
                 }
             }
-            Payload::Result { attempt, .. } => {
-                if let Some(s) = self.w.nodes[n].proto.results.get_mut(attempt) {
-                    if let StagedState::Queued { to } = s.state {
-                        s.state = StagedState::Sent { to };
-                    }
+            Payload::Result {
+                attempt, transfer, ..
+            } => {
+                let current = self.w.nodes[n].proto.results.get(attempt).is_some_and(|s| {
+                    s.transfer == *transfer && s.state == StagedState::Queued { to: msg.to }
+                });
+                if current {
+                    // The copy stays in custody until the receipt for this transfer arrives.
+                    let at = self.now().saturating_add(self.sc.protocol.receipt_timeout);
+                    let id = self.set_timer(
+                        n,
+                        at,
+                        TimerKind::Custody {
+                            attempt: *attempt,
+                            transfer: *transfer,
+                        },
+                    );
+                    let s = self.w.nodes[n]
+                        .proto
+                        .results
+                        .get_mut(attempt)
+                        .expect("checked");
+                    s.state = StagedState::Sent { to: msg.to };
+                    s.transmitted = true;
+                    s.timer = Some(id);
                 }
                 let alias = self.peer_alias(n, msg.to);
                 self.local_event(n, LocalEventKind::ResultSent, alias, Some(attempt.job));
@@ -1089,8 +1403,9 @@ impl Kernel {
         }
     }
 
-    /// The link from `n` to `other` came up or went down.
-    pub(crate) fn protocol_on_link(&mut self, n: NodeIx, other: NodeIx, up: bool) {
+    /// The link from `n` to `other` came up or went down. `before` is the route the node held
+    /// before it sensed the change.
+    pub(crate) fn protocol_on_link(&mut self, n: NodeIx, other: NodeIx, up: bool, before: Route) {
         if self.w.nodes[n].kind == NodeKind::Ground {
             return self.operator_on_link(n, other, up);
         }
@@ -1101,6 +1416,11 @@ impl Kernel {
                 self.pump_outbox(n, al);
             }
             self.trigger(n, Trigger::LinkChange);
+            if self.route(n).0 != before {
+                self.advert_dirty.insert(n);
+            }
+            self.revisit_results(n);
+            self.rearm_retry_deadlines(n);
         }
     }
 
@@ -1133,7 +1453,8 @@ impl Kernel {
     pub(crate) fn protocol_on_task_done(&mut self, n: NodeIx, task: &Task) {
         let a = task.attempt;
         let now = self.now();
-        let job = if a.issuer == self.asset(n) {
+        let own = a.issuer == self.asset(n);
+        let job = if own {
             self.set_stage(n, a, Stage::Completed, true);
             let h = self.w.nodes[n]
                 .proto
@@ -1153,37 +1474,43 @@ impl Kernel {
             i.job.clone()
         };
         self.free_storage(n, job.input_bytes);
-        let staged = Staged {
-            job: job.id,
-            attempt: a,
-            bytes: job.result_bytes,
-            model_version: job.model_version,
-            checksum: expected_checksum(job.id, job.model_version),
-            created: now,
-            state: StagedState::Waiting,
-        };
-        if self.accept_result(n, staged) {
+        let p = &self.w.nodes[n].proto;
+        if p.results.values().any(|s| s.job == job.id) || p.delivered.contains(&job.id) {
+            // This node already holds the job's result, or ground has acknowledged it here.
+            self.discard_copy(n, a);
+        } else {
+            self.take_custody(
+                n,
+                Staged {
+                    job: job.id,
+                    attempt: a,
+                    bytes: job.result_bytes,
+                    model_version: job.model_version,
+                    checksum: expected_checksum(job.id, job.model_version),
+                    created: now,
+                    state: StagedState::Waiting,
+                    transfer: 0,
+                    timer: None,
+                    transmitted: false,
+                    refused: None,
+                },
+            );
             self.route_result(n, a);
+        }
+        if own {
+            self.withdraw_unneeded(n, job.id);
         }
     }
 
-    /// Takes custody of a result unless this node already handled one for the same job.
-    fn accept_result(&mut self, n: NodeIx, s: Staged) -> bool {
-        if !self.w.nodes[n].proto.seen_results.insert(s.job) {
-            let mut rec = Record::new(RecordKind::ResultDiscarded, Subject::Attempt(s.attempt));
-            rec.actor = Some(self.asset(n));
-            rec.outcome = Outcome::Duplicate;
-            rec.observers = vec![self.asset(n)];
-            self.log(rec);
-            return false;
-        }
+    /// Takes custody of a result. A node always keeps a result it produced, so the storage
+    /// check for results from peers is made before acknowledging them.
+    fn take_custody(&mut self, n: NodeIx, s: Staged) {
         self.take_storage(n, s.bytes);
         self.w.nodes[n].proto.results.insert(s.attempt, s);
         self.advert_dirty.insert(n);
-        true
     }
 
-    /// Sends a result in custody toward ground, or leaves it waiting for a route.
+    /// Sends a waiting result toward ground, or leaves it waiting for a route.
     fn route_result(&mut self, n: NodeIx, a: AttemptId) {
         let Some(s) = self.w.nodes[n].proto.results.get(&a).cloned() else {
             return;
@@ -1191,18 +1518,15 @@ impl Kernel {
         if s.state != StagedState::Waiting {
             return;
         }
-        let (route, station) = self.route(n);
-        let to = match route {
-            Route::Local { .. } => station,
-            Route::Peer { alias, .. } => self.w.nodes[n]
-                .know
-                .peers
-                .get(alias.0 as usize)
-                .map(|p| p.node),
-            Route::Unknown => None,
+        let now = self.now();
+        let avoid = s.refused.filter(|(_, until)| now < *until).map(|(x, _)| x);
+        let Some(to) = self.next_hop(n, avoid) else {
+            return;
         };
-        let Some(to) = to else { return };
-        let kind = if matches!(route, Route::Local { .. }) {
+        let local = self.w.nodes[to].kind == NodeKind::Ground;
+        let kind = if s.transmitted {
+            RecordKind::ResultRetransmitted
+        } else if local {
             RecordKind::ResultStaged
         } else {
             RecordKind::ResultForwarded
@@ -1219,8 +1543,19 @@ impl Kernel {
         if kind == RecordKind::ResultStaged {
             self.local_event(n, LocalEventKind::ResultStaged, None, Some(a.job));
         }
-        if let Some(st) = self.w.nodes[n].proto.results.get_mut(&a) {
+        let transfer = {
+            let p = &mut self.w.nodes[n].proto;
+            p.next_transfer += 1;
+            p.next_transfer
+        };
+        let old = {
+            let st = self.w.nodes[n].proto.results.get_mut(&a).expect("checked");
             st.state = StagedState::Queued { to };
+            st.transfer = transfer;
+            st.timer.take()
+        };
+        if let Some(t) = old {
+            self.cancel_timer(n, t);
         }
         self.send(
             n,
@@ -1230,23 +1565,173 @@ impl Kernel {
                 model_version: s.model_version,
                 checksum: s.checksum,
                 created: s.created,
+                transfer,
             },
             s.bytes,
         );
         self.cause = prev;
     }
 
-    fn reroute_waiting(&mut self, n: NodeIx) {
-        let waiting: Vec<AttemptId> = self.w.nodes[n]
-            .proto
-            .results
-            .iter()
-            .filter(|(_, s)| s.state == StagedState::Waiting)
-            .map(|(a, _)| *a)
-            .collect();
-        for a in waiting {
-            self.route_result(n, a);
+    /// Takes a copy back to waiting: a queued message not yet on the air leaves its link, and
+    /// an unacknowledged transfer is forgotten. False when the copy is on the air.
+    fn recall(&mut self, n: NodeIx, a: AttemptId) -> bool {
+        let Some(s) = self.w.nodes[n].proto.results.get(&a) else {
+            return false;
+        };
+        let transfer = s.transfer;
+        match s.state {
+            StagedState::Waiting => return true,
+            StagedState::Queued { to } => {
+                let pulled = self.withdraw_queued(n, to, |m| {
+                    matches!(m.payload, Payload::Result { attempt, transfer: t, .. }
+                        if attempt == a && t == transfer)
+                });
+                if !pulled {
+                    return false;
+                }
+            }
+            StagedState::Sent { .. } => {}
         }
+        let old = {
+            let s = self.w.nodes[n].proto.results.get_mut(&a).expect("checked");
+            s.state = StagedState::Waiting;
+            s.timer.take()
+        };
+        if let Some(t) = old {
+            self.cancel_timer(n, t);
+        }
+        true
+    }
+
+    /// Routes every waiting result, and moves every result queued for a next hop that is no
+    /// longer the route, unless it is already on the air.
+    fn revisit_results(&mut self, n: NodeIx) {
+        let ids: Vec<AttemptId> = self.w.nodes[n].proto.results.keys().copied().collect();
+        let now = self.now();
+        for a in ids {
+            let Some(s) = self.w.nodes[n].proto.results.get(&a) else {
+                continue;
+            };
+            match s.state {
+                StagedState::Waiting => self.route_result(n, a),
+                StagedState::Queued { to } => {
+                    let avoid = s.refused.filter(|(_, until)| now < *until).map(|(x, _)| x);
+                    if self.next_hop(n, avoid) != Some(to) && self.recall(n, a) {
+                        self.route_result(n, a);
+                    }
+                }
+                StagedState::Sent { .. } => {}
+            }
+        }
+    }
+
+    /// The job's result is in this node's custody: withdraw its attempts whose input has not
+    /// left. An offered attempt is dropped here; the worker's lease frees its reservation.
+    fn withdraw_unneeded(&mut self, n: NodeIx, job: JobId) {
+        /// An attempt, its stage, and the alias and node of its peer.
+        type Open = (AttemptId, Stage, Option<(u8, NodeIx)>);
+        let open: Vec<Open> = self.w.nodes[n]
+            .proto
+            .out
+            .values()
+            .filter(|o| {
+                o.id.job == job
+                    && matches!(o.stage, Stage::Outbox | Stage::Offered | Stage::Accepted)
+            })
+            .map(|o| (o.id, o.stage, o.peer))
+            .collect();
+        for (a, stage, peer) in open {
+            let Some((alias, worker)) = peer else {
+                continue;
+            };
+            match stage {
+                Stage::Outbox => {
+                    if let Some(q) = self.w.nodes[n].proto.outbox.get_mut(alias as usize) {
+                        q.retain(|x| *x != a);
+                    }
+                }
+                Stage::Offered => {
+                    self.withdraw_queued(
+                        n,
+                        worker,
+                        |m| matches!(m.payload, Payload::Offer { attempt, .. } if attempt == a),
+                    );
+                }
+                Stage::Accepted => {
+                    let pulled = self.withdraw_queued(
+                        n,
+                        worker,
+                        |m| matches!(m.payload, Payload::Input { attempt, .. } if attempt == a),
+                    );
+                    if !pulled {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            self.withdraw_attempt(n, a, Outcome::Duplicate);
+        }
+        self.release_input_if_unneeded(n, job);
+    }
+
+    /// Marks an attempt withdrawn by this node and logs why.
+    fn withdraw_attempt(&mut self, n: NodeIx, a: AttemptId, why: Outcome) {
+        self.cancel_offer_timer(n, a);
+        self.set_stage(n, a, Stage::Denied, false);
+        let mut rec = Record::new(RecordKind::AttemptWithdrawn, Subject::Attempt(a));
+        rec.actor = Some(self.asset(n));
+        rec.peer = self.w.nodes[n]
+            .proto
+            .out
+            .get(&a)
+            .and_then(|o| o.peer)
+            .map(|p| self.asset(p.1));
+        rec.outcome = why;
+        rec.observers = vec![self.asset(n)];
+        self.log(rec);
+    }
+
+    fn cancel_offer_timer(&mut self, n: NodeIx, a: AttemptId) {
+        if let Some(t) = self.w.nodes[n]
+            .proto
+            .out
+            .get_mut(&a)
+            .and_then(|o| o.offer_timer.take())
+        {
+            self.cancel_timer(n, t);
+        }
+    }
+
+    /// Releases a worker's reservation whose input has not arrived. After a lease runs out the
+    /// worker forgets the attempt, so a late input commits if there is room; after telling the
+    /// holder the input is missing, it keeps the attempt as abandoned and commits nothing.
+    fn release_reservation(&mut self, n: NodeIx, a: AttemptId, why: Outcome) {
+        let Some(i) = self.w.nodes[n].proto.inbound.get(&a) else {
+            return;
+        };
+        if i.status != InStatus::Reserved {
+            return;
+        }
+        let (bytes, lease) = (i.job.input_bytes, i.lease);
+        if let Some(t) = lease {
+            self.cancel_timer(n, t);
+        }
+        let p = &mut self.w.nodes[n].proto;
+        p.reserved = p.reserved.saturating_sub(1);
+        p.reserved_bytes = p.reserved_bytes.saturating_sub(bytes);
+        if why == Outcome::Expired {
+            p.inbound.remove(&a);
+        } else if let Some(i) = p.inbound.get_mut(&a) {
+            i.status = InStatus::Abandoned;
+            i.lease = None;
+        }
+        let mut rec = Record::new(RecordKind::ReservationReleased, Subject::Attempt(a));
+        rec.actor = Some(self.asset(n));
+        rec.bytes = bytes;
+        rec.outcome = why;
+        rec.observers = vec![self.asset(n)];
+        self.log(rec);
+        self.advert_dirty.insert(n);
     }
 
     /// A protocol timer fired.
@@ -1293,8 +1778,10 @@ impl Kernel {
                 let alias = self.stage_alias(n, attempt);
                 self.local_event(n, LocalEventKind::QueryTimeout, alias, Some(attempt.job));
                 self.trigger(n, Trigger::QueryTimeout);
+                self.rearm_retry_deadlines(n);
             }
             TimerKind::RetryDeadline { job } => {
+                self.w.nodes[n].proto.retry_armed.remove(&job);
                 if !self.is_open(n, job) {
                     return;
                 }
@@ -1317,7 +1804,101 @@ impl Kernel {
             }
             TimerKind::ForecastClosed => {
                 self.advert_dirty.insert(n);
-                self.reroute_waiting(n);
+                self.revisit_results(n);
+                self.rearm_retry_deadlines(n);
+            }
+            TimerKind::Custody { attempt, transfer } => {
+                let Some(s) = self.w.nodes[n].proto.results.get_mut(&attempt) else {
+                    return;
+                };
+                if s.transfer != transfer {
+                    return;
+                }
+                s.timer = None;
+                match s.state {
+                    // The receipt is overdue: the copy goes out again, perhaps by a new route.
+                    StagedState::Sent { .. } => s.state = StagedState::Waiting,
+                    // The refusal back-off is over.
+                    StagedState::Waiting => s.refused = None,
+                    StagedState::Queued { .. } => return,
+                }
+                self.route_result(n, attempt);
+            }
+            TimerKind::Offer { attempt } => {
+                let Some(o) = self.w.nodes[n].proto.out.get_mut(&attempt) else {
+                    return;
+                };
+                o.offer_timer = None;
+                let (stage, peer) = (o.stage, o.peer);
+                let Some((alias, worker)) = peer else { return };
+                // Take back whatever has not left: the offer, or the input.
+                let pulled = match stage {
+                    Stage::Offered => {
+                        self.withdraw_queued(n, worker, |m| {
+                            matches!(m.payload, Payload::Offer { attempt: x, .. } if x == attempt)
+                        });
+                        true
+                    }
+                    Stage::Accepted => self.withdraw_queued(
+                        n,
+                        worker,
+                        |m| matches!(m.payload, Payload::Input { attempt: x, .. } if x == attempt),
+                    ),
+                    _ => false,
+                };
+                if !pulled {
+                    return;
+                }
+                self.withdraw_attempt(n, attempt, Outcome::Expired);
+                self.local_event(
+                    n,
+                    LocalEventKind::ReceiptTimeout,
+                    Some(alias),
+                    Some(attempt.job),
+                );
+                self.trigger(n, Trigger::ReceiptTimeout);
+                self.rearm_retry_deadlines(n);
+            }
+            TimerKind::Lease { attempt } => {
+                let lease = self.w.nodes[n]
+                    .proto
+                    .inbound
+                    .get_mut(&attempt)
+                    .and_then(|i| i.lease.take());
+                if lease.is_some() {
+                    self.release_reservation(n, attempt, Outcome::Expired);
+                }
+            }
+            TimerKind::AdvertExpired { alias } => {
+                if let Some(slot) = self.w.nodes[n].proto.advert_timers.get_mut(alias as usize) {
+                    *slot = None;
+                }
+                let now = self.now();
+                if self.w.nodes[n].know.valid_advert(alias, now).is_some() {
+                    return;
+                }
+                // The peer fell silent: attempts waiting for its capacity reopen.
+                let waiting: Vec<AttemptId> = self.w.nodes[n]
+                    .proto
+                    .outbox
+                    .get_mut(alias as usize)
+                    .map(|q| q.drain(..).collect())
+                    .unwrap_or_default();
+                let mut reopened = false;
+                for a in waiting {
+                    if self.stage(n, a) == Some(Stage::Outbox) {
+                        self.withdraw_attempt(n, a, Outcome::Expired);
+                        reopened = true;
+                    }
+                }
+                if reopened {
+                    self.local_event(n, LocalEventKind::ReceiptTimeout, Some(alias), None);
+                    self.trigger(n, Trigger::ReceiptTimeout);
+                }
+                // The expired advert may have carried this node's route.
+                self.advert_dirty.insert(n);
+                self.revisit_results(n);
+                self.rearm_retry_deadlines(n);
             }
             TimerKind::Custom(_) | TimerKind::Ops(_) => {}
         }
@@ -1393,6 +1974,82 @@ impl Kernel {
                 }
             }
         }
+    }
+
+    /// Where each finished result stands now, in attempt order. Fails when a finished result
+    /// is nowhere: not received by ground, not held by a node, not in a message on a link, and
+    /// not a logged discard of a copy whose job's result is still in one of those places.
+    pub(crate) fn custody_census(&self) -> Result<Vec<(AttemptId, CustodyState)>, String> {
+        let mut finished = BTreeSet::new();
+        let mut ground = BTreeSet::new();
+        let mut discarded = BTreeSet::new();
+        for r in self.ledger.records() {
+            let Subject::Attempt(a) = r.subject else {
+                continue;
+            };
+            match r.kind {
+                RecordKind::WorkFinished => {
+                    finished.insert(a);
+                }
+                RecordKind::GroundReceived => {
+                    ground.insert(a);
+                }
+                RecordKind::ResultDiscarded => {
+                    discarded.insert(a);
+                }
+                _ => {}
+            }
+        }
+        let held: BTreeSet<AttemptId> = self
+            .w
+            .nodes
+            .iter()
+            .flat_map(|n| n.proto.results.keys().copied())
+            .collect();
+        let result_of = |m: &Message| match m.payload {
+            Payload::Result { attempt, .. } => Some(attempt),
+            _ => None,
+        };
+        let mut flight = BTreeSet::new();
+        for link in &self.w.links {
+            for ch in &link.ch {
+                let on_air = ch.active.as_ref().map(|a| &a.msg);
+                for m in ch.control.iter().chain(&ch.bulk).chain(on_air) {
+                    flight.extend(result_of(m));
+                }
+            }
+        }
+        for ev in self.q.sorted() {
+            if let Event::Arrive { msg, .. } = &ev.event {
+                flight.extend(result_of(msg));
+            }
+        }
+        let covered: BTreeSet<JobId> = ground
+            .iter()
+            .chain(&held)
+            .chain(&flight)
+            .map(|a| a.job)
+            .collect();
+        let mut out = Vec::with_capacity(finished.len());
+        for a in finished {
+            let state = if ground.contains(&a) {
+                CustodyState::Ground
+            } else if held.contains(&a) {
+                CustodyState::Held
+            } else if flight.contains(&a) {
+                CustodyState::InFlight
+            } else if discarded.contains(&a) && covered.contains(&a.job) {
+                CustodyState::Dropped
+            } else {
+                return Err(format!(
+                    "the result of attempt {a} is lost: no node holds it, no link carries it, \
+                     ground never received it and no copy of job {} survives",
+                    a.job
+                ));
+            };
+            out.push((a, state));
+        }
+        Ok(out)
     }
 
     /// Neighbours whose link is up, by alias.

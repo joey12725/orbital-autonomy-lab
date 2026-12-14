@@ -331,3 +331,58 @@ fn decision_delay_and_timeout_apply_the_fallback() {
         }
     ));
 }
+
+/// E's ground contacts are [100, 110], [150, 160] and [600, 630], and a record lists only the
+/// next two forecasts. While the early contacts are listed no retry fits before them, so no
+/// deadline is armed at the receipt timeout. When the 160 s forecast closes, the 600 s contact
+/// becomes E's knowledge and the deadline is armed from it: 474 s, as in
+/// `the_retry_deadline_fires_at_the_last_feasible_time`. D's link closes at 50 s, so no echo
+/// of E's own changed advert comes back: nothing but the forecast changes.
+#[test]
+fn the_retry_deadline_is_armed_when_a_forecast_closes() {
+    let h = Time::secs(700);
+    let all = [(Time::ZERO, h)];
+    let mut b = Builder::new("closes", h);
+    b.compute(E, "E", 95, 1, 4)
+        .compute(D, "D", 1000, 1, 4)
+        .compute(F, "F", 60, 1, 4)
+        .ground(G, "G", 4);
+    b.link(E, D, 1_000_000, Dur::ZERO, &[(Time::ZERO, Time::secs(50))]);
+    b.link(E, F, 1_000_000, Dur::ZERO, &all);
+    let contacts =
+        [(100, 110), (150, 160), (600, 630)].map(|(o, c)| (Time::secs(o), Time::secs(c)));
+    b.link(E, G, 1_000_000, Dur::ZERO, &contacts);
+    for (o, c) in contacts {
+        b.forecast(E, G, o, c, 1_000_000);
+    }
+    b.job(1, E, Time::ZERO, Time::secs(630), 5_000_000, 1_000_000);
+    let mut sc = b.build();
+    lose(&mut sc, D, E, MsgKind::Receipt, InjectionEffect::Drop);
+    let e = run(&sc, offer_then(|_| Choice::abstain())).unwrap();
+    assert_eq!(times(&e, RecordKind::ReceiptTimeout), vec![Time::secs(65)]);
+    assert_eq!(times(&e, RecordKind::RetryDeadline), vec![Time::secs(474)]);
+}
+
+/// The reviewer's case: F's link to E opens at `f_open`, before or after E's 65 s receipt
+/// timeout. Whenever F's advert arrives, the deadline is armed from it, at the same 474 s.
+#[test]
+fn the_retry_deadline_is_armed_whenever_the_spare_peers_advert_arrives() {
+    for f_open in [0, 64, 66, 100] {
+        let mut b = pair(1000, false, 600, 630);
+        b.compute(F, "F", 60, 1, 4).link(
+            E,
+            F,
+            1_000_000,
+            Dur::ZERO,
+            &[(Time::secs(f_open), Time::secs(700))],
+        );
+        let mut sc = b.build();
+        lose(&mut sc, D, E, MsgKind::Receipt, InjectionEffect::Drop);
+        let e = run(&sc, offer_then(|_| Choice::abstain())).unwrap();
+        assert_eq!(
+            times(&e, RecordKind::RetryDeadline),
+            vec![Time::secs(474)],
+            "F's link opens at {f_open} s"
+        );
+    }
+}

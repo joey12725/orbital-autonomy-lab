@@ -9,7 +9,10 @@
 //!
 //! Resume rule: a transfer interrupted by a window close, a slot edge or a disabled link keeps
 //! its progress when the protocol declares `resume`, otherwise its partial bytes are dropped and
-//! it restarts from its first byte. Queued messages stay queued until the link returns.
+//! it restarts from its first byte. Queued messages stay queued until the link returns, unless
+//! the protocol withdraws them ([`Kernel::withdraw_queued`]); a withdrawn message's partial
+//! bytes are dropped. A window of zero length, or one lying wholly before the episode start,
+//! is skipped: nothing crosses a closed interval.
 //! Byte accounting: `sent = delivered + in flight + dropped` at every instant.
 
 use crate::event::Event;
@@ -534,10 +537,12 @@ impl Kernel {
         );
     }
 
-    /// The private injection that applies to a message, if any. Draws are keyed by sender and
-    /// semantic identity, so the same message meets the same fate in every run with this seed.
+    /// The private injection that applies to a message, if any. Draws are keyed by the sender,
+    /// the message's semantic identity and the injection's own content, never by the
+    /// injection's position in the list, so the same message meets the same fate in every run
+    /// with this seed whatever other injections the scenario declares.
     fn injection_for(&self, msg: &Message) -> Option<InjectionEffect> {
-        for (i, inj) in self.sc.private.injections.iter().enumerate() {
+        for inj in &self.sc.private.injections {
             if inj.sender != msg.sender || inj.ident != msg.ident {
                 continue;
             }
@@ -547,7 +552,7 @@ impl Kernel {
                     self.seed,
                     "injection",
                     msg.sender.0 as u64,
-                    i as u64,
+                    injection_key(inj),
                     msg.ident.nth as u64,
                 ) < p
             {
@@ -579,8 +584,27 @@ impl Kernel {
         let now = self.now();
         let link = &mut self.w.links[l];
         let w = link.windows[wi as usize].clone();
-        link.open = Some(wi);
         let (a, b) = (link.a_asset, link.b_asset);
+        if w.end <= now {
+            // Zero length, or wholly before the episode start: the window is already closed.
+            link.next_window = wi + 1;
+            let mut rec = Record::new(RecordKind::WindowSkipped, Subject::Link(a, b));
+            rec.bytes = wi as u64;
+            self.log(rec);
+            if let Some(next) = self.w.links[l].windows.get(wi as usize + 1) {
+                let start = next.start.max(now);
+                self.schedule(
+                    start,
+                    Event::WindowOpen {
+                        link: l,
+                        window: wi + 1,
+                    },
+                );
+            }
+            return;
+        }
+        let link = &mut self.w.links[l];
+        link.open = Some(wi);
         let mut rec = Record::new(RecordKind::WindowOpened, Subject::Link(a, b));
         rec.bytes = wi as u64;
         self.log(rec);
@@ -621,6 +645,8 @@ impl Kernel {
             self.interrupt(l, d);
         }
         let link = &mut self.w.links[l];
+        // Allocated but not yet acquired: both ends sense the link as acquiring.
+        let acquiring = link.allocated && !link.acquired;
         link.open = None;
         link.acquired = false;
         link.wanting = false;
@@ -628,6 +654,14 @@ impl Kernel {
         let was_allocated = std::mem::replace(&mut link.allocated, false);
         let (a, b, aa, ba) = (link.a, link.b, link.a_asset, link.b_asset);
         self.refresh_link(l);
+        if acquiring {
+            // The link never came up, so `refresh_link` saw no change; tell both ends.
+            let before = [self.route(a).0, self.route(b).0];
+            self.sense_link(a, b, LinkState::Down);
+            self.sense_link(b, a, LinkState::Down);
+            self.protocol_on_link(a, b, false, before[0]);
+            self.protocol_on_link(b, a, false, before[1]);
+        }
         if was_allocated {
             self.w.nodes[a].terminals_used.retain(|x| *x != l);
             self.w.nodes[b].terminals_used.retain(|x| *x != l);
@@ -769,10 +803,11 @@ impl Kernel {
         let seq = self.log(rec);
         let prev = self.cause.replace(seq);
         let state = if up { LinkState::Up } else { LinkState::Down };
+        let before = [self.route(a).0, self.route(b).0];
         self.sense_link(a, b, state);
         self.sense_link(b, a, state);
-        self.protocol_on_link(a, b, up);
-        self.protocol_on_link(b, a, up);
+        self.protocol_on_link(a, b, up, before[0]);
+        self.protocol_on_link(b, a, up, before[1]);
         if up {
             self.pump(l, Dir::Ab);
             self.pump(l, Dir::Ba);
@@ -800,6 +835,40 @@ impl Kernel {
         self.log(rec);
         self.refresh_link(l);
         self.change_dirty = true;
+    }
+
+    /// Takes the first message from `from` to `to` that `pick` selects off its link queue. A
+    /// message on the air is never taken. Bytes a paused or interrupted transfer already sent
+    /// are dropped. Returns whether a message was withdrawn.
+    pub(crate) fn withdraw_queued(
+        &mut self,
+        from: NodeIx,
+        to: NodeIx,
+        pick: impl Fn(&Message) -> bool,
+    ) -> bool {
+        let Some(l) = self.link_between(from, to) else {
+            return false;
+        };
+        let d = self.w.links[l].dir_from(from);
+        let ch = &mut self.w.links[l].ch[d.index()];
+        let msg = if let Some(i) = ch.control.iter().position(&pick) {
+            ch.control.remove(i)
+        } else if let Some(i) = ch.bulk.iter().position(&pick) {
+            ch.bulk.remove(i)
+        } else {
+            None
+        };
+        let Some(msg) = msg else {
+            return false;
+        };
+        self.w.bytes.dropped += msg.progress;
+        let mut rec = Record::new(RecordKind::MsgWithdrawn, msg_subject(&msg));
+        rec.actor = Some(msg.sender);
+        rec.peer = Some(self.asset(to));
+        rec.bytes = msg.progress;
+        rec.observers = vec![msg.sender];
+        self.log(rec);
+        true
     }
 
     /// Current byte balance, including transfers on the air.
@@ -839,6 +908,46 @@ impl Kernel {
             dropped: b.dropped,
         }
     }
+}
+
+/// A stable key for an injection's draws: a hash of its sender, the identity it matches, its
+/// effect and its probability. Two injections that match the same message draw independently
+/// unless they are identical.
+fn injection_key(inj: &crate::scenario::Injection) -> u64 {
+    let mut b = Vec::with_capacity(64);
+    b.extend_from_slice(&inj.sender.0.to_le_bytes());
+    let id = &inj.ident;
+    b.push(id.kind as u8);
+    b.extend_from_slice(&id.to.0.to_le_bytes());
+    match id.job {
+        Some(j) => {
+            b.push(1);
+            b.extend_from_slice(&j.0.to_le_bytes());
+        }
+        None => b.push(0),
+    }
+    match id.attempt {
+        Some((issuer, ordinal)) => {
+            b.push(1);
+            b.extend_from_slice(&issuer.0.to_le_bytes());
+            b.extend_from_slice(&ordinal.to_le_bytes());
+        }
+        None => b.push(0),
+    }
+    b.extend_from_slice(&id.nth.to_le_bytes());
+    match inj.effect {
+        InjectionEffect::Drop => b.push(0),
+        InjectionEffect::Delay(d) => {
+            b.push(1);
+            b.extend_from_slice(&d.0.to_le_bytes());
+        }
+        InjectionEffect::Duplicate(d) => {
+            b.push(2);
+            b.extend_from_slice(&d.0.to_le_bytes());
+        }
+    }
+    b.extend_from_slice(&inj.probability_ppm.to_le_bytes());
+    oal_contract::fnv1a64(&b)
 }
 
 pub(crate) fn msg_subject(m: &Message) -> Subject {

@@ -36,6 +36,8 @@ pub enum MsgKind {
     Health,
     /// A satellite's compressed incident record for ground.
     Incident,
+    /// A node declined custody of a result, so the sender keeps it.
+    Refuse,
 }
 
 /// A bounded, expiring capacity advertisement as sent.
@@ -86,8 +88,10 @@ pub struct JobMsg {
 pub enum Custody {
     /// The receiver committed the input of this attempt durably.
     Input(AttemptId),
-    /// The receiver took custody of the result of this attempt.
-    Result(AttemptId),
+    /// The receiver took custody of the result of this attempt, or already holds the job's
+    /// result, from the sender's transfer with this sender-local number. A receipt for an
+    /// older transfer releases nothing.
+    Result(AttemptId, u32),
 }
 
 /// A worker's answer to a status query.
@@ -143,6 +147,8 @@ pub enum Payload {
         model_version: u32,
         checksum: u64,
         created: Time,
+        /// The sender's transfer number, echoed by the custody receipt.
+        transfer: u32,
     },
     Query {
         attempt: AttemptId,
@@ -158,6 +164,11 @@ pub enum Payload {
     CommandStatus(crate::command::StatusMsg),
     Health(crate::operator::HealthReport),
     Incident(crate::operator::IncidentReport),
+    /// The receiver has no storage for this transfer of a result and did not take custody.
+    Refuse {
+        attempt: AttemptId,
+        transfer: u32,
+    },
 }
 
 impl Payload {
@@ -176,6 +187,7 @@ impl Payload {
             Payload::CommandStatus(_) => MsgKind::CommandStatus,
             Payload::Health(_) => MsgKind::Health,
             Payload::Incident(_) => MsgKind::Incident,
+            Payload::Refuse { .. } => MsgKind::Refuse,
         }
     }
 
@@ -188,9 +200,10 @@ impl Payload {
             | Payload::Input { attempt, .. }
             | Payload::Result { attempt, .. }
             | Payload::Query { attempt, .. }
-            | Payload::Reply { attempt, .. } => Some(attempt),
+            | Payload::Reply { attempt, .. }
+            | Payload::Refuse { attempt, .. } => Some(attempt),
             Payload::Receipt {
-                custody: Custody::Input(a) | Custody::Result(a),
+                custody: Custody::Input(a) | Custody::Result(a, _),
                 ..
             } => Some(a),
             Payload::Advert(_)

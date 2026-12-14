@@ -210,12 +210,41 @@ fn retry_immediately_with_a_lost_receipt_runs_a_second_copy_for_one_credit() {
         .find(|r| r.actor == Some(E) && r.subject == Subject::Attempt(attempt(3)))
         .unwrap();
     assert_eq!(second.time, min(101));
-    // 70 extra worker-minutes, one credit, and E forwards one result.
+    // 70 extra worker-minutes, one credit, and E forwards one result: D's. F's copy is
+    // acknowledged and discarded. G has no slot to acknowledge custody back to E, so E keeps
+    // D's result and, when the custody receipt is overdue, queues it again for the contact at
+    // minute 215, after the horizon. That repeat is a retransmission of the same result.
     assert_eq!(worker_minutes(&e, attempt(2)), Some(70));
     assert_eq!(worker_minutes(&e, attempt(3)), Some(70));
     assert_eq!(e.credits().count(), 1);
+    let forwarded: std::collections::BTreeSet<_> = e
+        .ledger()
+        .of_kind(RecordKind::MsgQueued)
+        .filter_map(|r| match r.subject {
+            Subject::Message {
+                kind: MsgKind::Result,
+                attempt,
+                ..
+            } if r.actor == Some(E) => attempt,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forwarded, [attempt(2)].into_iter().collect());
+    let resent: Vec<_> = e
+        .ledger()
+        .of_kind(RecordKind::ResultRetransmitted)
+        .map(|r| (r.time, r.actor, r.subject))
+        .collect();
     assert_eq!(
-        count(&e, RecordKind::MsgQueued, |r| r.actor == Some(E)
+        resent,
+        vec![(
+            min(120) + Dur::secs(26 + 300),
+            Some(E),
+            Subject::Attempt(attempt(2))
+        )]
+    );
+    assert_eq!(
+        count(&e, RecordKind::TxFinished, |r| r.actor == Some(E)
             && matches!(
                 r.subject,
                 Subject::Message {
