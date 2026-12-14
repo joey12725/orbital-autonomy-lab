@@ -6,16 +6,22 @@
 
 use oal_contract::{Action, Choice, LocalRecord, Policy};
 
+pub mod ablation;
+pub mod rules;
+
+pub use rules::{by_spec, EarliestDelivery, EdfPull, Knobs, ResourceAware, Spec};
+
 /// Policy names accepted by [`by_name`].
 pub const NAMES: [&str; 3] = ["local_only", "static_split", "greedy_pull"];
 
-/// A fresh instance of the named policy.
+/// A fresh instance of the named policy. Names outside [`NAMES`] are read as a
+/// [`rules::by_spec`] spec, so the full rule field and its ablations resolve here too.
 pub fn by_name(name: &str) -> Option<Box<dyn Policy>> {
     match name {
         "local_only" => Some(Box::new(LocalOnly)),
         "static_split" => Some(Box::new(StaticSplit)),
         "greedy_pull" => Some(Box::new(GreedyPull)),
-        _ => None,
+        _ => rules::by_spec(name).ok(),
     }
 }
 

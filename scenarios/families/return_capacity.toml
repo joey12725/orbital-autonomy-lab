@@ -1,0 +1,31 @@
+# Return capacity from scarce to ample.
+#
+# The first return window carries 15% to 35% (scarce), 60% to 90% (moderate) or 150% to 250%
+# (ample) of the staged jobs as whole results. The window's rate (0.5 to 2 results per second)
+# and its length vary together. A good benchmark needs both link-limited and compute-limited
+# cases. All numbers are synthetic.
+
+[family]
+version = 1
+name = "return_capacity"
+description = "Return window carrying 15-35%, 60-90% or 150-250% of the staged jobs."
+generator = "split"
+success_floor = 0.5
+
+[base]
+return_rate_milli = { min = 500, max = 2000 }
+
+[[regimes]]
+label = "scarce"
+probability = 0.333333
+set = { return_capacity_ppm = { min = 150000, max = 350000 } }
+
+[[regimes]]
+label = "moderate"
+probability = 0.333333
+set = { return_capacity_ppm = { min = 600000, max = 900000 } }
+
+[[regimes]]
+label = "ample"
+probability = 0.333334
+set = { return_capacity_ppm = { min = 1500000, max = 2500000 } }

@@ -1,0 +1,26 @@
+# Heterogeneous service rates from the resolved parent hardware.
+#
+# The island's three compute assets are drawn from the mixed parent fleet. A node's service
+# time is 60 s scaled by 125 kW over its payload power (fleet), or with that spread multiplied
+# by five as a synthetic stress (fleet_stretched). No extra bottleneck is applied. All numbers
+# are synthetic, and the fleet is a synthetic engineering case.
+
+[family]
+version = 1
+name = "heterogeneous"
+description = "Island assets from the parent fleet; service from payload power, plain or stretched."
+generator = "split"
+success_floor = 0.5
+
+[base]
+bottleneck_ppm = 1000000
+
+[[regimes]]
+label = "fleet"
+probability = 0.5
+set = { hardware = "fleet" }
+
+[[regimes]]
+label = "fleet_stretched"
+probability = 0.5
+set = { hardware = "fleet_stretched" }

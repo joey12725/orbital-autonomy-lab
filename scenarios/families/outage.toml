@@ -1,0 +1,31 @@
+# Outage length (docs/network-split.md, "Which comparisons would be convincing?").
+#
+# The island is cut for 2, 10 or 30 minutes. The workload scales with the outage: the jobs
+# staged before the cut are 70% to 130% of the island's nominal compute capacity during it.
+# Holder, bridge, bottleneck and first returning node are drawn independently. Compare
+# policies within each outage length. All numbers are synthetic.
+
+[family]
+version = 1
+name = "outage"
+description = "Cut of 2, 10 or 30 minutes with rotated roles; workload scales with the outage."
+generator = "split"
+success_floor = 0.5
+
+[base]
+placement = "concentrated"
+
+[[regimes]]
+label = "outage_2m"
+probability = 0.333333
+set = { outage_s = 120 }
+
+[[regimes]]
+label = "outage_10m"
+probability = 0.333333
+set = { outage_s = 600 }
+
+[[regimes]]
+label = "outage_30m"
+probability = 0.333334
+set = { outage_s = 1800 }

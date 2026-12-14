@@ -29,6 +29,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
+pub mod families;
+pub mod split_gen;
+
 /// The five block names, in order.
 pub const BLOCKS: [&str; 5] = ["scenario", "population", "fidelity", "policy", "capture"];
 

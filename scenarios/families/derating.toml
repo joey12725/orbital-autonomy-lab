@@ -1,0 +1,25 @@
+# Surprise derating, drawn after placement.
+#
+# One island worker is throttled at a time drawn between 5% and 50% of the outage, to 60-80%
+# (mild) or 20-40% (severe) of its speed. Only that node senses it; its neighbours learn from
+# its adverts and replies. All numbers are synthetic.
+
+[family]
+version = 1
+name = "derating"
+description = "One worker throttled after placement, mildly or severely, sensed only locally."
+generator = "split"
+success_floor = 0.5
+
+[base]
+derate = true
+
+[[regimes]]
+label = "mild"
+probability = 0.5
+set = { derate_ppm = { min = 600000, max = 800000 } }
+
+[[regimes]]
+label = "severe"
+probability = 0.5
+set = { derate_ppm = { min = 200000, max = 400000 } }
