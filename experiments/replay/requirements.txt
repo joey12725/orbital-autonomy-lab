@@ -1,0 +1,5 @@
+glcontext==3.2.0
+moderngl==5.13.0
+numpy==2.5.5
+Pillow==13.0.0
+pycairo==1.29.2

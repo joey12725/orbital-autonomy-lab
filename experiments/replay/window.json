@@ -1,0 +1,35 @@
+{
+  "title": "The missing receipt",
+  "source": "Illustrative replay, 60 seconds, synthetic circular segments",
+  "radius_km": 6938.137,
+  "period_s": 5751.42270031632,
+  "latitude_at_apex_deg": 30,
+  "initial_longitude_deg": -37,
+  "along_track_km": {"E":0, "D":360, "F":-360},
+  "shots": [
+    [0, "near", "E", [24,-32,15], [-13,-28,10], 34],
+    [10, "wide", "E", [380,-1280,680], [-130,-1000,575], 31],
+    [23, "detail", "D", [-8,-14,6], [7,-14,5], 31],
+    [32, "wide", "E", [-340,-980,510], [220,-1150,510], 30],
+    [46, "near", "E", [-20,-24,10], [9,-38,22], 36],
+    [54, "wide", "E", [50,-1140,610], [450,-5180,4690], 31]
+  ],
+  "links": [
+    [10, 19, "E", "D", "send"],
+    [19, 23, "D", "E", "lost"],
+    [32, 36, "F", "E", "offer"],
+    [36, 40, "E", "D", "query"],
+    [40, 46, "D", "E", "confirm"]
+  ],
+  "cues": [
+    [0, "01     /     ISOLATION", "The missing receipt", "Three spacecraft. No route to ground."],
+    [10, "02     /     TRANSFER", "E sends job 42 to D", "The input crosses a 360 km intersatellite link."],
+    [19, "03     /     RECEIPT LOST", "No confirmation at E", "The input arrived. Its receipt did not."],
+    [23, "04     /     INSIDE D", "D is already working", "Only D has evidence that its worker started."],
+    [32, "05     /     SPARE CAPACITY", "F offers a second worker", "A second copy would draw power from F."],
+    [36, "06     /     STATUS REQUEST", "E asks before retrying", "One small message can prevent a second execution."],
+    [40, "07     /     VERIFIED", "D confirms the attempt", "E has fresh evidence that job 42 is running."],
+    [46, "08     /     LOCAL DECISION", "E cancels the retry", "F stays available for other work."],
+    [54, "09     /     AFTER ACTION", "One active attempt", "Ground still has no update. Delivery remains unverified."]
+  ]
+}

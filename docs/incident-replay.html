@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Job 42 and the lost receipt · Orbital Autonomy Lab</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:var(--foreground,#1b293a);font:14px/1.45 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{max-width:840px;margin:auto;--quiet:var(--muted-foreground,#586a80);--line:var(--border,#dce2eb);--teal:var(--chart-2,#0f8177);--orange:var(--chart-3,#b56723);--blue:var(--chart-1,#366bcc);--round:var(--radius,9px)}
+header,.foot,.status,.steps,.meta,.legend{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header,.caps{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--quiet);font-weight:650}
+button,select{border:1px solid var(--line);color:inherit;background:var(--background,#fff);font:inherit;border-radius:var(--round);cursor:pointer}
+button{font-size:12px;padding:5px 10px;font-weight:500}
+button:hover{background:var(--secondary,#eff4f7)}
+p{margin:8px 0 14px}
+.controls,.ledger{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+label{font-size:12px;color:var(--quiet)}
+select{margin-top:4px;width:100%;font-size:13px;padding:7px 4px;color:var(--foreground,#172336)}
+.steps{margin:15px 0 12px;gap:5px}
+.steps button{min-width:0;flex:1 1 0;font-size:12px;padding:6px 2px}
+.steps b{display:block;font-family:var(--font-mono,monospace);font-weight:600}
+button[aria-pressed=true]{background:var(--foreground,#1b293a);color:var(--background,#fff);border-color:transparent}
+.ledger{gap:1px;background:var(--line);border-radius:var(--round);overflow:hidden;border:1px solid var(--line)}
+article{padding:14px;background:var(--card,#f8fafc);font-size:13px}
+article strong{display:block;margin:5px 0;font-size:14px}
+.meta{margin:17px 0 9px;flex-wrap:wrap}
+.legend{font-size:12px;color:var(--quiet);gap:12px}
+.legend i{display:inline-block;width:9px;height:9px;margin-right:4px;border-radius:2px}
+.job{background:var(--teal)}.load{background:var(--blue)}.halt{background:var(--orange)}
+.line{display:grid;grid-template-columns:52px minmax(0,1fr);align-items:center;gap:8px;height:29px;font-size:12px}
+.track{position:relative;height:18px;border-radius:3px;background:color-mix(in srgb,var(--foreground,#20303d) 6%,transparent)}
+.block{position:absolute;top:0;border-radius:2px;height:100%}
+.mark{position:absolute;top:-6px;height:30px;width:1px;background:var(--foreground,#20303d)}
+.contact{position:absolute;top:-5px;border-left:1px dashed var(--quiet);height:28px;left:92.30769%}
+.axis{margin-left:60px;position:relative;height:28px;font:11px var(--font-mono,monospace);color:var(--quiet)}
+.axis span{position:absolute;top:3px}
+.status{padding:10px 0;border-block:1px solid var(--line);font-size:13px;flex-wrap:wrap}
+#finding{font-size:13px;margin:10px 0}
+.foot{font-size:12px;color:var(--quiet);align-items:start}
+@media(max-width:520px){
+ .controls{grid-template-columns:1fr;gap:6px}
+ .ledger{grid-template-columns:1fr}
+ article{padding:11px 13px}
+ article strong{margin:2px 0}
+ .steps button,.steps b{font-size:11px}
+ .line{grid-template-columns:39px minmax(0,1fr);gap:4px}
+ .axis{margin-left:43px}
+ .legend{font-size:11px}
+}
+.lab-links{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:5px 14px;margin:15px 0 5px;padding-top:10px;border-top:1px solid color-mix(in srgb,currentColor 16%,transparent);font-size:12px;line-height:1.5}
+.lab-links a{color:inherit;text-underline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<header><span>Synthetic incident · Job 42</span><button id="reset" type="button">Reset</button></header>
+<p>E loses its compute worker during a two-hour ground outage. It sends urgent work to D. No receipt comes back. F is free, but a second copy costs 70 minutes of compute.</p>
+<div class="controls">
+<label>Hidden cause · reviewer only
+<select id="cause">
+<option value="receipt">D started, receipt lost</option>
+<option value="input">Input lost, fast reply</option>
+<option value="late" selected>Input lost, delayed reply</option>
+</select></label>
+<label>Policy on satellite E
+<select id="policy">
+<option value="query" selected>Ask D, wait up to 25 min</option>
+<option value="deadline">Ask D, retry by minute 43</option>
+<option value="retry">Send F a copy immediately</option>
+<option value="trust">Trust the original transfer</option>
+</select></label>
+</div>
+<div class="steps" role="group" aria-label="Incident time">
+<button type="button" data-step="25"><b>00:25</b>Decision</button>
+<button type="button" data-step="43"><b>00:43</b>Retry limit</button>
+<button type="button" data-step="120"><b>02:00</b>Contact</button>
+<button type="button" data-step="120.5"><b>02:00:30</b>Close</button>
+</div>
+<div aria-live="polite">
+<div class="ledger">
+<article><span class="caps">Satellite E</span><strong id="etitle"></strong><div id="enote"></div></article>
+<article><span class="caps">Ground</span><strong id="gtitle"></strong><div id="gnote"></div></article>
+</div>
+<div class="meta"><span class="caps">Reviewer timeline · minutes</span><span class="legend"><span><i class="load"></i>Input</span><span><i class="job"></i>Compute</span><span><i class="halt"></i>Stalled</span></span></div>
+<div id="chart"></div>
+<div class="axis"><span>0</span><span style="left:46.15%;transform:translateX(-50%)">60</span><span style="right:7.69%">120 · contact</span></div>
+<div class="status"><b id="delivery"></b><span id="ready"></span></div>
+<p id="finding"></p>
+</div>
+<div class="foot">Hand-calculated two-hour case. The reviewer can see the full timeline. E and ground only see evidence available at the selected time. Each result takes one minute to return to E. The separate film uses illustrative timing.</div>
+<div class="lab-links"><span>Orbital Autonomy Lab</span><a href="visibility.html">Explore contact geometry →</a></div>
+</main>
+<script>
+const byId=id=>document.getElementById(id);
+const cause=byId('cause'), policy=byId('policy');
+const buttons=[...document.querySelectorAll('[data-step]')];
+let minute=120.5;
+function schedule(hidden,rule){
+ const d=hidden==='receipt', reply=hidden==='late'?50:26;
+ const asks=rule==='query'||rule==='deadline';
+ let retry=null;
+ if(rule==='retry') retry=25;
+ if(asks&&!d) retry=rule==='deadline'?Math.min(reply,43):reply;
+ const dReady=d?91:Infinity, fReady=retry===null?Infinity:retry+5+70+1;
+ const ready=Math.min(dReady,fReady);
+ return {d,reply,asks,retry,ready,duplicate:d&&retry!==null,delivered:ready<=120};
+}
+function row(name,blocks){
+ const label=blocks.map(([a,b,kind])=>({load:'input',job:'compute',halt:'stalled'})[kind]+' '+a+' to '+b).join(', ')||'idle';
+ return '<div class="line" role="img" aria-label="'+name+', '+label+'"><span>Sat '+name+'</span><div class="track">'+
+ blocks.map(([a,b,kind])=>'<span class="block '+kind+'" style="left:'+100*a/130+'%;width:'+100*(b-a)/130+'%"></span>').join('')+
+ '<span class="contact"></span><span class="mark" style="left:'+100*minute/130+'%"></span></div></div>';
+}
+function update(){
+ const {d,reply,asks,retry,ready,duplicate,delivered}=schedule(cause.value,policy.value);
+ const close=minute===120.5;
+ buttons.forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.step)===minute)));
+ const show=(id,msg)=>byId(id).textContent=msg;
+ show('etitle',minute===25?'D has not acknowledged':minute===43?'Limited service verified':close?'Stale command rejected':'Relay available again');
+ let local;
+ if(minute===25) local='Worker paused. Generation 18. F offers capacity. E cannot tell whether D started.';
+ else if(minute===43) {
+   if(asks&&reply<=43) local=d?'D confirmed work at minute 26. F stays free.':'D reported missing input at minute 26. E sent a copy to F.';
+   else if(retry===43) local='D is silent. The forecast leaves one minute of margin. Start the transfer to F.';
+   else if(retry===25) local='E sent F a copy at minute 25. D’s status remains unknown.';
+   else local=asks?'No status from D yet. The query expires at minute 50.':'No status query. E relies on the first transfer.';
+ }else local=(delivered?'A result is staged. ':'No result was staged in time. ')+(close?'The order required generation 17. E remains at 18.':'E is running in limited mode under generation 18.');
+ show('enote',local);
+ show('gtitle',close?'Generation 18 confirmed':'Last report · generation 17');
+ show('gnote',close?'The order was refused. '+(delivered?'One valid result arrived at 02:00:26.':'No result arrived before the slot closed.'):minute===120?'An order queued at 01:55 still expects generation 17. No fresh telemetry has arrived.':'Current health unknown. No route to E. Last update was '+minute+' minutes ago.');
+ byId('chart').innerHTML=row('E',[[0,12,'job'],[12,36,'halt']])+row('D',[[15,20,'load'],...(d?[[20,90,'job']]:[])])+row('F',retry===null?[]:[[retry,retry+5,'load'],[retry+5,retry+75,'job']]);
+ show('delivery',close?(delivered?'Delivered on time':'Deadline missed'):'Forecast from the full trace');
+ show('ready',Number.isFinite(ready)?'First result at E · minute '+ready:'No worker returns a result');
+ let note;
+ if(duplicate) note='D already had the input. F spends another 70 worker-minutes, with no additional delivery credit.';
+ else if(ready===126) note='Waiting for status costs the return window. Try retrying by minute 43 to stage the result at minute 119.';
+ else if(ready===119) note='Five minutes to transfer, 70 to compute, one to return. E has one minute to spare if the contact forecast holds.';
+ else if(!delivered) note='D never received a complete input. Silence looked exactly the same as a lost receipt at minute 25.';
+ else if(d) note='D finishes at minute 90. Its result reaches E a minute later. A second copy would consume F for no gain.';
+ else note='D never started. F completes the job in time for the brief contact.';
+ show('finding',note);
+}
+buttons.forEach(b=>b.onclick=()=>{minute=Number(b.dataset.step);update()});
+cause.onchange=policy.onchange=update;
+byId('reset').onclick=()=>{cause.value='late';policy.value='query';minute=120.5;update()};
+update();
+</script>
+</body>
+</html>

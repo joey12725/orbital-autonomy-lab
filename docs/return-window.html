@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Service during a network split · Orbital Autonomy Lab</title>
+<style>
+* {box-sizing:border-box}
+body {margin:0; font:14px/1.45 var(--font-sans,system-ui,sans-serif); color:var(--foreground,#222c39)}
+main {max-width:820px;margin:auto}
+header {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.small {font-size:11px;text-transform:uppercase;font-weight:650;letter-spacing:.085em;color:var(--muted-foreground,#64748b)}
+button {font:inherit;font-size:12px;border:1px solid var(--border,#cdd6e0);border-radius:var(--radius,7px);padding:4px 10px;cursor:pointer;background:transparent;color:inherit}
+button:hover {background:var(--secondary,#edf2f7)}
+p {margin:8px 0 15px}
+.controls {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 25px;margin-bottom:15px}
+label {display:flex;gap:5px;align-items:center;justify-content:space-between;font-size:13px;font-weight:550}
+output,b,.value {font-variant-numeric:tabular-nums}
+output {white-space:nowrap;color:var(--foreground,#222c39);font-weight:650}
+input {width:100%;margin:10px 0 2px;height:16px;accent-color:var(--chart-2,#147c77);cursor:pointer}
+.ends {display:flex;justify-content:space-between;color:var(--muted-foreground,#64748b);font-size:11px}
+figure {margin:0;padding:16px;border:1px solid var(--border,#d1d9e2);border-radius:var(--radius,10px)}
+figcaption,.key,.summary,.label {display:flex;align-items:center;justify-content:space-between;gap:7px}
+figcaption {font-size:13px;font-weight:620;flex-wrap:wrap}
+.key {font-weight:400;font-size:12px;gap:13px}
+.key span {display:inline-flex;gap:5px;align-items:center}
+.key i {width:11px;height:11px;border-radius:2px}
+.track {display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;height:22px;margin-top:5px}
+.track i {background:color-mix(in srgb,var(--foreground,#222c39) 11%,transparent);border-radius:2px}
+i.sent {background:var(--chart-2,#11877d)}
+i.wait {background:repeating-linear-gradient(130deg,transparent 0px,transparent 3px,var(--muted-foreground,#778390) 3px,var(--muted-foreground,#778390) 4px);border:1px solid var(--border,#bcc6cf)}
+.row {margin-top:16px}
+.label {font-size:13px}
+.value {font-weight:650}
+.comment {font-size:13px;margin:14px 0 0;padding-top:12px;border-top:1px solid var(--border,#d1d9e2)}
+.hint {font-size:12px;color:var(--muted-foreground,#64748b);margin:10px 0 0}
+@media(max-width:535px) {
+ .controls {grid-template-columns:1fr;gap:10px}
+ figure {padding:13px}
+ figcaption {align-items:flex-start;flex-direction:column}
+ .track {gap:2px}
+ .label {font-size:12px}
+}
+.lab-links{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:5px 14px;margin:15px 0 5px;padding-top:10px;border-top:1px solid color-mix(in srgb,currentColor 16%,transparent);font-size:12px;line-height:1.5}
+.lab-links a{color:inherit;text-underline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<header><span class="small">Worked example · 24 jobs</span><button id="reset" type="button">Reset</button></header>
+<p>Three of six satellites lose every route to ground for 10 minutes. E holds all 24 jobs. D and F can each finish nine before contact returns. Ground can then receive one result per second.</p>
+<div class="controls">
+ <div>
+  <label for="window">Return window <output id="seconds" for="window">30 s</output></label>
+  <input id="window" type="range" value="30" min="0" max="30" step="1">
+  <div class="ends"><span>No contact</span><span>30 s</span></div>
+ </div>
+ <div>
+  <label for="rate">Time per job on E <output id="duration" for="rate">95 s</output></label>
+  <input id="rate" type="range" value="95" min="60" max="150" step="5">
+  <div class="ends"><span>60 s</span><span>150 s</span></div>
+ </div>
+</div>
+<figure>
+ <figcaption>Jobs finished during the split <span class="key"><span><i class="sent"></i>Delivered</span><span><i class="wait"></i>Stranded</span></span></figcaption>
+ <div id="bars"></div>
+ <div class="comment" id="story" role="status" aria-live="polite"></div>
+</figure>
+<p class="hint">Each block is one job. Empty blocks are unfinished. The ceiling follows from fixed service times and reserved contact capacity. These are expected counts for the engine to reproduce, with no model performance implied.</p>
+<div class="lab-links"><span>Orbital Autonomy Lab</span><a href="incident-replay.html">Follow one missing receipt →</a></div>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const win = el('window'), rate = el('rate');
+const names = ['E works alone', 'Eight jobs per satellite', 'Best feasible split'];
+const rows = names.map(name => {
+ const row = document.createElement('div');
+ row.className='row';
+ row.innerHTML='<div class="label"><span>'+name+'</span><span class="value"></span></div><div class="track" aria-hidden="true">'+'<i></i>'.repeat(24)+'</div>';
+ el('bars').append(row);
+ return row;
+});
+function redraw() {
+ const w = Number(win.value), s = Number(rate.value), local = Math.floor(600 / s);
+ const done = [local,16+Math.min(local,8),Math.min(24,local+18)];
+ const sent = done.map(n=>Math.min(n,w));
+ el('seconds').textContent = w+' s';
+ el('duration').textContent = s+' s';
+ win.setAttribute('aria-valuetext',w+' seconds');
+ rate.setAttribute('aria-valuetext',s+' seconds per job');
+ rows.forEach((row,i)=>{
+  const label=row.querySelector('.value');
+  label.textContent = sent[i]+' / 24';
+  label.setAttribute('aria-label',sent[i]+' of 24 delivered, '+(done[i]-sent[i])+' stranded');
+  row.querySelectorAll('i').forEach((box,j)=>{box.className=j<sent[i]?'sent':j<done[i]?'wait':''});
+ });
+ const diff=sent[2]-sent[1];
+ let msg;
+ if (!w) msg='No results can reach ground. The satellites can still work, but every completed job stays onboard.';
+ else if (w<=local) msg='The link is the bottleneck. E alone can fill the entire return window.';
+ else if (diff>0) msg='Redistributing work can return '+diff+' more '+(diff===1?'job':'jobs')+' than an equal split. E can finish only '+local+' of its eight assigned jobs.';
+ else if (w<done[2]) msg='Both peer strategies fill the return window. A longer contact would let more of the finished work reach ground.';
+ else msg='An equal split already reaches the ceiling. A more complex scheduler cannot improve this case.';
+ el('story').textContent=msg;
+}
+[win,rate].forEach(input=>input.addEventListener('input',redraw));
+el('reset').addEventListener('click',()=>{win.value=30;rate.value=95;redraw()});
+redraw();
+</script>
+</body>
+</html>

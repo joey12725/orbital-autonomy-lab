@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Battery reserve · Orbital Autonomy Lab</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#12212e,#f1f3f8));--sub:color-mix(in srgb,var(--ink) 69%,transparent);--line:color-mix(in srgb,var(--ink) 14%,transparent);--bar:light-dark(#227e75,#55cab7)}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:800px;color:var(--ink);font:14px/1.4 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{padding:10px 0}
+h1{font-size:20px;letter-spacing:-.5px;line-height:1.25;margin:0}
+p,footer{margin:6px 0;color:var(--sub);font-size:13px}
+nav,.group,.head{display:flex;align-items:center}
+nav{justify-content:space-between;margin:15px 0;gap:8px;flex-wrap:wrap}
+.group{padding:3px;border:1px solid var(--line);border-radius:9px}
+button{border:0;background:transparent;color:var(--sub);cursor:pointer;font-size:13px;font-weight:550;padding:6px 12px;border-radius:6px}
+button[aria-pressed=true]{color:var(--background,light-dark(white,#101820));background:var(--ink)}
+.head{justify-content:space-between;font-size:12px;color:var(--sub);padding-bottom:7px;border-bottom:1px solid var(--line)}
+.row{display:grid;grid-template-columns:70px minmax(50px,1fr) 68px 82px;align-items:center;gap:9px;margin:18px 0}
+.track{height:19px;border-radius:3px;background:var(--line)}
+.fill{height:100%;background:var(--bar);border-radius:3px}
+.row:nth-child(2) .fill{background:light-dark(#3465a9,#7eb6f8)}
+strong,small{text-align:right}
+small{font-size:13px;color:var(--sub)}
+footer{border-top:1px solid var(--line);padding-top:11px}
+@media(max-width:450px){.row{grid-template-columns:50px 1fr 56px 62px;gap:5px;font-size:13px}small{font-size:12px}button{padding:6px 11px}}
+.lab-links{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:5px 14px;margin:15px 0 5px;padding-top:10px;border-top:1px solid color-mix(in srgb,currentColor 16%,transparent);font-size:12px;line-height:1.5}
+.lab-links a{color:inherit;text-underline-offset:3px}
+</style>
+</head>
+<body><main>
+<h1>Which satellites would reach battery reserve?</h1>
+<p>30 minutes in eclipse · 90% initial charge · constant full load</p>
+<nav>
+<div class="group" role="group" aria-label="Parent population"><button data-n="1000">1,000</button><button data-n="1000000">1 million</button></div>
+<div class="group" role="group" aria-label="Satellite class"><button data-kind="all">Fleet</button><button data-kind="compute">Compute</button><button data-kind="relay">Relay</button></div>
+</nav>
+<div class="head"><span>Storage</span><span id="cap"></span></div>
+<div id="bars" aria-live="polite"></div>
+<footer>The same parent IDs and loads are used at all three storage levels. The 70% compute and 30% relay mix is synthetic. Reaching reserve means demand would have to change. The calculation stops before jobs are reassigned or delayed.</footer>
+<div class="lab-links"><span>Orbital Autonomy Lab · Hardware calculation</span><a href="return-window.html">Explore delivery limits →</a></div>
+</main>
+<script>
+// Snapshots of the Rust CLI outputs, grouped by parent and satellite type.
+const rows = {"1000": [{"type": "compute", "n": "700", "battery_factor": "0.75", "reach_reserve_before_end": "697"}, {"type": "compute", "n": "700", "battery_factor": "1", "reach_reserve_before_end": "296"}, {"type": "compute", "n": "700", "battery_factor": "1.25", "reach_reserve_before_end": "17"}, {"type": "relay", "n": "300", "battery_factor": "0.75", "reach_reserve_before_end": "271"}, {"type": "relay", "n": "300", "battery_factor": "1", "reach_reserve_before_end": "108"}, {"type": "relay", "n": "300", "battery_factor": "1.25", "reach_reserve_before_end": "9"}], "1000000": [{"type": "compute", "n": "700000", "battery_factor": "0.75", "reach_reserve_before_end": "697081"}, {"type": "compute", "n": "700000", "battery_factor": "1", "reach_reserve_before_end": "284431"}, {"type": "compute", "n": "700000", "battery_factor": "1.25", "reach_reserve_before_end": "12790"}, {"type": "relay", "n": "300000", "battery_factor": "0.75", "reach_reserve_before_end": "272839"}, {"type": "relay", "n": "300000", "battery_factor": "1", "reach_reserve_before_end": "106708"}, {"type": "relay", "n": "300000", "battery_factor": "1.25", "reach_reserve_before_end": "10580"}]};
+let n=1000000,kind='all';
+const fmt=x=>x.toLocaleString('en-US');
+const buttons=[...document.querySelectorAll('button')];
+function update(){
+ for(const b of buttons)b.setAttribute('aria-pressed',String(b.dataset.n?Number(b.dataset.n)===n:b.dataset.kind===kind));
+ const subset=rows[n].filter(r=>kind==='all'||kind===r.type);
+ const items=[...new Set(subset.map(x=>+x.battery_factor))].map(k=>{
+   const group=subset.filter(x=>+x.battery_factor===k);
+   const total=group.reduce((s,x)=>s+Number(x.n),0);
+   const count=group.reduce((s,x)=>s+Number(x.reach_reserve_before_end),0);
+   document.getElementById('cap').textContent='At risk of load shedding · '+fmt(total)+' nodes';
+   const pct=100*count/total;
+   return '<div class="row"><span>'+Math.round(100*k)+'%</span><div class="track"><div class="fill" style="width:'+pct+'%"></div></div><strong>'+pct.toFixed(1)+'%</strong><small>'+fmt(count)+'</small></div>';
+ });
+ document.getElementById('bars').innerHTML=items.join('');
+}
+for(const b of buttons)b.onclick=()=>{if(b.dataset.n)n=+b.dataset.n;else kind=b.dataset.kind;update()};
+update();
+</script></body></html>

@@ -1,0 +1,7 @@
+type,n,battery_factor,reach_reserve_before_end
+"compute",700000,0.75,697081
+"compute",700000,1,284431
+"compute",700000,1.25,12790
+"relay",300000,0.75,272839
+"relay",300000,1,106708
+"relay",300000,1.25,10580

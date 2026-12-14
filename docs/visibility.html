@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ground visibility · Orbital Autonomy Lab</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,light-dark(#13283a,#edeeee));--dim:color-mix(in srgb,var(--ink) 25%,var(--muted-foreground,light-dark(#506273,#a5b7c4)));--edge:var(--border,light-dark(#d7dee5,#40515d));--blue:light-dark(#1b63ae,#78baff);--teal:light-dark(#087e71,#51d9c4)}
+*{box-sizing:border-box}
+body{margin:0 auto;color:var(--ink);font:14px/1.45 var(--font-sans,system-ui,sans-serif);max-width:900px}
+main{padding:10px 0} header,.row,.switch,.bar,.cap,.scrub,.data,.meta{display:flex;align-items:center}
+header,.cap,.data,.meta{justify-content:space-between;gap:8px}
+header,.meta{flex-wrap:wrap}
+h1,h2,p{margin:0}
+h1{font-size:21px;font-weight:650;letter-spacing:-.6px;line-height:1.2}h2{font-size:15px;font-weight:620}
+.switch{border:1px solid var(--edge);border-radius:9px;padding:3px;gap:2px}
+button{font:inherit;font-weight:570;border:0;background:transparent;border-radius:6px;color:var(--dim);padding:5px 13px;cursor:pointer;font-size:13px}
+button[aria-pressed=true]{background:var(--ink);color:var(--background,light-dark(white,#0c1821))}
+button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.meta,small,.caption,.lead,footer{color:var(--dim);font-size:12px}
+.lead{margin-top:5px;font-size:13px}
+.grid{display:grid;grid-template-columns:1fr 1.03fr;gap:22px;align-items:start;margin:16px 0}
+figure{margin:0;min-width:0}
+.scene{border-radius:14px;overflow:hidden;background:#05101e;color:#eaf7ff;position:relative}
+canvas{display:block;width:100%;aspect-ratio:1.29}
+.label{position:absolute;top:13px;left:15px;font:600 10px/1.2 var(--font-mono,monospace);text-transform:uppercase;letter-spacing:1.2px;color:#adc3dc}
+.data{position:absolute;bottom:0;left:0;right:0;padding:38px 15px 12px;align-items:end;background:linear-gradient(transparent,rgba(5,16,30,.97))}
+strong{font-variant-numeric:tabular-nums}
+.data strong{font-size:26px;line-height:1.1;letter-spacing:-.6px;color:#ffcc72}
+.data span{font-size:11px;color:#c6d7e3}
+#count{display:block}
+#stamp{font:12px var(--font-mono,monospace)}
+.scrub{gap:12px;margin-top:9px}
+.scrub label,output,.cap span,.val,.meta{font-variant-numeric:tabular-nums}
+.scrub label,output{font-size:12px}
+input{width:0;flex:1;margin:0;accent-color:var(--teal);cursor:pointer}
+.caption{margin-top:5px;line-height:1.35}
+.block{margin-top:15px}
+.cap{padding-bottom:7px;border-bottom:1px solid var(--edge);font-weight:590;font-size:13px}
+.cap span{color:var(--dim);font-size:12px;font-weight:450}
+.bar{gap:10px;margin-top:9px;font-size:12px}
+.key{width:55px;white-space:nowrap}
+.track{flex:1;background:color-mix(in srgb,var(--dim) 12%, transparent);border-radius:3px;height:12px}
+.fill{display:block;background:var(--blue);height:100%;border-radius:3px}
+.gpu .fill{background:var(--teal)}
+.val{font-family:var(--font-mono,monospace);min-width:43px;text-align:right}
+.meta{font-size:12px;margin:7px 0 0}
+.baseline{border-top:1px solid var(--edge);margin-top:15px;padding-top:10px;font-size:12px;color:var(--dim)}
+aside{padding:12px 15px;border-radius:var(--radius,10px);background:color-mix(in srgb,var(--teal) 8%,transparent);font-size:13px}
+aside strong{color:var(--teal)}
+footer{margin:10px 0 0;line-height:1.45}
+@media(max-width:620px){.grid{grid-template-columns:1fr;gap:16px;margin:13px 0}header{gap:10px}.switch{margin:0}.block{margin-top:12px}canvas{max-width:390px;margin:auto}button{padding:5px 12px}}
+.lab-links{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:5px 14px;margin:15px 0 5px;padding-top:10px;border-top:1px solid color-mix(in srgb,currentColor 16%,transparent);font-size:12px;line-height:1.5}
+.lab-links a{color:inherit;text-underline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>One gateway, three fleet sizes</h1><div class="switch" aria-label="Satellites" role="group">
+<button data-size="10000" aria-pressed="false">10,000</button><button data-size="100000" aria-pressed="false">100,000</button><button data-size="1000000" aria-pressed="true">1 million</button>
+</div></header>
+<p class="lead">Which satellites clear a 10° elevation mask? A synthetic 560 km shell at 30° inclination.</p>
+<div class="grid">
+<figure>
+<div class="scene">
+<canvas id="globe" width="900" height="698" role="img" aria-label="Orthographic view of a sample of satellites. Gold dots are above the station’s elevation mask."></canvas>
+<div class="label">Site &nbsp; 25° N &nbsp; / &nbsp; 0° E</div>
+<div class="data"><div><strong id="count"></strong><span>satellites above mask</span></div><span id="stamp"></span></div></div>
+<div class="scrub"><label for="epoch">Sample</label><input type="range" min="0" max="63" value="0" id="epoch"><output for="epoch" id="idx"></output></div>
+<figcaption class="caption">Points are sampled for display. Counts use the full shell. Gold marks geometric visibility only.</figcaption>
+</figure>
+<section>
+<h2>Time for 64 samples <small>· milliseconds</small></h2>
+<div class="meta"><span>Ryzen 9 7900X</span><span>GeForce RTX 3080</span></div>
+<div class="block">
+<div class="cap">One byte per satellite<span id="fullBytes"></span></div>
+<div class="bar"><span class="key">CPU ×12</span><div class="track"><span class="fill"></span></div><span class="val"></span></div>
+<div class="bar gpu"><span class="key">GPU</span><div class="track"><span class="fill"></span></div><span class="val"></span></div>
+</div>
+<div class="block">
+<div class="cap">One interval per plane<span id="arcBytes"></span></div>
+<div class="bar"><span class="key">CPU ×1</span><div class="track"><span class="fill"></span></div><span class="val"></span></div>
+<div class="bar gpu"><span class="key">GPU</span><div class="track"><span class="fill"></span></div><span class="val"></span></div>
+</div>
+<p class="baseline">All GPU bars include data transfer. Shared input preparation takes another <strong id="prep"></strong> per batch. The two formats encode identical membership.</p>
+</section>
+</div>
+<aside><strong id="ratio"></strong> As seen from one site, the visible slots form a continuous arc in each regular plane. Saving just the first slot and count avoids copying a large array back from the GPU.</aside>
+<footer>Local measurements · Median of three trial medians, 11 timed batches each. Samples are 83 seconds apart. This independent shell tests candidate geometry. A usable route also needs terminals, enough time and available capacity.</footer>
+<div class="lab-links"><span>Orbital Autonomy Lab · Geometry benchmark</span><a href="battery.html">Explore hardware variation →</a></div>
+</main>
+<script>
+const results = {"10000": {"planes": 100, "slots": 100, "times": [0.169, 0.1032, 0.0552, 0.0416], "setup": 0.016, "counts": [318, 320, 317, 317, 318, 318, 318, 319, 319, 319, 319, 319, 318, 317, 318, 317, 317, 315, 316, 320, 317, 319, 316, 320, 320, 316, 318, 318, 317, 317, 319, 320, 318, 319, 317, 317, 317, 318, 318, 317, 318, 318, 318, 321, 319, 317, 316, 317, 316, 319, 319, 320, 317, 317, 318, 316, 317, 315, 321, 319, 316, 319, 319, 319]}, "100000": {"planes": 250, "slots": 400, "times": [0.2336, 0.5905, 0.1385, 0.0461], "setup": 0.0391, "counts": [3181, 3172, 3184, 3172, 3178, 3179, 3184, 3178, 3177, 3181, 3182, 3182, 3176, 3179, 3178, 3182, 3177, 3179, 3173, 3180, 3175, 3175, 3175, 3182, 3180, 3175, 3180, 3182, 3176, 3177, 3178, 3180, 3178, 3180, 3178, 3177, 3182, 3178, 3180, 3180, 3182, 3183, 3176, 3173, 3182, 3179, 3179, 3182, 3178, 3177, 3180, 3177, 3178, 3180, 3181, 3183, 3178, 3178, 3180, 3177, 3180, 3180, 3178, 3180]}, "1000000": {"planes": 1000, "slots": 1000, "times": [0.9602, 5.2434, 0.557, 0.1586], "setup": 0.1528, "counts": [31791, 31782, 31785, 31791, 31791, 31785, 31796, 31773, 31798, 31782, 31792, 31786, 31793, 31790, 31797, 31789, 31791, 31801, 31789, 31790, 31780, 31795, 31778, 31792, 31780, 31792, 31781, 31788, 31786, 31786, 31781, 31790, 31786, 31790, 31787, 31791, 31793, 31785, 31796, 31783, 31792, 31782, 31797, 31792, 31798, 31799, 31793, 31796, 31794, 31787, 31784, 31790, 31782, 31791, 31779, 31790, 31777, 31794, 31777, 31790, 31779, 31790, 31782, 31793]}};
+const $=id=>document.getElementById(id);
+const tau=Math.PI*2,rad=Math.PI/180,rr=6378.137,aa=rr+560,ratio=aa/rr;
+const sin=Math.sin,cos=Math.cos,inc=30*rad,lat=25*rad;
+const threshold=cos(10*rad)**2/ratio+sin(10*rad)*Math.sqrt(1-(cos(10*rad)/ratio)**2);
+const globe=$('globe'),ctx=globe.getContext('2d');
+const fmt=new Intl.NumberFormat('en-US');
+let size=1000000;
+function view(){
+ const d=results[size],epoch=+$('epoch').value,t=epoch*83;
+ $('idx').textContent=(epoch+1)+' / 64';
+ $('stamp').textContent='T+'+String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0');
+ $('count').textContent=fmt.format(d.counts[epoch]);
+ const c=ctx, w=globe.width,h=globe.height,x0=w*.5,y0=h*.515,r=h*.386;
+ const eye=14*rad,lon=-32*rad;
+ function project(x,y,z){
+   const f=x*cos(lon)+y*sin(lon);
+   return [x0+r*(y*cos(lon)-x*sin(lon)),y0-r*(z*cos(eye)-f*sin(eye)),f*cos(eye)+z*sin(eye)];
+ }
+ function circle(x,y,radius,color){
+   c.fillStyle=color;c.beginPath();c.arc(x,y,radius,0,tau);c.fill();
+ }
+ function path(fn,count,color,width,limit=0){
+   c.beginPath();let pen=false;
+   for(let k=0;k<=count;k++){
+    const [x,y,z]=fn(tau*k/count);
+    if(z<limit){pen=false;continue}
+    if(pen)c.lineTo(x,y);else c.moveTo(x,y);
+    pen=true;
+   }
+   c.strokeStyle=color;c.lineWidth=width;c.stroke();
+ }
+ c.fillStyle='#05101e';c.fillRect(0,0,w,h);
+ for(let i=0;i<250;i++)circle((i*347.1253)%w,((i+37)**2*2.245)%h,0.6+i%4*.3,'#a7c9e462');
+ let g=c.createRadialGradient(x0,y0,r*.93,x0,y0,r*1.17);
+ g.addColorStop(0,'#57bafa94');g.addColorStop(.34,'#2e89d53c');g.addColorStop(1,'#3387d100');circle(x0,y0,r*1.17,g);
+ g=c.createRadialGradient(x0+r*.48,y0-r*.65,0,x0,y0,r*1.1);
+ g.addColorStop(0,'#17486a');g.addColorStop(.7,'#0d2745');g.addColorStop(.885,'#0b1e36');g.addColorStop(.91,'#4d9ac4');g.addColorStop(1,'#23597d');circle(x0,y0,r,g);
+ for(let a=-80;a<=80;a+=10)path(u=>project(cos(u)*cos(a*rad),sin(u)*cos(a*rad),sin(a*rad)),260,a===0?'#5896bd88':'#6197b938',1.7);
+ for(let a=0;a<180;a+=15)path(u=>project(cos(a*rad)*cos(u),sin(a*rad)*cos(u),sin(u)),260,'#6197b93c',1.5);
+ const phase=Math.sqrt(398600.4418/aa**3)*t,rot=7.292115e-5*t;
+ const horizon=-Math.sqrt(ratio*ratio-1);
+ const {planes,slots}=d;
+ for(let p=0;p<planes;p+=Math.ceil(planes/86)){
+   const node=tau*p/planes-rot;
+   function xyz(u){
+     return [cos(node)*cos(u)-sin(node)*sin(u)*cos(inc),sin(node)*cos(u)+cos(node)*sin(u)*cos(inc),sin(u)*sin(inc)];
+   }
+   if(p%(Math.ceil(planes/86)*9)===0)path(u=>project(...xyz(u).map(v=>v*ratio)),340,'#87cefe55',1.6,horizon);
+   const stride=Math.ceil(slots/83);
+   for(let j=(p*17+Math.floor(p/7))%stride;j<slots;j+=stride){
+     const [x,y,z]=xyz(phase+tau*(j+p/planes)/slots);
+     const [xx,yy,zz]=project(x*ratio,y*ratio,z*ratio);if(zz<horizon)continue;
+     const visible=x*cos(lat)+z*sin(lat)>=threshold;
+     circle(xx,yy,visible?3.6:1.85,visible?'#ffd279':(zz<0?'#6795c167':'#90d5f4ae'));
+   }
+ }
+ const a=threshold*ratio,b=Math.sqrt(1-threshold**2)*ratio;
+ path(u=>project(a*cos(lat)-b*sin(lat)*sin(u),b*cos(u),a*sin(lat)+b*cos(lat)*sin(u)),240,'#ffd078',3);
+ const [gx,gy]=project(cos(lat),0,sin(lat));
+ circle(gx,gy,12,'#071e30');circle(gx,gy,7,'#fff');
+}
+function update(){
+ const d=results[size],v=d.times,top=Math.max(...v);
+ document.querySelectorAll('.bar').forEach((bar,i)=>{
+   bar.querySelector('.fill').style.width=(v[i]/top*100)+'%';
+   bar.querySelector('.val').textContent=v[i].toFixed(3);
+ });
+ const bytes=b=>b>=1e6?(b/1e6)+' MB':(b/1000)+' kB';
+ $('fullBytes').textContent=bytes(size*64);
+ $('arcBytes').textContent=bytes(d.planes*64*8);
+ $('prep').textContent=d.setup.toFixed(3)+' ms';
+ $('ratio').textContent='Output shrinks by '+(100-800/d.slots).toFixed(1)+'%.';
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.size===size)));
+ view();
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>{size=+b.dataset.size;update()});
+$('epoch').oninput=view;
+update();
+</script>
+</body></html>
