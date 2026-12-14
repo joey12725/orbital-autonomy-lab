@@ -145,9 +145,9 @@ fn a_payload_shed_is_a_reserve_crossing_and_its_time_is_reserve_time() {
 fn mission_reserve_s(e: &Engine, sc: &Scenario) -> f64 {
     let spans = oal_eval::mission::reserve_spans(e.ledger().records());
     let end = e.now().max(sc.horizon);
-    spans
-        .get(&E)
-        .map_or(0.0, |v| oal_eval::mission::span_seconds(v, Time::ZERO, end, end))
+    spans.get(&E).map_or(0.0, |v| {
+        oal_eval::mission::span_seconds(v, Time::ZERO, end, end)
+    })
 }
 
 /// The mission study's reserve time (`oal_eval::mission::reserve_spans`) is the diagnostics'

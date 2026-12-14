@@ -734,7 +734,9 @@ where
                     shed_island |= island.contains(&a);
                 }
             }
-            RecordKind::PayloadRestored | RecordKind::BusSafeCleared | RecordKind::DischargeCapped => {
+            RecordKind::PayloadRestored
+            | RecordKind::BusSafeCleared
+            | RecordKind::DischargeCapped => {
                 reserve_span_step(&mut latches, &mut shed, r);
             }
             RecordKind::ThermalThrottled => {
@@ -1018,10 +1020,19 @@ mod tests {
         ];
         let spans = reserve_spans(&recs);
         let t = Time::secs;
-        assert_eq!(spans[&AssetId(1)], vec![(t(10), Some(t(25))), (t(50), Some(t(60)))]);
+        assert_eq!(
+            spans[&AssetId(1)],
+            vec![(t(10), Some(t(25))), (t(50), Some(t(60)))]
+        );
         assert_eq!(spans[&AssetId(2)], vec![(t(70), None)]);
-        assert_eq!(span_seconds(&spans[&AssetId(1)], t(0), t(100), t(100)), 25.0);
-        assert_eq!(span_seconds(&spans[&AssetId(2)], t(0), t(100), t(100)), 30.0);
+        assert_eq!(
+            span_seconds(&spans[&AssetId(1)], t(0), t(100), t(100)),
+            25.0
+        );
+        assert_eq!(
+            span_seconds(&spans[&AssetId(2)], t(0), t(100), t(100)),
+            30.0
+        );
     }
 
     #[test]
