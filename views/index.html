@@ -131,7 +131,7 @@ footer a{color:inherit}
 
 <div class="time">
  <label for="t" class="caps">Time</label>
- <input type="range" id="t" min="0" max="0" step="1000000" value="0" aria-describedby="clock">
+ <input type="range" id="t" min="0" max="0" step="1000000" value="0" aria-valuetext="0:00" aria-describedby="clock">
  <span class="clock" id="clock" aria-live="off">0:00</span>
  <div class="steps">
   <button id="prev" type="button" title="Previous event visible in this perspective">◀ Event</button>
@@ -265,11 +265,25 @@ OAL.parseTrace = function (files, name) {
     topology: files['topology.json'] ? JSON.parse(files['topology.json']) : null,
   };
   m.events.forEach((e, i) => { if (e.seq !== i) throw new Error('events.jsonl line ' + (i + 1) + ' has seq ' + e.seq); });
+  // A header shown without its records would lend its digest to an empty or partial trace.
+  for (const [what, file, n] of [['records', 'events.jsonl', m.events.length], ['decisions', 'decisions.jsonl', m.decisions.length], ['observations', 'observations.jsonl', m.observations.length]]) {
+    if (header[what] !== n) throw new Error('header.json counts ' + header[what] + ' ' + what + ' but ' + file + ' has ' + n + (files[file] == null ? ' (the file is missing)' : ''));
+  }
   m.nodes = header.nodes;
   m.byAsset = new Map(m.nodes.map(n => [n.asset, n]));
   m.ground = new Set(m.nodes.filter(n => n.kind === 'ground').map(n => n.asset));
   m.kindInfo = new Map(m.kinds.map(k => [k.name, k]));
   m.provisionBy = new Map(m.provision.map(p => [p.node, p.knowledge]));
+  // The operator's records at episode start: per satellite, the latest report any station holds.
+  m.reports = new Map(); m.staleAfter = null;
+  for (const p of m.provision) {
+    if (!p.operator) continue;
+    m.staleAfter = m.staleAfter == null ? p.operator.stale_after : Math.min(m.staleAfter, p.operator.stale_after);
+    for (const r of p.operator.reports) {
+      const cur = m.reports.get(r.node);
+      if (!cur || cur.sampled <= r.sampled) m.reports.set(r.node, Object.assign({ station: p.node }, r));
+    }
+  }
   m.decisionByRecord = new Map();
   for (const d of m.decisions) {
     if (d.raised_record != null) m.decisionByRecord.set(d.raised_record, d);
@@ -287,29 +301,69 @@ OAL.peerRole = function (m, node, alias) {
   return p ? OAL.roleOf(m, p.asset) : 'peer ' + alias;
 };
 
-/** Message spans keyed by sender, receiver and per-direction message number. */
+/** Message spans keyed by sender, receiver and per-direction message number. `air` lists the
+ * intervals the message's bytes were on the air, `[from, to]` with `to` null while still
+ * transmitting; a zero-airtime message has the one instant `[t, t]`. A span ends delivered, lost
+ * or withdrawn (taken off its link before it finished), else it is still in flight. */
 OAL.spans = function (m) {
   const by = new Map();
+  // tx_suspended and tx_interrupted name no receiver: they close the transmission of the same
+  // message (identical subject) that is on the air.
+  const onAir = new Map();
   for (const r of m.events) {
     const s = OAL.subject(r);
     if (s.type !== 'message') continue;
+    if (r.kind === 'tx_suspended' || r.kind === 'tx_interrupted') {
+      const open = onAir.get(OAL.canon(r.subject));
+      if (open && open.length === 1) {
+        const x = open[0], last = x.air[x.air.length - 1];
+        if (last && last[1] == null) last[1] = r.time;
+        x.records.push(r.seq);
+        if (r.kind === 'tx_interrupted') x.interrupted.push(r.time);
+        onAir.delete(OAL.canon(r.subject));
+      }
+      continue;
+    }
     const receiver = r.kind === 'msg_delivered' ? r.actor : r.peer;
     if (receiver == null) continue;
     const key = s.sender + '>' + receiver + '#' + s.seq;
     let x = by.get(key);
-    if (!x) { x = { key, sender: s.sender, receiver, seq: s.seq, kind: s.kind, cls: s.class, attempt: s.attempt, bytes: 0, queued: null, started: null, finished: null, end: null, fate: 'in_flight', records: [] }; by.set(key, x); }
+    if (!x) { x = { key, sender: s.sender, receiver, seq: s.seq, kind: s.kind, cls: s.class, attempt: s.attempt, bytes: 0, queued: null, started: null, finished: null, end: null, fate: 'in_flight', air: [], interrupted: [], records: [] }; by.set(key, x); }
     x.records.push(r.seq);
-    if (r.kind === 'msg_queued') { x.queued = r.time; x.bytes = r.bytes; }
-    else if (r.kind === 'tx_started' && x.started == null) x.started = r.time;
-    else if (r.kind === 'tx_finished') x.finished = r.time;
+    const subj = OAL.canon(r.subject);
+    if (r.kind === 'msg_queued') { if (x.queued == null) x.queued = r.time; x.bytes = r.bytes; }
+    else if (r.kind === 'tx_started') {
+      if (x.started == null) x.started = r.time;
+      x.air.push([r.time, null]);
+      onAir.set(subj, (onAir.get(subj) || []).filter(y => y !== x).concat([x]));
+    } else if (r.kind === 'tx_finished') {
+      x.finished = r.time;
+      const last = x.air[x.air.length - 1];
+      if (last && last[1] == null) last[1] = r.time; else x.air.push([r.time, r.time]);
+      const open = (onAir.get(subj) || []).filter(y => y !== x);
+      if (open.length) onAir.set(subj, open); else onAir.delete(subj);
+    }
     else if (r.kind === 'msg_delivered') { x.end = r.time; x.fate = 'delivered'; x.endSeq = r.seq; }
     else if (r.kind === 'msg_lost') { x.end = r.time; x.fate = 'lost'; x.endSeq = r.seq; }
+    else if (r.kind === 'msg_withdrawn') {
+      // Only a queued message is withdrawn; bytes a paused or interrupted transfer already
+      // sent are dropped. It never reaches the receiver.
+      x.end = r.time; x.fate = 'withdrawn'; x.withdrawnSeq = r.seq;
+      const last = x.air[x.air.length - 1];
+      if (last && last[1] == null) last[1] = r.time;
+    }
   }
   const out = [...by.values()];
-  for (const x of out) x.start = x.started != null ? x.started : (x.finished != null ? x.finished : x.queued);
+  for (const x of out) {
+    x.start = x.started != null ? x.started : (x.finished != null ? x.finished : x.queued);
+    const last = x.air[x.air.length - 1];
+    if (last && last[1] == null && x.end != null) last[1] = x.end;
+  }
   out.sort((a, b) => a.start - b.start || a.records[0] - b.records[0]);
   return out;
 };
+/** Whether span `s` has bytes on the air at `t`. */
+OAL.onAir = (s, t) => s.air.some(([a, b]) => a <= t && (b == null || t <= b));
 
 // ----- perspectives ----------------------------------------------------------------------
 // A perspective is {mode: 'after'} or {mode: 'node', node} or {mode: 'ground'}.
@@ -320,6 +374,46 @@ OAL.sees = function (m, p, r) {
 };
 OAL.visibleEvents = function (m, p, t) {
   return m.events.filter(r => (t == null || r.time <= t) && OAL.sees(m, p, r));
+};
+/** Whether record `r` may be shown, selected or detailed in perspective p at time t: the
+ * perspective observed it and, outside after-action, it had happened by t. */
+OAL.showable = function (m, p, t, r) {
+  return !!r && OAL.sees(m, p, r) && (p.mode === 'after' || r.time <= t);
+};
+/** Whether decision d's local record and menu belong to perspective p: only the deciding node
+ * received them, and the after-action analyst sees everything. */
+OAL.decisionVisible = function (p, d) {
+  return p.mode === 'after' || (p.mode === 'node' && d.key.node === p.node);
+};
+/** The evidence perspective p holds, as comparable items in ledger order: each record it
+ * observed without its sequence, cause and round (which count records it never saw), and for a
+ * satellite its observation stream and its own decision records. */
+OAL.evidence = function (m, p) {
+  const items = [];
+  const strip = r => { const c = Object.assign({}, r); delete c.seq; delete c.cause; delete c.round; return c; };
+  for (const r of m.events) if (OAL.sees(m, p, r)) items.push({ pos: r.seq, sub: 0, time: r.time, what: r.kind.replace(/_/g, ' '), seq: r.seq, key: OAL.canon(strip(r)) });
+  if (p.mode === 'node') {
+    for (const o of m.observations) if (o.node === p.node) items.push({ pos: o.after - 0.5, sub: 1, time: o.at, what: 'observation ' + Object.keys(o.obs)[0].replace(/_/g, ' '), seq: null, key: OAL.canon({ at: o.at, obs: o.obs }) });
+    for (const d of m.decisions) if (d.key.node === p.node) items.push({ pos: d.raised_record, sub: 2, time: d.raised, what: 'decision record ' + d.key.seq, seq: d.raised_record, key: OAL.canon({ seq: d.key.seq, record: d.record }) });
+  }
+  items.sort((x, y) => x.pos - y.pos || x.sub - y.sub);
+  return items;
+};
+/** The first difference between two traces in perspective p, or null when p cannot tell them
+ * apart. After-action compares every record; ground and a satellite compare only their own
+ * evidence, so a hidden difference (a loss, a delay no node observed) is never named. */
+OAL.forkIn = function (a, b, p) {
+  if (p.mode === 'after') {
+    const f = OAL.forkPoint(a, b);
+    return f && { time: f.time, seq: f.seq, a: f.a ? f.a.kind.replace(/_/g, ' ') : 'ends', b: f.b ? f.b.kind.replace(/_/g, ' ') : 'ends', shared: f.seq };
+  }
+  const x = OAL.evidence(a, p), y = OAL.evidence(b, p);
+  const n = Math.min(x.length, y.length);
+  let i = 0;
+  while (i < n && x[i].key === y[i].key) i++;
+  if (i === x.length && i === y.length) return null;
+  const at = [x[i], y[i]].filter(Boolean).map(e => e.time);
+  return { time: Math.min(...at), seq: null, a: x[i] ? x[i].what : 'ends', b: y[i] ? y[i].what : 'ends', shared: i };
 };
 OAL.describePerspective = function (m, p) {
   if (p.mode === 'after') return 'After-action: every record, including changes no node observed.';
@@ -332,7 +426,7 @@ OAL.describePerspective = function (m, p) {
   }
   const g = [...m.ground].map(a => OAL.roleOf(m, a)).join(', ');
   const rec = m.events.filter(r => r.observers.some(a => m.ground.has(a))).length;
-  return 'Ground (' + g + ') sees the ' + rec + ' records its stations observed, plus the contact plan and job plan it issued. Nothing else.';
+  return 'Ground (' + g + ') sees the ' + rec + ' records its stations observed, the ' + m.reports.size + ' satellite reports its operator held at the start, and the contact plan and job plan it issued. Nothing else.';
 };
 
 /** Node `node`'s knowledge at time `t`: its provisioned store with its own observations folded
@@ -410,13 +504,20 @@ OAL.mission = function (m, p, t, staleUs) {
     for (const n of m.nodes) {
       if (m.ground.has(n.asset)) continue;
       const heard = seen.filter(r => r.peer === n.asset && (r.kind === 'msg_delivered' || r.kind === 'ground_received')).pop();
-      const sampled = heard ? (heard.sampled != null ? heard.sampled : heard.time) : null;
+      const heardSampled = heard ? (heard.sampled != null ? heard.sampled : heard.time) : null;
+      // The operator's provisioned last report counts until something newer reaches ground.
+      const prov = m.reports.get(n.asset);
+      const useProv = prov && (heardSampled == null || prov.sampled > heardSampled);
+      const sampled = useProv ? prov.sampled : heardSampled;
       const age = sampled == null ? null : t - sampled;
       let status = 'current', why = '';
-      if (!heard) { status = 'unknown'; why = 'never heard'; }
+      if (sampled == null) { status = 'unknown'; why = 'never heard'; }
       else if (age > staleUs) { status = 'unknown'; why = 'last sample ' + OAL.fmtDur(age) + ' old'; }
-      out.rows.push({ node: n.asset, label: n.role, sampled, received: heard ? (heard.received != null ? heard.received : heard.time) : null, age, status, why,
-        detail: heard ? (heard.kind === 'ground_received' ? 'result for job ' + OAL.jobOf(heard) + ' (' + OAL.outcomeText(heard.outcome) + ')' : OAL.subject(heard).kind + ' message') : 'no message from this node has reached ground' });
+      const received = useProv ? prov.received : heard ? (heard.received != null ? heard.received : heard.time) : null;
+      const detail = useProv ? 'operator\'s report held at the start (station ' + OAL.roleOf(m, prov.station) + '): ' + prov.mode + ', configuration ' + prov.config_gen
+        : heard ? (heard.kind === 'ground_received' ? 'result for job ' + OAL.jobOf(heard) + ' (' + OAL.outcomeText(heard.outcome) + ')' : OAL.subject(heard).kind + ' message')
+        : 'no message from this node has reached ground';
+      out.rows.push({ node: n.asset, label: n.role, sampled, received, age, status, why, detail });
     }
     for (const w of windows) if (m.ground.has(w.a) || m.ground.has(w.b)) out.contacts.push({ link: OAL.roleOf(m, w.a) + '–' + OAL.roleOf(m, w.b), start: w.start, end: w.end, status: wstatus(w), source: 'contact plan (scripted)' });
     const got = new Map();
@@ -456,8 +557,19 @@ OAL.mission = function (m, p, t, staleUs) {
 
 // ----- incident lanes --------------------------------------------------------------------
 OAL.LANES = ['jobs', 'messages', 'health', 'ground'];
-const JOB_KINDS = new Set(['job_released', 'decision_raised', 'decision_applied', 'menu_overflow', 'attempt_assigned', 'offer_accepted', 'offer_denied', 'input_committed', 'input_receipted', 'receipt_timeout', 'query_sent', 'reply_received', 'query_timeout', 'retry_deadline', 'work_queued', 'work_started', 'work_finished', 'result_staged', 'result_forwarded', 'result_received', 'result_discarded', 'custody_released']);
-const HEALTH_KINDS = new Set(['window_opened', 'window_closed', 'terminals_allocated', 'terminals_busy', 'terminals_released', 'link_up', 'link_down', 'slot_edge', 'timer_fired', 'fault_applied', 'scale_changed', 'link_enable_changed', 'mode_changed', 'storage_overflow', 'peer_overflow', 'peer_unaliased', 'forecast_received']);
+// Every record kind of kinds.json, by how the incident lanes place it. A kind missing here
+// would fall in no lane; views/test checks that the classification covers the trace's table.
+OAL.KIND_CLASSES = {
+  // A node's jobs, attempts and custody: the Jobs lane of the node that acts.
+  jobs: ['job_released', 'decision_raised', 'decision_applied', 'menu_overflow', 'attempt_assigned', 'offer_accepted', 'offer_denied', 'input_committed', 'input_receipted', 'receipt_timeout', 'query_sent', 'reply_received', 'query_timeout', 'retry_deadline', 'work_queued', 'work_started', 'work_finished', 'result_staged', 'result_forwarded', 'result_received', 'result_discarded', 'custody_released', 'ground_received', 'attempt_aborted', 'work_restarted', 'result_retransmitted', 'custody_refused', 'attempt_withdrawn', 'reservation_released'],
+  // One message on one link direction: the Messages lane of its sender and receiver.
+  messages: ['msg_queued', 'tx_started', 'tx_suspended', 'tx_finished', 'tx_interrupted', 'msg_delivered', 'msg_lost', 'msg_delayed', 'msg_duplicated', 'msg_withdrawn'],
+  // Links, windows, terminals, timers and faults: the Health lane of every node concerned.
+  shared: ['window_opened', 'window_closed', 'window_skipped', 'terminals_allocated', 'terminals_busy', 'terminals_released', 'link_up', 'link_down', 'slot_edge', 'timer_fired', 'fault_applied', 'scale_changed', 'link_enable_changed', 'mode_changed', 'storage_overflow', 'peer_overflow', 'peer_unaliased', 'forecast_received'],
+  // A node's own operations, power and thermal state: the Health lane of the node that acts.
+  own: ['episode_start', 'episode_end', 'stall_detected', 'procedure_changed', 'measurement', 'self_test', 'false_recovery', 'review_requested', 'command_queued', 'command_received', 'command_rejected', 'command_accepted', 'command_started', 'command_completed', 'command_verified', 'command_status_received', 'health_reported', 'health_received', 'incident_reported', 'incident_received', 'reconciled', 'node_rebooted', 'illumination_changed', 'payload_shed', 'payload_restored', 'bulk_paused', 'bus_safe_entered', 'bus_safe_cleared', 'discharge_capped', 'battery_empty', 'radio_restricted', 'radio_restored', 'thermal_throttled', 'thermal_recovered', 'thermal_tripped', 'thermal_trip_cleared'],
+};
+OAL.KIND_CLASS = new Map(Object.entries(OAL.KIND_CLASSES).flatMap(([c, ks]) => ks.map(k => [k, c])));
 /** The lane a record falls in for node `n`, or null when it does not concern n. */
 OAL.laneOf = function (m, r, n) {
   const s = OAL.subject(r);
@@ -469,27 +581,50 @@ OAL.laneOf = function (m, r, n) {
   if (groundObserved && touchesGround) return 'ground';
   if (r.kind === 'ground_received') return 'ground';
   if (s.type === 'message') return (r.actor === n || r.peer === n || s.sender === n) ? 'messages' : null;
-  if (JOB_KINDS.has(r.kind)) return r.actor === n ? 'jobs' : null;
-  if (HEALTH_KINDS.has(r.kind)) return 'health';
+  const c = OAL.KIND_CLASS.get(r.kind);
+  if (c === 'jobs') return r.actor === n ? 'jobs' : null;
+  if (c === 'shared') return 'health';
   return r.actor === n ? 'health' : null;
 };
-/** Lane items for node n visible in perspective p: points and bars (work and transmissions). */
-OAL.lanes = function (m, p, n) {
+/** Lane items for node n in perspective p: points, and bars for work running and bytes on the
+ * air. With `t`, a perspective other than after-action holds only what had happened by t, and a
+ * bar still running at t is drawn open to t. Work ends finished or aborted; work that never
+ * ends is drawn open to the horizon. */
+OAL.lanes = function (m, p, n, t) {
+  const cut = p.mode !== 'after' && t != null ? t : null;
+  const shown = r => OAL.sees(m, p, r) && (cut == null || r.time <= cut);
   const pts = [], bars = [];
   for (const r of m.events) {
-    if (!OAL.sees(m, p, r)) continue;
+    if (!shown(r)) continue;
     const lane = OAL.laneOf(m, r, n);
     if (lane) pts.push({ lane, seq: r.seq, time: r.time, kind: r.kind });
   }
   const started = new Map();
+  const close = (key, r, lane, label, how) => {
+    const a = started.get(key); if (!a) return;
+    started.delete(key);
+    bars.push({ lane, start: a.time, end: r.time, seq: a.seq, endSeq: r.seq, label, how });
+  };
   for (const r of m.events) {
-    if (r.actor !== n || !OAL.sees(m, p, r)) continue;
+    if (r.actor !== n || !shown(r)) continue;
     const s = OAL.subject(r);
-    if (r.kind === 'work_started') started.set('w' + JSON.stringify(s), r);
-    else if (r.kind === 'work_finished') { const a = started.get('w' + JSON.stringify(s)); if (a) bars.push({ lane: 'jobs', start: a.time, end: r.time, seq: a.seq, endSeq: r.seq, label: 'job ' + s.job + ' running' }); }
-    else if (r.kind === 'tx_started') started.set('t' + s.sender + '#' + s.seq + '>' + r.peer, r);
-    else if (r.kind === 'tx_finished') { const a = started.get('t' + s.sender + '#' + s.seq + '>' + r.peer); if (a) bars.push({ lane: 'messages', start: a.time, end: r.time, seq: a.seq, endSeq: r.seq, label: s.kind + ' to ' + OAL.roleOf(m, r.peer) + ' on the air' }); }
+    const w = 'w' + OAL.canon(r.subject), x = 't' + OAL.canon(r.subject);
+    if (r.kind === 'work_started' || r.kind === 'work_restarted') started.set(w, r);
+    else if (r.kind === 'work_finished') close(w, r, 'jobs', 'job ' + s.job + ' running', 'finished');
+    else if (r.kind === 'attempt_aborted') close(w, r, 'jobs', 'job ' + s.job + ' running, aborted', 'aborted');
+    else if (r.kind === 'tx_started') started.set(x, r);
+    else if (r.kind === 'tx_finished') close(x, r, 'messages', s.kind + ' to ' + OAL.roleOf(m, r.peer) + ' on the air', 'finished');
+    else if (r.kind === 'tx_suspended' || r.kind === 'tx_interrupted') close(x, r, 'messages', s.kind + ' on the air, ' + r.kind.slice(3), r.kind.slice(3));
   }
+  // Still running at the cut, or at the end of the run.
+  const end = cut != null ? cut : m.horizon;
+  for (const [key, a] of started) {
+    const s = OAL.subject(a);
+    bars.push(key[0] === 'w'
+      ? { lane: 'jobs', start: a.time, end, seq: a.seq, endSeq: null, label: 'job ' + s.job + ' running', how: 'open' }
+      : { lane: 'messages', start: a.time, end, seq: a.seq, endSeq: null, label: s.kind + ' to ' + OAL.roleOf(m, a.peer) + ' on the air', how: 'open' });
+  }
+  bars.sort((a, b) => a.start - b.start || a.seq - b.seq);
   return { points: pts, bars };
 };
 /** Follows cause links back from seq; records hidden from p are returned as {hidden: seq}. */
@@ -537,10 +672,13 @@ OAL.topologyAt = function (m, p, t, job) {
   const seen = m.events.filter(r => r.time <= t && OAL.sees(m, p, r));
   const upState = new Map();
   for (const r of seen) { const l = OAL.linkOf(r); if (l && (r.kind === 'link_up' || r.kind === 'link_down')) upState.set(l[0] + '-' + l[1], r.kind === 'link_up'); }
-  const knowsPlan = p.mode !== 'node';
   for (const l of m.topology.links) {
     const key = l.a + '-' + l.b;
-    const incident = p.mode !== 'node' || l.a === p.node || l.b === p.node;
+    // Ground issued the plan of its own contacts only; a satellite knows the state of its own
+    // links. Neither knows another pair's windows.
+    const touchesGround = m.ground.has(l.a) || m.ground.has(l.b);
+    const knowsPlan = p.mode === 'after' || (p.mode === 'ground' && touchesGround);
+    const incident = p.mode === 'after' || (p.mode === 'ground' ? touchesGround : l.a === p.node || l.b === p.node);
     const planned = l.windows.some(w => w[0] <= t && t <= w[1]);
     let state;
     if (upState.get(key)) state = 'acquired';
@@ -555,19 +693,22 @@ OAL.topologyAt = function (m, p, t, job) {
     const recs = s.records.filter(q => vis.has(q));
     if (!recs.length || s.start == null) continue;
     const end = s.end;
+    // A withdrawn message never reaches its receiver; after the withdrawal nothing is drawn.
+    const withdrawn = s.fate === 'withdrawn' && t >= end;
     if (p.mode === 'after') {
-      if (s.start > t) continue;
-      if (end == null || t <= end) out.messages.push({ s, phase: (s.finished == null || t <= s.finished) ? 'air' : 'propagating' });
-      else if (s.fate === 'lost') hold(end, 'lost', s);
-      else if (s.kind === 'receipt') hold(end, 'receipt', s);
+      if (s.start > t || withdrawn) continue;
+      if (OAL.onAir(s, t)) out.messages.push({ s, phase: 'air' });
+      else if (s.finished != null && t > s.finished && (end == null || t <= end)) out.messages.push({ s, phase: 'propagating' });
+      else if (end != null && t > end && s.fate === 'lost') hold(end, 'lost', s);
+      else if (end != null && t > end && s.kind === 'receipt') hold(end, 'receipt', s);
     } else if (s.endSeq != null && vis.has(s.endSeq)) {
       // The receiver's (or ground's) view: the message exists for it from its arrival.
       if (t === end) out.messages.push({ s, phase: 'air' });
       else if (s.kind === 'receipt') hold(end, 'receipt', s);
     } else {
       // The sender's view: it knows when its bytes went on the air and when the last one left.
-      if (s.start > t) continue;
-      if (s.finished == null || t <= s.finished) { out.messages.push({ s, phase: 'air' }); continue; }
+      if (s.start > t || withdrawn) continue;
+      if (s.finished == null || t <= s.finished) { if (OAL.onAir(s, t)) out.messages.push({ s, phase: 'air' }); continue; }
       if (p.mode === 'node' && s.sender === p.node && (s.kind === 'input' || s.kind === 'result')) {
         const confirmed = seen.some(r => r.kind === 'msg_delivered' && OAL.subject(r).kind === 'receipt' && sameAttempt(OAL.subject(r).attempt, s.attempt) && r.time >= s.finished);
         if (!confirmed) out.marks.push({ s, mark: 'unknown', at: s.finished });
@@ -580,7 +721,8 @@ OAL.topologyAt = function (m, p, t, job) {
       const shown = s.records.filter(q => m.events[q].time <= t && OAL.sees(m, p, m.events[q]));
       if (!shown.length) continue;
       const done = s.endSeq != null && m.events[s.endSeq].time <= t && OAL.sees(m, p, m.events[s.endSeq]);
-      out.path.push({ from: s.sender, to: s.receiver, kind: s.kind, done, lost: s.fate === 'lost' && p.mode === 'after' && s.end <= t });
+      const withdrawn = s.withdrawnSeq != null && m.events[s.withdrawnSeq].time <= t && OAL.sees(m, p, m.events[s.withdrawnSeq]);
+      out.path.push({ from: s.sender, to: s.receiver, kind: s.kind, done, withdrawn, lost: s.fate === 'lost' && p.mode === 'after' && s.end <= t });
     }
     const g = seen.find(r => r.kind === 'ground_received' && OAL.jobOf(r) === job);
     if (g) {
@@ -627,6 +769,9 @@ async function readFileList(list) {
     else if (O.FILES.includes(base)) files[base] = text;
   }
   for (const b of bundles) await addBundle(b);
+  // A folder holding a bundle often keeps its header.json beside it (as the sample does); that
+  // header is the bundle's own and is not a second trace.
+  if (bundles.length && files['header.json'] && !files['events.jsonl']) return;
   if (files['header.json']) {
     const dir = (list[0] && list[0].webkitRelativePath || '').split('/')[0];
     await addFiles(dir || JSON.parse(files['header.json']).run.scenario, files);
@@ -667,6 +812,8 @@ function choose(i) {
   if (S.persp.mode === 'node') S.persp.node = S.node;
   S.t = S.a.events.length ? Math.min(S.a.horizon, firstInteresting(S.a)) : 0;
   S.sel = null; S.zoom = null; S.job = null;
+  // The operator's own staleness limit, when the scenario has one.
+  if (S.a.staleAfter != null) $('stale').value = String(Math.max(1, Math.round(S.a.staleAfter / 1e6)));
   const r = $('t'); r.max = String(S.a.horizon); r.value = String(S.t);
   refreshTraceLists();
   render();
@@ -686,7 +833,9 @@ document.querySelector('[role=tablist]').onkeydown = e => {
 };
 for (const r of document.querySelectorAll('input[name=persp]')) r.onchange = () => setPersp(r.value);
 $('persp-node').onchange = e => { S.node = +e.target.value; if (S.persp.mode !== 'node') document.querySelector('input[name=persp][value=node]').checked = true; setPersp('node'); };
-function setPersp(mode) { S.persp = mode === 'node' ? { mode, node: +$('persp-node').value } : { mode }; if (mode === 'node') S.node = S.persp.node; render(); }
+// A selection belongs to the perspective it was made in: switching clears it, so another
+// actor's record or a hidden one is never shown under this perspective's title.
+function setPersp(mode) { S.persp = mode === 'node' ? { mode, node: +$('persp-node').value } : { mode }; if (mode === 'node') S.node = S.persp.node; S.sel = null; render(); }
 $('stale').onchange = render;
 $('t').oninput = e => { S.t = +e.target.value; render(); };
 function eventTimes() {
@@ -728,6 +877,7 @@ function render() {
     Object.entries(h.manifest_digests).map(([k, v]) => '<span title="' + esc(k + ' ' + v) + '">' + esc(k) + ' <span class="mono">' + esc(v.slice(0, 8)) + '</span></span>').join('');
   $('clock').textContent = O.fmtClock(S.t);
   $('clock').title = S.t + ' µs from the scenario epoch';
+  $('t').setAttribute('aria-valuetext', O.fmtClock(S.t));
   if (S.tab === 'mission') renderMission(m);
   else if (S.tab === 'incident') renderIncident(m);
   else renderTopology(m);
@@ -765,7 +915,7 @@ function shape(kind, x, y, color, open) {
 }
 function laneSvg(m, n, t0, t1, top, W, title, fork) {
   const pick = m === S.a; // markers of a comparison trace are drawn but not selectable
-  const L = O.lanes(m, S.persp, n), X0 = 96, X1 = W - 10, LH = 30;
+  const L = O.lanes(m, S.persp, n, S.t), X0 = 96, X1 = W - 10, LH = 30;
   const X = t => X0 + (X1 - X0) * (t - t0) / Math.max(1, t1 - t0);
   let s = '<text x="0" y="' + (top - 6) + '" class="lane-label" font-weight="600">' + esc(title) + '</text>';
   O.LANES.forEach((lane, i) => {
@@ -776,7 +926,8 @@ function laneSvg(m, n, t0, t1, top, W, title, fork) {
   for (const b of L.bars) {
     if (b.end < t0 || b.start > t1) continue;
     const y = top + O.LANES.indexOf(b.lane) * LH + 15, xa = X(Math.max(b.start, t0)), xb = X(Math.min(b.end, t1));
-    s += '<rect' + (pick ? ' class="mk" data-seq="' + b.seq + '"' : '') + ' x="' + xa + '" y="' + (y - 3) + '" width="' + Math.max(1, xb - xa) + '" height="6" fill="' + COLOR[b.lane] + '" opacity=".35"><title>' + esc(b.label + ', ' + O.fmtClock(b.start) + ' to ' + O.fmtClock(b.end)) + '</title></rect>';
+    const until = b.how === 'open' ? ', still running at ' + O.fmtClock(b.end) : ' to ' + O.fmtClock(b.end) + (b.how === 'finished' ? '' : ', ' + b.how);
+    s += '<rect' + (pick ? ' class="mk" data-seq="' + b.seq + '"' : '') + ' x="' + xa + '" y="' + (y - 3) + '" width="' + Math.max(1, xb - xa) + '" height="6" fill="' + COLOR[b.lane] + '" opacity=".35"' + (b.how === 'finished' ? '' : ' stroke="' + COLOR[b.lane] + '" stroke-dasharray="3 2"') + '><title>' + esc(b.label + ', ' + O.fmtClock(b.start) + until) + '</title></rect>';
   }
   for (const p of L.points) {
     if (p.time < t0 || p.time > t1) continue;
@@ -784,11 +935,11 @@ function laneSvg(m, n, t0, t1, top, W, title, fork) {
     const lost = r.kind === 'msg_lost', future = p.time > S.t;
     const g = lost ? '<text x="' + (x - 4) + '" y="' + (y + 4) + '" font-size="12" fill="var(--c-loss)" font-weight="700">✕</text>' : shape(GLYPH[p.lane], x, y, COLOR[p.lane], future);
     s += '<g' + (pick ? ' class="mk" data-seq="' + p.seq + '"' : '') + ' opacity="' + (future ? 0.45 : 1) + '">' + g + '<title>' + esc('#' + p.seq + ' ' + r.kind.replace(/_/g, ' ') + ' at ' + O.fmtClock(r.time)) + '</title></g>';
-    if (pick && S.sel === p.seq) s += '<circle class="sel" cx="' + x + '" cy="' + y + '" r="8"/>';
+    if (pick && S.sel === p.seq && O.showable(m, S.persp, S.t, r)) s += '<circle class="sel" cx="' + x + '" cy="' + y + '" r="8"/>';
   }
   const xt = X(Math.min(Math.max(S.t, t0), t1));
   s += '<line x1="' + xt + '" x2="' + xt + '" y1="' + (top - 2) + '" y2="' + (top + 4 * LH - 4) + '" stroke="var(--fg)" stroke-width="1.5"/>';
-  if (fork) { const xf = X(fork.time); if (fork.time >= t0 && fork.time <= t1) s += '<line x1="' + xf + '" x2="' + xf + '" y1="' + (top - 2) + '" y2="' + (top + 4 * LH - 4) + '" stroke="var(--c-loss)" stroke-dasharray="4 3" stroke-width="1.5"/><text x="' + (xf + 3) + '" y="' + (top + 4 * LH + 8) + '" font-size="10" fill="var(--c-loss)">fork #' + fork.seq + '</text>'; }
+  if (fork) { const xf = X(fork.time); if (fork.time >= t0 && fork.time <= t1) s += '<line x1="' + xf + '" x2="' + xf + '" y1="' + (top - 2) + '" y2="' + (top + 4 * LH - 4) + '" stroke="var(--c-loss)" stroke-dasharray="4 3" stroke-width="1.5"/><text x="' + (xf + 3) + '" y="' + (top + 4 * LH + 8) + '" font-size="10" fill="var(--c-loss)">fork ' + (fork.seq != null ? '#' + fork.seq : O.fmtClock(fork.time)) + '</text>'; }
   return s;
 }
 function axisSvg(t0, t1, W, y) {
@@ -800,7 +951,9 @@ function axisSvg(t0, t1, W, y) {
 function renderIncident(m) {
   const n = S.node, W = 900;
   const [t0, t1] = S.zoom || [0, m.horizon];
-  const fork = S.b ? O.forkPoint(m, S.b) : null;
+  // The fork a perspective can see: after-action compares every record, ground and a
+  // satellite only their own evidence, so a hidden difference is never named.
+  const fork = S.b ? O.forkIn(m, S.b, S.persp) : null;
   const both = S.b ? [[m, 'A · ' + m.name], [S.b, 'B · ' + S.b.name]] : [[m, '']];
   const per = 4 * 30 + 26;
   let svg = '<svg viewBox="0 0 ' + W + ' ' + (both.length * per + 28) + '" role="img" aria-label="' + esc('Four lanes for ' + O.roleOf(m, n) + ': jobs, messages, health and ground observations, ' + O.fmtClock(t0) + ' to ' + O.fmtClock(t1) + '. The event table below lists the same events.') + '">';
@@ -808,12 +961,15 @@ function renderIncident(m) {
   svg += axisSvg(t0, t1, W, both.length * per + 12) + '</svg>';
   const nodeSel = '<label class="note">Node <select id="inc-node">' + m.nodes.map(x => '<option value="' + x.asset + '"' + (x.asset === n ? ' selected' : '') + '>' + esc(x.role) + '</option>').join('') + '</select></label>';
   const zoom = '<button type="button" id="z-all"' + (S.zoom ? '' : ' aria-pressed="true"') + '>Whole run</button> <button type="button" id="z-near">±60 s around the time</button>' + (fork ? ' <button type="button" id="z-fork">Align at the fork</button>' : '');
-  const forkNote = S.b ? (fork ? '<p class="note"><b>Fork.</b> A and B share records 0–' + (fork.seq - 1) + '. They first differ at record #' + fork.seq + ' at ' + O.fmtClock(fork.time) + ': A ' + esc(fork.a ? fork.a.kind : 'ends') + ', B ' + esc(fork.b ? fork.b.kind : 'ends') + '. Both timelines share one clock.</p>' : '<p class="note">A and B are identical record for record.</p>') : '';
-  const pts = O.lanes(m, S.persp, n).points.filter(p => p.time >= t0 && p.time <= t1);
+  const whose = S.persp.mode === 'after' ? '' : S.persp.mode === 'ground' ? ' in what ground knew' : ' in what ' + esc(O.roleOf(m, S.persp.node)) + ' knew';
+  const forkNote = !S.b ? '' : !fork ? '<p class="note">' + (S.persp.mode === 'after' ? 'A and B are identical record for record.' : 'A and B are indistinguishable' + whose + ': every record, observation and decision record it holds is the same.') + '</p>'
+    : S.persp.mode === 'after' ? '<p class="note"><b>Fork.</b> A and B share records 0–' + (fork.seq - 1) + '. They first differ at record #' + fork.seq + ' at ' + O.fmtClock(fork.time) + ': A ' + esc(fork.a) + ', B ' + esc(fork.b) + '. Both timelines share one clock.</p>'
+    : '<p class="note"><b>Fork' + whose + '.</b> The first ' + fork.shared + ' items of its evidence agree. They first differ at ' + O.fmtClock(fork.time) + ': A ' + esc(fork.a) + ', B ' + esc(fork.b) + '. Records it never observed are not compared. Both timelines share one clock.</p>';
+  const pts = O.lanes(m, S.persp, n, S.t).points.filter(p => p.time >= t0 && p.time <= t1);
   const near = pts.filter(p => Math.abs(p.time - S.t) <= 30e6).slice(0, 60);
   const list = near.map(p => { const r = m.events[p.seq]; return '<tr' + (S.sel === p.seq ? ' style="font-weight:700"' : '') + '><td>' + O.fmtClock(r.time) + '</td><td>' + p.lane + '</td><td><button class="linkbtn" data-seq="' + p.seq + '">#' + p.seq + ' ' + esc(r.kind.replace(/_/g, ' ')) + '</button></td><td>' + esc(summary(m, r)) + '</td></tr>'; }).join('') || '<tr><td colspan="4" class="note">No event of this node within 30 s of the time, in this perspective.</td></tr>';
   $('p-incident').innerHTML = '<h2 class="caps">' + perspTitle(m) + '</h2><div class="bar">' + nodeSel + zoom + '</div>' + forkNote +
-    '<div class="legend" aria-hidden="true"><span><svg width="12" height="12">' + shape('rect', 6, 6, 'var(--c-job)') + '</svg>job</span><span><svg width="12" height="12">' + shape('circle', 6, 6, 'var(--c-msg)') + '</svg>message</span><span><svg width="12" height="12">' + shape('tri', 6, 7, 'var(--c-warn)') + '</svg>health</span><span><svg width="12" height="12">' + shape('diamond', 6, 6, 'var(--c-ground)') + '</svg>ground observation</span><span><b style="color:var(--c-loss)">✕</b> loss (after-action only)</span><span>bars: work running, transmission on the air</span><span>faded: after the time</span></div>' +
+    '<div class="legend" aria-hidden="true"><span><svg width="12" height="12">' + shape('rect', 6, 6, 'var(--c-job)') + '</svg>job</span><span><svg width="12" height="12">' + shape('circle', 6, 6, 'var(--c-msg)') + '</svg>message</span><span><svg width="12" height="12">' + shape('tri', 6, 7, 'var(--c-warn)') + '</svg>health</span><span><svg width="12" height="12">' + shape('diamond', 6, 6, 'var(--c-ground)') + '</svg>ground observation</span><span><b style="color:var(--c-loss)">✕</b> loss (after-action only)</span><span>bars: work running, transmission on the air; dashed outline: aborted, paused or still running</span><span>' + (S.persp.mode === 'after' ? 'faded: after the time' : 'only records observed by the time are shown') + '</span></div>' +
     svg + '<div class="grid2" style="margin-top:10px"><div class="card"><h3>Events within 30 s, ' + esc(O.roleOf(m, n)) + '</h3><div class="scroll"><table><thead><tr><th>Time</th><th>Lane</th><th>Record</th><th>Summary</th></tr></thead><tbody>' + list + '</tbody></table></div></div><div class="card detail" id="detail">' + detailHtml(m) + '</div></div>';
   $('inc-node').onchange = e => { S.node = +e.target.value; S.sel = null; render(); };
   $('z-all').onclick = () => { S.zoom = null; render(); };
@@ -825,7 +981,7 @@ function bindSelect(el, m) {
   el.onclick = e => {
     const g = e.target.closest('[data-seq]'); if (!g) return;
     const seq = +g.dataset.seq; const r = m.events[seq];
-    if (!O.sees(m, S.persp, r)) { say('Record #' + seq + ' is hidden in this perspective.'); return; }
+    if (!O.showable(m, S.persp, S.t, r)) { say('Record #' + seq + ' is not visible in this perspective at this time.'); return; }
     S.sel = seq; say('Selected record ' + seq + ', ' + r.kind.replace(/_/g, ' ') + ' at ' + O.fmtClock(r.time)); render();
   };
 }
@@ -840,8 +996,10 @@ function summary(m, r) {
   return '';
 }
 function detailHtml(m) {
-  if (S.sel == null) return '<h3>Select an event</h3><p class="note">Choose a marker or a row to see its cause chain, the age of its information and, for a decision, the allowed actions and the local choice.</p>';
-  const r = m.events[S.sel], k = m.kindInfo.get(r.kind) || {};
+  const r = S.sel == null ? null : m.events[S.sel];
+  // Re-checked on every render: the time may have moved before the record happened.
+  if (!O.showable(m, S.persp, S.t, r)) return '<h3>Select an event</h3><p class="note">Choose a marker or a row to see its cause chain, the age of its information and, for a decision, the allowed actions and the local choice.</p>';
+  const k = m.kindInfo.get(r.kind) || {};
   const bytes = k.bytes && k.bytes !== 'unused' ? r.bytes + ' (' + k.bytes + ')' : (r.bytes ? String(r.bytes) : '—');
   const obs = r.observers.length ? r.observers.map(a => who(m, a)).join(', ') : 'none: no node observed this change. It is visible only after the fact.';
   let h = '<h3>#' + r.seq + ' ' + esc(r.kind.replace(/_/g, ' ')) + '</h3><p class="note">' + esc(k.description || '') + '</p><dl>' +
@@ -856,7 +1014,7 @@ function detailHtml(m) {
   const chain = O.causeChain(m, S.persp, r.seq, 12).slice(1);
   h += '<h3 style="margin-top:8px">Cause chain</h3><ol class="chain">' + (chain.map(c => c.hidden != null ? '<li>#' + c.hidden + ' <i>hidden in this perspective</i></li>' : '<li><button data-seq="' + c.seq + '">#' + c.seq + ' ' + esc(c.kind.replace(/_/g, ' ')) + '</button> ' + O.fmtClock(c.time) + ' · ' + esc(summary(m, c)) + '</li>').join('') || '<li class="note">No recorded cause.</li>') + '</ol>';
   const d = m.decisionByRecord.get(r.seq);
-  if (d) {
+  if (d && O.decisionVisible(S.persp, d)) {
     const rec = d.record;
     const chosen = d.choice && d.choice.candidate;
     const actionText = a => { const nm = O.actionName(a), p = O.actionPeer(a); return nm.replace(/_/g, ' ') + (p != null ? ' → ' + O.peerRole(m, d.key.node, p) : ''); };
@@ -924,7 +1082,7 @@ function topoText(m, x) {
   const msgs = x.messages.map(q => q.s.kind + ' ' + O.roleOf(m, q.s.sender) + '→' + O.roleOf(m, q.s.receiver));
   const markText = { lost: 'lost', unknown: 'outcome unknown to the sender', receipt: 'confirmed' };
   const marks = x.marks.map(q => q.s.kind + ' ' + O.roleOf(m, q.s.sender) + '→' + O.roleOf(m, q.s.receiver) + ' ' + markText[q.mark]);
-  return 'Acquired: ' + (acq.join(', ') || 'none') + '. Predicted: ' + (pred.join(', ') || 'none') + '. Active messages: ' + (msgs.join(', ') || 'none') + '. Marks: ' + (marks.join(', ') || 'none') + '.' + (x.path.length ? ' Job path: ' + x.path.map(p => O.roleOf(m, p.from) + '→' + O.roleOf(m, p.to) + ' ' + p.kind + (p.done ? '' : ' (arrival not observed)') + (p.credited ? ', ground ' + p.credited : '')).join(', ') + '.' : '');
+  return 'Acquired: ' + (acq.join(', ') || 'none') + '. Predicted: ' + (pred.join(', ') || 'none') + '. Active messages: ' + (msgs.join(', ') || 'none') + '. Marks: ' + (marks.join(', ') || 'none') + '.' + (x.path.length ? ' Job path: ' + x.path.map(p => O.roleOf(m, p.from) + '→' + O.roleOf(m, p.to) + ' ' + p.kind + (p.done ? '' : p.withdrawn ? ' (withdrawn before it finished)' : ' (arrival not observed)') + (p.credited ? ', ground ' + p.credited : '')).join(', ') + '.' : '');
 }
 
 // ----- start -------------------------------------------------------------------------

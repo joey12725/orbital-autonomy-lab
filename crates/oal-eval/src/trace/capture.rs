@@ -4,13 +4,15 @@
 //! memory and returns nothing; the engine computes its digest before any sink sees a record.
 //! Nothing is written to disk until [`Trace::write_dir`], after the episode ends.
 
-use super::kinds::kind_table;
+use super::kinds::{kind_table, STORAGE_DELTA_NOTE};
 use super::{
     DecisionLine, DecisionStatus, DirEntry, ForecastEntry, Header, JobEntry, LinkEntry, NodeEntry,
-    ObservationLine, Population, Provisioned, RunInfo, TimeOrigin, Topology, Trace, FILES, LABEL,
-    SCHEMA,
+    ObservationLine, OperatorProvision, Population, Provisioned, ReportLine, RunInfo, TimeOrigin,
+    Topology, Trace, FILES, LABEL, SCHEMA,
 };
-use oal_contract::{canonical_bytes, AssetId};
+use oal_contract::{canonical_bytes, Action, AssetId};
+use oal_core::operator::OperatorBook;
+use oal_core::scenario::{NodeKind, NodeSpec};
 use oal_core::{
     Capture, ContactSource, DecisionTrace, Engine, ObservationTrace, Outcome, Record, RecordKind,
     Sink, Subject,
@@ -24,13 +26,20 @@ pub struct TraceMeta {
     /// Manifest file name.
     pub manifest: String,
     pub policy: serde_json::Value,
-    pub params: BTreeMap<String, i64>,
+    /// Every scenario parameter after overrides, strings included.
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// The `key=value` manifest overrides, in the order given.
+    pub overrides: Vec<String>,
+    /// The policy the command line named for every node, if any.
+    pub policy_override: Option<String>,
     /// Block name to digest hex.
     pub manifest_digests: BTreeMap<String, String>,
     /// Parent fleet file as the manifest names it.
     pub fleet: Option<String>,
     /// Number of assets in the parent fleet.
     pub fleet_assets: Option<u64>,
+    /// Lines appended to the header's notes, for example how a replay was driven.
+    pub notes: Vec<String>,
 }
 
 #[derive(Default)]
@@ -72,12 +81,7 @@ impl Sink for RecorderSink {
                     && matches!(r.subject, Subject::Decision { seq, .. } if seq == d.key.seq)
             })
             .map(|r| r.seq);
-        let (action, status, reason) = match d.outcome {
-            Outcome::Applied(a) => (a, DecisionStatus::Applied, None),
-            Outcome::Fallback(a, r) => (a, DecisionStatus::Fallback, Some(r)),
-            Outcome::Stale(a) => (a, DecisionStatus::Stale, None),
-            _ => (oal_contract::Action::Defer, DecisionStatus::Stale, None),
-        };
+        let (action, status, reason) = split_outcome(d.outcome);
         let chosen = d
             .choice
             .and_then(|c| c.candidate)
@@ -131,6 +135,13 @@ impl Recorder {
             return Err("attach the recorder before the first advance".into());
         }
         let sc = engine.scenario();
+        // The operator's book is provisioned at the first advance, so it is built here from the
+        // same spec and by the same rule (`ops_start`): every ground station keeps one, unless
+        // the scenario has no operations at all.
+        let book = |n: &NodeSpec| {
+            (n.kind == NodeKind::Ground && !sc.ops.is_empty())
+                .then(|| OperatorBook::provision(n.asset, &sc.ops.operator))
+        };
         let provision = sc
             .nodes
             .iter()
@@ -138,6 +149,20 @@ impl Recorder {
                 engine.knowledge(n.asset).map(|k| Provisioned {
                     node: n.asset,
                     knowledge: k.clone(),
+                    operator: book(n).map(|b| OperatorProvision {
+                        stale_after: b.stale_after,
+                        reports: b
+                            .sats
+                            .iter()
+                            .map(|(node, o)| ReportLine {
+                                node: *node,
+                                sampled: o.sampled,
+                                received: o.received,
+                                mode: o.mode,
+                                config_gen: o.config_gen,
+                            })
+                            .collect(),
+                    }),
                 })
             })
             .collect();
@@ -233,6 +258,8 @@ impl Recorder {
                 episode: b.decisions.first().map_or(0, |d| d.key.episode),
                 policy: meta.policy.clone(),
                 params: meta.params.clone(),
+                overrides: meta.overrides.clone(),
+                policy_override: meta.policy_override.clone(),
                 exporter: format!("oal-eval {}", env!("CARGO_PKG_VERSION")),
             },
             units,
@@ -261,7 +288,12 @@ impl Recorder {
                 "events.jsonl omits a field equal to its default: null, 0, \"ok\", [] or zero deltas.".into(),
                 "Observers are the nodes whose knowledge the change updated. A node's perspective is the records it observed and its observation stream.".into(),
                 "Private faults and injections appear only as ledger records, never in a local decision record.".into(),
-            ],
+                STORAGE_DELTA_NOTE.into(),
+            ]
+            .into_iter()
+            .chain(meta.notes.iter().cloned())
+            .collect(),
+            partial: b.events.last().is_none_or(|r| r.kind != RecordKind::EpisodeEnd),
         };
         Ok(Trace {
             header,
@@ -286,6 +318,19 @@ impl Recorder {
             kinds: kind_table(&seen),
             topology: self.topology,
         })
+    }
+}
+
+/// The action, status and fallback reason a decision's outcome records. The verifier checks each
+/// exported line against this split of its `outcome`.
+pub(crate) fn split_outcome(
+    o: Outcome,
+) -> (Action, DecisionStatus, Option<oal_core::FallbackReason>) {
+    match o {
+        Outcome::Applied(a) => (a, DecisionStatus::Applied, None),
+        Outcome::Fallback(a, r) => (a, DecisionStatus::Fallback, Some(r)),
+        Outcome::Stale(a) => (a, DecisionStatus::Stale, None),
+        _ => (Action::Defer, DecisionStatus::Stale, None),
     }
 }
 

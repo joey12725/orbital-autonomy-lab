@@ -312,7 +312,9 @@ pub fn base64(d: &[u8]) -> String {
     s
 }
 
-/// Decodes standard base64 with padding.
+/// Decodes canonical standard base64 with padding: exactly what [`base64`] writes. Padding
+/// appears only at the end, at most two characters, and the bits it covers are zero; anything
+/// else is an error, never a panic.
 pub fn unbase64(s: &str) -> Result<Vec<u8>, String> {
     let s = s.as_bytes();
     if s.len() % 4 != 0 {
@@ -324,16 +326,32 @@ pub fn unbase64(s: &str) -> Result<Vec<u8>, String> {
             .map(|p| p as u32)
             .ok_or_else(|| format!("bad base64 byte {c}"))
     };
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    for q in s.chunks(4) {
+    let chunks = s.len() / 4;
+    let mut out = Vec::with_capacity(chunks * 3);
+    for (i, q) in s.chunks(4).enumerate() {
         let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 {
+            return Err(format!("base64 chunk {i} has {pad} padding characters"));
+        }
+        if pad > 0 && i + 1 != chunks {
+            return Err(format!("base64 padding in chunk {i}, before the end"));
+        }
         let mut n = 0;
         for &c in &q[..4 - pad] {
+            if c == b'=' {
+                return Err(format!("base64 padding inside chunk {i}"));
+            }
             n = n << 6 | val(c)?;
         }
         n <<= 6 * pad as u32;
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-        out.extend_from_slice(&bytes[..3 - pad]);
+        let keep = 3 - pad;
+        if bytes[keep..].iter().any(|&b| b != 0) {
+            return Err(format!(
+                "base64 chunk {i} has nonzero bits under its padding"
+            ));
+        }
+        out.extend_from_slice(&bytes[..keep]);
     }
     Ok(out)
 }
@@ -372,6 +390,27 @@ mod tests {
         assert_eq!(base64(b"M"), "TQ==");
         for s in [&b""[..], b"M", b"Ma", b"Man", b"hello world"] {
             assert_eq!(unbase64(&base64(s)).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn malformed_or_non_canonical_base64_is_an_error_not_a_panic() {
+        for bad in [
+            "====",     // four padding characters: once a slice-index panic
+            "A===",     // three padding characters decode to nothing
+            "TQ==TQ==", // padding before the end
+            "T=Q=",     // padding inside a chunk
+            "TR==",     // nonzero bits under the padding: not what base64() writes
+            "TWF=",     // likewise, one padding character
+            "TWF",      // not a multiple of four
+            "TW!u",     // not in the alphabet
+        ] {
+            assert!(unbase64(bad).is_err(), "{bad} decoded");
+        }
+        // Every canonical encoding still decodes, at every length modulo three.
+        for n in 0..40u8 {
+            let data: Vec<u8> = (0..n).map(|i| i.wrapping_mul(37) ^ 0xA5).collect();
+            assert_eq!(unbase64(&base64(&data)).unwrap(), data);
         }
     }
 }
