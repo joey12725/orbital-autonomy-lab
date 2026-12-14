@@ -127,6 +127,13 @@ pub struct Diagnostics {
     pub relay_overflow_bytes: u64,
     /// Credited results for jobs outside J, on time.
     pub other_on_time: usize,
+    /// Island payload sheds at the battery reserve (reserve crossings).
+    pub reserve_crossings: u64,
+    /// Island entries into thermal throttling.
+    pub thermal_throttles: u64,
+    /// Island node-seconds thermally throttled, to the end of the run. Unlike `throttle_s`
+    /// this excludes derating faults.
+    pub thermal_throttle_s: f64,
 }
 
 fn secs(d: oal_contract::Dur) -> f64 {
@@ -256,6 +263,33 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         }
     }
 
+    // Reserve crossings and thermal throttling on the island.
+    let on_island = |r: &&oal_core::ledger::Record| r.actor.is_some_and(|a| island.contains(&a));
+    let reserve_crossings = ledger
+        .of_kind(RecordKind::PayloadShed)
+        .filter(on_island)
+        .count() as u64;
+    let mut hot_since: BTreeMap<AssetId, Time> = BTreeMap::new();
+    let (mut thermal_throttles, mut thermal_throttle_s) = (0u64, 0f64);
+    let mut heat: Vec<&oal_core::ledger::Record> = ledger
+        .of_kind(RecordKind::ThermalThrottled)
+        .chain(ledger.of_kind(RecordKind::ThermalRecovered))
+        .filter(on_island)
+        .collect();
+    heat.sort_by_key(|r| r.seq);
+    for r in heat {
+        let a = r.actor.expect("island actor");
+        if r.kind == RecordKind::ThermalThrottled {
+            thermal_throttles += 1;
+            hot_since.entry(a).or_insert(r.time);
+        } else if let Some(t0) = hot_since.remove(&a) {
+            thermal_throttle_s += secs(r.time.saturating_since(t0));
+        }
+    }
+    for t0 in hot_since.values() {
+        thermal_throttle_s += secs(end.saturating_since(*t0));
+    }
+
     let st = e.stats();
     let on_time_value = base.value_accepted;
     let other_on_time = credits
@@ -307,6 +341,9 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         hard_violations: hard,
         relay_overflow_bytes: relay_overflow,
         other_on_time,
+        reserve_crossings,
+        thermal_throttles,
+        thermal_throttle_s,
     }
 }
 

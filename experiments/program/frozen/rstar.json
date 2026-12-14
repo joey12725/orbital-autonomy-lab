@@ -1,0 +1,252 @@
+{
+  "schema": "oal.program.a.rstar/1",
+  "protocol": "OAL-CPU-01",
+  "evidence": "simulated",
+  "seeds": {
+    "namespace": "split_dev",
+    "count": 30,
+    "list": [
+      10000,
+      10001,
+      10002,
+      10003,
+      10004,
+      10005,
+      10006,
+      10007,
+      10008,
+      10009,
+      10010,
+      10011,
+      10012,
+      10013,
+      10014,
+      10015,
+      10016,
+      10017,
+      10018,
+      10019,
+      10020,
+      10021,
+      10022,
+      10023,
+      10024,
+      10025,
+      10026,
+      10027,
+      10028,
+      10029
+    ]
+  },
+  "selection_rule": "resource-aware: highest mean split share on the nine ample conditions (weight 1/9) subject to zero hard violations, ties by lower total penalty then lexicographic (energy, thermal); R*: highest mean among the six contenders, exact ties in protocol order",
+  "grid": [
+    {
+      "energy_multiplier": 0,
+      "thermal_multiplier": 0,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=0]",
+      "mean_split_share": 0.5531893004115226,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.2222222222222222,
+        "A3 10m ample": 0.4805555555555555,
+        "A3 30m ample": 0.5222222222222223
+      },
+      "hard_violations": 0,
+      "total_penalty": 0
+    },
+    {
+      "energy_multiplier": 0,
+      "thermal_multiplier": 1,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=60]",
+      "mean_split_share": 0.5616769547325102,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5277777777777778,
+        "A3 30m ample": 0.5402777777777779
+      },
+      "hard_violations": 0,
+      "total_penalty": 1
+    },
+    {
+      "energy_multiplier": 0,
+      "thermal_multiplier": 4,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=240]",
+      "mean_split_share": 0.5727366255144033,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5819444444444445,
+        "A3 30m ample": 0.5856481481481483
+      },
+      "hard_violations": 0,
+      "total_penalty": 4
+    },
+    {
+      "energy_multiplier": 1,
+      "thermal_multiplier": 0,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=0]",
+      "mean_split_share": 0.5568930041152264,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.4972222222222223,
+        "A3 30m ample": 0.5277777777777778
+      },
+      "hard_violations": 0,
+      "total_penalty": 1
+    },
+    {
+      "energy_multiplier": 1,
+      "thermal_multiplier": 1,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=60]",
+      "mean_split_share": 0.5639917695473251,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5402777777777777,
+        "A3 30m ample": 0.5486111111111112
+      },
+      "hard_violations": 0,
+      "total_penalty": 2
+    },
+    {
+      "energy_multiplier": 1,
+      "thermal_multiplier": 4,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=240]",
+      "mean_split_share": 0.5730967078189301,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5819444444444445,
+        "A3 30m ample": 0.5888888888888889
+      },
+      "hard_violations": 0,
+      "total_penalty": 5
+    },
+    {
+      "energy_multiplier": 4,
+      "thermal_multiplier": 0,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=0]",
+      "mean_split_share": 0.5625514403292181,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5347222222222221,
+        "A3 30m ample": 0.5412037037037037
+      },
+      "hard_violations": 0,
+      "total_penalty": 4
+    },
+    {
+      "energy_multiplier": 4,
+      "thermal_multiplier": 1,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=60]",
+      "mean_split_share": 0.5675411522633745,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5652777777777779,
+        "A3 30m ample": 0.5555555555555556
+      },
+      "hard_violations": 0,
+      "total_penalty": 5
+    },
+    {
+      "energy_multiplier": 4,
+      "thermal_multiplier": 4,
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
+      "mean_split_share": 0.5734567901234567,
+      "per_condition": {
+        "A1 2m ample": 0.5166666666666667,
+        "A1 10m ample": 0.8277777777777778,
+        "A1 30m ample": 0.8490740740740742,
+        "A2 2m ample": 0.3111111111111111,
+        "A2 10m ample": 0.6125000000000002,
+        "A2 30m ample": 0.6365740740740741,
+        "A3 2m ample": 0.23333333333333334,
+        "A3 10m ample": 0.5819444444444445,
+        "A3 30m ample": 0.5921296296296297
+      },
+      "hard_violations": 0,
+      "total_penalty": 8
+    }
+  ],
+  "resource_aware": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
+  "contenders": [
+    {
+      "spec": "local_only",
+      "name": "local_only",
+      "mean_split_share": 0.4506172839506173
+    },
+    {
+      "spec": "static_split",
+      "name": "static_split",
+      "mean_split_share": 0.5200102880658437
+    },
+    {
+      "spec": "greedy_pull",
+      "name": "greedy_pull",
+      "mean_split_share": 0.6281893004115224
+    },
+    {
+      "spec": "edf_pull",
+      "name": "edf_pull",
+      "mean_split_share": 0.6397119341563784
+    },
+    {
+      "spec": "earliest_delivery",
+      "name": "earliest_delivery",
+      "mean_split_share": 0.5531893004115226
+    },
+    {
+      "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
+      "name": "resource_aware(E4,T4)",
+      "mean_split_share": 0.5734567901234567
+    }
+  ],
+  "rstar": "edf_pull",
+  "rstar_name": "edf_pull",
+  "in_sample_note": "Development means are in-sample for the tuned resource-aware rule and optimistic.",
+  "rows_sha256": "168ca93f123dbe2099063e500757a0e38fd8dc3d96e3b70b3caa4234647fa666"
+}
