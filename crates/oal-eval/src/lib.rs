@@ -9,6 +9,8 @@
 //!   cut, is valid, and was credited at ground by the deadline.
 //! - **Split delivery share** is the value of qualifying distinct job IDs over the value of J.
 
+pub mod trace;
+
 use oal_contract::Time;
 use oal_core::{AttemptId, Engine, JobId, RecordKind, Subject};
 use serde::{Deserialize, Serialize};

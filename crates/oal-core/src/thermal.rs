@@ -533,7 +533,8 @@ mod tests {
                 throttle_ppm: 500_000,
             }),
         });
-        let mut e = crate::engine::Engine::new(&sc, 7, crate::Capture::Off).unwrap();
+        // The default capture level is off; subsystems never name it (see the capture tests).
+        let mut e = crate::engine::Engine::new(&sc, 7, Default::default()).unwrap();
         e.run(|_| Box::new(Abstain)).unwrap();
         e
     }

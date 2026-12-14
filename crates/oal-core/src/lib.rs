@@ -61,6 +61,7 @@ pub use energy::{
 };
 pub use engine::{Boundary, Engine, EngineError, NodeInfo, Snapshot};
 pub use ids::{AttemptId, JobId};
+pub use ledger::ObservationTrace;
 pub use ledger::{
     Capture, DecisionTrace, Digest, FallbackReason, Ledger, Outcome, Record, RecordKind, Sink,
     Subject,

@@ -16,4 +16,5 @@ toml.workspace = true
 [dev-dependencies]
 oal-eval.workspace = true
 serde_json.workspace = true
+# The capture tests rebuild the trace header's population description.
 fleet-sample.workspace = true

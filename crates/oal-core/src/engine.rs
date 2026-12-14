@@ -453,6 +453,12 @@ impl Engine {
         &mut self.k
     }
 
+    /// A node's knowledge store as it stands now. Read before the first `advance`, it is the
+    /// provisioned store a trace export starts each node's observation fold from.
+    pub fn knowledge(&self, asset: AssetId) -> Option<&crate::knowledge::Knowledge> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].know)
+    }
+
     /// Checks the conservation and exclusivity invariants on the current state.
     pub fn check_invariants(&self) -> Result<(), String> {
         let k = &self.k;

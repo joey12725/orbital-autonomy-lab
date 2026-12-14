@@ -16,6 +16,8 @@ serde_json.workspace = true
 oal-contract.workspace = true
 rayon.workspace = true
 toml.workspace = true
+# Counts the parent fleet for the trace header's population description.
+fleet-sample.workspace = true
 
 [[bin]]
 name = "oal"

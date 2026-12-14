@@ -74,8 +74,11 @@ pub struct Remembered {
     pub job: Option<JobId>,
 }
 
-/// An observation: the only way knowledge changes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An observation: the only way knowledge changes. It serializes so that a capture sink can
+/// export each node's observation stream; folding that stream from the provisioned store with
+/// [`Knowledge::observe`] rebuilds the node's knowledge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Obs {
     /// Local sensing of the link to a peer.
     PeerLink {

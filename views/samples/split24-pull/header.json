@@ -1,0 +1,132 @@
+{
+  "schema": "oal.trace/1",
+  "label": "simulated",
+  "run": {
+    "scenario": "split24",
+    "manifest": "split24.toml",
+    "seed": 0,
+    "episode": 0,
+    "policy": {
+      "default": "greedy_pull",
+      "roles": {}
+    },
+    "params": {
+      "e_seconds_per_job": 95,
+      "return_open_s": 600,
+      "return_window_s": 30
+    },
+    "exporter": "oal-eval 0.1.0"
+  },
+  "units": {
+    "bytes": "bytes, unless kinds.json gives another meaning",
+    "energy": "microjoules",
+    "fractions": "parts per million",
+    "power": "milliwatts",
+    "rate": "bytes per second",
+    "temperature": "millikelvin",
+    "time": "microseconds from the scenario epoch",
+    "work": "micro reference jobs"
+  },
+  "time_origin": {
+    "epoch": "scenario epoch",
+    "us": 0
+  },
+  "horizon_us": 700000000,
+  "manifest_digests": {
+    "capture": "182885b57484a67b86f5349e0497d23513f90314750dad054647cca6ec8574db",
+    "fidelity": "4d3fa48a47bc7d003631e3017991167aca059ae002f3ea77028e20c47fcbbd4e",
+    "physics": "19ea4e74eb224af0858daec8385e7d3f5ffc9994db0ffd92fe6fdbd681ef2fb2",
+    "policy": "ecda1125a34b70cd369dd93073866880c987bf305a30f8c829bcf9157012293b",
+    "population": "68f765f4bf908ca244b08ecdf432283cf66769425d9d0928a551cf0297c80a58",
+    "scenario": "6e8d89ce0c758cee3db7f492a50ab0a9c8cf668ea1fa5230b1beb91c158f57b4"
+  },
+  "chain_head": "bb2e27c6546b1a4715219861f531c1468c9ceed31c13728d9837d67b3c2722f3",
+  "records": 1675,
+  "decisions": 82,
+  "observations": 1279,
+  "capture": "full",
+  "roles": {
+    "A": 0,
+    "B": 7,
+    "C": 113,
+    "D": 999,
+    "E": 42,
+    "F": 1,
+    "G": 4026531840,
+    "R": 4026531841
+  },
+  "nodes": [
+    {
+      "asset": 0,
+      "role": "A",
+      "kind": "compute"
+    },
+    {
+      "asset": 7,
+      "role": "B",
+      "kind": "compute"
+    },
+    {
+      "asset": 113,
+      "role": "C",
+      "kind": "compute"
+    },
+    {
+      "asset": 999,
+      "role": "D",
+      "kind": "compute"
+    },
+    {
+      "asset": 42,
+      "role": "E",
+      "kind": "compute"
+    },
+    {
+      "asset": 1,
+      "role": "F",
+      "kind": "compute"
+    },
+    {
+      "asset": 4026531841,
+      "role": "R",
+      "kind": "relay"
+    },
+    {
+      "asset": 4026531840,
+      "role": "G",
+      "kind": "ground"
+    }
+  ],
+  "population": {
+    "description": "6 of the 1000 assets of the parent fleet are simulated in detail, under their parent IDs, with 2 external nodes. The other 994 parent assets are not simulated: they have no state, send no traffic and cannot affect this trace.",
+    "fleet": "../experiments/fleet/mixed.toml",
+    "fleet_assets": 1000,
+    "simulated_fleet_assets": [
+      0,
+      7,
+      113,
+      999,
+      42,
+      1
+    ],
+    "external_nodes": [
+      4026531841,
+      4026531840
+    ]
+  },
+  "files": [
+    "header.json",
+    "events.jsonl",
+    "decisions.jsonl",
+    "observations.jsonl",
+    "provision.json",
+    "jobs.json",
+    "kinds.json",
+    "topology.json"
+  ],
+  "notes": [
+    "events.jsonl omits a field equal to its default: null, 0, \"ok\", [] or zero deltas.",
+    "Observers are the nodes whose knowledge the change updated. A node's perspective is the records it observed and its observation stream.",
+    "Private faults and injections appear only as ledger records, never in a local decision record."
+  ]
+}
