@@ -320,6 +320,7 @@ fn with_random_delays() -> Loaded {
                     job: None,
                     attempt: None,
                     nth,
+                    custody: None,
                 },
                 effect: InjectionEffect::Delay(Dur::secs(40)),
                 probability_ppm: 500_000,

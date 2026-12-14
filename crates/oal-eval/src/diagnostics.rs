@@ -99,8 +99,13 @@ pub struct Diagnostics {
     pub expired_compute_s: f64,
     /// Duplicates plus expired work.
     pub wasted_compute_s: f64,
-    /// Bytes of interrupted transfers that restarted from their first byte.
+    /// Bytes already sent of transfers whose partial progress was thrown away, so that any
+    /// later send starts again from the first byte: transfers interrupted without resume, and
+    /// partly sent messages withdrawn from their link (`withdrawn_partial_bytes`).
     pub discarded_partial_bytes: u64,
+    /// The part of `discarded_partial_bytes` from partly sent messages withdrawn from their
+    /// link, for example a result moved to a different next hop (`MsgWithdrawn`).
+    pub withdrawn_partial_bytes: u64,
     /// Bytes of messages lost in transit.
     pub lost_bytes: u64,
     pub control_bytes: u64,
@@ -227,11 +232,16 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
             expired += d;
         }
     }
+    let withdrawn_partial_bytes: u64 = ledger
+        .of_kind(RecordKind::MsgWithdrawn)
+        .map(|r| r.bytes)
+        .sum();
     let discarded_partial_bytes: u64 = ledger
         .of_kind(RecordKind::TxInterrupted)
         .filter(|r| r.outcome == Outcome::Restarted)
         .map(|r| r.bytes)
-        .sum();
+        .sum::<u64>()
+        + withdrawn_partial_bytes;
     let lost_bytes: u64 = ledger.of_kind(RecordKind::MsgLost).map(|r| r.bytes).sum();
 
     // Throttle time: island node-seconds below nominal speed, from scale changes.
@@ -329,6 +339,7 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         expired_compute_s: expired,
         wasted_compute_s: dup + expired,
         discarded_partial_bytes,
+        withdrawn_partial_bytes,
         lost_bytes,
         control_bytes: base.control_bytes,
         bulk_bytes: base.bulk_bytes,

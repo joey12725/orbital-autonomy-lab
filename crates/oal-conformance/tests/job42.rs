@@ -725,6 +725,7 @@ fn inject(
             job: a.map(|a| a.job),
             attempt: a.map(|a| (a.issuer, a.ordinal)),
             nth: 0,
+            custody: None,
         },
         effect,
         probability_ppm: PPM,

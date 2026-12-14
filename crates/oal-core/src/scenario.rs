@@ -6,7 +6,7 @@
 //! schedules, and a geometric source can be passed to [`crate::Engine::with_contacts`].
 
 use crate::ids::JobId;
-use crate::message::{Class, MsgKind};
+use crate::message::{Class, CustodyKind, MsgKind};
 use oal_contract::{AssetId, Dur, Fallback, Mode, Time};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -329,6 +329,13 @@ pub struct MsgIdent {
     pub attempt: Option<(AssetId, u16)>,
     /// Occurrence of this identity from this sender, counted from 0.
     pub nth: u32,
+    /// For a receipt, the custody it acknowledges. An injection that leaves it out matches
+    /// receipts of either kind by attempt and occurrence, as before. An injection that names it
+    /// names no attempt, and matches every receipt of that kind for the job from its sender to
+    /// its recipient, whatever the attempt, drawing one coin per occurrence among those
+    /// receipts: no attempt ordinal, which the policy chooses, escapes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<CustodyKind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +530,18 @@ impl Scenario {
         for f in &self.private.faults {
             if self.node(f.node).is_none() {
                 return Err(format!("fault names missing node {}", f.node));
+            }
+        }
+        for i in &self.private.injections {
+            let id = &i.ident;
+            if id.custody.is_some()
+                && (id.kind != MsgKind::Receipt || id.attempt.is_some() || id.nth != 0)
+            {
+                return Err(format!(
+                    "an injection from {} names a custody kind, so it must be a receipt \
+                     injection with no attempt and no occurrence: it covers them all",
+                    i.sender
+                ));
             }
         }
         self.ops.validate(self)?;

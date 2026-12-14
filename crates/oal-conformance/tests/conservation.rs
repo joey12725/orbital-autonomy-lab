@@ -52,6 +52,7 @@ fn a_duplicate_earns_one_credit() {
             job: Some(JobId(1)),
             attempt: Some((AssetId(e_id), 1)),
             nth: 0,
+            custody: None,
         },
         effect: InjectionEffect::Drop,
         probability_ppm: 1_000_000,
