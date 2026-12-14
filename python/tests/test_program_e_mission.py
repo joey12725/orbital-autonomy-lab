@@ -303,3 +303,40 @@ def test_cost_projection_uses_measured_cpu_per_arm_of_the_selection():
     assert c["per_arm"]["E1-nominal-1.00"]["solo_peak_rss_mib_max"] == 2400.0
     assert c["per_arm"]["E1-nominal-1.25"]["solo_peak_rss_mib_max"] is None
     assert "projection" not in em.cost(timing, [], list(em.ALL_ARMS))
+
+
+def test_reserve_and_thermal_time_are_separate_columns_with_derating_and_bus_safe():
+    """The split diagnostics reach the E tables: time at reserve (any power latch), time
+    thermally throttled and other derating stay separate columns, and bus-safe entries are
+    counted apart from payload sheds."""
+    rows = []
+    for seed, (res, hot, der, bus) in enumerate([(100.0, 10.0, 1.0, 1), (300.0, 30.0, 3.0, 0)]):
+        r = _row(500000 + seed, "E1-nominal-1.00", 0.5)
+        r["mission"]["reserve_time"]["island_cut_s"] = res / 2
+        r["mission"]["throttle_time"]["island_cut_s"] = hot / 2
+        r["diagnostics"] = {
+            "reserve_s": res,
+            "thermal_throttle_s": hot,
+            "derate_s": der,
+            "reserve_crossings": 2,
+            "bus_safe_entries": bus,
+        }
+        rows.append(r)
+    d = em.diagnostics(rows)
+    arm = "E1-nominal-1.00"
+    assert d["reserve_s_island_run"][arm] == 200.0
+    assert d["thermal_throttle_s_island_run"][arm] == 20.0
+    assert d["derate_s_island_run"][arm] == 2.0
+    assert d["bus_safe_entries_island"][arm] == 0.5
+    assert d["reserve_crossings_island"][arm] == 2.0
+    assert d["reserve_time_island_cut_s"][arm] == 100.0
+    assert d["throttle_time_island_cut_s"][arm] == 10.0
+    html = em.diagnostics_table(d)
+    for title in (
+        "island at reserve, run, s",
+        "island thermally throttled, run, s",
+        "island other derating, run, s",
+        "bus-safe entries",
+    ):
+        assert title in html
+    assert "200.0" in html and "20.0" in html

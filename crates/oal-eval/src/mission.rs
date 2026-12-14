@@ -415,7 +415,10 @@ pub struct MissionDiagnostics {
     pub outside_unfinished: u64,
     /// Island jobs released before the cut and finished outside the arc.
     pub island_exported: u64,
+    /// Time at an energy reserve: any power latch (payload shed, bus safe, discharge cap at
+    /// level 1 or more) holding the payload off, once per node, as `Diagnostics::reserve_s`.
     pub reserve_time: LatchTime,
+    /// Time thermally throttled (`ThermalThrottled` to `ThermalRecovered`), apart from reserve.
     pub throttle_time: LatchTime,
     pub bus_safe_entries: u64,
     pub battery_empty: u64,
@@ -475,6 +478,72 @@ fn interval_s(on: &[(Time, Option<Time>)], from: Time, to: Time, end: Time) -> f
             }
         })
         .sum()
+}
+
+/// The power latches that hold a node's payload off: payload shed, bus safe and the discharge
+/// cap at level 1 or 2. A node is at its energy reserve while any of them holds, counted once
+/// however many hold, exactly as [`Diagnostics::reserve_s`] counts it. Thermal throttling is not
+/// a power latch and is timed apart (`throttle_time`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PowerLatches {
+    shed: bool,
+    bus_safe: bool,
+    cap: bool,
+}
+
+impl PowerLatches {
+    fn holding(&self) -> bool {
+        self.shed || self.bus_safe || self.cap
+    }
+}
+
+/// Feeds one record to the per-node reserve spans; returns false for a record that is not a
+/// power-latch record.
+fn reserve_span_step(
+    latches: &mut BTreeMap<AssetId, PowerLatches>,
+    spans: &mut BTreeMap<AssetId, Vec<(Time, Option<Time>)>>,
+    r: &oal_core::ledger::Record,
+) -> bool {
+    let Some(a) = r.actor else {
+        return false;
+    };
+    let l = latches.entry(a).or_default();
+    let was = l.holding();
+    match r.kind {
+        RecordKind::PayloadShed => l.shed = true,
+        RecordKind::PayloadRestored => l.shed = false,
+        RecordKind::BusSafeEntered => l.bus_safe = true,
+        RecordKind::BusSafeCleared => l.bus_safe = false,
+        RecordKind::DischargeCapped => l.cap = r.bytes >= 1,
+        _ => return false,
+    }
+    match (was, l.holding()) {
+        (false, true) => spans.entry(a).or_default().push((r.time, None)),
+        (true, false) => {
+            if let Some(last) = spans.get_mut(&a).and_then(|v| v.last_mut()) {
+                last.1 = Some(r.time);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Per node, the spans during which a power latch held the payload off (see
+/// [`PowerLatches`]), in ledger order; an open span has no end.
+pub fn reserve_spans<'a>(
+    records: impl IntoIterator<Item = &'a oal_core::ledger::Record>,
+) -> BTreeMap<AssetId, Vec<(Time, Option<Time>)>> {
+    let (mut latches, mut spans) = (BTreeMap::new(), BTreeMap::new());
+    for r in records {
+        reserve_span_step(&mut latches, &mut spans, r);
+    }
+    spans
+}
+
+/// Seconds inside `[from, to)` covered by `spans`, open spans running to `end`.
+pub fn span_seconds(spans: &[(Time, Option<Time>)], from: Time, to: Time, end: Time) -> f64 {
+    interval_s(spans, from, to, end)
 }
 
 /// Runs one arm from time zero to the horizon with one policy per node made by `factory`.
@@ -618,6 +687,8 @@ where
     let relays: BTreeSet<AssetId> = plan.relays.iter().copied().collect();
     let mut released: BTreeMap<JobId, Time> = BTreeMap::new();
     let mut first_finish: BTreeMap<JobId, (Time, AssetId)> = BTreeMap::new();
+    // Time at an energy reserve: any power latch holding the payload off (see `PowerLatches`).
+    let mut latches: BTreeMap<AssetId, PowerLatches> = BTreeMap::new();
     let mut shed: BTreeMap<AssetId, Vec<(Time, Option<Time>)>> = BTreeMap::new();
     let mut throttle: BTreeMap<AssetId, Vec<(Time, Option<Time>)>> = BTreeMap::new();
     let mut violations: Vec<Time> = Vec::new();
@@ -657,16 +728,14 @@ where
                 }
             }
             RecordKind::PayloadShed => {
+                reserve_span_step(&mut latches, &mut shed, r);
                 if let Some(a) = actor {
-                    open(shed.entry(a).or_default(), r.time);
                     shed_fleet = true;
                     shed_island |= island.contains(&a);
                 }
             }
-            RecordKind::PayloadRestored => {
-                if let Some(a) = actor {
-                    close(shed.entry(a).or_default(), r.time);
-                }
+            RecordKind::PayloadRestored | RecordKind::BusSafeCleared | RecordKind::DischargeCapped => {
+                reserve_span_step(&mut latches, &mut shed, r);
             }
             RecordKind::ThermalThrottled => {
                 if let Some(a) = actor {
@@ -684,6 +753,7 @@ where
                 }
             }
             RecordKind::BusSafeEntered => {
+                reserve_span_step(&mut latches, &mut shed, r);
                 bus_safe += 1;
                 violations.push(r.time);
             }
@@ -918,6 +988,40 @@ mod tests {
             unresolved: 10,
             bus_violations: 0,
         }
+    }
+
+    fn latch(kind: RecordKind, a: u32, t: i64, bytes: u64) -> oal_core::ledger::Record {
+        let mut r = oal_core::ledger::Record::new(kind, Subject::None);
+        r.actor = Some(AssetId(a));
+        r.time = Time::secs(t);
+        r.bytes = bytes;
+        r
+    }
+
+    /// Reserve time counts bus safe and the discharge cap at level 1 or more as well as the
+    /// payload shed, once per node however many latches overlap; a cap at level 0 is not a
+    /// reserve; the thermal records are not power latches.
+    #[test]
+    fn reserve_time_counts_every_power_latch_once_per_node() {
+        use RecordKind::*;
+        let recs = vec![
+            latch(BusSafeEntered, 1, 10, 0),
+            latch(PayloadShed, 1, 12, 0),
+            latch(BusSafeCleared, 1, 20, 0),
+            latch(PayloadRestored, 1, 25, 0),
+            latch(DischargeCapped, 1, 40, 0),
+            latch(DischargeCapped, 1, 50, 1),
+            latch(DischargeCapped, 1, 55, 2),
+            latch(DischargeCapped, 1, 60, 0),
+            latch(ThermalThrottled, 2, 5, 0),
+            latch(DischargeCapped, 2, 70, 2),
+        ];
+        let spans = reserve_spans(&recs);
+        let t = Time::secs;
+        assert_eq!(spans[&AssetId(1)], vec![(t(10), Some(t(25))), (t(50), Some(t(60)))]);
+        assert_eq!(spans[&AssetId(2)], vec![(t(70), None)]);
+        assert_eq!(span_seconds(&spans[&AssetId(1)], t(0), t(100), t(100)), 25.0);
+        assert_eq!(span_seconds(&spans[&AssetId(2)], t(0), t(100), t(100)), 30.0);
     }
 
     #[test]

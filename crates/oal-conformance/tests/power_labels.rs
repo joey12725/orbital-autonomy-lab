@@ -140,3 +140,75 @@ fn a_payload_shed_is_a_reserve_crossing_and_its_time_is_reserve_time() {
     assert_eq!((d.derate_s, d.thermal_throttle_s), (0.0, 0.0));
     assert!(close(d.throttle_s, d.reserve_s));
 }
+
+/// Mission reserve spans over the island node, seconds, to the end of the run.
+fn mission_reserve_s(e: &Engine, sc: &Scenario) -> f64 {
+    let spans = oal_eval::mission::reserve_spans(e.ledger().records());
+    let end = e.now().max(sc.horizon);
+    spans
+        .get(&E)
+        .map_or(0.0, |v| oal_eval::mission::span_seconds(v, Time::ZERO, end, end))
+}
+
+/// The mission study's reserve time (`oal_eval::mission::reserve_spans`) is the diagnostics'
+/// `reserve_s`. A discharge cap at level 1 holds the payload off without any `PayloadShed`:
+/// E's full store is capped at 50 kW of discharge, so in eclipse (0-20 s) the 146 kW demand
+/// does not fit and the cap sheds the payload; sunlight lifts it. The 10 kW bus alone drains
+/// the 100 Wh store for 20 s without reaching the payload reserve. That is reserve time, which
+/// a window from `PayloadShed` to `PayloadRestored` alone would miss.
+#[test]
+fn mission_reserve_time_counts_the_discharge_cap_as_the_diagnostics_do() {
+    let mut sc = base();
+    let mut p = PowerParams::from_hardware(&sc.nodes[0].hardware);
+    p.discharge_cap_mw = 50_000_000;
+    sc.energy.nodes.push(NodeEnergy {
+        asset: E,
+        power: Some(p),
+        thermal: None,
+    });
+    let mut ecl = ScriptedEclipses::default();
+    ecl.add(&[E], Time::ZERO, Time::secs(20));
+    sc.energy.illumination = oal_core::energy::schedule(&ecl, &[E], sc.horizon);
+    let e = run_with(&sc, |_| run_local());
+    assert!(times(&e, RecordKind::PayloadShed, E).is_empty());
+    let capped: Vec<(Time, u64)> = e
+        .ledger()
+        .of_kind(RecordKind::DischargeCapped)
+        .map(|r| (r.time, r.bytes))
+        .collect();
+    assert_eq!(capped.first(), Some(&(Time::ZERO, 1)), "{capped:?}");
+    assert_eq!(capped.last().map(|c| c.1), Some(0), "{capped:?}");
+    let d = diag(&e);
+    assert_eq!((d.reserve_crossings, d.bus_safe_entries), (0, 0));
+    assert!(d.reserve_s >= 20.0 - 1e-6, "{}", d.reserve_s);
+    let m = mission_reserve_s(&e, &sc);
+    assert!(close(m, d.reserve_s), "{m} {}", d.reserve_s);
+}
+
+/// Bus safe counts too: a store that starts below its bus reserve is in bus safe (and shed) at
+/// time zero; the mission spans start there and agree with `reserve_s`.
+#[test]
+fn mission_reserve_time_counts_bus_safe_as_the_diagnostics_do() {
+    let mut sc = base();
+    sc.nodes[0].hardware.solar_mw = 400_000_000;
+    let mut p = PowerParams::from_hardware(&sc.nodes[0].hardware);
+    p.initial_uj = 18_000_000_000;
+    p.bus_reserve_ppm = 100_000;
+    p.bus_margin_ppm = 50_000;
+    p.payload_margin_ppm = 10_000;
+    p.dwell = Dur::secs(2);
+    sc.energy.nodes.push(NodeEnergy {
+        asset: E,
+        power: Some(p),
+        thermal: None,
+    });
+    let e = run_with(&sc, |_| run_local());
+    assert_eq!(times(&e, RecordKind::BusSafeEntered, E), vec![Time::ZERO]);
+    let cleared = times(&e, RecordKind::BusSafeCleared, E);
+    assert_eq!(cleared.len(), 1);
+    let d = diag(&e);
+    assert_eq!(d.bus_safe_entries, 1);
+    let m = mission_reserve_s(&e, &sc);
+    assert!(close(m, d.reserve_s), "{m} {}", d.reserve_s);
+    assert!(m >= cleared[0].0 as f64 / 1e6);
+}

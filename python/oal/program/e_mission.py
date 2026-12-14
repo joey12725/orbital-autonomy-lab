@@ -495,10 +495,20 @@ DIAGNOSTICS = {
     "on_time_share_all": ("mission", "on_time_share_all"),
     "outside_moved": ("mission", "outside_moved"),
     "outside_unfinished": ("mission", "outside_unfinished"),
+    # Time at an energy reserve (any power latch: payload shed, bus safe, discharge cap at
+    # level 1 or more) and time thermally throttled, kept apart (section 6 diagnostics).
     "reserve_time_island_cut_s": ("mission", "reserve_time", "island_cut_s"),
     "reserve_time_fleet_incident_s": ("mission", "reserve_time", "fleet_incident_s"),
     "throttle_time_island_cut_s": ("mission", "throttle_time", "island_cut_s"),
     "throttle_time_fleet_incident_s": ("mission", "throttle_time", "fleet_incident_s"),
+    # The split scorer's island diagnostics over the whole run: reserve, thermal throttling and
+    # other derating (faults, operating modes), separately, and bus-safe entries apart from
+    # payload sheds (reserve crossings).
+    "reserve_s_island_run": ("diagnostics", "reserve_s"),
+    "thermal_throttle_s_island_run": ("diagnostics", "thermal_throttle_s"),
+    "derate_s_island_run": ("diagnostics", "derate_s"),
+    "reserve_crossings_island": ("diagnostics", "reserve_crossings"),
+    "bus_safe_entries_island": ("diagnostics", "bus_safe_entries"),
     "harvested_j_fleet_incident": ("mission", "fleet_energy_incident", "harvested_j"),
     "curtailed_j_fleet_incident": ("mission", "fleet_energy_incident", "curtailed_j"),
     "deficit_j_fleet_incident": ("mission", "fleet_energy_incident", "deficit_j"),
@@ -517,6 +527,41 @@ DIAGNOSTICS = {
 def diagnostics(rows: Sequence[Mapping]) -> dict[str, dict[str, float]]:
     """Per-arm means of the section 6 diagnostics (simulated)."""
     return {k: mean_by_arm(rows, p) for k, p in DIAGNOSTICS.items()}
+
+
+# The power and heat columns of the report's diagnostics table, in order: time at reserve and
+# time thermally throttled are separate columns, never summed.
+RESOURCE_COLUMNS = (
+    ("reserve_time_island_cut_s", "island at reserve in cut, s"),
+    ("throttle_time_island_cut_s", "island thermally throttled in cut, s"),
+    ("reserve_s_island_run", "island at reserve, run, s"),
+    ("thermal_throttle_s_island_run", "island thermally throttled, run, s"),
+    ("derate_s_island_run", "island other derating, run, s"),
+    ("reserve_crossings_island", "payload sheds"),
+    ("bus_safe_entries_island", "bus-safe entries"),
+    ("thermal_trips", "thermal trips"),
+    ("min_reserve_margin_ppm_island", "min island reserve margin, ppm"),
+    ("peak_temp_mk_island", "peak island temperature, mK"),
+)
+
+
+def diagnostics_table(diag: Mapping[str, Mapping[str, float]]) -> str:
+    """The power and heat diagnostics, one row per arm (means over parents, simulated)."""
+    arms = sorted({a for col, _ in RESOURCE_COLUMNS for a in diag.get(col, {})})
+    if not arms:
+        return "<p>No diagnostics.</p>"
+
+    def fmt(v: float | None) -> str:
+        return "—" if v is None else f"{v:,.1f}"
+
+    head = "<th>Arm</th>" + "".join(f"<th class=num>{escape(t)}</th>" for _, t in RESOURCE_COLUMNS)
+    body = "".join(
+        f"<tr><td>{escape(a)}</td>"
+        + "".join(f"<td class=num>{fmt(diag.get(c, {}).get(a))}</td>" for c, _ in RESOURCE_COLUMNS)
+        + "</tr>"
+        for a in arms
+    )
+    return f"<div class=table-wrap><table><tr>{head}</tr>{body}</table></div>"
 
 
 def asset_examples(rows: Sequence[Mapping]) -> dict[str, dict | None]:
@@ -817,6 +862,12 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         "<div class=table-wrap><table><tr><th>Parent</th>"
         + "".join(f"<th>{escape(a)}</th>" for a in arms_present)
         + f"</tr>{cm_rows}</table></div></section>"
+        "<section><h2>Power and heat diagnostics <span class='ev ev-simulated'>simulated</span>"
+        "</h2><p>Mean over parents per arm. Time at reserve counts any power latch holding the "
+        "payload off (payload shed, bus safe, discharge cap at level 1 or more), once per node; "
+        "time thermally throttled and other derating are separate.</p>"
+        + diagnostics_table(analysis["diagnostics"])
+        + "</section>"
         "<section><h2>Asset-level examples</h2><pre>"
         + escape(json.dumps(analysis["examples"], indent=1))
         + "</pre></section>"
