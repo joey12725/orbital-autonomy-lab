@@ -81,6 +81,7 @@ fn lose(sc: &mut Scenario, from: u32, to: u32, kind: MsgKind, effect: InjectionE
             job: Some(JobId(1)),
             attempt: Some((AssetId(E), 1)),
             nth: 0,
+            custody: None,
         },
         effect,
         probability_ppm: 1_000_000,
@@ -278,8 +279,21 @@ fn a_delayed_receipt_arrives_late_and_counts() {
 
 #[test]
 fn an_offer_deny_loop_is_a_zero_time_cycle() {
-    let mut sc = pair(60, false, 0, 700).build();
-    // D advertises a free slot but can never store an input, so it denies every offer.
+    // D can store job 2's 500-byte input but never job 1's 5 MB one. D takes job 2 at 0 s;
+    // with room left for another input as small, it still advertises a spare slot when it
+    // denies job 1 at 1 s. A holder backs off from such a worker for `receipt_timeout`, so the
+    // loop needs a zero back-off: then E offers job 1 again at the same instant, D denies it
+    // again, and the engine stops the episode. (Before the storage-honest advert and the
+    // back-off, a worker that could never store any input looped like this on its own.)
+    let mut b = pair(60, false, 0, 700);
+    b.job(2, E, Time::ZERO, Time::secs(630), 500, 1_000);
+    let mut sc = b.build();
+    sc.jobs
+        .iter_mut()
+        .find(|j| j.id == JobId(1))
+        .unwrap()
+        .release = Time::secs(1);
+    sc.protocol.receipt_timeout = Dur::ZERO;
     sc.nodes
         .iter_mut()
         .find(|n| n.asset == AssetId(D))
@@ -290,7 +304,7 @@ fn an_offer_deny_loop_is_a_zero_time_cycle() {
     };
     match run(&sc, always_offer) {
         Err(EngineError::ZeroTimeCycle { time, round }) => {
-            assert_eq!(time, Time::ZERO);
+            assert_eq!(time, Time::secs(1));
             assert!(round >= sc.limits.cycle_check_after);
         }
         other => panic!(

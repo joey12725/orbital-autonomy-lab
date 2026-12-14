@@ -254,6 +254,7 @@ fn executed_off_island(receipt_lost: bool) -> Scenario {
                 job: Some(JobId(1)),
                 attempt: Some((AssetId(D1), 1)),
                 nth: 0,
+                custody: None,
             },
             effect: InjectionEffect::Drop,
             probability_ppm: 1_000_000,
