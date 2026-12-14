@@ -28,6 +28,14 @@ pub enum MsgKind {
     Result,
     Query,
     Reply,
+    /// A ground command, see [`crate::command`].
+    Command,
+    /// A satellite's report on the commands it has received.
+    CommandStatus,
+    /// A satellite's dated health summary for ground.
+    Health,
+    /// A satellite's compressed incident record for ground.
+    Incident,
 }
 
 /// A bounded, expiring capacity advertisement as sent.
@@ -146,6 +154,10 @@ pub enum Payload {
         status: ReplyStatus,
         advert: AdvertMsg,
     },
+    Command(crate::command::CommandMsg),
+    CommandStatus(crate::command::StatusMsg),
+    Health(crate::operator::HealthReport),
+    Incident(crate::operator::IncidentReport),
 }
 
 impl Payload {
@@ -160,6 +172,10 @@ impl Payload {
             Payload::Result { .. } => MsgKind::Result,
             Payload::Query { .. } => MsgKind::Query,
             Payload::Reply { .. } => MsgKind::Reply,
+            Payload::Command(_) => MsgKind::Command,
+            Payload::CommandStatus(_) => MsgKind::CommandStatus,
+            Payload::Health(_) => MsgKind::Health,
+            Payload::Incident(_) => MsgKind::Incident,
         }
     }
 
@@ -177,7 +193,11 @@ impl Payload {
                 custody: Custody::Input(a) | Custody::Result(a),
                 ..
             } => Some(a),
-            Payload::Advert(_) => None,
+            Payload::Advert(_)
+            | Payload::Command(_)
+            | Payload::CommandStatus(_)
+            | Payload::Health(_)
+            | Payload::Incident(_) => None,
         }
     }
 

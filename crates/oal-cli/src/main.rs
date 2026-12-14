@@ -117,6 +117,9 @@ struct Output<'a> {
     digests: &'a oal_scenario::Digests,
     params: &'a std::collections::BTreeMap<String, i64>,
     summary: oal_eval::Summary,
+    /// Incident scores, when the scenario has operations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    incident: Option<oal_eval::incident::IncidentSummary>,
 }
 
 fn open(dir: &Path, name: &str) -> Result<BufWriter<File>, String> {
@@ -131,7 +134,12 @@ fn run(a: Args) -> Result<String, String> {
         oal_policy::by_name(p).ok_or_else(|| {
             format!(
                 "unknown policy `{p}`; known: {}",
-                oal_policy::NAMES.join(", ")
+                oal_policy::NAMES
+                    .iter()
+                    .chain(&oal_policy::INCIDENT_NAMES)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         })?;
         loaded.policy = oal_scenario::PolicySpec {
@@ -200,6 +208,7 @@ fn run(a: Args) -> Result<String, String> {
         digests: &loaded.digests,
         params: &loaded.params,
         summary: oal_eval::summarize(&engine),
+        incident: oal_eval::incident::summarize(&engine),
     };
     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())
 }
@@ -252,5 +261,31 @@ mod tests {
         let out: serde_json::Value = serde_json::from_str(&run(a).unwrap()).unwrap();
         assert_eq!(out["summary"]["split_delivered"], 10);
         assert_eq!(out["params"]["return_window_s"], 10);
+    }
+
+    #[test]
+    fn runs_job42_with_a_hidden_case_and_reports_incident_scores() {
+        let a = args("run m.toml --policy query-deadline --set hidden=late").unwrap();
+        let a = Args {
+            manifest: oal_scenario::scenarios_dir().join("job42.toml"),
+            ..a
+        };
+        let out: serde_json::Value = serde_json::from_str(&run(a).unwrap()).unwrap();
+        let inc = &out["incident"];
+        // The deadline rule's copy to F is staged at minute 119 and credited at 02:00:26.
+        assert_eq!(inc["delivery"]["first_staged_s"]["42"], 7140.0);
+        assert_eq!(inc["delivery"]["credited_at_s"]["42"], 7226.0);
+        assert_eq!(inc["reconciliation"]["rejected_stale_commands"], 1);
+        assert_eq!(inc["operator"]["review_requests"], 1);
+        // The split fixture has no operations and prints no incident block.
+        let split = Args {
+            manifest: oal_scenario::scenarios_dir().join("split24.toml"),
+            policy: Some("greedy_pull".into()),
+            seed: 1,
+            sets: vec![],
+            trace: None,
+        };
+        let out: serde_json::Value = serde_json::from_str(&run(split).unwrap()).unwrap();
+        assert!(out.get("incident").is_none());
     }
 }

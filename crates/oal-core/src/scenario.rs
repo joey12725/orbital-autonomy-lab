@@ -311,6 +311,12 @@ pub enum FaultEffect {
     LinkEnable { peer: AssetId, enabled: bool },
     /// A protective controller changes mode and configuration generation.
     Mode { mode: Mode, config_gen: u32 },
+    /// The payload worker stops making progress. A transient stall is cleared by the protective
+    /// controller's reset; a persistent one survives it. See [`crate::protect`].
+    Stall { persistent: bool },
+    /// The node's payload computer reboots: running work loses its progress, durably committed
+    /// work survives, and the worker is unavailable for `down`.
+    Reboot { down: Dur },
 }
 
 /// The semantic identity of a message, independent of transport numbering.
@@ -332,6 +338,9 @@ pub enum InjectionEffect {
     Drop,
     /// The message arrives this much later than propagation alone.
     Delay(Dur),
+    /// The message arrives, and a copy under a fresh transport sequence arrives this much
+    /// later than the original.
+    Duplicate(Dur),
 }
 
 /// A message loss or delay keyed by sender and semantic identity. Invisible to the sender.
@@ -397,6 +406,10 @@ pub struct Scenario {
     pub private: Private,
     pub scoring: Scoring,
     pub limits: Limits,
+    /// Operations: protective controller, recovery procedure, ground orders, the operator's
+    /// provisioned records and return-window plans.
+    #[serde(default)]
+    pub ops: crate::ops::OpsSpec,
 }
 
 impl Scenario {
@@ -416,6 +429,7 @@ impl Scenario {
             private: Private::default(),
             scoring: Scoring::default(),
             limits: Limits::default(),
+            ops: crate::ops::OpsSpec::default(),
         }
     }
 
@@ -495,6 +509,7 @@ impl Scenario {
                 return Err(format!("fault names missing node {}", f.node));
             }
         }
+        self.ops.validate(self)?;
         if self.protocol.lease == 0 {
             return Err("protocol lease must allow at least one copy".into());
         }

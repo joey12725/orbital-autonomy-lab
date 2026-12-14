@@ -60,7 +60,8 @@ impl Kernel {
             | Event::Fault { node, .. }
             | Event::Release { node, .. }
             | Event::Timer { node, .. }
-            | Event::Apply { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
+            | Event::Apply { node, .. }
+            | Event::OpsApply { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
             Event::TxDone { link, .. }
             | Event::WindowClose { link, .. }
             | Event::SlotEdge { link, .. }

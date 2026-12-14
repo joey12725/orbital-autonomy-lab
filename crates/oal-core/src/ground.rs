@@ -13,6 +13,12 @@ use crate::world::Credit;
 
 impl Kernel {
     pub(crate) fn ground_on_message(&mut self, n: NodeIx, msg: Message) {
+        if matches!(
+            msg.payload,
+            Payload::CommandStatus(_) | Payload::Health(_) | Payload::Incident(_)
+        ) {
+            return self.operator_on_report(n, msg);
+        }
         let Payload::Result {
             attempt,
             model_version,
@@ -62,6 +68,7 @@ impl Kernel {
         rec.observers = vec![self.asset(n)];
         let seq = self.log(rec);
         let prev = self.cause.replace(seq);
+        self.operator_on_result(n, attempt, outcome);
         self.send(
             n,
             msg.from,
