@@ -114,13 +114,25 @@ def test_run_d_uses_the_common_layer_and_its_modes():
     assert 'program_init d "calibrate harness pilot"' in text
     assert "program_require_clean" in text and "PROGRAM_SPLIT=eval" in text
     assert "program/d/$PROGRAM_SPLIT/$mode" in text
-    for bad in (["dev"], ["eval"], ["pilot", "--parents", "3"]):
+    # dev and eval are the unified arguments run_all.sh passes (dev is calibrate, eval is the
+    # pilot at OAL_D_SEEDS's tier); only refusals are run here, so nothing is built or trained.
+    assert "dev) mode=calibrate ;;" in text and "mode=pilot" in text
+    for bad, seeds in (
+        (["bogus"], None),
+        (["pilot", "--parents", "3"], None),
+        (["eval", "--parents", "3"], None),
+        (["dev", "--workers", "x"], None),
+        (["eval"], "3101,3104"),
+    ):
+        env = {"PATH": "/usr/bin:/bin", "OAL_PYTHON": "/bin/true"}
+        if seeds:
+            env["OAL_D_SEEDS"] = seeds
         r = subprocess.run(
             ["bash", str(RUN_D), *bad],
             check=False,
             capture_output=True,
             text=True,
-            env={"PATH": "/usr/bin:/bin", "OAL_PYTHON": "/bin/true"},
+            env=env,
         )
         assert r.returncode == 2, (bad, r.stderr)
 
