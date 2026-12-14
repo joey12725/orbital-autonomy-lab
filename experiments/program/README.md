@@ -12,7 +12,7 @@ One runner per experiment, all with the same arguments, environment and output l
 ```sh
 experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
 experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
-experiments/program/run_e.sh dev|eval [--workers N] [--parents N]   # Experiment E, section 6
+experiments/program/run_e.sh dev|eval [--workers N] [--parents N] [--arms SEL] [--max-rss-gb G]   # Experiment E
 ```
 
 - `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
@@ -45,7 +45,7 @@ seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run not
 | --- | --- | --- |
 | `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
-| `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, trajectories and timing, `analysis.json`, `report.html` |
+| `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
 
 ## Experiment A (rule policies during a split)
 
@@ -225,5 +225,18 @@ sensitivities, diagnostics). The generator is `crates/oal-scenario/src/mission_g
 driver `crates/oal-eval/src/mission.rs`. The study's frozen cohort is the jobs released to the
 affected arc's compute nodes in [cut start, cut end): `Summary.cohort` less the island work
 still pending at the cut start and less jobs released exactly at the cut end
-(`crates/oal-conformance/tests/mission.rs` checks the relation). An E1 arm holds about 2.4 GiB
-at peak, so size `--workers` to free memory.
+(`crates/oal-conformance/tests/mission.rs` checks the relation).
+
+- **Periodic rule (amendment 7).** One common 24-cycle warm-up for every arm; convergence is
+  recorded from cycle 8 and judged on cycles 22-24 (charge, temperature, pending work, no
+  growth at all of the unresolved count, no bus violation). A contrast is eligible only if all
+  its arms converged on all eight development parents and has a verdict only if they converged
+  on all 64 evaluation parents; parents are never dropped. The same differences after exactly 24
+  cycles over every parent are always reported, 95% descriptive, as exploratory. The eval
+  analysis reads `runs/program/e/dev/` of the same build for eligibility.
+- **Tiers.** `--arms all|e1|E1-nominal-1.00,E1-nominal-1.25`: the drop order's tiers, the only
+  selections a scored run accepts. The three-contrast correction (98.33%) is kept in every tier.
+- **Memory.** An E1 arm holds about 2.4 GiB at peak. `oal-mission` runs the heaviest arm alone,
+  measures its peak and admits at most `budget / peak` arms at once (`--max-rss-gb`, never more
+  than the memory available at start less 5 GiB for the host).
+- **Provenance.** Every row carries the run fingerprint; a resume refuses a row of another run.

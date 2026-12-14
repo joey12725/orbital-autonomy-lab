@@ -31,13 +31,13 @@
 //!
 //! ## Warm-up
 //!
-//! E1 starts every satellite at `initial_fraction` and runs whole periods with all state carried
-//! forward. The warm-up length is one rung of `warm_ladder`: all six E1 arms of a parent run at
-//! the lowest rung, and the parent climbs a rung only when one of them has not converged at the
-//! incident (the last `consecutive` cycle checks within tolerance). So the warm-up is at least
-//! `min_cycles`, stops at `max_cycles`, and is the same for every E1 arm of a parent, which
-//! keeps the incident time and exogenous inputs paired across arms. The committed Experiment E
-//! ladder is the single rung 24 (see `scenarios/mission-e.toml`).
+//! E1 starts every satellite at `initial_fraction` and runs `warm_cycles` whole periods with all
+//! state carried forward. Every E1 arm of every parent warms for the same number of periods,
+//! which keeps the incident time and exogenous inputs paired across arms (amendment 7 of the
+//! protocol: `warm_ladder = [24]`, one common rung, never a shortened warm-up). The warm-up is
+//! the convergence cap `max_cycles`; convergence is assessed at every boundary from
+//! `min_cycles` on and judged at the incident on the last `consecutive` cycles
+//! (`oal_eval::mission::assess`).
 //!
 //! ## Cold starts
 //!
@@ -113,7 +113,8 @@ pub struct ConvergenceConfig {
     pub temp_tol_k: f64,
     /// Largest change of aggregate pending work, fraction of one cycle's offered work.
     pub pending_tol: f64,
-    /// Largest growth of unresolved transactions, fraction of one cycle's offered jobs.
+    /// Largest growth of unresolved transactions, fraction of one cycle's offered jobs. The
+    /// amended protocol requires 0: the unresolved count may not grow at all.
     pub backlog_tol: f64,
 }
 
@@ -156,11 +157,10 @@ pub struct MissionConfig {
     pub post_s: u64,
     /// Background jobs are due this long after release.
     pub background_deadline_s: u64,
-    /// E1 warm-up of [`generate`], whole periods. The runner sets it to each rung of
-    /// `warm_ladder` in turn.
+    /// E1 warm-up of [`generate`], whole periods; equal to the convergence cap.
     pub warm_cycles: u32,
-    /// E1 warm-up rungs, ascending. All six E1 arms of a parent run at one rung; the parent moves
-    /// to the next rung only when one of them has not converged at the incident.
+    /// E1 warm-up rungs. The amended protocol allows exactly one, `[warm_cycles]`: one common
+    /// warm-up for every arm, so pairing is preserved and no parent climbs to a longer one.
     pub warm_ladder: Vec<u32>,
     pub tick_s: u64,
     pub incident_tick_s: u64,
@@ -168,8 +168,6 @@ pub struct MissionConfig {
     pub buffer_slots: u8,
     pub terminals: u8,
     pub storage_bytes: u64,
-    /// Placement rule when no frozen R* is supplied.
-    pub placement: String,
     /// E1 and E2 initial charge, fraction of installed capacity.
     pub initial_fraction: f64,
     /// E3 initial charge, fraction of the original sampled capacity.
@@ -257,13 +255,6 @@ impl Config {
         &self.fleet
     }
 
-    /// The same configuration with an E1 warm-up of `k` periods (one rung of the ladder).
-    pub fn with_warm(&self, k: u32) -> Config {
-        let mut c = self.clone();
-        c.mission.warm_cycles = k;
-        c
-    }
-
     fn check(&self) -> Result<(), String> {
         let m = &self.mission;
         if m.planes == 0 || m.per_plane < 3 {
@@ -304,17 +295,22 @@ impl Config {
         if m.convergence.consecutive == 0 || m.convergence.max_cycles < m.convergence.min_cycles {
             return Err("convergence needs consecutive >= 1 and max >= min".into());
         }
-        if m.warm_cycles > m.convergence.max_cycles {
-            return Err("warm_cycles exceeds the convergence cap".into());
+        if m.warm_cycles != m.convergence.max_cycles || m.warm_cycles < m.convergence.min_cycles {
+            return Err("the warm-up must be the convergence cap, at least min_cycles".into());
         }
-        if m.warm_ladder.is_empty()
-            || m.warm_ladder.windows(2).any(|w| w[0] >= w[1])
-            || m.warm_ladder[0] < m.convergence.min_cycles
-            || *m.warm_ladder.last().expect("nonempty") > m.convergence.max_cycles
-        {
+        if m.warm_ladder != [m.warm_cycles] {
             return Err(
-                "warm_ladder must ascend from at least min_cycles to at most max_cycles".into(),
+                "warm_ladder must be the single common rung [warm_cycles]: every arm warms \
+                 for the same number of periods"
+                    .into(),
             );
+        }
+        let c = &m.convergence;
+        if [c.soc_tol, c.temp_tol_k, c.pending_tol, c.backlog_tol]
+            .iter()
+            .any(|x| !x.is_finite() || *x < 0.0)
+        {
+            return Err("convergence tolerances must be finite and nonnegative".into());
         }
         Ok(())
     }
@@ -1149,29 +1145,48 @@ pub fn generate(cfg: &Config, parent: &Parent, arm: Arm) -> Result<MissionEpisod
     })
 }
 
-/// Resolves the frozen placement rule: the `spec` (or `policy`) string of
-/// `experiments/program/frozen/rstar.json` when that file exists, else the configuration's
-/// default. Returns the rule and where it came from.
-pub fn placement_rule(cfg: &Config, frozen: &Path) -> Result<(String, String), String> {
-    if frozen.exists() {
-        let text =
-            std::fs::read_to_string(frozen).map_err(|e| format!("{}: {e}", frozen.display()))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", frozen.display()))?;
-        for key in ["spec", "policy", "rstar", "name"] {
-            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                return Ok((s.to_string(), format!("{}#{key}", frozen.display())));
-            }
-        }
+/// The schema of Experiment A's frozen-rule record, `experiments/program/frozen/rstar.json`.
+pub const RSTAR_SCHEMA: &str = "oal.program.a.rstar/1";
+
+/// The frozen strongest rule R*, as Experiment A froze it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenRule {
+    /// The full policy specification under the record's `rstar` key, parameters included.
+    pub spec: String,
+    /// The record's path.
+    pub source: PathBuf,
+    /// BLAKE3 of the record's bytes.
+    pub file_digest: Digest,
+}
+
+/// Reads R* from Experiment A's frozen record: its `rstar` key, under schema [`RSTAR_SCHEMA`].
+/// There is no default and no fallback: a missing file, another schema, or a missing or empty
+/// `rstar` is an error, so no Experiment E row can be made under an unfrozen rule.
+pub fn frozen_rule(frozen: &Path) -> Result<FrozenRule, String> {
+    let bytes = std::fs::read(frozen).map_err(|e| {
+        format!(
+            "{}: {e} (the frozen R* is written by run_a.sh dev; Experiment E has no default rule)",
+            frozen.display()
+        )
+    })?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", frozen.display()))?;
+    if v.get("schema").and_then(|s| s.as_str()) != Some(RSTAR_SCHEMA) {
         return Err(format!(
-            "{} names no rule under spec, policy, rstar or name",
+            "{}: expected schema {RSTAR_SCHEMA}",
             frozen.display()
         ));
     }
-    Ok((
-        cfg.mission.placement.clone(),
-        "mission config default (no frozen R* file)".into(),
-    ))
+    let spec = v
+        .get("rstar")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{}: no `rstar` specification", frozen.display()))?;
+    Ok(FrozenRule {
+        spec: spec.to_string(),
+        source: frozen.to_path_buf(),
+        file_digest: Digest(*blake3::hash(&bytes).as_bytes()),
+    })
 }
 
 #[cfg(test)]
@@ -1222,6 +1237,57 @@ mod tests {
             .map(|x| (x.at.0 / 1_000_000, x.sunlit_ppm))
             .collect();
         assert_eq!(at, vec![(0, 0), (1700, PPM), (5300, 0), (7400, PPM)]);
+    }
+
+    #[test]
+    fn the_frozen_rule_has_no_default_and_no_fallback() {
+        let dir = std::env::temp_dir().join(format!("oal-rstar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let missing = frozen_rule(&dir.join("absent.json")).unwrap_err();
+        assert!(missing.contains("no default rule"), "{missing}");
+        let other = file("other.json", r#"{"schema": "x/1", "rstar": "edf_pull"}"#);
+        assert!(frozen_rule(&other).unwrap_err().contains("schema"));
+        // The old reader accepted `spec`, `policy` or `name`; only `rstar` is the frozen rule.
+        let named = file(
+            "named.json",
+            r#"{"schema": "oal.program.a.rstar/1", "spec": "greedy_pull", "name": "x"}"#,
+        );
+        assert!(frozen_rule(&named).unwrap_err().contains("rstar"));
+        let empty = file(
+            "empty.json",
+            r#"{"schema": "oal.program.a.rstar/1", "rstar": " "}"#,
+        );
+        assert!(frozen_rule(&empty).is_err());
+        let spec = "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]";
+        let text = format!(r#"{{"schema": "oal.program.a.rstar/1", "rstar": "{spec}"}}"#);
+        let good = file("good.json", &text);
+        let r = frozen_rule(&good).unwrap();
+        assert_eq!(r.spec, spec, "the full specification, parameters included");
+        assert_eq!(
+            r.file_digest,
+            Digest(*blake3::hash(text.as_bytes()).as_bytes())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_warm_up_is_one_common_rung_at_the_cap() {
+        let text =
+            std::fs::read_to_string(crate::scenarios_dir().join("mission-small.toml")).unwrap();
+        let base = crate::scenarios_dir();
+        assert!(Config::parse(&text, &base).is_ok());
+        let ladder = text.replace("warm_ladder = [4]", "warm_ladder = [4, 6]");
+        assert_ne!(ladder, text);
+        assert!(Config::parse(&ladder, &base)
+            .unwrap_err()
+            .contains("single common rung"));
+        let short = text.replace("warm_cycles = 4", "warm_cycles = 3");
+        assert!(Config::parse(&short, &base).unwrap_err().contains("cap"));
     }
 
     #[test]

@@ -38,11 +38,9 @@ return_window_s = 300
 return_fraction_ppm = 900000
 post_s = 600
 background_deadline_s = 11400
-# E1 warm-up. The runner can climb a ladder of rungs per parent until all six E1 arms have
-# converged at the incident (see `mission_gen`). On the development parents most tight and
-# 0.75 arms had not converged by cycle 8, so a ladder such as [8, 24] would cost 32 cycles
-# for nearly every parent: the committed ladder is the single 24-cycle rung (convergence is
-# still assessed at every boundary from cycle 8 and reported). warm_cycles is the first rung.
+# E1 warm-up (amendment 7): one common 24-cycle warm-up for every arm, so the incident time and
+# the exogenous inputs stay paired; never shortened. Convergence is recorded from cycle 8 and
+# judged on cycles 22, 23 and 24 (see [mission.convergence]).
 warm_cycles = 24
 warm_ladder = [24]
 tick_s = 300
@@ -51,13 +49,18 @@ decision_delay_us = 10000
 buffer_slots = 1
 terminals = 6
 storage_bytes = 100_000_000_000
-placement = "greedy_pull"
 initial_fraction = 0.9
 equal_energy_fraction = 0.675
 battery_factors = [0.75, 1.0, 1.25]
 # 110 kW / 160 kW: the tight family's compute cooling. Relay cooling is unchanged.
 tight_compute_cooling_factor = 0.6875
 
+# The periodic-state rule of section 6 as amended (amendment 7): an arm is converged when
+# cycles 22, 23 and 24 each have a maximum per-node charge change below 0.005 of installed
+# capacity, a maximum per-node temperature change below 0.5 K, an absolute pending-work change
+# below 0.01 of one cycle's offered work, an unresolved count that does not grow (tolerance 0)
+# and no bus violation. Placement has no default here: it is the frozen R* of
+# experiments/program/frozen/rstar.json, read by `oal-mission`.
 [mission.convergence]
 min_cycles = 8
 max_cycles = 24
@@ -65,7 +68,7 @@ consecutive = 3
 soc_tol = 0.005
 temp_tol_k = 0.5
 pending_tol = 0.01
-backlog_tol = 0.01
+backlog_tol = 0.0
 
 # Per-kind constants the sampler lacks, in the [scenario.energy.kinds] format. Synthetic.
 # cooling_kw from the fleet is read as rejection at the hot limit: G = cooling / (hot - sink).
