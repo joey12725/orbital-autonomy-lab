@@ -1,0 +1,20 @@
+oal.record/1 placement trigger=advert now=1500.000000s due=1500.000000s
+self mode=limited gen=18 workers=1 busy=0 queue=0 backlog=unbounded service=unbounded throttle=0.000000 soc=- reserve=0.200000 temp=- hot_limit=0mK storage_free=99700000000B terminals_free=2 staged=0 unplaced=1 lease=2 payload=122718286mW radio=0mW
+job j0 value=1 deadline=7230.000000s input=300000000B result=60000000B work=1.000000 held_since=0.000000s copies=1
+attempt at=self sent=0.000000s state=denied evidence=720.000000s query_pending=0
+attempt at=p0 sent=900.000000s state=unknown evidence=900.000000s query_pending=0
+peer p0 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=900.000000s age=600.000000s received=900.000000s workers=1 spare=1 queue=0 reserved=1 backlog=0.000000s service=4200.000000s eta=- hops=0) heard=900.000000s
+peer p1 link=up out=1000000B/s in=1000000B/s delay=0.000000s queued=0B inflight=0 pending=0 pending_bytes=0B advert(sampled=1500.000000s age=0.000000s received=1500.000000s workers=1 spare=2 queue=0 reserved=0 backlog=0.000000s service=4200.000000s eta=- hops=0) heard=1500.000000s
+forecast opens=7200.000000s closes=7230.000000s rate=3000000B/s issued=0.000000s
+forecast opens=12900.000000s closes=12930.000000s rate=3000000B/s issued=0.000000s
+event at=900.000000s decided p0 j0
+event at=900.000000s advert p0
+event at=900.000000s accepted p0 j0
+event at=1200.000000s input_sent p0 j0
+event at=1500.000000s link_up p1
+event at=1500.000000s receipt_timeout p0 j0
+event at=1500.000000s advert p1
+event at=1500.000000s decided j0
+option 0 offer p1 duplicate finish=6000.000000s staged=6060.000000s slack=10.000000s age=0.000000s energy=0uJ displaces=0
+option 1 query p0 finish=- staged=- slack=- age=600.000000s energy=0uJ displaces=0
+option 2 defer finish=- staged=- slack=- age=- energy=0uJ displaces=0

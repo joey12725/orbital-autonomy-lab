@@ -1,0 +1,978 @@
+{
+  "schema": "oal.obs/2",
+  "schema_digest": "oal.obs/2:125f7cea96baf15e",
+  "value_range": [
+    -1.0,
+    1.0
+  ],
+  "blocks": [
+    {
+      "name": "keys",
+      "dtype": "u64",
+      "shape": [
+        3
+      ],
+      "note": "routing only, never model input; filled from the DecisionKey beside the record",
+      "columns": [
+        {
+          "name": "episode",
+          "meaning": "episode index",
+          "scale": "raw"
+        },
+        {
+          "name": "node",
+          "meaning": "the deciding node's asset ID",
+          "scale": "raw"
+        },
+        {
+          "name": "seq",
+          "meaning": "node-local decision sequence number",
+          "scale": "raw"
+        }
+      ]
+    },
+    {
+      "name": "self_job",
+      "dtype": "f32",
+      "shape": [
+        105
+      ],
+      "columns": [
+        {
+          "name": "clock",
+          "meaning": "decision time from the scenario epoch",
+          "scale": "x/(|x|+k), x in us, k = 3600000000 us"
+        },
+        {
+          "name": "due_in",
+          "meaning": "time left to answer before the fallback applies",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "trigger_release",
+          "meaning": "trigger: a job was released into this node's hands",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_advert",
+          "meaning": "trigger: a neighbour's advert arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_worker_idle",
+          "meaning": "trigger: a local worker became idle",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_deny",
+          "meaning": "trigger: a peer declined an offer",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_receipt_timeout",
+          "meaning": "trigger: an expected receipt did not arrive",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_status_reply",
+          "meaning": "trigger: a status reply arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_query_timeout",
+          "meaning": "trigger: a status query went unanswered",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_retry_deadline",
+          "meaning": "trigger: the last feasible retry time is near",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_link_change",
+          "meaning": "trigger: a link came up or went down",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_continue",
+          "meaning": "trigger: the previous choice applied and more jobs wait",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "trigger_revalidate",
+          "meaning": "trigger: the previous choice could not be applied",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "mode_nominal",
+          "meaning": "own mode is nominal",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "mode_limited",
+          "meaning": "own mode is limited",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "mode_safe",
+          "meaning": "own mode is safe",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "config_gen",
+          "meaning": "configuration generation the node runs",
+          "scale": "n/(n+k), n in generations, k = 16 generations"
+        },
+        {
+          "name": "workers",
+          "meaning": "own workers",
+          "scale": "n/(n+k), n in workers, k = 4 workers"
+        },
+        {
+          "name": "busy",
+          "meaning": "own busy workers",
+          "scale": "n/(n+k), n in workers, k = 4 workers"
+        },
+        {
+          "name": "queue_len",
+          "meaning": "jobs in the local queue not yet started",
+          "scale": "n/(n+k), n in jobs, k = 16 jobs"
+        },
+        {
+          "name": "backlog_bounded",
+          "meaning": "1 when own backlog is finite; 0 when the worker is paused",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "backlog",
+          "meaning": "own remaining committed work at current speed; 0 when unbounded",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "service_bounded",
+          "meaning": "1 when own service time is finite; 0 when the worker is paused",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "service",
+          "meaning": "own service time for the job in hand; 0 when unbounded",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "throttle",
+          "meaning": "own compute speed relative to nominal",
+          "scale": "ppm/1e6, clamped to [0, 1]"
+        },
+        {
+          "name": "soc_present",
+          "meaning": "1 when state of charge is sensed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "soc",
+          "meaning": "state of charge; 0 when not sensed",
+          "scale": "ppm/1e6, clamped to [0, 1]"
+        },
+        {
+          "name": "reserve",
+          "meaning": "provisioned energy reserve",
+          "scale": "ppm/1e6, clamped to [0, 1]"
+        },
+        {
+          "name": "temp_present",
+          "meaning": "1 when heat-store temperature is sensed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "temp_margin",
+          "meaning": "hot limit minus heat-store temperature; 0 when not sensed",
+          "scale": "x/(|x|+k), x in mK, k = 10000 mK"
+        },
+        {
+          "name": "hot_limit",
+          "meaning": "provisioned hot limit, absolute",
+          "scale": "x/(|x|+k), x in mK, k = 300000 mK"
+        },
+        {
+          "name": "storage_free",
+          "meaning": "free storage",
+          "scale": "n/(n+k), n in B, k = 1000000000 B"
+        },
+        {
+          "name": "terminals_free",
+          "meaning": "free communication terminals",
+          "scale": "n/(n+k), n in terminals, k = 4 terminals"
+        },
+        {
+          "name": "staged_results",
+          "meaning": "results in custody awaiting return or forwarding",
+          "scale": "n/(n+k), n in results, k = 16 results"
+        },
+        {
+          "name": "unplaced",
+          "meaning": "jobs in hand awaiting placement, this one included",
+          "scale": "n/(n+k), n in jobs, k = 32 jobs"
+        },
+        {
+          "name": "lease",
+          "meaning": "most copies of one job this node may have outstanding",
+          "scale": "n/(n+k), n in copies, k = 4 copies"
+        },
+        {
+          "name": "payload_power",
+          "meaning": "payload draw of one busy worker",
+          "scale": "n/(n+k), n in mW, k = 100000 mW"
+        },
+        {
+          "name": "radio_power",
+          "meaning": "radio draw of one active transfer",
+          "scale": "n/(n+k), n in mW, k = 10000 mW"
+        },
+        {
+          "name": "route_known",
+          "meaning": "1 when a ground return is known (derived from forecasts and adverts)",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "route_via_peer",
+          "meaning": "1 when the best known return goes through a neighbour",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "route_hops",
+          "meaning": "hops to the best known return; 0 for own contact",
+          "scale": "n/(n+k), n in hops, k = 4 hops"
+        },
+        {
+          "name": "route_eta_in",
+          "meaning": "opening of the best known return, from now; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "job_value",
+          "meaning": "value of the job in hand",
+          "scale": "n/(n+k), n in value units, k = 10 value units"
+        },
+        {
+          "name": "deadline_in",
+          "meaning": "ground receipt deadline, from now",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "input_bytes",
+          "meaning": "input size",
+          "scale": "n/(n+k), n in B, k = 10000000 B"
+        },
+        {
+          "name": "result_bytes",
+          "meaning": "result size",
+          "scale": "n/(n+k), n in B, k = 10000000 B"
+        },
+        {
+          "name": "work",
+          "meaning": "work in micro-units of reference service",
+          "scale": "n/(n+k), n in micro-units, k = 1000000 micro-units"
+        },
+        {
+          "name": "held_age",
+          "meaning": "time since this node took custody of the input",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "copies_outstanding",
+          "meaning": "attempts neither denied nor complete",
+          "scale": "n/(n+k), n in copies, k = 4 copies"
+        },
+        {
+          "name": "forecast0_present",
+          "meaning": "1 when this forecast slot holds a contact",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "forecast0_opens_in",
+          "meaning": "contact opening, from now",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "forecast0_closes_in",
+          "meaning": "contact close, from now",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "forecast0_length",
+          "meaning": "contact length, close minus opening",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "forecast0_rate",
+          "meaning": "expected usable rate",
+          "scale": "n/(n+k), n in B/s, k = 1000000 B/s"
+        },
+        {
+          "name": "forecast0_issued_age",
+          "meaning": "time since the forecast was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "forecast1_present",
+          "meaning": "1 when this forecast slot holds a contact",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "forecast1_opens_in",
+          "meaning": "contact opening, from now",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "forecast1_closes_in",
+          "meaning": "contact close, from now",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "forecast1_length",
+          "meaning": "contact length, close minus opening",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "forecast1_rate",
+          "meaning": "expected usable rate",
+          "scale": "n/(n+k), n in B/s, k = 1000000 B/s"
+        },
+        {
+          "name": "forecast1_issued_age",
+          "meaning": "time since the forecast was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt0_present",
+          "meaning": "1 when this attempt slot holds an attempt",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_local",
+          "meaning": "1 for an attempt on this node's own worker",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_peer",
+          "meaning": "the worker's alias; 0 for a local attempt",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "attempt0_sent_age",
+          "meaning": "time since the attempt was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt0_unknown",
+          "meaning": "state: no evidence either way yet",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_confirmed",
+          "meaning": "state: the worker reported the input committed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_denied",
+          "meaning": "state: declined, input missing or transfer failed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_completed",
+          "meaning": "state: a result exists",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_evidence_present",
+          "meaning": "1 when any evidence has arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt0_evidence_age",
+          "meaning": "time since the last evidence; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt0_query_pending",
+          "meaning": "1 when a status query is outstanding",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_present",
+          "meaning": "1 when this attempt slot holds an attempt",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_local",
+          "meaning": "1 for an attempt on this node's own worker",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_peer",
+          "meaning": "the worker's alias; 0 for a local attempt",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "attempt1_sent_age",
+          "meaning": "time since the attempt was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt1_unknown",
+          "meaning": "state: no evidence either way yet",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_confirmed",
+          "meaning": "state: the worker reported the input committed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_denied",
+          "meaning": "state: declined, input missing or transfer failed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_completed",
+          "meaning": "state: a result exists",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_evidence_present",
+          "meaning": "1 when any evidence has arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt1_evidence_age",
+          "meaning": "time since the last evidence; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt1_query_pending",
+          "meaning": "1 when a status query is outstanding",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_present",
+          "meaning": "1 when this attempt slot holds an attempt",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_local",
+          "meaning": "1 for an attempt on this node's own worker",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_peer",
+          "meaning": "the worker's alias; 0 for a local attempt",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "attempt2_sent_age",
+          "meaning": "time since the attempt was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt2_unknown",
+          "meaning": "state: no evidence either way yet",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_confirmed",
+          "meaning": "state: the worker reported the input committed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_denied",
+          "meaning": "state: declined, input missing or transfer failed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_completed",
+          "meaning": "state: a result exists",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_evidence_present",
+          "meaning": "1 when any evidence has arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt2_evidence_age",
+          "meaning": "time since the last evidence; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt2_query_pending",
+          "meaning": "1 when a status query is outstanding",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_present",
+          "meaning": "1 when this attempt slot holds an attempt",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_local",
+          "meaning": "1 for an attempt on this node's own worker",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_peer",
+          "meaning": "the worker's alias; 0 for a local attempt",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "attempt3_sent_age",
+          "meaning": "time since the attempt was issued",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt3_unknown",
+          "meaning": "state: no evidence either way yet",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_confirmed",
+          "meaning": "state: the worker reported the input committed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_denied",
+          "meaning": "state: declined, input missing or transfer failed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_completed",
+          "meaning": "state: a result exists",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_evidence_present",
+          "meaning": "1 when any evidence has arrived",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "attempt3_evidence_age",
+          "meaning": "time since the last evidence; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "attempt3_query_pending",
+          "meaning": "1 when a status query is outstanding",
+          "scale": "0 or 1"
+        }
+      ]
+    },
+    {
+      "name": "peers",
+      "dtype": "f32",
+      "shape": [
+        4,
+        27
+      ],
+      "columns": [
+        {
+          "name": "present",
+          "meaning": "1 when this alias is a neighbour in the record",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "link_down",
+          "meaning": "link state: down",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "link_acquiring",
+          "meaning": "link state: acquiring",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "link_up",
+          "meaning": "link state: up",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "rate_out",
+          "meaning": "provisioned rate to the peer",
+          "scale": "n/(n+k), n in B/s, k = 1000000 B/s"
+        },
+        {
+          "name": "rate_in",
+          "meaning": "provisioned rate from the peer",
+          "scale": "n/(n+k), n in B/s, k = 1000000 B/s"
+        },
+        {
+          "name": "delay",
+          "meaning": "provisioned one-way propagation delay",
+          "scale": "x/(|x|+k), x in us, k = 1000000 us"
+        },
+        {
+          "name": "out_queue_bytes",
+          "meaning": "bytes still to send on accepted transfers",
+          "scale": "n/(n+k), n in B, k = 10000000 B"
+        },
+        {
+          "name": "inflight",
+          "meaning": "accepted transfers not yet receipted",
+          "scale": "n/(n+k), n in transfers, k = 4 transfers"
+        },
+        {
+          "name": "pending",
+          "meaning": "jobs assigned to the peer and not yet accepted",
+          "scale": "n/(n+k), n in jobs, k = 4 jobs"
+        },
+        {
+          "name": "pending_bytes",
+          "meaning": "input bytes of those pending jobs",
+          "scale": "n/(n+k), n in B, k = 10000000 B"
+        },
+        {
+          "name": "heard_present",
+          "meaning": "1 when anything has been heard from the peer",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "heard_age",
+          "meaning": "time since the peer was last heard; 0 when never",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "advert_present",
+          "meaning": "1 when a valid advert from the peer is held",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "advert_age",
+          "meaning": "time since the advert was sampled at the peer",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "advert_received_age",
+          "meaning": "time since the advert arrived here",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "workers",
+          "meaning": "advertised workers",
+          "scale": "n/(n+k), n in workers, k = 4 workers"
+        },
+        {
+          "name": "spare_slots",
+          "meaning": "advertised free input positions",
+          "scale": "n/(n+k), n in slots, k = 4 slots"
+        },
+        {
+          "name": "queue",
+          "meaning": "advertised committed inputs waiting for a worker",
+          "scale": "n/(n+k), n in jobs, k = 16 jobs"
+        },
+        {
+          "name": "reserved",
+          "meaning": "advertised accepted offers not yet committed",
+          "scale": "n/(n+k), n in offers, k = 4 offers"
+        },
+        {
+          "name": "backlog_bounded",
+          "meaning": "1 when the advertised backlog is finite; 0 when paused",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "backlog",
+          "meaning": "advertised remaining work at sample time; 0 when unbounded",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "service_bounded",
+          "meaning": "1 when the advertised service time is finite; 0 when paused",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "service",
+          "meaning": "advertised service time per reference job; 0 when unbounded",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "eta_present",
+          "meaning": "1 when the advert names a ground return",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "eta_in",
+          "meaning": "advertised ground return opening, from now; 0 when none",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "hops",
+          "meaning": "advertised hops to that return; 0 when the peer has the contact",
+          "scale": "n/(n+k), n in hops, k = 4 hops"
+        }
+      ]
+    },
+    {
+      "name": "history",
+      "dtype": "f32",
+      "shape": [
+        8,
+        29
+      ],
+      "columns": [
+        {
+          "name": "present",
+          "meaning": "1 when this row holds an event",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "age",
+          "meaning": "time since the event",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "kind_released",
+          "meaning": "event kind: released",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_started",
+          "meaning": "event kind: started",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_finished",
+          "meaning": "event kind: finished",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_offer_sent",
+          "meaning": "event kind: offer_sent",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_accepted",
+          "meaning": "event kind: accepted",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_denied",
+          "meaning": "event kind: denied",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_input_sent",
+          "meaning": "event kind: input_sent",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_input_committed",
+          "meaning": "event kind: input_committed",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_receipt",
+          "meaning": "event kind: receipt",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_receipt_timeout",
+          "meaning": "event kind: receipt_timeout",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_query_sent",
+          "meaning": "event kind: query_sent",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_status_reply",
+          "meaning": "event kind: status_reply",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_query_timeout",
+          "meaning": "event kind: query_timeout",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_retry_deadline",
+          "meaning": "event kind: retry_deadline",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_result_staged",
+          "meaning": "event kind: result_staged",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_result_sent",
+          "meaning": "event kind: result_sent",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_result_received",
+          "meaning": "event kind: result_received",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_link_up",
+          "meaning": "event kind: link_up",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_link_down",
+          "meaning": "event kind: link_down",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_advert",
+          "meaning": "event kind: advert",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_mode_change",
+          "meaning": "event kind: mode_change",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_throttle",
+          "meaning": "event kind: throttle",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "kind_decided",
+          "meaning": "event kind: decided",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "has_peer",
+          "meaning": "1 when the event names a neighbour",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "peer",
+          "meaning": "that neighbour's alias; 0 when none",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "has_job",
+          "meaning": "1 when the event names a job",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "is_job_in_hand",
+          "meaning": "1 when that job is the job in hand",
+          "scale": "0 or 1"
+        }
+      ]
+    },
+    {
+      "name": "candidates",
+      "dtype": "f32",
+      "shape": [
+        8,
+        18
+      ],
+      "columns": [
+        {
+          "name": "run_local",
+          "meaning": "action: commit the job to the local queue",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "offer",
+          "meaning": "action: offer the job to a peer",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "query",
+          "meaning": "action: ask a peer for an attempt's status",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "defer",
+          "meaning": "action: keep the job unplaced",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "procedure",
+          "meaning": "action: an approved procedure",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "target",
+          "meaning": "the peer the action targets; 0 when none",
+          "scale": "(alias+1)/4; 0 when absent"
+        },
+        {
+          "name": "duplicate",
+          "meaning": "1 for an offer made while another attempt is outstanding",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "procedure_id",
+          "meaning": "the procedure number; 0 when not a procedure",
+          "scale": "n/(n+k), n in procedures, k = 16 procedures"
+        },
+        {
+          "name": "finish_present",
+          "meaning": "1 when a finish time is estimated",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "finish_in",
+          "meaning": "estimated compute finish, from now; 0 when absent",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "staged_present",
+          "meaning": "1 when a staging time is estimated",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "staged_in",
+          "meaning": "estimated staging at the returning node, from now; 0 when absent",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "slack_present",
+          "meaning": "1 when the result is deliverable on current knowledge",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "slack",
+          "meaning": "deadline minus estimated ground receipt; 0 when absent",
+          "scale": "x/(|x|+k), x in us, k = 600000000 us"
+        },
+        {
+          "name": "info_age_present",
+          "meaning": "1 when the estimate used dated information",
+          "scale": "0 or 1"
+        },
+        {
+          "name": "info_age",
+          "meaning": "age of the oldest dated input the estimate used",
+          "scale": "x/(|x|+k), x in us, k = 60000000 us"
+        },
+        {
+          "name": "energy",
+          "meaning": "energy this node spends on the action",
+          "scale": "n/(n+k), n in uJ, k = 1000000000 uJ"
+        },
+        {
+          "name": "displaces_local",
+          "meaning": "1 when the action takes a local resource other work waits for",
+          "scale": "0 or 1"
+        }
+      ]
+    },
+    {
+      "name": "valid",
+      "dtype": "bool",
+      "shape": [
+        8
+      ],
+      "note": "true for each menu entry present; padding is false",
+      "columns": []
+    }
+  ]
+}
