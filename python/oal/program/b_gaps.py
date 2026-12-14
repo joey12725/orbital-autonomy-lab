@@ -1,0 +1,783 @@
+"""Experiment B analysis: lost-receipt communication-gap endurance (OAL-CPU-01, section 3).
+
+Reads the rows written by ``oal gaps run`` (one JSON line per episode) and produces:
+
+- **Table B1**: every cell's success count, denominator, simultaneous bounds, component
+  failures, review demand and duplicate effort (CSV, Markdown and HTML).
+- **Figure B1**: fixed-deadline panels, one per workload and relay regime, one curve per
+  policy, the 95% target and a marker at the end of each demonstrated range (SVG).
+- **Figure B2**: the same for return-aligned deadlines (SVG).
+- **Figure B3**: failure components by gap; a failed parent may count under several causes.
+- The longest demonstrated gap per policy, workload, relay and deadline mode.
+- The exact planning checks of the protocol and the statement of what is not licensed.
+
+A **cell** is one (policy, workload, relay, deadline mode, gap); there are
+4 x 2 x 2 x 2 x 6 = 192. Each cell gets a two-sided exact Clopper-Pearson interval at
+familywise confidence 0.95 with Bonferroni family size 192
+(:func:`oal.stats.gaps.simultaneous_bands`), and the range rule is
+:func:`oal.stats.gaps.longest_demonstrated_gap` at target 0.95.
+
+Development parents (seeds 200,000-200,029) are for integration and timing only. Their output
+is labelled as development throughout and is not a result of the study.
+
+Usage::
+
+    python -m oal.program.b_gaps ROWS.jsonl --out DIR [--allow-incomplete]
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import json
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from oal.stats.gaps import (
+    DEMONSTRATED,
+    GapRange,
+    clopper_pearson_interval,
+    longest_demonstrated_gap,
+    simultaneous_bands,
+)
+
+PROTOCOL = "OAL-CPU-01 section 3 (Experiment B)"
+POLICIES = ("trust", "retry_immediately", "query_first", "query_deadline")
+POLICY_LABELS = {
+    "trust": "Trust",
+    "retry_immediately": "Retry immediately",
+    "query_first": "Query first",
+    "query_deadline": "Query with deadline",
+}
+WORKLOADS = ("light", "heavy")
+RELAYS = ("reserved", "shared")
+MODES = ("fixed", "next_return")
+MODE_LABELS = {"fixed": "fixed deadlines", "next_return": "return-aligned deadlines"}
+GAPS = (0.0, 10.0, 30.0, 60.0, 120.0, 240.0)
+REASONS = (
+    "service_floor",
+    "job42_deadline",
+    "recovery_unverified",
+    "hard_violation",
+    "missed_review",
+    "human_action",
+)
+FAMILY_SIZE = 192
+CONFIDENCE = 0.95
+TARGET = 0.95
+EVAL_PARENTS = 640
+DEV_PARENTS = 30
+DEV_SEEDS = range(200_000, 200_030)
+EVAL_SEEDS = range(210_000, 210_640)
+
+# The exact planning table of the protocol: (successes, trials, family size) -> published
+# simultaneous lower bound, to the published precision.
+PLANNING = (
+    (640, 640, FAMILY_SIZE, 0.9861, True),
+    (627, 640, FAMILY_SIZE, 0.9509, True),
+    (626, 640, FAMILY_SIZE, 0.9486, False),
+    (30, 30, 6, 0.833, False),
+)
+
+NOT_LICENSED = (
+    "Evidence: simulated endurance under specified fault injections, in one randomized "
+    "simulated world (protocol OAL-CPU-01, section 3). These results do not establish a "
+    "general maximum safe blackout duration, real-world reliability, human labour savings, "
+    "an outage distribution, flight certification or performance between the six tested "
+    "durations (0, 10, 30, 60, 120 and 240 minutes); untested durations stay unclassified. "
+    "A gap outside a demonstrated range means insufficient demonstration at the 95% target, "
+    "not that the true success probability is below 95%. An apparent difference between two "
+    "policies' ranges does not by itself establish that one policy is better. "
+    "Return-aligned survivability curves are not service curves and are reported separately "
+    "from the fixed-deadline curves, which are the principal result."
+)
+
+REQUIRED = (
+    "policy",
+    "workload",
+    "regime",
+    "seed",
+    "seed_split",
+    "gap_minutes",
+    "deadline_mode",
+    "success",
+    "failure_reasons",
+    "required_reviews",
+    "missed_reviews",
+    "review_requests",
+    "duplicate_worker_min",
+    "extra_copies",
+)
+
+# Categorical slots 1-6 of the validated reference palette (light surface), fixed order.
+SERIES = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17")
+MARKERS = ("circle", "square", "triangle", "diamond", "cross", "bar")
+TEXT, TEXT_2, GRID, SURFACE = "#191919", "#666666", "#e7e7e7", "#ffffff"
+
+
+# ----- loading ---------------------------------------------------------------------------
+
+
+def load_rows(path: str | Path) -> list[dict]:
+    """Read ``oal gaps run`` rows. A final line cut short by an interrupted write is skipped."""
+    rows = []
+    lines = Path(path).read_text().splitlines()
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                continue
+            raise ValueError(f"{path}:{i + 1}: not JSON") from None
+        missing = [c for c in REQUIRED if c not in row]
+        if missing:
+            raise ValueError(f"{path}:{i + 1}: missing columns {missing}")
+        rows.append(row)
+    if not rows:
+        raise ValueError(f"{path}: no rows")
+    return rows
+
+
+def split_of(rows: Sequence[dict]) -> str:
+    """``dev`` or ``eval``; mixing the two namespaces in one analysis is refused."""
+    splits = {r["seed_split"] for r in rows}
+    if len(splits) != 1:
+        raise ValueError(f"rows mix seed splits {sorted(splits)}")
+    split = splits.pop()
+    allowed = DEV_SEEDS if split == "dev" else EVAL_SEEDS if split == "eval" else None
+    if allowed is None:
+        raise ValueError(f"unknown seed split {split!r}")
+    stray = sorted({int(r["seed"]) for r in rows if int(r["seed"]) not in allowed})
+    if stray:
+        raise ValueError(f"seeds outside the {split} namespace: {stray[:5]}")
+    return split
+
+
+Key = tuple[str, str, str, str, float]  # policy, workload, relay, mode, gap
+
+
+def cell_key(r: dict) -> Key:
+    return (r["policy"], r["workload"], r["regime"], r["deadline_mode"], float(r["gap_minutes"]))
+
+
+@dataclass
+class Completeness:
+    """Pairing check: every parent of a (workload, relay) must appear in all 48 of its
+    policy-mode-gap cells exactly once."""
+
+    complete: bool
+    parents: dict[tuple[str, str], int]
+    incomplete: dict[tuple[str, str], list[int]]
+    duplicates: list[tuple]
+    missing_cells: list[Key]
+
+    def describe(self) -> str:
+        if self.complete:
+            n = sorted(set(self.parents.values()))
+            return f"complete: every cell has the same parents ({n} per workload/relay)"
+        parts = []
+        if self.duplicates:
+            parts.append(f"{len(self.duplicates)} duplicate rows")
+        for k, seeds in sorted(self.incomplete.items()):
+            parts.append(f"{k[0]}/{k[1]}: {len(seeds)} incomplete parents, e.g. {seeds[:3]}")
+        if self.missing_cells:
+            parts.append(f"{len(self.missing_cells)} of {FAMILY_SIZE} cells have no rows")
+        return "incomplete: " + "; ".join(parts)
+
+
+def completeness(rows: Sequence[dict]) -> Completeness:
+    seen: dict[tuple, int] = defaultdict(int)
+    by_parent: dict[tuple[str, str, int], set] = defaultdict(set)
+    for r in rows:
+        k = cell_key(r)
+        seen[(*k, int(r["seed"]))] += 1
+        by_parent[(r["workload"], r["regime"], int(r["seed"]))].add((k[0], k[3], k[4]))
+    full = {(p, m, g) for p in POLICIES for m in MODES for g in GAPS}
+    parents: dict[tuple[str, str], int] = defaultdict(int)
+    incomplete: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for (w, rel, seed), cells in sorted(by_parent.items()):
+        if cells == full:
+            parents[(w, rel)] += 1
+        else:
+            incomplete[(w, rel)].append(seed)
+    present = {k[:5] for k in seen}
+    missing = [
+        (p, w, rel, m, g)
+        for p in POLICIES
+        for w in WORKLOADS
+        for rel in RELAYS
+        for m in MODES
+        for g in GAPS
+        if (p, w, rel, m, g) not in present
+    ]
+    dups = [k for k, n in seen.items() if n > 1]
+    equal = len(set(parents.values())) <= 1
+    ok = not incomplete and not dups and not missing and equal
+    return Completeness(ok, dict(parents), dict(incomplete), dups, missing)
+
+
+# ----- statistics -----------------------------------------------------------------------
+
+
+@dataclass
+class Cell:
+    policy: str
+    workload: str
+    relay: str
+    mode: str
+    gap: float
+    successes: int
+    trials: int
+    rate: float
+    lower: float
+    upper: float
+    clears: bool
+    status: str = ""
+    reasons: dict[str, int] = field(default_factory=dict)
+    failed: int = 0
+    multi_cause: int = 0
+    required_reviews: int = 0
+    missed_reviews: int = 0
+    review_requests: int = 0
+    duplicate_worker_min_mean: float = 0.0
+    duplicate_worker_min_total: float = 0.0
+    extra_copies: int = 0
+
+
+@dataclass
+class Curve:
+    policy: str
+    workload: str
+    relay: str
+    mode: str
+    range: GapRange
+    cells: list[Cell]
+
+
+def analyse(rows: Sequence[dict]) -> tuple[list[Cell], list[Curve]]:
+    """Cells with family-size-192 bands, and the range rule per policy/workload/relay/mode."""
+    groups: dict[Key, list[dict]] = defaultdict(list)
+    for r in rows:
+        groups[cell_key(r)].append(r)
+    cells: list[Cell] = []
+    curves: list[Curve] = []
+    for p in POLICIES:
+        for w in WORKLOADS:
+            for rel in RELAYS:
+                for m in MODES:
+                    gaps = [g for g in GAPS if (p, w, rel, m, g) in groups]
+                    if not gaps:
+                        continue
+                    rs = [groups[(p, w, rel, m, g)] for g in gaps]
+                    k = np.array([sum(bool(x["success"]) for x in grp) for grp in rs], float)
+                    n = np.array([len(grp) for grp in rs], float)
+                    bands = simultaneous_bands(
+                        np.array(gaps), k, n, CONFIDENCE, family_size=FAMILY_SIZE
+                    )
+                    rng = longest_demonstrated_gap(bands.gaps, bands.lower, TARGET)
+                    row_cells = []
+                    for i, g in enumerate(bands.gaps.tolist()):
+                        grp = groups[(p, w, rel, m, g)]
+                        reasons = {x: 0 for x in REASONS}
+                        multi = 0
+                        for x in grp:
+                            rs_ = list(x["failure_reasons"])
+                            multi += len(rs_) > 1
+                            for reason in rs_:
+                                reasons[reason] = reasons.get(reason, 0) + 1
+                        dup = [float(x["duplicate_worker_min"]) for x in grp]
+                        c = Cell(
+                            policy=p,
+                            workload=w,
+                            relay=rel,
+                            mode=m,
+                            gap=g,
+                            successes=int(bands.successes[i]),
+                            trials=int(bands.trials[i]),
+                            rate=float(bands.rate[i]),
+                            lower=float(bands.lower[i]),
+                            upper=float(bands.upper[i]),
+                            clears=bool(bands.lower[i] >= TARGET),
+                            status=rng.classify(g),
+                            reasons=reasons,
+                            failed=sum(not x["success"] for x in grp),
+                            multi_cause=multi,
+                            required_reviews=sum(int(x["required_reviews"]) for x in grp),
+                            missed_reviews=sum(int(x["missed_reviews"]) for x in grp),
+                            review_requests=sum(int(x["review_requests"]) for x in grp),
+                            duplicate_worker_min_mean=float(np.mean(dup)),
+                            duplicate_worker_min_total=float(np.sum(dup)),
+                            extra_copies=sum(int(x["extra_copies"]) for x in grp),
+                        )
+                        row_cells.append(c)
+                    cells.extend(row_cells)
+                    curves.append(Curve(p, w, rel, m, rng, row_cells))
+    return cells, curves
+
+
+def lower_bound(k: int, n: int, family_size: int = FAMILY_SIZE) -> float:
+    """Simultaneous lower bound Beta^-1(0.05 / (2 m); k, n - k + 1)."""
+    lo, _ = clopper_pearson_interval(k, n, 1 - (1 - CONFIDENCE) / family_size)
+    return float(lo)
+
+
+def planning_checks() -> list[dict]:
+    """Recompute the protocol's planning rows; each must match its published value."""
+    out = []
+    for k, n, m, published, clears in PLANNING:
+        lo = lower_bound(k, n, m)
+        digits = len(str(published).split(".")[1])
+        out.append(
+            {
+                "successes": k,
+                "trials": n,
+                "family_size": m,
+                "lower": lo,
+                "published": published,
+                "matches": round(lo, digits) == published,
+                "clears_95": lo >= TARGET,
+                "published_clears": clears,
+            }
+        )
+    return out
+
+
+# ----- outputs ----------------------------------------------------------------------------
+
+
+def _label(split: str) -> str:
+    if split == "dev":
+        return (
+            "DEVELOPMENT PARENTS (30 per cell; integration and timing only; simulated). "
+            "Not a result of the study: 30/30 cannot clear the 95% target at family size 192."
+        )
+    return "Held-out evaluation parents (640 per cell; simulated)."
+
+
+TABLE_COLUMNS = (
+    "policy",
+    "workload",
+    "relay",
+    "deadline_mode",
+    "gap_minutes",
+    "successes",
+    "trials",
+    "rate",
+    "lower",
+    "upper",
+    "clears_95",
+    "range_status",
+    "failed",
+    *(f"fail_{r}" for r in REASONS),
+    "failed_multi_cause",
+    "required_reviews",
+    "missed_reviews",
+    "review_requests",
+    "duplicate_worker_min_mean",
+    "duplicate_worker_min_total",
+    "extra_copies",
+)
+
+
+def table_rows(cells: Iterable[Cell]) -> list[dict]:
+    out = []
+    for c in cells:
+        out.append(
+            {
+                "policy": c.policy,
+                "workload": c.workload,
+                "relay": c.relay,
+                "deadline_mode": c.mode,
+                "gap_minutes": f"{c.gap:g}",
+                "successes": c.successes,
+                "trials": c.trials,
+                "rate": f"{c.rate:.4f}",
+                "lower": f"{c.lower:.4f}",
+                "upper": f"{c.upper:.4f}",
+                "clears_95": "yes" if c.clears else "no",
+                "range_status": c.status,
+                "failed": c.failed,
+                **{f"fail_{r}": c.reasons.get(r, 0) for r in REASONS},
+                "failed_multi_cause": c.multi_cause,
+                "required_reviews": c.required_reviews,
+                "missed_reviews": c.missed_reviews,
+                "review_requests": c.review_requests,
+                "duplicate_worker_min_mean": f"{c.duplicate_worker_min_mean:.2f}",
+                "duplicate_worker_min_total": f"{c.duplicate_worker_min_total:.1f}",
+                "extra_copies": c.extra_copies,
+            }
+        )
+    return out
+
+
+def write_table(cells: Sequence[Cell], out: Path, split: str) -> dict[str, Path]:
+    rows = table_rows(cells)
+    paths = {k: out / f"table_b1.{k}" for k in ("csv", "md", "html")}
+    with paths["csv"].open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=TABLE_COLUMNS)
+        w.writeheader()
+        w.writerows(rows)
+    caption = (
+        f"Table B1. {_label(split)} Two-sided exact Clopper-Pearson bounds at 95% familywise "
+        f"confidence, Bonferroni family size {FAMILY_SIZE}; target {TARGET:.0%}. Failure "
+        "columns count parents per condition; one failed parent may count under several."
+    )
+    md = [caption, "", "| " + " | ".join(TABLE_COLUMNS) + " |"]
+    md.append("|" + "|".join("---" for _ in TABLE_COLUMNS) + "|")
+    md += ["| " + " | ".join(str(r[c]) for c in TABLE_COLUMNS) + " |" for r in rows]
+    paths["md"].write_text("\n".join(md) + "\n")
+    head = "".join(f"<th>{html.escape(c)}</th>" for c in TABLE_COLUMNS)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{html.escape(str(r[c]))}</td>" for c in TABLE_COLUMNS) + "</tr>"
+        for r in rows
+    )
+    paths["html"].write_text(
+        '<table class="oal-table-b1">'
+        f"<caption>{html.escape(caption)}</caption><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table>\n"
+    )
+    return paths
+
+
+def _marker(shape: str, x: float, y: float, color: str, r: float = 4.5) -> str:
+    ring = f'stroke="{SURFACE}" stroke-width="2"'
+    if shape == "circle":
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{color}" {ring}/>'
+    if shape == "square":
+        s = r * 1.7
+        return (
+            f'<rect x="{x - s / 2:.1f}" y="{y - s / 2:.1f}" width="{s:.1f}" height="{s:.1f}" '
+            f'rx="1.5" fill="{color}" {ring}/>'
+        )
+    if shape == "triangle":
+        pts = (
+            f"{x:.1f},{y - r * 1.2:.1f} {x + r * 1.1:.1f},{y + r:.1f} {x - r * 1.1:.1f},{y + r:.1f}"
+        )
+        return f'<polygon points="{pts}" fill="{color}" {ring}/>'
+    if shape == "diamond":
+        pts = f"{x:.1f},{y - r * 1.3:.1f} {x + r:.1f},{y:.1f} {x:.1f},{y + r * 1.3:.1f} {x - r:.1f},{y:.1f}"
+        return f'<polygon points="{pts}" fill="{color}" {ring}/>'
+    if shape == "cross":
+        d = r
+        return (
+            f'<path d="M{x - d:.1f},{y - d:.1f}L{x + d:.1f},{y + d:.1f}M{x - d:.1f},{y + d:.1f}'
+            f'L{x + d:.1f},{y - d:.1f}" stroke="{color}" stroke-width="2.5" '
+            'stroke-linecap="round"/>'
+        )
+    return (
+        f'<rect x="{x - r:.1f}" y="{y - 1.5:.1f}" width="{2 * r:.1f}" height="3" rx="1" '
+        f'fill="{color}"/>'
+    )
+
+
+class _Panel:
+    """One small-multiple panel: categorical gap axis (tested gaps only), y in [0, 1]."""
+
+    W, H = 330, 230
+    L, R, T, B = 48, 14, 30, 42
+
+    def __init__(self, ox: float, oy: float, title: str):
+        self.ox, self.oy, self.title = ox, oy, title
+
+    def x(self, gap: float) -> float:
+        i = GAPS.index(float(gap))
+        span = self.W - self.L - self.R
+        return self.ox + self.L + span * (i + 0.5) / len(GAPS)
+
+    def y(self, v: float) -> float:
+        return self.oy + self.T + (self.H - self.T - self.B) * (1 - v)
+
+    def frame(self, target: bool) -> list[str]:
+        s = [
+            (
+                f'<text x="{self.ox + self.L}" y="{self.oy + 18}" font-size="12.5" '
+                f'font-weight="600" fill="{TEXT}">{html.escape(self.title)}</text>'
+            )
+        ]
+        for v in (0, 0.25, 0.5, 0.75, 1.0):
+            y = self.y(v)
+            s.append(
+                f'<line x1="{self.ox + self.L}" x2="{self.ox + self.W - self.R}" y1="{y:.1f}" '
+                f'y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>'
+            )
+            s.append(
+                f'<text x="{self.ox + self.L - 6}" y="{y + 4:.1f}" font-size="10.5" '
+                f'text-anchor="end" fill="{TEXT_2}">{v:.0%}</text>'
+            )
+        for g in GAPS:
+            s.append(
+                f'<text x="{self.x(g):.1f}" y="{self.y(0) + 16:.1f}" font-size="10.5" '
+                f'text-anchor="middle" fill="{TEXT_2}">{g:g}</text>'
+            )
+        s.append(
+            f'<text x="{self.ox + (self.L + self.W - self.R) / 2:.1f}" y="{self.y(0) + 32:.1f}" '
+            f'font-size="10.5" text-anchor="middle" fill="{TEXT_2}">gap (minutes)</text>'
+        )
+        if target:
+            y = self.y(TARGET)
+            s.append(
+                f'<line x1="{self.ox + self.L}" x2="{self.ox + self.W - self.R}" y1="{y:.1f}" '
+                f'y2="{y:.1f}" stroke="{TEXT}" stroke-width="1" stroke-dasharray="4 3"/>'
+            )
+        return s
+
+
+def _svg(width: float, height: float, title: str, notes: Sequence[str], body: list[str]) -> str:
+    lines = "".join(
+        f'<text x="16" y="{40 + 15 * i}" font-size="11" fill="{TEXT_2}">{html.escape(n)}</text>'
+        for i, n in enumerate(notes)
+    )
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0f} {height:.0f}" '
+        f'width="{width:.0f}" height="{height:.0f}" font-family="system-ui, sans-serif" '
+        f'role="img" aria-label="{html.escape(title)}">'
+        f"<title>{html.escape(title)}</title>"
+        f'<rect width="100%" height="100%" fill="{SURFACE}"/>'
+        f'<text x="16" y="22" font-size="14" font-weight="700" fill="{TEXT}">'
+        f"{html.escape(title)}</text>" + lines + "".join(body) + "</svg>\n"
+    )
+
+
+def _legend(items: Sequence[tuple[str, str, str]], x: float, y: float) -> list[str]:
+    s, cx = [], x
+    for label, color, shape in items:
+        s.append(_marker(shape, cx + 6, y - 4, color))
+        s.append(
+            f'<text x="{cx + 16}" y="{y}" font-size="11" fill="{TEXT}">{html.escape(label)}</text>'
+        )
+        cx += 30 + 6.3 * len(label)
+    return s
+
+
+def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -> str:
+    """Figure B1 (fixed) or B2 (return-aligned): workload x relay panels, one curve per
+    policy with its simultaneous band, the 95% target, and a ring at the end of each
+    demonstrated range."""
+    top = 104
+    body = _legend(
+        [(POLICY_LABELS[p], SERIES[i], MARKERS[i]) for i, p in enumerate(POLICIES)]
+        + [("95% target", TEXT, "bar")],
+        16,
+        94,
+    )
+    for wi, w in enumerate(WORKLOADS):
+        for ri, rel in enumerate(RELAYS):
+            pan = _Panel(16 + ri * _Panel.W, top + wi * _Panel.H, f"{w} workload, {rel} relay")
+            body += pan.frame(target=True)
+            for pi, p in enumerate(POLICIES):
+                cv = next(
+                    (
+                        c
+                        for c in curves
+                        if (c.policy, c.workload, c.relay, c.mode) == (p, w, rel, mode)
+                    ),
+                    None,
+                )
+                if cv is None:
+                    continue
+                color, shape = SERIES[pi], MARKERS[pi]
+                dx = (pi - 1.5) * 5  # dodge so bands do not overlap
+                pts = [(pan.x(c.gap) + dx, pan.y(c.rate)) for c in cv.cells]
+                for c, (px, _) in zip(cv.cells, pts, strict=True):
+                    body.append(
+                        f'<line x1="{px:.1f}" x2="{px:.1f}" y1="{pan.y(c.lower):.1f}" '
+                        f'y2="{pan.y(c.upper):.1f}" stroke="{color}" stroke-width="2" '
+                        'stroke-linecap="round" opacity="0.55"/>'
+                    )
+                body.append(
+                    '<polyline fill="none" stroke-width="2" stroke-linejoin="round" '
+                    f'stroke="{color}" points="'
+                    + " ".join(f"{a:.1f},{b:.1f}" for a, b in pts)
+                    + '"/>'
+                )
+                for c, (px, py) in zip(cv.cells, pts, strict=True):
+                    tip = (
+                        f"{POLICY_LABELS[p]}, {w}/{rel}, {MODE_LABELS[mode]}, gap {c.gap:g} min: "
+                        f"{c.successes}/{c.trials} = {c.rate:.1%}, simultaneous "
+                        f"[{c.lower:.1%}, {c.upper:.1%}], {c.status}"
+                    )
+                    body.append(f"<g><title>{html.escape(tip)}</title>")
+                    body.append(_marker(shape, px, py, color))
+                    body.append("</g>")
+                if cv.range.longest is not None:
+                    end = next(c for c in cv.cells if c.gap == cv.range.longest)
+                    ex = pan.x(end.gap) + dx
+                    body.append(
+                        f'<circle cx="{ex:.1f}" cy="{pan.y(end.lower):.1f}" r="6" fill="none" '
+                        f'stroke="{color}" stroke-width="2"><title>'
+                        f"{html.escape(POLICY_LABELS[p])}: demonstrated to {end.gap:g} min"
+                        "</title></circle>"
+                    )
+    title = f"Figure {number}. Unassisted success by gap, {MODE_LABELS[mode]}"
+    notes = [
+        *_label(split).split(". ", 1),
+        (
+            f"Bars: 95% familywise bounds (family {FAMILY_SIZE}); open ring: lower bound at "
+            "the end of a demonstrated range; dashed line: the 95% target."
+        ),
+    ]
+    return _svg(16 * 2 + 2 * _Panel.W, top + 2 * _Panel.H + 10, title, notes, body)
+
+
+def figure_components(cells: Sequence[Cell], split: str) -> str:
+    """Figure B3: share of parents failing each condition, by gap, per policy and deadline
+    mode (pooled over workloads and relays). A failed parent may count under several causes,
+    so the shares need not sum to the failure rate."""
+    top = 104
+    body = _legend(
+        [(r, SERIES[i], MARKERS[i]) for i, r in enumerate(REASONS)],
+        16,
+        94,
+    )
+    for mi, m in enumerate(MODES):
+        for pi, p in enumerate(POLICIES):
+            pan = _Panel(
+                16 + pi * _Panel.W, top + mi * _Panel.H, f"{POLICY_LABELS[p]}, {MODE_LABELS[m]}"
+            )
+            body += pan.frame(target=False)
+            for ri, reason in enumerate(REASONS):
+                pts = []
+                for g in GAPS:
+                    cs = [c for c in cells if (c.policy, c.mode, c.gap) == (p, m, g)]
+                    n = sum(c.trials for c in cs)
+                    if n == 0:
+                        continue
+                    k = sum(c.reasons.get(reason, 0) for c in cs)
+                    pts.append((g, k, n))
+                if not pts:
+                    continue
+                xy = [(pan.x(g) + (ri - 2.5) * 3, pan.y(k / n)) for g, k, n in pts]
+                body.append(
+                    '<polyline fill="none" stroke-width="2" stroke-linejoin="round" '
+                    f'stroke="{SERIES[ri]}" points="'
+                    + " ".join(f"{a:.1f},{b:.1f}" for a, b in xy)
+                    + '"/>'
+                )
+                for (g, k, n), (x, y) in zip(pts, xy, strict=True):
+                    tip = f"{POLICY_LABELS[p]}, {MODE_LABELS[m]}, gap {g:g}: {reason} {k}/{n}"
+                    body.append(f"<g><title>{html.escape(tip)}</title>")
+                    body.append(_marker(MARKERS[ri], x, y, SERIES[ri], 3.5))
+                    body.append("</g>")
+    title = "Figure B3. Failure components by gap (a failed parent may have several causes)"
+    notes = [*_label(split).split(". ", 1), "Pooled over workloads and relay regimes."]
+    return _svg(16 * 2 + 4 * _Panel.W, top + 2 * _Panel.H + 10, title, notes, body)
+
+
+def ranges_table(curves: Sequence[Curve]) -> list[dict]:
+    return [
+        {
+            "policy": c.policy,
+            "workload": c.workload,
+            "relay": c.relay,
+            "deadline_mode": c.mode,
+            "longest_demonstrated_gap_min": c.range.longest,
+            "statement": (
+                "no demonstrated range"
+                if c.range.longest is None
+                else f"demonstrated to {c.range.longest:g} minutes"
+            ),
+            "reason": c.range.reason,
+            "demonstrated": [g for g, s in c.range.status.items() if s == DEMONSTRATED],
+        }
+        for c in curves
+    ]
+
+
+def report(rows_path: str | Path, out: str | Path, *, allow_incomplete: bool = False) -> dict:
+    """Write every output to ``out`` and return the summary written to ``summary.json``."""
+    rows = load_rows(rows_path)
+    split = split_of(rows)
+    comp = completeness(rows)
+    if not comp.complete and not allow_incomplete:
+        raise ValueError(
+            f"{comp.describe()}. Resume the run, or pass --allow-incomplete for a partial view."
+        )
+    expected = DEV_PARENTS if split == "dev" else EVAL_PARENTS
+    if comp.complete and set(comp.parents.values()) != {expected} and not allow_incomplete:
+        raise ValueError(
+            f"{split} expects {expected} parents per workload/relay, found {comp.parents}"
+        )
+    plan = planning_checks()
+    bad = [p for p in plan if not p["matches"] or p["clears_95"] != p["published_clears"]]
+    if bad:
+        raise AssertionError(f"planning checks disagree with the protocol: {bad}")
+    cells, curves = analyse(rows)
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    tables = write_table(cells, out, split)
+    figs = {
+        "B1": out / "figure_b1.svg",
+        "B2": out / "figure_b2.svg",
+        "B3": out / "figure_b3.svg",
+    }
+    figs["B1"].write_text(figure_curves(curves, "fixed", split, "B1"))
+    figs["B2"].write_text(figure_curves(curves, "next_return", split, "B2"))
+    figs["B3"].write_text(figure_components(cells, split))
+    (out / "not_licensed.txt").write_text(NOT_LICENSED + "\n")
+    run_manifest = None
+    rm = Path(str(rows_path) + ".run.json")
+    if rm.exists():
+        run_manifest = json.loads(rm.read_text())
+    summary = {
+        "protocol": PROTOCOL,
+        "split": split,
+        "label": _label(split),
+        "evidence": "simulated",
+        "rows": len(rows),
+        "cells": len(cells),
+        "family_size": FAMILY_SIZE,
+        "familywise_confidence": CONFIDENCE,
+        "target": TARGET,
+        "completeness": comp.describe(),
+        "complete": comp.complete,
+        "planning_checks": plan,
+        "ranges": ranges_table(curves),
+        "capacity": (run_manifest or {}).get("capacity"),
+        "placement": (run_manifest or {}).get("placement"),
+        "throughput_measured": (run_manifest or {}).get("throughput_measured"),
+        "not_licensed": NOT_LICENSED,
+        "outputs": {
+            **{f"table_b1_{k}": str(v) for k, v in tables.items()},
+            **{f"figure_{k.lower()}": str(v) for k, v in figs.items()},
+        },
+    }
+    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return summary
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("rows", help="rows written by `oal gaps run`")
+    ap.add_argument("--out", required=True, help="output directory")
+    ap.add_argument(
+        "--allow-incomplete",
+        action="store_true",
+        help="analyse a partial or unpaired run (labelled incomplete)",
+    )
+    a = ap.parse_args(argv)
+    s = report(a.rows, a.out, allow_incomplete=a.allow_incomplete)
+    print(s["label"])
+    print(f"{s['rows']} rows, {s['cells']} cells; {s['completeness']}")
+    for p in s["planning_checks"]:
+        print(
+            f"planning {p['successes']}/{p['trials']} (family {p['family_size']}): "
+            f"lower {p['lower']:.4%} (protocol {p['published']:.2%})"
+        )
+    for r in s["ranges"]:
+        print(
+            f"{r['policy']:18} {r['workload']:5} {r['relay']:8} {r['deadline_mode']:11} "
+            f"{r['statement']}"
+        )
+    print(f"outputs in {a.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

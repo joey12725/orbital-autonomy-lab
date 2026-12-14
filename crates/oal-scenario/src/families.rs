@@ -395,6 +395,7 @@ impl Family {
             .map_err(|e| format!("{}: {e}", dir.display()))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+            .filter(|p| !names_other_generator(p))
             .collect();
         paths.sort();
         let fams: Vec<Family> = paths
@@ -450,6 +451,21 @@ impl Family {
     pub fn base_dir(&self) -> PathBuf {
         crate::scenarios_dir()
     }
+}
+
+/// True when a manifest declares `[family] generator` other than `split`, for example the
+/// Experiment B `incident` families, which [`crate::incident_gen`] reads instead.
+fn names_other_generator(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(root) = toml::from_str::<toml::Table>(&text) else {
+        return false;
+    };
+    root.get("family")
+        .and_then(|f| f.get("generator"))
+        .and_then(Value::as_str)
+        .is_some_and(|g| g != "split")
 }
 
 /// The repository's `scenarios/families/` directory.

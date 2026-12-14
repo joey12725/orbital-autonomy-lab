@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub mod bound;
 pub mod diagnostics;
+pub mod endurance;
 pub mod incident;
 pub mod labels;
 

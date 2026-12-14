@@ -5,6 +5,7 @@
 //! oal trace verify|window|bundle DIR ...
 //! oal sweep|tune|episode ...
 //! oal parents ...
+//! oal gaps run|episode|capacity ...
 //! ```
 //!
 //! `run` resolves the manifest, runs one episode with the manifest's rule policies (or `NAME`
@@ -12,6 +13,7 @@
 //! (see `oal_eval::trace`). `oal trace` is in `trace_cmd.rs`.
 //!
 //! `sweep`, `tune` and `episode` run randomized scenario families in parallel; see [`sweep`].
+//! `gaps` runs the Experiment B communication-gap sweep; see [`gaps`].
 
 mod trace_cmd;
 
@@ -20,6 +22,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+mod gaps;
 mod parents;
 mod sweep;
 
@@ -139,6 +142,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((cmd, rest)) if cmd == "trace" => trace_cmd::run(rest),
+        Some((cmd, rest)) if cmd == gaps::COMMAND => gaps::cli(rest),
         Some((cmd, rest)) if sweep::COMMANDS.contains(&cmd.as_str()) => {
             sweep::cli(cmd, rest.iter().cloned())
         }

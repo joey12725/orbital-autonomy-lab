@@ -1,0 +1,73 @@
+# Experiment B (protocol OAL-CPU-01, docs/preregistration.md section 3): the randomized
+# lost-receipt world, light workload. Read by crates/oal-scenario/src/incident_gen.rs, not by
+# the split generator (Family::load_dir skips generators other than "split").
+#
+# A common four-hour timeline ends at a scheduled return contact at minute 240; a forced
+# communication gap removes every island-ground window starting in [240 - g, 240). The job-42
+# incident sits at minute 120 with the fixture's relative timings; its deadline is minute 240
+# plus 30 s. One background job per release, every ten minutes from minute 0 to 230, alternating between D and F.
+# Every island-ground contact carries the same nominal bulk capacity: 125 % of the light
+# workload's total result bytes over the 20 s result period. Two relay regimes: reserved, and
+# shared with 40 % of nominal capacity taken by competing demand.
+#
+# Parent draws (keyed by the parent seed alone, reused across every factor and policy): the
+# hidden cause with equal probability, E's return-forecast error of -10, 0 or +10 minutes,
+# a service-time multiplier per compute node in [0.9, 1.1] and a transfer-time multiplier per
+# island link direction in [0.8, 1.2]. All numbers are synthetic.
+
+[family]
+version = 1
+name = "prereg_b_light"
+generator = "incident"
+description = "One background job per release; job-42 incident at minute 120; gaps 0-240 min before a return at 240."
+protocol = "OAL-CPU-01 section 3"
+success_floor_ppm = 900000
+
+[timeline]
+return_min = 240
+follow_up_min = 120
+incident_min = 120
+gaps_min = [0, 10, 30, 60, 120, 240]
+pass_every_min = 10
+contact_s = 30
+direct_pass_s = 20
+d_pass_offset_min = 3
+d_pass_until_min = 130
+f_pass_offset_min = 6
+f_pass_until_min = 140
+follow_up_forecasts_min = [270, 300, 330]
+
+[workload]
+label = "light"
+jobs_per_release = 1
+release_every_min = 10
+last_release_min = 230
+work_ppm = 142857
+input_bytes = 60_000_000
+result_bytes = 60_000_000
+fixed_deadline_min = 60
+first_id = 1000
+
+[capacity]
+light_jobs_per_release = 1
+factor_ppm = 1_250_000
+competing_ppm = 400_000
+result_slot_s = 20
+
+[draws]
+hidden = ["receipt", "lost", "late"]
+forecast_error_min = [-10, 0, 10]
+service_ppm = [900_000, 1_100_000]
+transfer_ppm = [800_000, 1_200_000]
+
+[policy]
+delay_s = 0.010
+fallback = "defer"
+
+[[regimes]]
+label = "reserved"
+probability = 0.5
+
+[[regimes]]
+label = "shared"
+probability = 0.5
