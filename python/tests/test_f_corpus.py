@@ -308,6 +308,37 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
     assert f_audit.verify_freeze(out, cfg)
 
 
+def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(corpus):
+    """f_score scores an answers file later: the teacher's own targets, a missing answer and
+    an out-of-menu answer, with the paired parent bootstrap reproducible from its seed."""
+    import copy
+
+    from oal.program import f_score
+
+    cfg, out, _ = corpus
+    cfg = copy.deepcopy(cfg)
+    cfg["scoring"]["draws"] = 2000
+    rows = f_score.load_rows(out)
+    test = [r for r in rows if r.split == "test"]
+    assert test
+    oracle = {r.example_id: [r.target] for r in rows}
+    a = f_score.score_answers(out, oracle, "oracle", cfg)
+    b = f_score.score_answers(out, oracle, "oracle", cfg)
+    assert a["decisive_test_advantage"] == b["decisive_test_advantage"]
+    t = a["table"]["test"]["all"]["oracle"]
+    assert t["strict"] == 1.0 and t["set"] == 1.0 and t["missing"] == 0 and t["invalid"] == 0
+    assert t["share_regret"] <= a["table"]["test"]["all"]["rule"]["share_regret"] + 1e-12
+    assert not any("missing" in x or "regret is higher" in x for x in a["reasons"])
+    broken = dict(oracle)
+    broken[test[0].example_id] = [None]
+    broken[test[-1].example_id] = [max(test[-1].menu) + 7]
+    c = f_score.score_answers(out, broken, "broken", cfg)
+    assert not c["better_than_rule_on_decisive_offline_test_choices"]
+    assert any("missing or invalid" in x for x in c["reasons"])
+    cell = c["table"]["test"]["all"]["broken"]
+    assert cell["missing"] > 0 and cell["invalid"] > 0
+
+
 def test_leakage_checks_catch_tampered_rows(corpus):
     from oal.program import f_audit
 
