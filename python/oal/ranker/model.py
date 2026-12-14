@@ -264,6 +264,8 @@ class RankerPolicy:
             "policy_fallback": fb,
             "expected_share": mean[rows, best].astype(np.float32),
             "share_std": std[rows, best].astype(np.float32),
+            # Per row: "" when the ranker chose, else the fallback cause.
+            "fallback_reason": reason,
         }
         return choices, info
 
