@@ -89,6 +89,30 @@ def sample_rows(probs: np.ndarray, valid: np.ndarray, rng: np.random.Generator) 
     return out
 
 
+def wave_stats(ro: Rollout) -> dict[str, Any]:
+    """Accounting of one collected wave: submitted decisions, applied-action mismatches
+    (the engine applied something other than the proposal, including -1 when nothing was
+    applied), abstentions, and the engine's fallback, stale-choice and violation counts."""
+    tr = ro.transitions
+    out = ro.outcomes
+
+    def total(key: str) -> int:
+        return int(sum(int(o.get(key, 0)) for o in out))
+
+    return {
+        "wave_decisions": int(ro.num_transitions),
+        "wave_episodes": len(out),
+        "applied_mismatch": int((tr.applied != tr.proposed).sum()),
+        "applied_none": int((tr.applied < 0).sum()),
+        "proposed_abstain": int((tr.proposed < 0).sum()),
+        "no_valid_slot": int((~tr.valid.any(axis=1)).sum()),
+        "engine_fallbacks": total("fallbacks"),
+        "stale_choices": total("stale_choices"),
+        "timed_out": total("timed_out"),
+        "hard_violations": total("hard_violations"),
+    }
+
+
 def rng_state(rng: np.random.Generator) -> dict:
     return rng.bit_generator.state
 
@@ -121,6 +145,13 @@ class Trainer:
         self.episodes = 0
         self.transitions = 0
         self.updates = 0
+        # Episode seeds of a wave: `derive_seeds(seed, wave, n)` unless a harness sets its own
+        # stream (`seed_stream(wave, n)`). Not part of a checkpoint: a resumed run sets it again.
+        self.seed_stream = None
+        # Wall seconds by part (environment, inference, optimization) and the accounting of
+        # the last collected wave. Harness metadata; never part of the metrics or checkpoints.
+        self.timing = {"environment": 0.0, "inference": 0.0, "optimization": 0.0}
+        self.last_wave_stats: dict[str, Any] = {}
 
     def build_net(self) -> CandidateScorer:
         c = self.config
@@ -145,13 +176,46 @@ class Trainer:
 
     # -- one iteration ------------------------------------------------------
 
+    def episode_seeds(self, wave: int) -> np.ndarray:
+        n = self.config.episodes_per_wave
+        if self.seed_stream is not None:
+            return np.asarray(self.seed_stream(wave, n), np.uint64)
+        return derive_seeds(self.seed, wave, n)
+
     def collect(self, act_fn) -> Rollout:
-        seeds = derive_seeds(self.seed, self.wave, self.config.episodes_per_wave)
-        ro = collect_episodes(self.env, act_fn, seeds)
+        seeds = self.episode_seeds(self.wave)
+        prefetch = getattr(self.env, "prefetch", None)
+        if prefetch is not None:  # generate the next wave's parents while this one runs
+            prefetch(self.episode_seeds(self.wave + 1))
+        spent = [0.0]
+
+        def timed(batch):
+            t = time.perf_counter()
+            out = act_fn(batch)
+            spent[0] += time.perf_counter() - t
+            return out
+
+        t0 = time.perf_counter()
+        ro = collect_episodes(self.env, timed, seeds)
+        total = time.perf_counter() - t0
+        self.timing["inference"] += spent[0]
+        self.timing["environment"] += total - spent[0]
+        self.last_wave_stats = wave_stats(ro)
         self.wave += 1
         self.episodes += len(ro.outcomes)
         self.transitions += ro.num_transitions
         return ro
+
+    def timed_iteration(self) -> dict[str, Any]:
+        """`iteration()` with its wall time split: whatever is not spent collecting the
+        wave (environment and inference) is counted as optimization."""
+        before = self.timing["environment"] + self.timing["inference"]
+        t0 = time.perf_counter()
+        m = self.iteration()
+        dt = time.perf_counter() - t0
+        after = self.timing["environment"] + self.timing["inference"]
+        self.timing["optimization"] += dt - (after - before)
+        return m
 
     def iteration(self) -> dict[str, Any]:
         raise NotImplementedError

@@ -227,3 +227,23 @@ affected arc's compute nodes in [cut start, cut end): `Summary.cohort` less the 
 still pending at the cut start and less jobs released exactly at the cut end
 (`crates/oal-conformance/tests/mission.rs` checks the relation). An E1 arm holds about 2.4 GiB
 at peak, so size `--workers` to free memory.
+
+## Experiment D (equal-interaction RL pilots)
+
+`run_d.sh calibrate|harness|pilot` (its own modes; `--workers` is unused because the thread
+budget is fixed at three trainers with two torch threads each) drives
+`python -m oal.rl.pilot` and then `python -m oal.program.d_rl`. Training and evaluation
+parents are drawn from the nine primary conditions of A (`scenarios/families/prereg-a/`,
+`c02/c10/c30_ample` of A1-A3) by a keyed draw on the parent seed (`oal.rl.mixture`). The
+learner decides for the island workers D, E and F; every other node runs R*.
+
+| Mode | Seeds | Output |
+| --- | --- | --- |
+| `calibrate` | trainer 3999, integration parents | `runs/program/d/dev/calibrate/calibration.json` (weights discarded) |
+| `harness` | trainer 3999, integration parents | `runs/program/d/dev/harness/` and `report/` (harness check) |
+| `pilot [--tier full\|3101-3102\|3101] [--cap-min 60]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
+
+The pilot runs R* on the 256 RL-evaluation parents, the checkpoint restart check, then one
+three-method block per trainer seed. Each run checkpoints every 50 waves and resumes on rerun
+after its fingerprint is checked. A run still training at the cap is checkpointed, marked
+incomplete and never evaluated on the 256 parents.

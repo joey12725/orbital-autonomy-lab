@@ -35,7 +35,8 @@ def evaluate(
     """Return one outcome dict per seed, in the order of `seeds`.
 
     Each dict holds the seed, the engine's outcome fields (except per-decision
-    mappings), the number of transitions, and `policy_fallbacks`.
+    mappings), the number of transitions, `policy_fallbacks`, `applied_mismatch` (rows
+    whose applied action differed from the proposal) and `proposed_abstain`.
     """
     seeds = [int(s) for s in seeds]
     if len(set(seeds)) != len(seeds):
@@ -58,7 +59,12 @@ def evaluate(
             return choices, info
 
         ro = collect_episodes(env, counted, chunk)
-        per_slot = np.bincount(ro.transitions.episode, minlength=len(chunk))
+        tr = ro.transitions
+        per_slot = np.bincount(tr.episode, minlength=len(chunk))
+        mismatch = np.bincount(
+            tr.episode, weights=(tr.applied != tr.proposed), minlength=len(chunk)
+        )
+        abstain = np.bincount(tr.episode, weights=(tr.proposed < 0), minlength=len(chunk))
         for o in ro.outcomes:
             slot = int(o["episode"])
             row = {"seed": chunk[slot]}
@@ -69,6 +75,8 @@ def evaluate(
             row["seed"] = chunk[slot]
             row["transitions"] = int(per_slot[slot])
             row["policy_fallbacks"] = int(fb_counts[slot])
+            row["applied_mismatch"] = int(mismatch[slot])
+            row["proposed_abstain"] = int(abstain[slot])
             results[chunk[slot]] = row
     return [results[s] for s in seeds]
 
