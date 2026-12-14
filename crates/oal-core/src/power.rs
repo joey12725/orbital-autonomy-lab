@@ -1,62 +1,812 @@
-//! Power. A stub with the interfaces the power wave fills in.
+//! Power: an exact integer energy store, closed-form threshold crossings and the protective
+//! latches that hold the reserves. The latches are engine code; they run whether or not any
+//! policy answers.
 //!
-//! Under an unconstrained treatment the battery is not sensed and never limits anything. Under a
-//! modelled treatment the battery integrates `solar - draw` exactly at every load change, and
-//! the stable-state iteration stops the payload (compute scale 0) while the state of charge is
-//! below reserve. Not yet modelled: eclipse, and predicted reserve-crossing events (a crossing
-//! is noticed only at the next load change; it should be scheduled, firing early).
+//! ## The store
+//!
+//! Between events the net bus power `supply - load` is constant, in integer milliwatts. Supply
+//! is the array output times the illumination, rounded down; load is the node's load registry
+//! (bus, payload per busy worker scaled by the compute cell, radio per active transmission,
+//! policy inference), rounded up. A surplus charges the store through the charge efficiency
+//! `η_c`; a deficit draws from it through the discharge efficiency `η_d`. Both are integers in
+//! ppm.
+//!
+//! The store counts in *store units*: one store unit is `10^-21 J × 10^6 / η_d`. In those
+//! units one milliwatt for one microsecond at the bus is `k = 10^6 η_d`, a surplus `P` adds
+//! `P η_c η_d` per microsecond and a deficit `D` removes `D × 10^12` per microsecond. Every
+//! term is an integer, so the store, and the accounts
+//!
+//! ```text
+//! initial + generated - demanded + unserved - losses - spilled = final
+//! ```
+//!
+//! close exactly, and integrating one constant segment in pieces gives the same integers as
+//! integrating it whole. `spilled` is surplus a full store could not take; `unserved` is
+//! deficit an empty store could not supply, counted at its terminals. Values use `i128`.
+//!
+//! ## Crossings and latches
+//!
+//! Within a segment the store is linear, so a crossing time is closed form. Protective edges
+//! (falling to a reserve, or below a dwell's exit level) fire at the floor of the exact
+//! rational time, never late; beneficial edges (rising to an exit level) fire at the ceiling.
+//! The latches, with every level from [`PowerParams`]:
+//!
+//! | Latch | Enters | Effect | Leaves |
+//! |---|---|---|---|
+//! | Payload shed | at `payload_reserve` | compute cell to 0; bulk transmit paused if the node is still net-negative with its payload off | at `payload_reserve + payload_margin` held for `dwell` |
+//! | Bus safe | at `bus_reserve` | payload off, radio restricted to the command path | at `bus_reserve + bus_margin` held for `dwell` |
+//! | Discharge cap | the store would exceed `discharge_cap` | level 1 sheds the payload; level 2 also restricts the radio | when the full demand fits again |
+//!
+//! A restricted radio sends no bulk, keeps terminals only on links to ground stations (the
+//! command path, control traffic only) and releases every other terminal; a transfer on the air
+//! is interrupted under the declared resume rule. A latch never leaves its protective state in
+//! the instant it entered it; such an exit waits one microsecond.
 
-use crate::scenario::{Constraint, Hardware};
+use crate::comms::{self};
+use crate::energy::PowerParams;
+use crate::event::Event;
+use crate::ids::{Dir, LinkIx, NodeIx};
+use crate::kernel::Kernel;
+use crate::ledger::{Record, RecordKind, Subject};
+use crate::message::Class;
+use crate::scenario::{Constraint, Hardware, NodeKind};
+use oal_contract::{Time, PPM};
 use serde::{Deserialize, Serialize};
 
+const MEGA: i128 = 1_000_000;
+
+/// Remembers the first and the latest record of one evaluation.
+fn note(first: &mut Option<u64>, last: &mut Option<u64>, seq: u64) {
+    first.get_or_insert(seq);
+    *last = Some(seq);
+}
+
+/// A threshold latch with its exit dwell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Latch {
+    pub on: bool,
+    /// When the latch last changed.
+    pub changed: Option<Time>,
+    /// End of the running exit dwell.
+    pub dwell_until: Option<Time>,
+    /// Bumped whenever the dwell is started or cancelled.
+    pub dwell_gen: u64,
+    /// The record that engaged the latch; the cause of the record that clears it.
+    pub record: Option<u64>,
+}
+
+/// A scheduled prediction and its generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Prediction {
+    pub at: Option<Time>,
+    pub gen: u64,
+}
+
+/// Cumulative energy accounts in store units. See the module documentation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnergyAccounts {
+    pub initial: i128,
+    pub generated: i128,
+    pub demanded: i128,
+    pub unserved: i128,
+    pub losses: i128,
+    pub spilled: i128,
+}
+
+impl EnergyAccounts {
+    /// `initial + generated - demanded + unserved - losses - spilled`.
+    pub fn closing(&self) -> i128 {
+        self.initial + self.generated - self.demanded + self.unserved - self.losses - self.spilled
+    }
+}
+
+/// Which dwell an [`Event::Dwell`] ends.
+pub const DWELL_PAYLOAD: u8 = 0;
+pub const DWELL_BUS: u8 = 1;
+
+/// A node's energy store and power latches.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Power {
     pub constraint: Constraint,
-    pub capacity_nj: u64,
-    pub stored_nj: u64,
+    /// The node has a modelled store: the treatment is modelled, the node is not a ground
+    /// station and its capacity is positive.
+    pub active: bool,
+    pub params: PowerParams,
+    /// Array output in full sun.
     pub solar_mw: u64,
-    pub reserve_ppm: u32,
+    /// Start of the current constant segment; the store and accounts are exact at this time.
+    pub since: Time,
+    pub stored: i128,
+    pub cap: i128,
+    pub sun_ppm: u32,
+    pub supply_mw: u64,
+    pub load_mw: u64,
+    pub acc: EnergyAccounts,
+    pub payload: Latch,
+    pub bus: Latch,
+    /// Bulk transmit paused while payload-shed and still net-negative.
+    pub bulk: bool,
+    /// Discharge-cap shedding level: 0 none, 1 payload, 2 payload and radio.
+    pub cap_level: u8,
+    pub cap_changed: Option<Time>,
+    /// Radio draw when level 2 was entered.
+    pub cap_radio_mw: u64,
+    /// A level drop was deferred to the next microsecond.
+    pub recheck: bool,
+    /// The store has reached empty and not yet recharged.
+    pub empty: bool,
+    /// The radio is restricted to the command path.
+    pub radio_restricted: bool,
+    pub edge: Prediction,
+    /// Protective crossings found already passed when the store was settled. Always zero
+    /// unless scheduling is wrong; the conformance suite asserts it.
+    pub late: u64,
 }
 
 impl Power {
+    /// An inactive store. [`Power::configure`] activates it under a modelled treatment.
     pub fn new(constraint: Constraint, hw: &Hardware) -> Power {
-        let capacity_nj = hw.battery_uj.saturating_mul(1000);
         Power {
             constraint,
-            capacity_nj,
-            stored_nj: capacity_nj,
+            active: false,
+            params: PowerParams::from_hardware(hw),
             solar_mw: hw.solar_mw,
-            reserve_ppm: hw.reserve_ppm,
+            since: Time::ZERO,
+            stored: 0,
+            cap: 0,
+            sun_ppm: PPM,
+            supply_mw: 0,
+            load_mw: 0,
+            acc: EnergyAccounts::default(),
+            payload: Latch::default(),
+            bus: Latch::default(),
+            bulk: false,
+            cap_level: 0,
+            cap_changed: None,
+            cap_radio_mw: 0,
+            recheck: false,
+            empty: false,
+            radio_restricted: false,
+            edge: Prediction::default(),
+            late: 0,
         }
     }
 
-    /// Integrates one constant segment of `dt_us` microseconds at `draw_mw`.
-    pub fn integrate(&mut self, draw_mw: u64, dt_us: u64) {
-        if self.constraint != Constraint::Modelled {
+    /// Activates the store with `params` at `now`.
+    pub fn configure(&mut self, params: PowerParams, solar_mw: u64, now: Time) {
+        let eta_d = params.discharge_eff_ppm as i128;
+        self.cap = params.capacity_uj as i128 * 1_000_000_000 * eta_d;
+        self.stored = params.initial_uj as i128 * 1_000_000_000 * eta_d;
+        self.acc = EnergyAccounts {
+            initial: self.stored,
+            ..EnergyAccounts::default()
+        };
+        self.params = params;
+        self.solar_mw = solar_mw;
+        self.since = now;
+        self.active = self.cap > 0;
+        self.set_inputs(0, PPM);
+    }
+
+    fn eta_c(&self) -> i128 {
+        self.params.charge_eff_ppm as i128
+    }
+
+    fn eta_d(&self) -> i128 {
+        self.params.discharge_eff_ppm as i128
+    }
+
+    /// Store units per milliwatt-microsecond at the bus.
+    pub fn bus_unit(&self) -> i128 {
+        MEGA * self.eta_d()
+    }
+
+    /// Converts store units to microjoules, rounding toward zero.
+    pub fn to_uj(&self, su: i128) -> i128 {
+        su / (1_000_000_000 * self.eta_d())
+    }
+
+    /// Sets the constant inputs of the next segment. Settle first.
+    pub fn set_inputs(&mut self, load_mw: u64, sun_ppm: u32) {
+        self.load_mw = load_mw;
+        self.sun_ppm = sun_ppm;
+        self.supply_mw = (self.solar_mw as u128 * sun_ppm as u128 / PPM as u128) as u64;
+    }
+
+    /// Net bus power, milliwatts.
+    pub fn net_mw(&self) -> i128 {
+        self.supply_mw as i128 - self.load_mw as i128
+    }
+
+    /// Store change per microsecond before saturation, store units.
+    pub fn rate(&self) -> i128 {
+        let net = self.net_mw();
+        if net >= 0 {
+            net * self.eta_c() * self.eta_d()
+        } else {
+            net * MEGA * MEGA
+        }
+    }
+
+    /// The store at `now`, projected from the current segment.
+    pub fn stored_at(&self, now: Time) -> i128 {
+        let dt = now.saturating_since(self.since).0.max(0) as i128;
+        (self.stored + self.rate() * dt).clamp(0, self.cap)
+    }
+
+    /// Integrates the current segment up to `now`.
+    pub fn advance_to(&mut self, now: Time) {
+        let dt = now.saturating_since(self.since).0.max(0) as i128;
+        self.since = now.max(self.since);
+        if !self.active || dt == 0 {
             return;
         }
-        let gain = self.solar_mw.saturating_mul(dt_us);
-        let loss = draw_mw.saturating_mul(dt_us);
-        self.stored_nj = if gain >= loss {
-            self.stored_nj
-                .saturating_add(gain - loss)
-                .min(self.capacity_nj)
+        let k = self.bus_unit();
+        let net = self.net_mw();
+        self.acc.generated += self.supply_mw as i128 * k * dt;
+        self.acc.demanded += self.load_mw as i128 * k * dt;
+        let mut e = self.stored + self.rate() * dt;
+        if net >= 0 {
+            self.acc.losses += net * (MEGA - self.eta_c()) * self.eta_d() * dt;
+            if e > self.cap {
+                self.acc.spilled += e - self.cap;
+                e = self.cap;
+            }
         } else {
-            self.stored_nj.saturating_sub(loss - gain)
-        };
+            self.acc.losses += -net * MEGA * (MEGA - self.eta_d()) * dt;
+            if e < 0 {
+                self.acc.unserved += -e;
+                e = 0;
+            }
+        }
+        // A protective level passed strictly inside the segment while its latch was clear
+        // means the crossing event was scheduled late.
+        let p = self.threshold(self.params.payload_reserve_ppm);
+        if self.params.payload_reserve_ppm > 0 && !self.payload.on && e < p {
+            self.late += 1;
+        }
+        let b = self.threshold(self.params.bus_reserve_ppm);
+        if self.params.bus_reserve_ppm > 0 && !self.bus.on && e < b {
+            self.late += 1;
+        }
+        self.stored = e;
     }
 
-    /// State of charge in parts per million, when sensed.
-    pub fn soc_ppm(&self) -> Option<u32> {
-        if self.constraint != Constraint::Modelled || self.capacity_nj == 0 {
+    /// A level in store units, `ppm` of capacity rounded up.
+    pub fn threshold(&self, ppm: u32) -> i128 {
+        (self.cap * ppm as i128 + MEGA - 1) / MEGA
+    }
+
+    fn payload_exit(&self) -> i128 {
+        self.threshold(self.params.payload_reserve_ppm + self.params.payload_margin_ppm)
+    }
+
+    fn bus_exit(&self) -> i128 {
+        self.threshold(self.params.bus_reserve_ppm + self.params.bus_margin_ppm)
+    }
+
+    /// The store is at or below `t`, or falls below it within the next microsecond.
+    pub fn reached_low(&self, t: i128) -> bool {
+        let r = self.rate();
+        self.stored <= t || (r < 0 && self.stored + r < t)
+    }
+
+    /// The store is below `t`, or falls below it within the next microsecond.
+    pub fn falls_below(&self, t: i128) -> bool {
+        let r = self.rate();
+        self.stored < t || (r < 0 && self.stored + r < t)
+    }
+
+    /// Microseconds until a falling store reaches `t`, rounded down (protective).
+    fn fall_time(&self, t: i128) -> Option<i128> {
+        let r = self.rate();
+        (r < 0).then(|| ((self.stored - t).max(0)) / -r)
+    }
+
+    /// Microseconds until a rising store reaches `t`, rounded up (beneficial).
+    fn rise_time(&self, t: i128) -> Option<i128> {
+        let r = self.rate();
+        (r > 0 && t <= self.cap).then(|| ((t - self.stored).max(0) + r - 1) / r)
+    }
+
+    /// The next instant at which a latch may change with the inputs unchanged.
+    pub fn next_edge(&self, now: Time) -> Option<Time> {
+        if !self.active {
             return None;
         }
-        Some((self.stored_nj as u128 * 1_000_000 / self.capacity_nj as u128) as u32)
+        let mut best: Option<i128> = None;
+        let mut take = |d: Option<i128>| {
+            if let Some(d) = d {
+                best = Some(best.map_or(d, |b: i128| b.min(d)));
+            }
+        };
+        let p = &self.params;
+        if !self.payload.on && p.payload_reserve_ppm > 0 {
+            take(self.fall_time(self.threshold(p.payload_reserve_ppm)));
+        }
+        if !self.bus.on && p.bus_reserve_ppm > 0 {
+            take(self.fall_time(self.threshold(p.bus_reserve_ppm)));
+        }
+        if !self.empty && self.stored > 0 {
+            take(self.fall_time(0));
+        }
+        for (l, exit) in [
+            (&self.payload, self.payload_exit()),
+            (&self.bus, self.bus_exit()),
+        ] {
+            if !l.on {
+                continue;
+            }
+            if l.dwell_until.is_some() {
+                take(self.fall_time(exit));
+            } else {
+                let d = if self.falls_below(exit) {
+                    self.rise_time(exit)
+                } else {
+                    Some(0)
+                };
+                // An exit refused in the instant of entry waits one microsecond.
+                take(d.map(|d| {
+                    if d == 0 && l.changed == Some(now) {
+                        1
+                    } else {
+                        d
+                    }
+                }));
+            }
+        }
+        if self.recheck {
+            take(Some(1));
+        }
+        let d = best?;
+        let d = i64::try_from(d).unwrap_or(i64::MAX);
+        Some(Time(now.0.saturating_add(d)))
+    }
+
+    /// State of charge at `now`, ppm, when sensed.
+    pub fn soc_ppm_at(&self, now: Time) -> Option<u32> {
+        if !self.active {
+            return None;
+        }
+        Some((self.stored_at(now) * MEGA / self.cap) as u32)
+    }
+
+    /// State of charge at the last settle, ppm, when sensed.
+    pub fn soc_ppm(&self) -> Option<u32> {
+        self.soc_ppm_at(self.since)
+    }
+
+    /// Stored energy at the last settle, microjoules.
+    pub fn stored_uj(&self) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        self.to_uj(self.stored) as u64
     }
 
     /// The compute scale power allows, if it limits it.
     pub fn scale_request(&self) -> Option<u32> {
-        let soc = self.soc_ppm()?;
-        (soc < self.reserve_ppm).then_some(0)
+        (self.active && (self.payload.on || self.bus.on || self.cap_level >= 1)).then_some(0)
+    }
+
+    /// Whether the latches call for a restricted radio.
+    pub fn wants_radio_restricted(&self) -> bool {
+        self.active && (self.bulk || self.bus.on || self.cap_level >= 2)
+    }
+}
+
+impl Kernel {
+    fn power_record(&mut self, n: NodeIx, kind: RecordKind) -> u64 {
+        let uj = self.w.nodes[n].power.stored_uj();
+        self.power_record_with(n, kind, uj)
+    }
+
+    /// Logs a power record for node `n`; `bytes` carries the stored energy in microjoules, or
+    /// the shedding level for [`RecordKind::DischargeCapped`].
+    fn power_record_with(&mut self, n: NodeIx, kind: RecordKind, bytes: u64) -> u64 {
+        let asset = self.asset(n);
+        let mut rec = Record::new(kind, Subject::None);
+        rec.actor = Some(asset);
+        rec.bytes = bytes;
+        rec.observers = vec![asset];
+        self.change_dirty = true;
+        self.log(rec)
+    }
+
+    /// Evaluates node `n`'s power latches at the current instant from the settled store.
+    /// Returns the first record logged, the cause of the cell changes that follow.
+    pub(crate) fn settle_power(&mut self, n: NodeIx) -> Option<u64> {
+        let now = self.now();
+        let (mut first, mut last) = (None, None);
+        let p = &self.w.nodes[n].power;
+        let (pr, br) = (p.params.payload_reserve_ppm, p.params.bus_reserve_ppm);
+        // Entries are protective and always allowed.
+        if !p.bus.on && br > 0 && p.reached_low(p.threshold(br)) {
+            let l = &mut self.w.nodes[n].power.bus;
+            l.on = true;
+            l.changed = Some(now);
+            l.dwell_until = None;
+            l.dwell_gen += 1;
+            let seq = self.power_record(n, RecordKind::BusSafeEntered);
+            self.w.nodes[n].power.bus.record = Some(seq);
+            note(&mut first, &mut last, seq);
+        }
+        let p = &self.w.nodes[n].power;
+        if !p.payload.on && pr > 0 && p.reached_low(p.threshold(pr)) {
+            let l = &mut self.w.nodes[n].power.payload;
+            l.on = true;
+            l.changed = Some(now);
+            l.dwell_until = None;
+            l.dwell_gen += 1;
+            let seq = self.power_record(n, RecordKind::PayloadShed);
+            self.w.nodes[n].power.payload.record = Some(seq);
+            note(&mut first, &mut last, seq);
+        }
+        // Dwells and exits.
+        for which in [DWELL_PAYLOAD, DWELL_BUS] {
+            let p = &self.w.nodes[n].power;
+            let (l, exit) = match which {
+                DWELL_PAYLOAD => (p.payload, p.payload_exit()),
+                _ => (p.bus, p.bus_exit()),
+            };
+            if !l.on {
+                continue;
+            }
+            let dwell = p.params.dwell;
+            let mut next = l;
+            let mut leave = false;
+            match l.dwell_until {
+                Some(_) if p.falls_below(exit) => {
+                    next.dwell_until = None;
+                    next.dwell_gen += 1;
+                }
+                Some(t) if t <= now && l.changed != Some(now) => leave = true,
+                Some(_) => {}
+                None if !p.falls_below(exit) => {
+                    if dwell.0 == 0 {
+                        leave = l.changed != Some(now);
+                    } else {
+                        next.dwell_until = Some(now + dwell);
+                        next.dwell_gen += 1;
+                        let gen = next.dwell_gen;
+                        self.schedule(
+                            now + dwell,
+                            Event::Dwell {
+                                node: n,
+                                latch: which,
+                                gen,
+                            },
+                        );
+                    }
+                }
+                None => {}
+            }
+            if leave {
+                next.on = false;
+                next.changed = Some(now);
+                next.dwell_until = None;
+                next.dwell_gen += 1;
+            }
+            let pw = &mut self.w.nodes[n].power;
+            match which {
+                DWELL_PAYLOAD => {
+                    pw.payload = next;
+                    if leave {
+                        pw.bulk = false;
+                    }
+                }
+                _ => pw.bus = next,
+            }
+            if leave {
+                let kind = match which {
+                    DWELL_PAYLOAD => RecordKind::PayloadRestored,
+                    _ => RecordKind::BusSafeCleared,
+                };
+                let prev = std::mem::replace(&mut self.cause, l.record);
+                note(&mut first, &mut last, self.power_record(n, kind));
+                self.cause = prev;
+            }
+        }
+        // Bulk pause: payload shed and still net-negative with the payload off.
+        let node = &self.w.nodes[n];
+        let p = &node.power;
+        if p.payload.on && !p.bulk {
+            let without = node.loads.parts.total() - node.loads.parts.payload;
+            if (p.supply_mw as i128) < without as i128 {
+                self.w.nodes[n].power.bulk = true;
+                note(
+                    &mut first,
+                    &mut last,
+                    self.power_record(n, RecordKind::BulkPaused),
+                );
+            }
+        }
+        // Discharge cap.
+        let level = self.cap_level(n);
+        let p = &self.w.nodes[n].power;
+        if level != p.cap_level {
+            if level > p.cap_level || p.cap_changed != Some(now) {
+                let radio = self.w.nodes[n].loads.parts.radio;
+                let pw = &mut self.w.nodes[n].power;
+                if level >= 2 && pw.cap_level < 2 {
+                    pw.cap_radio_mw = radio;
+                }
+                pw.cap_level = level;
+                pw.cap_changed = Some(now);
+                pw.recheck = false;
+                note(
+                    &mut first,
+                    &mut last,
+                    self.power_record_with(n, RecordKind::DischargeCapped, level as u64),
+                );
+            } else {
+                self.w.nodes[n].power.recheck = true;
+            }
+        } else {
+            self.w.nodes[n].power.recheck = false;
+        }
+        // Empty store.
+        let p = &self.w.nodes[n].power;
+        if !p.empty && p.reached_low(0) && p.rate() < 0 {
+            self.w.nodes[n].power.empty = true;
+            note(
+                &mut first,
+                &mut last,
+                self.power_record(n, RecordKind::BatteryEmpty),
+            );
+        } else if p.empty && p.rate() > 0 {
+            self.w.nodes[n].power.empty = false;
+        }
+        // Radio restriction follows the latches.
+        let want = self.w.nodes[n].power.wants_radio_restricted();
+        if want != self.w.nodes[n].power.radio_restricted {
+            let prev = self.cause;
+            if let Some(c) = last {
+                self.cause = Some(c);
+            }
+            self.set_radio_restricted(n, want);
+            self.cause = prev;
+        }
+        first
+    }
+
+    /// The discharge-cap shedding level node `n` needs. Level 1 when the full demand (the
+    /// payload at the scale operations and heat allow) would draw more than the cap from the
+    /// store; level 2 when the demand with the payload off still would. While at level 2 the
+    /// radio counts at least the draw it had when the level was entered, so restricting the
+    /// radio cannot by itself lift the restriction. Every input is part of the load registry,
+    /// which changes only at events, so the level does not depend on when it is evaluated.
+    fn cap_level(&self, n: NodeIx) -> u8 {
+        let node = &self.w.nodes[n];
+        let p = &node.power;
+        let cap = p.params.discharge_cap_mw as i128;
+        if cap == 0 {
+            return 0;
+        }
+        let scale = node
+            .ops
+            .scale_request()
+            .min(PPM)
+            .min(node.thermal.scale_request(0).unwrap_or(PPM));
+        let payload =
+            (node.compute.busy() as u128 * node.hardware.payload_mw as u128 * scale as u128)
+                .div_ceil(PPM as u128) as i128;
+        let parts = node.loads.parts;
+        let radio = if p.cap_level >= 2 {
+            parts.radio.max(p.cap_radio_mw)
+        } else {
+            parts.radio
+        } as i128;
+        let base = (parts.bus + parts.inference) as i128 + radio;
+        let fits = |load: i128| (load - p.supply_mw as i128).max(0) * MEGA <= cap * p.eta_d();
+        if fits(base + payload) {
+            0
+        } else if fits(base) {
+            1
+        } else {
+            2
+        }
+    }
+
+    /// Node `n` may send `class` on link `l`.
+    pub(crate) fn radio_allows(&self, n: NodeIx, l: LinkIx, class: Class) -> bool {
+        !self.w.nodes[n].power.radio_restricted
+            || (class == Class::Control && self.radio_allows_link(n, l))
+    }
+
+    /// Node `n` may hold a terminal for link `l`.
+    pub(crate) fn radio_allows_link(&self, n: NodeIx, l: LinkIx) -> bool {
+        let node = &self.w.nodes[n];
+        if !node.power.radio_restricted {
+            return true;
+        }
+        let other = self.w.links[l].other(n);
+        self.w.nodes[other].kind == NodeKind::Ground
+    }
+
+    /// Applies or lifts the radio restriction of node `n`.
+    fn set_radio_restricted(&mut self, n: NodeIx, on: bool) {
+        self.w.nodes[n].power.radio_restricted = on;
+        let kind = if on {
+            RecordKind::RadioRestricted
+        } else {
+            RecordKind::RadioRestored
+        };
+        let seq = self.power_record(n, kind);
+        let prev = self.cause.replace(seq);
+        let incident = self.w.nodes[n].links.clone();
+        if on {
+            for &(l, _) in &incident {
+                if self.w.links[l].allocated && !self.radio_allows_link(n, l) {
+                    self.release_terminals(l);
+                } else {
+                    let d = self.w.links[l].dir_from(n);
+                    let bulk = self.w.links[l].ch[d.index()]
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.msg.class() == Class::Bulk);
+                    if bulk {
+                        self.interrupt(l, d);
+                    }
+                }
+            }
+            // Freed terminals may let a waiting link elsewhere allocate.
+            for k in 0..self.w.links.len() {
+                if self.w.links[k].wanting {
+                    self.try_allocate(k);
+                }
+            }
+        } else {
+            for &(l, _) in &incident {
+                if self.w.links[l].wanting {
+                    self.try_allocate(l);
+                }
+                let d = self.w.links[l].dir_from(n);
+                self.pump(l, d);
+            }
+        }
+        self.cause = prev;
+    }
+
+    /// Releases both terminals of link `l` while its window stays open. Transfers on the air are
+    /// interrupted under the resume rule; the link waits to allocate again.
+    fn release_terminals(&mut self, l: LinkIx) {
+        for d in [Dir::Ab, Dir::Ba] {
+            self.interrupt(l, d);
+        }
+        let link = &mut self.w.links[l];
+        link.acquired = false;
+        link.gen += 1;
+        link.allocated = false;
+        link.wanting = link.open.is_some();
+        let (a, b, aa, ba) = (link.a, link.b, link.a_asset, link.b_asset);
+        self.refresh_link(l);
+        self.w.nodes[a].terminals_used.retain(|x| *x != l);
+        self.w.nodes[b].terminals_used.retain(|x| *x != l);
+        let mut rec = Record::new(RecordKind::TerminalsReleased, Subject::Link(aa, ba));
+        rec.observers = comms::sorted(vec![aa, ba]);
+        self.log(rec);
+    }
+
+    /// A power crossing prediction fired.
+    pub(crate) fn on_power_edge(&mut self, n: NodeIx, gen: u64) {
+        let p = &self.w.nodes[n].power;
+        if !p.active || p.edge.gen != gen {
+            return self.stale();
+        }
+        self.w.nodes[n].power.edge.at = None;
+        self.settle_energy(n);
+        self.change_dirty = true;
+    }
+
+    /// A latch's exit dwell ended.
+    pub(crate) fn on_dwell(&mut self, n: NodeIx, latch: u8, gen: u64) {
+        let p = &self.w.nodes[n].power;
+        let l = if latch == DWELL_PAYLOAD {
+            p.payload
+        } else {
+            p.bus
+        };
+        if !p.active || l.dwell_gen != gen || !l.on {
+            return self.stale();
+        }
+        self.settle_energy(n);
+        self.change_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(cap_uj: u64, init_uj: u64, eta_c: u32, eta_d: u32) -> Power {
+        let hw = Hardware {
+            battery_uj: cap_uj,
+            solar_mw: 1_000_000,
+            reserve_ppm: 200_000,
+            ..Hardware::default()
+        };
+        let mut p = Power::new(Constraint::Modelled, &hw);
+        let mut params = PowerParams::from_hardware(&hw);
+        params.initial_uj = init_uj;
+        params.charge_eff_ppm = eta_c;
+        params.discharge_eff_ppm = eta_d;
+        p.configure(params, hw.solar_mw, Time::ZERO);
+        p
+    }
+
+    /// A tiny deterministic generator for property tests.
+    fn mix(x: &mut u64) -> u64 {
+        *x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn accounts_close_and_do_not_depend_on_subdivision() {
+        let mut seed = 7u64;
+        for case in 0..400 {
+            let cap = 1 + mix(&mut seed) % 10_000_000_000;
+            let init = mix(&mut seed) % (cap + 1);
+            let eta_c = 500_000 + (mix(&mut seed) % 500_001) as u32;
+            let eta_d = 500_000 + (mix(&mut seed) % 500_001) as u32;
+            let mut whole = store(cap, init, eta_c, eta_d);
+            let mut parts = whole.clone();
+            let mut t = 0i64;
+            for _ in 0..20 {
+                let load = mix(&mut seed) % 3_000_000;
+                let sun = (mix(&mut seed) % 2) as u32 * PPM;
+                let len = 1 + (mix(&mut seed) % 5_000_000_000) as i64;
+                whole.set_inputs(load, sun);
+                parts.set_inputs(load, sun);
+                // Split the segment at random interior points.
+                let mut cuts: Vec<i64> = (0..(mix(&mut seed) % 5))
+                    .map(|_| t + (mix(&mut seed) % len as u64) as i64)
+                    .collect();
+                cuts.sort();
+                for c in cuts {
+                    parts.advance_to(Time(c));
+                }
+                t += len;
+                whole.advance_to(Time(t));
+                parts.advance_to(Time(t));
+                assert_eq!(whole.stored, parts.stored, "case {case}");
+                assert_eq!(whole.acc, parts.acc, "case {case}");
+                assert_eq!(whole.acc.closing(), whole.stored, "case {case}");
+                assert!((0..=whole.cap).contains(&whole.stored));
+            }
+        }
+    }
+
+    #[test]
+    fn protective_edges_round_down_and_beneficial_edges_round_up() {
+        // 1 J store, starts full, 3 mW net drain: the 20 % reserve is 0.8 J away, and
+        // 0.8 J / 3 mW = 266.666 666 67 s.
+        let mut p = store(1_000_000, 1_000_000, PPM, PPM);
+        p.set_inputs(3, 0);
+        let t = p.next_edge(Time::ZERO).unwrap();
+        assert_eq!(t, Time(266_666_666));
+        p.advance_to(t);
+        assert!(p.stored >= p.threshold(200_000));
+        assert!(p.reached_low(p.threshold(200_000)));
+        // One microsecond earlier the reserve is not yet within reach.
+        let mut q = store(1_000_000, 1_000_000, PPM, PPM);
+        q.set_inputs(3, 0);
+        q.advance_to(Time(t.0 - 1));
+        assert!(!q.reached_low(q.threshold(200_000)));
+        // Rising to an exit level rounds up: from 0.2 J at 3 mW net charge, 0.25 J is reached
+        // after 16.666 666 67 s.
+        let mut r = store(1_000_000, 200_000, PPM, PPM);
+        r.payload.on = true;
+        r.params.payload_margin_ppm = 50_000;
+        r.solar_mw = 3;
+        r.set_inputs(0, PPM);
+        assert_eq!(r.next_edge(Time::ZERO), Some(Time(16_666_667)));
+        r.advance_to(Time(16_666_666));
+        assert!(r.stored < r.payload_exit());
+        r.advance_to(Time(16_666_667));
+        assert!(r.stored >= r.payload_exit());
     }
 }

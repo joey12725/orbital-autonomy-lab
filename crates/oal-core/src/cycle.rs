@@ -61,7 +61,11 @@ impl Kernel {
             | Event::Release { node, .. }
             | Event::Timer { node, .. }
             | Event::Apply { node, .. }
-            | Event::OpsApply { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
+            | Event::OpsApply { node, .. }
+            | Event::Sun { node, .. }
+            | Event::PowerEdge { node, .. }
+            | Event::HeatEdge { node, .. }
+            | Event::Dwell { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
             Event::TxDone { link, .. }
             | Event::WindowClose { link, .. }
             | Event::SlotEdge { link, .. }
@@ -123,6 +127,39 @@ impl Kernel {
                     .count() as u64,
             ];
             for x in summary {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            // Bounded protective and operations state: power and thermal latches, the mode,
+            // the payload cell and the current procedure phase. Generations and growing
+            // counters stay out, as above.
+            let pw = &node.power;
+            let th = &node.thermal;
+            let ops = &node.ops;
+            let latches = [
+                pw.payload.on,
+                pw.bus.on,
+                pw.bulk,
+                pw.empty,
+                pw.radio_restricted,
+                th.throttle.on,
+                th.trip.on,
+                ops.rebooting.is_some(),
+            ]
+            .iter()
+            .enumerate()
+            .fold(0u64, |acc, (i, on)| acc | (u64::from(*on) << i));
+            let payload = match ops.payload {
+                crate::protect::PayloadCell::Serving => 0,
+                crate::protect::PayloadCell::Paused => 1,
+                crate::protect::PayloadCell::Limited { ppm } => 2 | (u64::from(ppm) << 8),
+            };
+            let state = [
+                latches | (u64::from(pw.cap_level) << 16) | ((ops.mode as u64) << 24),
+                payload,
+                ops.incidents.last().map_or(u64::MAX, |p| p.phase as u64),
+                ops.applying.len() as u64,
+            ];
+            for x in state {
                 b.extend_from_slice(&x.to_le_bytes());
             }
         }

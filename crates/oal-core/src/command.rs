@@ -304,7 +304,7 @@ impl Kernel {
         }
         if c.msg.action == CommandAction::ReturnToFullLoad {
             let spec = &self.sc.ops.protect;
-            if let Some(soc) = node.power.soc_ppm() {
+            if let Some(soc) = node.power.soc_ppm_at(self.now()) {
                 if soc
                     < node
                         .hardware
@@ -314,7 +314,7 @@ impl Kernel {
                     return Some(RejectReason::Margin);
                 }
             }
-            if let Some(t) = node.thermal.temp_mk() {
+            if let Some(t) = node.thermal.temp_mk_at(self.now()) {
                 let limit = node.hardware.hot_limit_mk;
                 if limit > 0 && t >= limit.saturating_sub(spec.thermal_margin_mk) {
                     return Some(RejectReason::Margin);

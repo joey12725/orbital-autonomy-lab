@@ -1,0 +1,69 @@
+# One compute satellite at full load on a periodic orbit (synthetic).
+#
+# The orbit is 5700 s long with 3591 s of sunlight (63 %). The compute class of the mixed fleet
+# generates 190 kW in sunlight, 119.7 kW averaged over the orbit, and draws 10 kW of bus plus
+# 115 to 135 kW of payload: at full load every compute node is energy-negative over an orbit.
+# The store starts at 90 % and sheds its payload at the sampled reserve; ten orbits show the
+# first crossing and the periodic duty cycle that follows. Vary
+# `scenario.energy.battery_factor` (0.75, 1.0, 1.25) as a treatment of the same parent.
+# Every constant below is synthetic.
+
+[scenario]
+version = 1
+name = "eclipse-orbit"
+horizon_s = 57000
+
+[scenario.treatments]
+power = "modelled"
+thermal = "unconstrained"
+
+[scenario.energy]
+battery_factor = 1.0
+initial_charge = "fixed_fraction"
+initial_fraction = 0.9
+
+[scenario.energy.kinds.compute]
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.0
+dwell_s = 60
+
+[scenario.energy.orbit]
+nodes = ["E"]
+period_s = 5700
+sunlit_s = 3591
+
+# One long job keeps the single worker busy for the whole run.
+[[scenario.jobs]]
+holder = "E"
+first_id = 1
+count = 1
+release_s = 0
+deadline_s = 57000
+input_bytes = 5_000_000
+result_bytes = 1_000_000
+work = 1000.0
+
+[population]
+version = 1
+fleet = "../experiments/fleet/mixed.toml"
+
+[[population.roles]]
+role = "E"
+asset = 7
+kind = "compute"
+seconds_per_job = 60
+
+[fidelity]
+version = 1
+contacts = "scripted"
+
+[policy]
+version = 1
+default = "local_only"
+fallback = "run_local"
+
+[capture]
+version = 1
+level = "off"

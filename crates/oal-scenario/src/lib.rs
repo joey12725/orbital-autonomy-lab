@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use toml::Value;
 
 pub mod cases;
+pub mod energy;
 mod ops;
 
 /// The five block names, in order.
@@ -475,6 +476,9 @@ struct ScenarioBlock {
     scoring: Option<ScoringBlock>,
     #[serde(default)]
     ops: ops::OpsBlock,
+    /// Power and thermal binding and illumination; see [`energy`].
+    #[serde(default)]
+    energy: Option<energy::EnergyBlock>,
 }
 
 #[derive(Default, Deserialize)]
@@ -1008,6 +1012,12 @@ fn build(
         fallback: Fallback::parse(&pol.fallback)
             .ok_or_else(|| format!("fallback `{}` is not defer or run_local", pol.fallback))?,
     };
+    energy::bind(
+        &mut sc,
+        sb.energy.as_ref(),
+        fleet.as_ref().map(|f| f.eclipse().initial_soc),
+        &role,
+    )?;
     let dl = Limits::default();
     sc.limits = Limits {
         round_ceiling: fid.round_ceiling.unwrap_or(dl.round_ceiling),

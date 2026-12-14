@@ -8,7 +8,7 @@
 //! | Phase | Kinds, in order |
 //! |---|---|
 //! | `Finish` | `WorkDone`, `TxDone` |
-//! | `Change` | `WindowClose`, `SlotEdge`, `WindowOpen`, `Acquired`, `Fault`, `Release` |
+//! | `Change` | `WindowClose`, `SlotEdge`, `WindowOpen`, `Acquired`, `Fault`, `Release`, `Sun`, `PowerEdge`, `HeatEdge`, `Dwell` |
 //! | `Deliver` | `Arrive` |
 //! | `Timeout` | `Timer` |
 //! | `Apply` | `Apply`, `OpsApply` |
@@ -121,6 +121,27 @@ pub enum Event {
         node: NodeIx,
         id: u32,
     },
+    /// A node's illumination changes to its `step`-th scheduled value.
+    Sun {
+        node: NodeIx,
+        step: u32,
+    },
+    /// A predicted energy-store crossing, if the prediction's generation still matches.
+    PowerEdge {
+        node: NodeIx,
+        gen: u64,
+    },
+    /// A predicted heat-store crossing, if the prediction's generation still matches.
+    HeatEdge {
+        node: NodeIx,
+        gen: u64,
+    },
+    /// A power latch's exit dwell ends, if the dwell's generation still matches.
+    Dwell {
+        node: NodeIx,
+        latch: u8,
+        gen: u64,
+    },
 }
 
 impl Event {
@@ -132,7 +153,11 @@ impl Event {
             | Event::WindowOpen { .. }
             | Event::Acquired { .. }
             | Event::Fault { .. }
-            | Event::Release { .. } => Phase::Change,
+            | Event::Release { .. }
+            | Event::Sun { .. }
+            | Event::PowerEdge { .. }
+            | Event::HeatEdge { .. }
+            | Event::Dwell { .. } => Phase::Change,
             Event::Arrive { .. } => Phase::Deliver,
             Event::Timer { .. } => Phase::Timeout,
             Event::Apply { .. } | Event::OpsApply { .. } => Phase::Apply,
@@ -150,6 +175,10 @@ impl Event {
             Event::Acquired { .. } => 3,
             Event::Fault { .. } => 4,
             Event::Release { .. } => 5,
+            Event::Sun { .. } => 6,
+            Event::PowerEdge { .. } => 7,
+            Event::HeatEdge { .. } => 8,
+            Event::Dwell { .. } => 9,
             Event::Arrive { .. } => 0,
             Event::Timer { .. } => 0,
             Event::Apply { .. } => 0,
@@ -172,6 +201,10 @@ impl Event {
             Event::Timer { .. } => "timer",
             Event::Apply { .. } => "apply",
             Event::OpsApply { .. } => "ops_apply",
+            Event::Sun { .. } => "sun",
+            Event::PowerEdge { .. } => "power_edge",
+            Event::HeatEdge { .. } => "heat_edge",
+            Event::Dwell { .. } => "dwell",
         }
     }
 }

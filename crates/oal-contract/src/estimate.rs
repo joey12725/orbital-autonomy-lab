@@ -117,8 +117,14 @@ fn xfer(bytes: u64, rate: u64) -> Option<Dur> {
 }
 
 fn energy_uj(mw: u32, d: Dur) -> u64 {
-    // mW x us = nJ; divide by 1000 for uJ, rounding up.
-    (mw as u128 * d.0.max(0) as u128).div_ceil(1000) as u64
+    // mW x us = nJ; divide by 1000 for uJ, rounding up. Saturates rather than wraps.
+    u64::try_from((mw as u128 * d.0.max(0) as u128).div_ceil(1000)).unwrap_or(u64::MAX)
+}
+
+/// A paused, shed or stalled service is reported as `Dur::MAX`, meaning unbounded. It has no
+/// finite estimate: callers get `None`, never a huge time.
+fn bounded(d: Dur) -> Option<Dur> {
+    (d != Dur::MAX).then_some(d)
 }
 
 /// True for an attempt that still counts as an outstanding copy.
@@ -199,14 +205,16 @@ pub fn estimate(r: &LocalRecord, action: &Action) -> Estimate {
         Action::RunLocal => {
             let own = &r.own;
             let idle = own.busy < own.workers && own.queue_len == 0;
-            // A paused or stalled node reports unbounded service: no finish time then.
+            // A paused, shed or stalled node reports unbounded service: no finish time then.
             let start = if idle {
                 Some(r.now)
             } else {
-                r.now
-                    .checked_add(ceil_div(own.backlog, own.workers.max(1) as i64))
+                bounded(own.backlog)
+                    .and_then(|b| r.now.checked_add(ceil_div(b, own.workers.max(1) as i64)))
             };
-            let finish = start.and_then(|s| s.checked_add(own.service));
+            let finish = start
+                .zip(bounded(own.service))
+                .and_then(|(s, svc)| s.checked_add(svc));
             let staged = finish.and_then(|f| staged_here(r, f));
             Estimate {
                 finish,
@@ -248,13 +256,14 @@ fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
     est.info_age = Some(r.now.saturating_since(adv.sampled));
     let calc = || -> Option<Time> {
         let w = adv.workers.max(1) as i64;
-        let svc = service_for(r.job.work, adv.service);
+        // Checked throughout: a stalled or shed peer advertises unbounded backlog and service.
+        let svc = service_for(r.job.work, bounded(adv.service)?);
         let step = ceil_div(svc, w);
         let handshake = p.delay.checked_mul(2)?;
-        // Checked throughout: a stalled peer advertises unbounded backlog and service.
-        let mut free = r
-            .now
-            .max(adv.sampled.checked_add(ceil_div(adv.backlog, w))?);
+        let mut free = r.now.max(
+            adv.sampled
+                .checked_add(ceil_div(bounded(adv.backlog)?, w))?,
+        );
         let others = adv.reserved.saturating_sub(p.inflight) as i64;
         free = free.checked_add(step.checked_mul(others)?)?;
         let mut link = r.now;
@@ -309,7 +318,10 @@ pub fn last_feasible_start(r: &LocalRecord) -> Option<Time> {
         let Some(adv) = p.advert.as_ref() else {
             continue;
         };
-        let svc = service_for(r.job.work, adv.service);
+        let Some(per_ref) = bounded(adv.service) else {
+            continue;
+        };
+        let svc = service_for(r.job.work, per_ref);
         let Some(to) = xfer(r.job.input_bytes, p.rate_out) else {
             continue;
         };
@@ -545,6 +557,48 @@ mod tests {
             },
         );
         assert_eq!((e.finish, e.staged), (None, None));
+    }
+
+    #[test]
+    fn unbounded_service_is_no_estimate_even_without_overflow() {
+        // At the epoch `now + Dur::MAX` does not overflow; it must still not become a time.
+        let mut r = sample_record();
+        r.now = Time::ZERO;
+        r.own.busy = 0;
+        r.own.queue_len = 0;
+        r.own.service = Dur::MAX;
+        let e = estimate(&r, &Action::RunLocal);
+        assert_eq!((e.finish, e.staged, e.slack), (None, None, None));
+        // The energy estimate saturates instead of wrapping.
+        r.own.payload_mw = u32::MAX;
+        assert_eq!(estimate(&r, &Action::RunLocal).energy_uj, u64::MAX);
+        // A busy node whose backlog is unbounded has no start time either.
+        let mut r = sample_record();
+        r.own.backlog = Dur::MAX;
+        assert_eq!(estimate(&r, &Action::RunLocal).finish, None);
+        // A shed peer advertising unbounded service for a small job: no finish, no retry
+        // deadline from that peer.
+        let mut r = sample_record();
+        r.job.work = 1;
+        let control = LocalRecord {
+            peers: vec![r.peers[0].clone()],
+            ..r.clone()
+        };
+        assert!(last_feasible_start(&control).is_some());
+        r.peers[0].advert.as_mut().unwrap().service = Dur::MAX;
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!(e.finish, None);
+        let only_unbounded = LocalRecord {
+            peers: vec![r.peers[0].clone()],
+            ..r.clone()
+        };
+        assert_eq!(last_feasible_start(&only_unbounded), None);
     }
 
     #[test]

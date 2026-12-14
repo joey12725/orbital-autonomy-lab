@@ -217,6 +217,7 @@ impl Engine {
                 );
             }
         }
+        k.start_energy();
         k.ops_start();
         k.change_dirty = true;
         k.stabilize()
@@ -429,6 +430,27 @@ impl Engine {
     /// A ground station's operator records.
     pub fn operator_book(&self, station: AssetId) -> Option<&crate::operator::OperatorBook> {
         self.k.w.nodes[self.k.ix_of(station)?].ops.book.as_ref()
+    }
+
+    /// A node's energy store and power latches, exact as of its last settle (the end of the
+    /// episode once terminal).
+    pub fn power(&self, asset: AssetId) -> Option<&crate::power::Power> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].power)
+    }
+
+    /// A node's heat store and thermal latches, exact as of its last settle.
+    pub fn thermal(&self, asset: AssetId) -> Option<&crate::thermal::Thermal> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].thermal)
+    }
+
+    /// A node's load registry and illumination.
+    pub fn loads(&self, asset: AssetId) -> Option<&crate::loads::Loads> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].loads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kernel_mut(&mut self) -> &mut Kernel {
+        &mut self.k
     }
 
     /// Checks the conservation and exclusivity invariants on the current state.

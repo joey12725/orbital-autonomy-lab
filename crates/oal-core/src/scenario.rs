@@ -410,6 +410,10 @@ pub struct Scenario {
     /// provisioned records and return-window plans.
     #[serde(default)]
     pub ops: crate::ops::OpsSpec,
+    /// Illumination and per-node power and thermal parameters, read only under modelled
+    /// treatments.
+    #[serde(default)]
+    pub energy: crate::energy::EnergySpec,
 }
 
 impl Scenario {
@@ -430,6 +434,7 @@ impl Scenario {
             scoring: Scoring::default(),
             limits: Limits::default(),
             ops: crate::ops::OpsSpec::default(),
+            energy: crate::energy::EnergySpec::default(),
         }
     }
 
@@ -516,6 +521,7 @@ impl Scenario {
         if self.limits.round_ceiling == 0 {
             return Err("round ceiling must be positive".into());
         }
+        self.energy.validate(self)?;
         Ok(())
     }
 }

@@ -14,6 +14,7 @@
 //! | [`decision`] | Raising requests at the barrier, revalidation, fallback, application |
 //! | [`timers`] | Node-local timers |
 //! | [`loads`], [`power`], [`thermal`], [`ops`] | Load registry, energy, heat, mode and cells |
+//! | [`energy`] | Illumination sources and per-node power and thermal parameters |
 //! | [`protect`] | The protective controller and the recovery procedure |
 //! | [`command`] | Ground commands: authority, age, generation and margin checks, lifecycle |
 //! | [`operator`] | Ground's operator records, satellite reports and reconciliation |
@@ -29,6 +30,7 @@ pub mod comms;
 pub mod compute;
 mod cycle;
 pub mod decision;
+pub mod energy;
 pub mod engine;
 pub mod event;
 #[doc(hidden)]
@@ -53,6 +55,10 @@ pub mod thermal;
 pub mod timers;
 pub mod world;
 
+pub use energy::{
+    EnergySpec, IlluminationSource, IlluminationStep, NodeEnergy, PeriodicSunlight, PowerParams,
+    ScriptedEclipses, ThermalParams,
+};
 pub use engine::{Boundary, Engine, EngineError, NodeInfo, Snapshot};
 pub use ids::{AttemptId, JobId};
 pub use ledger::{

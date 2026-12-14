@@ -178,6 +178,11 @@ impl Kernel {
             Event::Timer { node, id } => (self.node_owner(*node), *id as u64),
             Event::Apply { node, seq } => (self.node_owner(*node), *seq as u64),
             Event::OpsApply { node, id } => (self.node_owner(*node), *id as u64),
+            Event::Sun { node, step } => (self.node_owner(*node), *step as u64),
+            Event::PowerEdge { node, .. } | Event::HeatEdge { node, .. } => {
+                (self.node_owner(*node), 0)
+            }
+            Event::Dwell { node, latch, .. } => (self.node_owner(*node), *latch as u64),
         };
         let key = EventKey {
             time: at,
@@ -212,6 +217,10 @@ impl Kernel {
             Event::Timer { node, id } => self.on_timer(node, id),
             Event::Apply { node, seq } => self.on_apply(node, seq),
             Event::OpsApply { node, id } => self.on_ops_apply(node, id),
+            Event::Sun { node, step } => self.on_sun(node, step),
+            Event::PowerEdge { node, gen } => self.on_power_edge(node, gen),
+            Event::HeatEdge { node, gen } => self.on_heat_edge(node, gen),
+            Event::Dwell { node, latch, gen } => self.on_dwell(node, latch, gen),
         }
     }
 
@@ -225,7 +234,13 @@ impl Kernel {
         for _ in 0..self.sc.limits.stabilize_passes.max(1) {
             self.change_dirty = false;
             for n in 0..self.w.nodes.len() {
+                // Power and heat latches first; a latch change causes the cell change.
+                let prev = self.cause;
+                if let Some(c) = self.settle_protection(n) {
+                    self.cause = Some(c);
+                }
                 self.settle_cells(n);
+                self.cause = prev;
             }
             if !self.change_dirty {
                 return Ok(());

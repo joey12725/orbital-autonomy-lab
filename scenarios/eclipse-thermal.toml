@@ -1,0 +1,63 @@
+# One compute satellite at full load with a modelled heat store (synthetic).
+#
+# The compute class of the mixed fleet rejects 160 kW at its hot limit and dissipates at most
+# 10 kW of bus plus 135 kW of payload. With no external heat its steady temperature is
+# sink + 145/160 of the sink-to-hot span, below the hot limit: heat cannot bind for this class
+# unless `scenario.energy.cooling_factor` (or a hotter environment) tightens it. Below a factor
+# of 145/160 the node throttles. Every constant below is synthetic.
+
+[scenario]
+version = 1
+name = "eclipse-thermal"
+horizon_s = 12000
+
+[scenario.treatments]
+power = "unconstrained"
+thermal = "modelled"
+
+[scenario.energy]
+cooling_factor = 1.0
+
+[scenario.energy.kinds.compute]
+heat_capacity_kj_per_k = 2000.0
+sink_k = 250.0
+hot_k = 330.0
+recover_k = 320.0
+crit_k = 345.0
+initial_k = 293.15
+external_kw = 0.0
+throttle_factor = 0.5
+
+# One long job keeps the single worker busy for the whole run.
+[[scenario.jobs]]
+holder = "E"
+first_id = 1
+count = 1
+release_s = 0
+deadline_s = 12000
+input_bytes = 5_000_000
+result_bytes = 1_000_000
+work = 1000.0
+
+[population]
+version = 1
+fleet = "../experiments/fleet/mixed.toml"
+
+[[population.roles]]
+role = "E"
+asset = 7
+kind = "compute"
+seconds_per_job = 60
+
+[fidelity]
+version = 1
+contacts = "scripted"
+
+[policy]
+version = 1
+default = "local_only"
+fallback = "run_local"
+
+[capture]
+version = 1
+level = "off"

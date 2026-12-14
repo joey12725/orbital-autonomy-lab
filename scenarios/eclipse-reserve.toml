@@ -1,0 +1,75 @@
+# One compute satellite enters a 30-minute eclipse at full load (synthetic).
+#
+# The engine counterpart of the eclipse calculator in experiments/fleet: parent asset 7 of
+# the mixed fleet starts at 90 % of its battery, draws bus plus payload with no generation and
+# no conversion losses, and sheds its payload when the store reaches the sampled reserve
+# fraction. The calculator's answer is
+#
+#     minutes to reserve = 60 × kWh × factor × (0.9 − reserve) ÷ (bus kW + payload kW)
+#
+# Vary `scenario.energy.battery_factor` (0.75, 1.0, 1.25) as a treatment of the same parent;
+# `scenario.energy.initial_charge = "equal_energy"` starts every factor with the same energy.
+# Every constant below is synthetic.
+
+[scenario]
+version = 1
+name = "eclipse-reserve"
+horizon_s = 2400
+
+[scenario.params]
+eclipse_s = 1800
+
+[scenario.treatments]
+power = "modelled"
+thermal = "unconstrained"
+
+[scenario.energy]
+battery_factor = 1.0
+initial_charge = "fixed_fraction"
+initial_fraction = 0.9
+
+[scenario.energy.kinds.compute]
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.0
+dwell_s = 60
+
+[[scenario.energy.eclipses]]
+nodes = ["E"]
+from_s = 0
+to_s = "$eclipse_s"
+
+# One long job keeps the single worker busy for the whole run.
+[[scenario.jobs]]
+holder = "E"
+first_id = 1
+count = 1
+release_s = 0
+deadline_s = 2400
+input_bytes = 5_000_000
+result_bytes = 1_000_000
+work = 100.0
+
+[population]
+version = 1
+fleet = "../experiments/fleet/mixed.toml"
+
+[[population.roles]]
+role = "E"
+asset = 7
+kind = "compute"
+seconds_per_job = 60
+
+[fidelity]
+version = 1
+contacts = "scripted"
+
+[policy]
+version = 1
+default = "local_only"
+fallback = "run_local"
+
+[capture]
+version = 1
+level = "off"
