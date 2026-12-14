@@ -50,9 +50,10 @@ pub struct LinkNote {
     pub seq: u64,
     /// First byte on the air (or the instant of a zero-airtime transmission), microseconds.
     pub start_us: i64,
-    /// Delivery or loss, microseconds; `None` when still in flight at the end of the trace.
+    /// Delivery, loss or withdrawal, microseconds; `None` when still in flight at the end of
+    /// the trace.
     pub end_us: Option<i64>,
-    /// `delivered`, `lost` or `in_flight`.
+    /// `delivered`, `lost`, `withdrawn` (taken off its link before it finished) or `in_flight`.
     pub fate: String,
     /// Drawn longer than its recorded duration so it is visible.
     pub stretched: bool,
@@ -92,18 +93,32 @@ pub struct Window {
     pub renderer_changes: Vec<String>,
 }
 
+/// How a message span ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Delivered,
+    Lost,
+    /// Taken off its link before it finished; it never reaches the receiver.
+    Withdrawn,
+}
+
 #[derive(Default)]
 struct Span {
     kind: Option<MsgKind>,
     queued: Option<Time>,
     started: Option<Time>,
     finished: Option<Time>,
-    end: Option<(Time, bool)>,
+    end: Option<(Time, Fate)>,
 }
 
 /// The renderer's mode for a message, or why it has none.
-fn mode(kind: MsgKind, lost: bool) -> Result<&'static str, &'static str> {
-    match (kind, lost) {
+fn mode(kind: MsgKind, fate: Option<Fate>) -> Result<&'static str, &'static str> {
+    if fate == Some(Fate::Withdrawn) {
+        return Err(
+            "withdrawn before it finished; render.py has no symbol for a withdrawn message",
+        );
+    }
+    match (kind, fate == Some(Fate::Lost)) {
         (MsgKind::Input, false) => Ok("send"),
         (MsgKind::Offer, false) => Ok("offer"),
         (MsgKind::Query, false) => Ok("query"),
@@ -204,8 +219,9 @@ pub fn window(t: &Trace, req: &WindowRequest) -> Result<Window, String> {
                 s.started.get_or_insert(r.time);
             }
             RecordKind::TxFinished => s.finished = Some(r.time),
-            RecordKind::MsgDelivered => s.end = Some((r.time, false)),
-            RecordKind::MsgLost => s.end = Some((r.time, true)),
+            RecordKind::MsgDelivered => s.end = Some((r.time, Fate::Delivered)),
+            RecordKind::MsgLost => s.end = Some((r.time, Fate::Lost)),
+            RecordKind::MsgWithdrawn => s.end = Some((r.time, Fate::Withdrawn)),
             _ => {}
         }
     }
@@ -219,7 +235,7 @@ pub fn window(t: &Trace, req: &WindowRequest) -> Result<Window, String> {
             continue;
         };
         let end = s.end.map(|(e, _)| e);
-        let lost = s.end.is_some_and(|(_, l)| l);
+        let fate = s.end.map(|(_, f)| f);
         let last = end.unwrap_or(Time(i64::MAX));
         if start > req.to || last < req.from {
             continue;
@@ -231,16 +247,17 @@ pub fn window(t: &Trace, req: &WindowRequest) -> Result<Window, String> {
             seq: *seq,
             start_us: start.0,
             end_us: end.map(|e| e.0),
-            fate: match s.end {
-                Some((_, true)) => "lost",
-                Some((_, false)) => "delivered",
+            fate: match fate {
+                Some(Fate::Lost) => "lost",
+                Some(Fate::Delivered) => "delivered",
+                Some(Fate::Withdrawn) => "withdrawn",
                 None => "in_flight",
             }
             .into(),
             stretched: false,
             reason: None,
         };
-        match mode(kind, lost) {
+        match mode(kind, fate) {
             Ok(m) => {
                 let a = pres_ms(start);
                 let mut b = pres_ms(end.unwrap_or(req.to));

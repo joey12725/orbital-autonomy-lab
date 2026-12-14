@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 out=views/samples/split24-pull
-oal() { cargo run --quiet -p oal-cli -- "$@"; }
+oal() { cargo run --quiet -p oal-cli --bin oal -- "$@"; }
 rm -rf "$out"
 oal run scenarios/split24.toml --policy greedy_pull --seed 0 --trace "$out" > /dev/null
 oal trace bundle "$out" --name split24-pull

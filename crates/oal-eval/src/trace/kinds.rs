@@ -7,6 +7,16 @@ use oal_core::RecordKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+/// What the ledger's storage deltas cover, for `kinds.json` readers and `header.json` notes.
+/// The deltas are exact for what they record but are not a storage balance; deriving occupancy
+/// from them needs the result custody the ledger leaves out.
+pub const STORAGE_DELTA_NOTE: &str =
+    "Storage deltas cover job inputs only, plus custody releases: \
+storage taken by an input (job_released, input_committed) is positive and storage freed by \
+custody_released (of an input or a result) is negative. A worker freeing the input when its work \
+finishes, and a node taking custody of a result (work_finished, result_received), carry no storage \
+delta. Summing delta.storage per node therefore does not give occupancy and can go negative.";
+
 /// One record kind.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KindInfo {
@@ -133,7 +143,7 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
     let (bytes, delta, description) = match k {
         K::EpisodeStart => ("node count", "none", "The episode began."),
         K::EpisodeEnd => ("number of jobs credited at ground", "none", "The episode reached its horizon or ran out of events."),
-        K::JobReleased => ("input bytes, B", "storage, positive", "A job's input appeared at its holder."),
+        K::JobReleased => ("input bytes, B", "storage, positive: the input (storage deltas cover job inputs only; see custody_released)", "A job's input appeared at its holder."),
         K::DecisionRaised => ("menu length, entries", "none", "A node was asked for a placement decision. Its record is in decisions.jsonl."),
         K::DecisionApplied => ("unused", "none", "The response, or the fallback, was revalidated and applied or rejected as stale. sampled is when it was raised, received when it was applied."),
         K::MenuOverflow => ("menu entries that did not fit, entries", "none", "Candidates beyond the menu bound were left off the record."),
@@ -141,7 +151,7 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::AttemptAssigned => ("unused", "none", "A holder created an attempt: peer is the worker, absent for a local attempt."),
         K::OfferAccepted => ("unused", "none", "A worker accepted an offer."),
         K::OfferDenied => ("unused", "none", "A worker declined an offer."),
-        K::InputCommitted => ("input bytes, B", "storage, positive", "A worker committed a received input durably."),
+        K::InputCommitted => ("input bytes, B", "storage, positive: the input (storage deltas cover job inputs only; see custody_released)", "A worker committed a received input durably."),
         K::InputReceipted => ("unused", "none", "The holder received a custody receipt for an input."),
         K::ReceiptTimeout => ("unused", "none", "An expected receipt did not arrive in time."),
         K::QuerySent => ("unused", "none", "The holder asked a worker for the status of an attempt."),
@@ -150,12 +160,12 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::RetryDeadline => ("unused", "none", "The last feasible retry time, computed locally, arrived."),
         K::WorkQueued => ("unused", "none", "An attempt joined a node's compute queue."),
         K::WorkStarted => ("unused", "none", "A worker started an attempt."),
-        K::WorkFinished => ("unused", "work", "A worker finished an attempt. Exactly one per completed attempt."),
+        K::WorkFinished => ("unused", "work; no storage delta, although the worker frees the input and takes custody of the result", "A worker finished an attempt. Exactly one per completed attempt."),
         K::ResultStaged => ("result bytes, B", "none", "A result is held by a node with a ground contact."),
         K::ResultForwarded => ("result bytes, B", "none", "A result was queued toward the next hop."),
-        K::ResultReceived => ("result bytes, B", "none", "A node took custody of a result from a peer."),
+        K::ResultReceived => ("result bytes, B", "none; the result taken into custody is not recorded as storage", "A node took custody of a result from a peer."),
         K::ResultDiscarded => ("unused", "none", "A node acknowledged a copy of a result it does not keep, because it holds the job's result or a station acknowledged the job to it; outcome is duplicate."),
-        K::CustodyReleased => ("unused", "storage, negative", "A node released custody of an input or result and freed its storage."),
+        K::CustodyReleased => ("unused", "storage, negative: the input or result freed. Storage deltas cover job inputs only: a result's custody is never added, so per-node sums are not occupancy", "A node released custody of an input or result and freed its storage. Ledger storage deltas cover job inputs only: taking custody of a result (work_finished, result_received) records no storage delta, so summing delta.storage per node does not give occupancy and can go negative."),
         K::GroundReceived => ("result bytes, B", "none", "A ground station received a result; outcome is credited, late, duplicate or invalid."),
         K::WindowOpened => ("window index", "none", "A scripted or computed contact window opened."),
         K::WindowClosed => ("unused", "none", "A contact window closed."),
