@@ -140,8 +140,8 @@ fn check(o: &Opts) -> Result<(), String> {
     if let Some(s) = o.seeds.iter().find(|s| SeedSet::of(**s).is_none()) {
         return Err(format!(
             "parent {s} is outside the Experiment B namespaces ({:?} dev, {:?} eval)",
-            incident_gen::DEV_SEEDS,
-            incident_gen::EVAL_SEEDS
+            incident_gen::dev_seeds(),
+            incident_gen::eval_seeds()
         ));
     }
     if !o.confirm_held_out {
@@ -724,7 +724,7 @@ fn cli_episode(mut it: impl Iterator<Item = String>) -> Result<String, String> {
             .ok_or_else(|| format!("no family named `{n}`"))?,
         None => &fams[0],
     };
-    let seed = seed.unwrap_or(incident_gen::DEV_SEEDS.start);
+    let seed = seed.unwrap_or(incident_gen::dev_seeds().start);
     let parent = f.parent(seed);
     let cell = Cell {
         relay,

@@ -1,0 +1,109 @@
+# Shared by run_a.sh, run_b.sh and run_e.sh: one argument convention, one environment and one
+# output layout for every experiment runner of protocol OAL-CPU-01. Sourced, not executed.
+#
+# Arguments (every runner):
+#   dev|eval              the seed split; the parents come from experiments/program/seeds.toml
+#   --workers N           parallel workers (default 8)
+#   --parents N           development only: the first N parents of the dev namespace
+# Runner-specific flags are left in PROGRAM_REST for the runner to parse.
+#
+# Environment (every runner):
+#   OAL_PYTHON        interpreter with numpy (default: python/.venv/bin/python of this checkout)
+#   OAL_BIN           the `oal` binary; `oal-mission` is taken from the same directory
+#                     (default: cargo build --release -p oal-cli into CARGO_TARGET_DIR)
+#   CARGO_TARGET_DIR  build directory when OAL_BIN is unset (default: target/ of this checkout)
+#   OAL_RUNS          root of all run outputs (default: runs/ of this checkout, git-ignored)
+#
+# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b or e).
+#
+# The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
+# the one recorded.
+
+PROGRAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+PROGRAM_FROZEN=$PROGRAM_ROOT/experiments/program/frozen/rstar.json
+
+# program_init LETTER EXTRA_SPLITS "$@": parses the common arguments and sets PROGRAM_SPLIT,
+# PROGRAM_WORKERS, PROGRAM_PARENTS (empty for all), PROGRAM_REST (array), PROGRAM_PY,
+# PROGRAM_OUT. EXTRA_SPLITS is a space-separated list of runner-specific modes besides dev and
+# eval (for example "smoke"), or "".
+program_init() {
+    local letter=$1 extra=$2
+    shift 2
+    PROGRAM_SPLIT=${1:-}
+    case " dev eval $extra " in
+    *" $PROGRAM_SPLIT "*) [[ -n $PROGRAM_SPLIT ]] || program_usage ;;
+    *) program_usage ;;
+    esac
+    shift
+    PROGRAM_WORKERS=8
+    PROGRAM_PARENTS=
+    PROGRAM_REST=()
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+        --workers) PROGRAM_WORKERS=$2; shift 2 ;;
+        --parents) PROGRAM_PARENTS=$2; shift 2 ;;
+        *) PROGRAM_REST+=("$1"); shift ;;
+        esac
+    done
+    [[ $PROGRAM_WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "--workers needs a positive integer" >&2; exit 2; }
+    if [[ -n $PROGRAM_PARENTS ]]; then
+        [[ $PROGRAM_PARENTS =~ ^[1-9][0-9]*$ ]] || { echo "--parents needs a positive integer" >&2; exit 2; }
+        [[ $PROGRAM_SPLIT == dev ]] || { echo "--parents is for development runs only" >&2; exit 2; }
+    fi
+    PROGRAM_PY=${OAL_PYTHON:-$PROGRAM_ROOT/python/.venv/bin/python}
+    if [[ ! -x $PROGRAM_PY ]] && ! command -v "$PROGRAM_PY" >/dev/null; then
+        echo "no Python at $PROGRAM_PY: create python/.venv or set OAL_PYTHON" >&2
+        exit 2
+    fi
+    PROGRAM_OUT=${OAL_RUNS:-$PROGRAM_ROOT/runs}/program/$letter/$PROGRAM_SPLIT
+}
+
+# Refuses a held-out run from a dirty work tree (OAL_ALLOW_DIRTY=1 overrides; the run is then
+# recorded as not frozen). Call before running anything.
+program_require_clean() {
+    PROGRAM_DIRTY=$(git -C "$PROGRAM_ROOT" status --porcelain | wc -l)
+    if [[ $PROGRAM_SPLIT == eval && $PROGRAM_DIRTY -ne 0 && ${OAL_ALLOW_DIRTY:-0} != 1 ]]; then
+        echo "eval runs on a frozen commit; the work tree has uncommitted changes" >&2
+        exit 2
+    fi
+}
+
+program_usage() {
+    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+}
+
+# Runs Python from python/ so `oal` imports from this checkout.
+program_py() { (cd "$PROGRAM_ROOT/python" && "$PROGRAM_PY" "$@"); }
+
+# The parents of a registry namespace, comma-separated, cut to PROGRAM_PARENTS when set.
+program_seeds() {
+    local s
+    s=$(program_py -m oal.program.seeds --list "$1")
+    if [[ -n $PROGRAM_PARENTS ]]; then s=$(echo "$s" | cut -d, -f"1-$PROGRAM_PARENTS"); fi
+    echo "$s"
+}
+
+# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them when OAL_BIN is unset.
+program_build() {
+    if [[ -z ${OAL_BIN:-} ]]; then
+        [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
+        export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
+        (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins)
+        OAL_BIN=$CARGO_TARGET_DIR/release/oal
+    fi
+    PROGRAM_MISSION_BIN=$(dirname "$OAL_BIN")/oal-mission
+}
+
+# The frozen strongest rule R* (the `rstar` spec of experiments/program/frozen/rstar.json,
+# written by run_a.sh dev). Fails when it is missing.
+program_rstar() {
+    [[ -f $PROGRAM_FROZEN ]] || { echo "$PROGRAM_FROZEN is missing: run run_a.sh dev first" >&2; exit 2; }
+    "$PROGRAM_PY" - "$PROGRAM_FROZEN" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+if d.get("schema") != "oal.program.a.rstar/1" or not isinstance(d.get("rstar"), str):
+    sys.exit(f"{sys.argv[1]}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
+print(d["rstar"])
+PY
+}

@@ -262,7 +262,7 @@ Turning a constraint off is a scenario treatment, never a fidelity setting. The 
 2. Bytes, energy and work are conserved. Terminals are exclusive. One credit per job ID. Every finished result is accounted for at every barrier: received at ground, held by a node, in flight, or dropped with a logged reason (`Engine::custody`).
 3. The local decision record at minute 25 is byte-identical across the three hidden causes.
 4. Changing hidden traffic on the far side of a cut leaves the island's records and actions identical until a causal message arrives. Changing hidden truth on the island itself (a peer's queue, a neighbour's fault, a realized contact, a dropped receipt) leaves a node's records identical until information about it can reach that node.
-5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent.
+5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent. For the embedding the run digest cannot be equal, because it chains every record of the parent; the suite (`oal-conformance/tests/embedding.rs`) checks instead that the roles' decision records, a BLAKE3 chain over the ledger projected onto the roles, and their outcomes are byte-identical alone and in the parent, and that each role has the same peer aliases in both for several seeds (the alias permutation depends only on the seed, the node and its neighbour set, which a slice keeps through its stubs).
 6. A stale-generation command has no effect. A current-generation command in a healthy control succeeds.
 
 ## Checks

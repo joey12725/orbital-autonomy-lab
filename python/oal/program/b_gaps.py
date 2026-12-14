@@ -38,6 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
+from oal.program import seeds as seed_registry
 from oal.stats.gaps import (
     DEMONSTRATED,
     GapRange,
@@ -70,10 +71,20 @@ REASONS = (
 FAMILY_SIZE = 192
 CONFIDENCE = 0.95
 TARGET = 0.95
-EVAL_PARENTS = 640
-DEV_PARENTS = 30
-DEV_SEEDS = range(200_000, 200_030)
-EVAL_SEEDS = range(210_000, 210_640)
+# The parents come from the seed registry (experiments/program/seeds.toml), the one source of
+# truth for every namespace; the generator compiles the same file in.
+_REGISTRY = seed_registry.load()
+
+
+def _namespace(name: str) -> range:
+    s = seed_registry.expand(_REGISTRY, name)
+    return range(int(s[0]), int(s[-1]) + 1)
+
+
+DEV_SEEDS = _namespace("incident_dev")
+EVAL_SEEDS = _namespace("incident_eval")
+DEV_PARENTS = len(DEV_SEEDS)
+EVAL_PARENTS = len(EVAL_SEEDS)
 
 # The exact planning table of the protocol: (successes, trials, family size) -> published
 # simultaneous lower bound, to the published precision.

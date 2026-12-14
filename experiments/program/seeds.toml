@@ -3,7 +3,10 @@
 # The one place where every experiment's parent seeds are declared. Ranges are half-open
 # [start, stop). `python -m oal.program.seeds --check` expands every namespace below,
 # including the keyed demonstration and RL streams, and fails if any two intersect.
-# Runners read their seed lists from here (`python -m oal.program.seeds --list NAME`).
+# Runners read their seed lists from here (`python -m oal.program.seeds --list NAME`), and the
+# Rust generators compile this file in (crates/oal-scenario/src/seed_registry.rs): the incident
+# generator's dev and eval lists are `incident_dev` and `incident_eval`, the mission
+# generator's are `mission_dev` and `mission_eval`. No other copy of any range exists.
 #
 # Mapping onto the split generator. The generator draws every value from
 # (parent seed, parameter name, index) and nothing else (crates/oal-scenario/src/families.rs),
@@ -19,6 +22,8 @@ protocol = "OAL-CPU-01"
 
 [mapping]
 split_generator = "identity"
+incident_generator = "identity"
+mission_generator = "identity"
 
 [[namespace]]
 name = "integration"

@@ -37,6 +37,7 @@ pub mod incident_gen;
 pub mod knowledge;
 pub mod mission_gen;
 mod ops;
+pub mod seed_registry;
 pub mod split_gen;
 
 /// The five block names, in order.

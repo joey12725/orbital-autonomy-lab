@@ -19,7 +19,7 @@
 use oal_core::Scenario;
 use oal_eval::mission::{run_arm, Plan};
 use oal_scenario::mission_gen::{
-    arms, generate, placement_rule, Arm, Config, Parent, Start, DEV_SEEDS, EVAL_SEEDS,
+    arms, dev_seeds, eval_seeds, generate, placement_rule, Arm, Config, Parent, Start,
 };
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -47,8 +47,8 @@ fn repo() -> PathBuf {
 
 fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
     match s {
-        "dev" => Ok((DEV_SEEDS.collect(), "dev".into())),
-        "eval" => Ok((EVAL_SEEDS.collect(), "eval".into())),
+        "dev" => Ok((dev_seeds().collect(), "dev".into())),
+        "eval" => Ok((eval_seeds().collect(), "eval".into())),
         _ => {
             let v: Vec<u64> = if let Some((a, b)) = s.split_once("..") {
                 let a: u64 = a.parse().map_err(|_| format!("bad seed range `{s}`"))?;
@@ -59,9 +59,9 @@ fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
                     .map(|x| x.trim().parse().map_err(|_| format!("bad seed `{x}`")))
                     .collect::<Result<_, _>>()?
             };
-            let split = if v.iter().all(|x| DEV_SEEDS.contains(x)) {
+            let split = if v.iter().all(|x| dev_seeds().contains(x)) {
                 "dev"
-            } else if v.iter().all(|x| EVAL_SEEDS.contains(x)) {
+            } else if v.iter().all(|x| eval_seeds().contains(x)) {
                 "eval"
             } else {
                 "other"
@@ -109,7 +109,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
     }
     let cfg = Config::from_path(&config)?;
     let (seeds, split) = parse_seeds(&seeds.ok_or("--seeds is required")?)?;
-    let touches_eval = seeds.iter().any(|s| EVAL_SEEDS.contains(s));
+    let touches_eval = seeds.iter().any(|s| eval_seeds().contains(s));
     if touches_eval && !scored {
         return Err(
             "held-out evaluation seeds run only with --scored (the frozen scored run)".into(),

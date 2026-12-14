@@ -11,7 +11,7 @@ use oal_contract::{AssetId, Time};
 use oal_core::{Boundary, Capture, Credit, Engine, NodeKind, RecordKind, Scenario};
 use oal_eval::mission::{assess, run_arm, ArmRun, BoundaryInput, Plan, Tolerances};
 use oal_scenario::mission_gen::{
-    arms, generate, Arm, Config, Cooling, MissionEpisode, Parent, Start, CLOCK, DEV_SEEDS,
+    arms, dev_seeds, generate, Arm, Config, Cooling, MissionEpisode, Parent, Start, CLOCK,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -70,7 +70,7 @@ fn records_of(e: &Engine, kind: RecordKind) -> Vec<(Time, AssetId, u64)> {
 #[test]
 fn the_parent_is_eight_planes_of_twelve_with_at_most_four_peers() {
     let cfg = Config::experiment_e().unwrap();
-    let parent = Parent::resolve(&cfg, DEV_SEEDS.start).unwrap();
+    let parent = Parent::resolve(&cfg, dev_seeds().start).unwrap();
     assert_eq!(parent.slots.len(), 96);
     let relays = parent
         .slots
@@ -85,7 +85,7 @@ fn the_parent_is_eight_planes_of_twelve_with_at_most_four_peers() {
     let ids: BTreeSet<u32> = parent.slots.iter().map(|s| s.asset).collect();
     assert_eq!(ids.len(), 96, "stable, distinct asset IDs");
     // Same seed, same parent.
-    assert_eq!(Parent::resolve(&cfg, DEV_SEEDS.start).unwrap(), parent);
+    assert_eq!(Parent::resolve(&cfg, dev_seeds().start).unwrap(), parent);
     let ep = generate(&cfg, &parent, arm("E2-nominal-1.00")).unwrap();
     let mut peers: BTreeMap<AssetId, usize> = BTreeMap::new();
     let sats: BTreeSet<AssetId> = ids.iter().map(|a| AssetId(*a)).collect();
@@ -109,7 +109,7 @@ fn the_parent_is_eight_planes_of_twelve_with_at_most_four_peers() {
 #[test]
 fn every_arm_of_a_parent_sees_the_same_exogenous_inputs_and_hardware() {
     let cfg = Config::experiment_e().unwrap();
-    let parent = Parent::resolve(&cfg, DEV_SEEDS.start + 3).unwrap();
+    let parent = Parent::resolve(&cfg, dev_seeds().start + 3).unwrap();
     let eps: Vec<MissionEpisode> = arms(&cfg.mission.battery_factors)
         .into_iter()
         .map(|a| generate(&cfg, &parent, a).unwrap())
@@ -201,7 +201,7 @@ fn every_arm_of_a_parent_sees_the_same_exogenous_inputs_and_hardware() {
 #[test]
 fn an_e2_arm_of_the_full_parent_runs_and_closes_its_energy_accounts() {
     let cfg = Config::experiment_e().unwrap();
-    let parent = Parent::resolve(&cfg, DEV_SEEDS.start).unwrap();
+    let parent = Parent::resolve(&cfg, dev_seeds().start).unwrap();
     let ep = generate(&cfg, &parent, arm("E2-nominal-1.00")).unwrap();
     let r = run(&ep, "greedy_pull");
     assert_eq!(r.mission.energy_residual_max, 0);
@@ -556,7 +556,7 @@ fn arm_results_do_not_depend_on_how_many_workers_run_them() {
 #[test]
 fn island_results_are_never_forwarded_across_a_suppressed_link() {
     let cfg = Config::experiment_e().unwrap();
-    let parent = Parent::resolve(&cfg, DEV_SEEDS.start).unwrap();
+    let parent = Parent::resolve(&cfg, dev_seeds().start).unwrap();
     let ep = generate(&cfg, &parent, arm("E2-nominal-1.00")).unwrap();
     let e = drive(&ep.scenario, parent.seed, "greedy_pull");
     let l = &ep.layout;
@@ -594,7 +594,7 @@ fn island_results_are_never_forwarded_across_a_suppressed_link() {
 fn no_finished_result_is_lost_during_warm_up() {
     let mut cfg = Config::experiment_e().unwrap();
     cfg.mission.warm_cycles = 4;
-    let seed = DEV_SEEDS.start + 5;
+    let seed = dev_seeds().start + 5;
     let parent = Parent::resolve(&cfg, seed).unwrap();
     let ep = generate(&cfg, &parent, arm("E1-nominal-1.00")).unwrap();
     let e = drive(&ep.scenario, seed, "greedy_pull");

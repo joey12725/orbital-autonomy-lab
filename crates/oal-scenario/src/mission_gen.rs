@@ -82,10 +82,15 @@ pub const ILLUMINATION_LABEL: &str = "scripted periodic illumination";
 /// Generator revision; changes whenever the same configuration and seed would build a
 /// different world.
 pub const GENERATOR_REVISION: &str = "mission-gen/1";
-/// Development parent seeds of the protocol (section 1.3), half-open range.
-pub const DEV_SEEDS: std::ops::Range<u64> = 500_000..500_008;
-/// Held-out evaluation parent seeds of the protocol (section 1.3), half-open range.
-pub const EVAL_SEEDS: std::ops::Range<u64> = 510_000..510_064;
+/// Development parent seeds of the protocol (section 1.3): namespace `mission_dev` of the seed
+/// registry (`experiments/program/seeds.toml`), half-open.
+pub fn dev_seeds() -> std::ops::Range<u64> {
+    crate::seed_registry::namespace("mission_dev")
+}
+/// Held-out evaluation parent seeds of the protocol (section 1.3): namespace `mission_eval`.
+pub fn eval_seeds() -> std::ops::Range<u64> {
+    crate::seed_registry::namespace("mission_eval")
+}
 /// The routine gateway station.
 pub const GATEWAY: AssetId = AssetId(0xF000_0000);
 /// The station of the scored return window.

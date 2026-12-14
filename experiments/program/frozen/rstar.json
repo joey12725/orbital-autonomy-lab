@@ -44,17 +44,17 @@
       "energy_multiplier": 0,
       "thermal_multiplier": 0,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=0]",
-      "mean_split_share": 0.5531893004115226,
+      "mean_split_share": 0.5568415637860084,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.2222222222222222,
-        "A3 10m ample": 0.4805555555555555,
-        "A3 30m ample": 0.5222222222222223
+        "A3 10m ample": 0.47916666666666663,
+        "A3 30m ample": 0.5273148148148148
       },
       "hard_violations": 0,
       "total_penalty": 0
@@ -63,17 +63,17 @@
       "energy_multiplier": 0,
       "thermal_multiplier": 1,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=60]",
-      "mean_split_share": 0.5616769547325102,
+      "mean_split_share": 0.5658436213991769,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5277777777777778,
-        "A3 30m ample": 0.5402777777777779
+        "A3 10m ample": 0.5291666666666666,
+        "A3 30m ample": 0.5472222222222224
       },
       "hard_violations": 0,
       "total_penalty": 1
@@ -82,17 +82,17 @@
       "energy_multiplier": 0,
       "thermal_multiplier": 4,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=0,temp_guard=5000,temp_pen=240]",
-      "mean_split_share": 0.5727366255144033,
+      "mean_split_share": 0.5754115226337448,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5819444444444445,
-        "A3 30m ample": 0.5856481481481483
+        "A3 10m ample": 0.5791666666666667,
+        "A3 30m ample": 0.5833333333333335
       },
       "hard_violations": 0,
       "total_penalty": 4
@@ -101,17 +101,17 @@
       "energy_multiplier": 1,
       "thermal_multiplier": 0,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=0]",
-      "mean_split_share": 0.5568930041152264,
+      "mean_split_share": 0.5612654320987656,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.4972222222222223,
-        "A3 30m ample": 0.5277777777777778
+        "A3 10m ample": 0.5013888888888889,
+        "A3 30m ample": 0.5337962962962962
       },
       "hard_violations": 0,
       "total_penalty": 1
@@ -120,17 +120,17 @@
       "energy_multiplier": 1,
       "thermal_multiplier": 1,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=60]",
-      "mean_split_share": 0.5639917695473251,
+      "mean_split_share": 0.567798353909465,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5402777777777777,
-        "A3 30m ample": 0.5486111111111112
+        "A3 10m ample": 0.5388888888888889,
+        "A3 30m ample": 0.5550925925925927
       },
       "hard_violations": 0,
       "total_penalty": 2
@@ -139,17 +139,17 @@
       "energy_multiplier": 1,
       "thermal_multiplier": 4,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=240]",
-      "mean_split_share": 0.5730967078189301,
+      "mean_split_share": 0.5760802469135803,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5819444444444445,
-        "A3 30m ample": 0.5888888888888889
+        "A3 10m ample": 0.5791666666666667,
+        "A3 30m ample": 0.589351851851852
       },
       "hard_violations": 0,
       "total_penalty": 5
@@ -158,17 +158,17 @@
       "energy_multiplier": 4,
       "thermal_multiplier": 0,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=0]",
-      "mean_split_share": 0.5625514403292181,
+      "mean_split_share": 0.5655864197530864,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5347222222222221,
-        "A3 30m ample": 0.5412037037037037
+        "A3 10m ample": 0.5305555555555556,
+        "A3 30m ample": 0.5435185185185186
       },
       "hard_violations": 0,
       "total_penalty": 4
@@ -177,17 +177,17 @@
       "energy_multiplier": 4,
       "thermal_multiplier": 1,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=60]",
-      "mean_split_share": 0.5675411522633745,
+      "mean_split_share": 0.5710390946502059,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5652777777777779,
-        "A3 30m ample": 0.5555555555555556
+        "A3 10m ample": 0.5638888888888889,
+        "A3 30m ample": 0.5592592592592595
       },
       "hard_violations": 0,
       "total_penalty": 5
@@ -196,17 +196,17 @@
       "energy_multiplier": 4,
       "thermal_multiplier": 4,
       "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
-      "mean_split_share": 0.5734567901234567,
+      "mean_split_share": 0.5762860082304526,
       "per_condition": {
         "A1 2m ample": 0.5166666666666667,
         "A1 10m ample": 0.8277777777777778,
         "A1 30m ample": 0.8490740740740742,
         "A2 2m ample": 0.3111111111111111,
-        "A2 10m ample": 0.6125000000000002,
-        "A2 30m ample": 0.6365740740740741,
+        "A2 10m ample": 0.6291666666666668,
+        "A2 30m ample": 0.6490740740740741,
         "A3 2m ample": 0.23333333333333334,
-        "A3 10m ample": 0.5819444444444445,
-        "A3 30m ample": 0.5921296296296297
+        "A3 10m ample": 0.5791666666666667,
+        "A3 30m ample": 0.5912037037037038
       },
       "hard_violations": 0,
       "total_penalty": 8
@@ -217,36 +217,36 @@
     {
       "spec": "local_only",
       "name": "local_only",
-      "mean_split_share": 0.4506172839506173
+      "mean_split_share": 0.4503086419753087
     },
     {
       "spec": "static_split",
       "name": "static_split",
-      "mean_split_share": 0.5200102880658437
+      "mean_split_share": 0.5182098765432098
     },
     {
       "spec": "greedy_pull",
       "name": "greedy_pull",
-      "mean_split_share": 0.6281893004115224
+      "mean_split_share": 0.6295267489711933
     },
     {
       "spec": "edf_pull",
       "name": "edf_pull",
-      "mean_split_share": 0.6397119341563784
+      "mean_split_share": 0.6362654320987654
     },
     {
       "spec": "earliest_delivery",
       "name": "earliest_delivery",
-      "mean_split_share": 0.5531893004115226
+      "mean_split_share": 0.5568415637860084
     },
     {
       "spec": "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
       "name": "resource_aware(E4,T4)",
-      "mean_split_share": 0.5734567901234567
+      "mean_split_share": 0.5762860082304526
     }
   ],
   "rstar": "edf_pull",
   "rstar_name": "edf_pull",
   "in_sample_note": "Development means are in-sample for the tuned resource-aware rule and optimistic.",
-  "rows_sha256": "168ca93f123dbe2099063e500757a0e38fd8dc3d96e3b70b3caa4234647fa666"
+  "rows_sha256": "0ebcd795b6310b05f70e53fdb84f1ea56bce660db0dcde0edf56bb021893468d"
 }

@@ -64,10 +64,16 @@ pub const GENERATOR: &str = "incident";
 /// Bumped whenever the generated world changes for the same manifest and parent.
 pub const GENERATOR_REVISION: &str = "incident-gen/1";
 
-/// Parent seeds of Experiment B (protocol section 1.3, half-open ranges).
-pub const DEV_SEEDS: std::ops::Range<u64> = 200_000..200_030;
-/// Held-out incident evaluation parents. Never run before the scored run.
-pub const EVAL_SEEDS: std::ops::Range<u64> = 210_000..210_640;
+/// Development parents of Experiment B: namespace `incident_dev` of the seed registry
+/// (`experiments/program/seeds.toml`, protocol section 1.3), half-open.
+pub fn dev_seeds() -> std::ops::Range<u64> {
+    crate::seed_registry::namespace("incident_dev")
+}
+/// Held-out incident evaluation parents, namespace `incident_eval`. Never run before the scored
+/// run.
+pub fn eval_seeds() -> std::ops::Range<u64> {
+    crate::seed_registry::namespace("incident_eval")
+}
 
 /// The two seed lists of Experiment B.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,8 +99,8 @@ impl SeedSet {
     }
     pub fn range(self) -> std::ops::Range<u64> {
         match self {
-            SeedSet::Dev => DEV_SEEDS,
-            SeedSet::Eval => EVAL_SEEDS,
+            SeedSet::Dev => dev_seeds(),
+            SeedSet::Eval => eval_seeds(),
         }
     }
     /// The set a seed belongs to.

@@ -39,6 +39,7 @@ from pathlib import Path
 
 import numpy as np
 
+from oal.program import seeds
 from oal.report.html import CSS
 from oal.report.svg import Chart, bar_chart, nice_ticks
 from oal.stats.paired import bootstrap_means, percentile_interval
@@ -48,7 +49,8 @@ SEED = 20261214
 ADJUSTED = 1 - 0.05 / 3  # 98.33%
 NOMINAL = 0.95
 RELEVANCE_POINTS = 5.0
-EVAL_PARENTS = 64
+# Held-out parents: namespace mission_eval of the seed registry (experiments/program/seeds.toml).
+EVAL_PARENTS = len(seeds.expand(seeds.load(), "mission_eval"))
 FACTORS = (0.75, 1.0, 1.25)
 E1_ARMS = tuple(f"E1-{c}-{f:.2f}" for c in ("nominal", "tight") for f in FACTORS)
 COLD_ARMS = tuple(f"{s}-nominal-{f:.2f}" for s in ("E2", "E3") for f in FACTORS)
