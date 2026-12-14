@@ -299,6 +299,8 @@ impl Kernel {
         // The forecast set changed, as when one closes: advertise the route and send any result
         // that was waiting for one.
         self.protocol_on_timer(n, crate::timers::TimerKind::ForecastClosed);
+        // Return-plan sends follow the node's own current forecasts.
+        self.plan_rearm(n);
         self.cause = prev;
     }
 

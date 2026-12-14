@@ -585,6 +585,26 @@ impl Scenario {
                 non_negative("fault.reboot", &format!("fault on {}", f.node), down)?;
             }
         }
+        // The protective controller's timings and the operator's staleness limit: a negative
+        // value would be clamped to now by the timer and silently change behaviour.
+        let ps = &self.ops.protect;
+        for (field, v) in [
+            ("ops.protect.detect_after", ps.detect_after),
+            ("ops.protect.settle", ps.settle),
+            ("ops.protect.interval", ps.interval),
+            ("ops.protect.self_test", ps.self_test),
+            ("ops.protect.dwell", ps.dwell),
+            ("ops.protect.timeout", ps.timeout),
+            ("ops.protect.retry_after", ps.retry_after),
+            ("ops.protect.monitor", ps.monitor),
+        ] {
+            non_negative(field, &"operations", v)?;
+        }
+        non_negative(
+            "ops.operator.stale_after",
+            &"operations",
+            self.ops.operator.stale_after,
+        )?;
         Ok(())
     }
 }

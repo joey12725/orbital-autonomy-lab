@@ -6,6 +6,10 @@
 //! advances `den * scale_ppm` ticks per microsecond, so 95 s/job and 60 s/job are exact and a
 //! scale change mid-job keeps progress exactly. Completion is predicted by rounding up, so it
 //! never fires early. The queue is first in, first out by commit order.
+//!
+//! Nothing starts while the payload computer is rebooting: work committed during a reboot waits
+//! in the queue behind the work the reboot preserved, which goes back to the head of the queue
+//! in its original order when the computer is back and is logged as `WorkRestarted`.
 
 use crate::event::Event;
 use crate::ids::{AttemptId, JobId, NodeIx};
@@ -50,6 +54,10 @@ pub struct Compute {
     pub rate: ServiceRate,
     /// The compute-scale cell. Other subsystems change it through [`Kernel::set_compute_scale`].
     pub scale_ppm: u32,
+    /// Queued attempts whose next start resumes work preserved across a reboot: logged as
+    /// `WorkRestarted`, never as a second `WorkStarted`.
+    #[serde(default)]
+    pub restarts: std::collections::BTreeSet<AttemptId>,
 }
 
 impl Compute {
@@ -59,6 +67,7 @@ impl Compute {
             queue: VecDeque::new(),
             rate,
             scale_ppm: PPM,
+            restarts: std::collections::BTreeSet::new(),
         }
     }
 
@@ -130,9 +139,13 @@ impl Kernel {
         self.advert_dirty.insert(n);
     }
 
-    /// Starts queued tasks on idle workers, lowest worker index first.
+    /// Starts queued tasks on idle workers, lowest worker index first. Nothing starts while the
+    /// payload computer is rebooting.
     pub(crate) fn compute_try_start(&mut self, n: NodeIx) {
         let now = self.now();
+        if self.w.nodes[n].ops.rebooting.is_some() {
+            return;
+        }
         loop {
             let c = &mut self.w.nodes[n].compute;
             let Some(wi) = c.workers.iter().position(|w| w.running.is_none()) else {
@@ -148,6 +161,8 @@ impl Kernel {
             let gen = w.gen;
             let attempt = task.attempt;
             let job = task.job;
+            let restart = c.restarts.remove(&attempt);
+            let w = &mut c.workers[wi];
             w.running = Some(Running {
                 task,
                 started: now,
@@ -165,13 +180,21 @@ impl Kernel {
                     },
                 );
             }
-            let mut rec = Record::new(RecordKind::WorkStarted, Subject::Attempt(attempt));
+            let kind = if restart {
+                RecordKind::WorkRestarted
+            } else {
+                RecordKind::WorkStarted
+            };
+            let mut rec = Record::new(kind, Subject::Attempt(attempt));
             rec.actor = Some(self.asset(n));
             rec.observers = vec![self.asset(n)];
             self.log(rec);
             self.local_event(n, LocalEventKind::Started, None, Some(job));
             self.protocol_on_task_started(n, attempt);
             self.loads_changed(n);
+            // A worker whose stall is still present makes no progress on the new work: the
+            // watchdog runs again from this start.
+            self.stall_watch(n);
         }
     }
 

@@ -11,6 +11,12 @@
 //! reported. Each one is either terminal on the evidence that arrived or explicitly
 //! `Unresolved`. Nothing is inferred: a command that completed but was never shown by a later
 //! health measurement stays unverified, and an incident whose record did not arrive stays open.
+//!
+//! A report or result that arrives after its contact was reconciled (a packet delayed or
+//! duplicated across the end of the contact) is reconciled on arrival: every item about the
+//! satellite is accounted again on the evidence now held, each change is logged as
+//! `Reconciled`, the last contact's unresolved count is updated, and the contact is accounted
+//! at that arrival once every item is terminal.
 
 use crate::command::{CmdState, CommandId, CommandMsg, StatusEntry};
 use crate::ids::{AttemptId, NodeIx, SortedMap};
@@ -158,6 +164,9 @@ pub struct GroundCommand {
     pub sends: u32,
     /// Duplicate arrivals the target reported.
     pub duplicates_reported: u32,
+    /// Ground's account of the command at its last reconciliation.
+    #[serde(default)]
+    pub accounting: Accounting,
 }
 
 /// An attempt as ground knows it.
@@ -320,15 +329,20 @@ impl Kernel {
         rec
     }
 
-    /// Marks the open contact with `node` accounted if every item is terminal.
+    /// Marks the open contact with `node` accounted if every item is terminal. When the last
+    /// contact with `node` was already reconciled, reconciles the evidence that just arrived.
     fn check_accounted(&mut self, g: NodeIx, node: AssetId) {
         let now = self.now();
         let Some(book) = self.book_mut(g) else { return };
-        if !book.accounted(node) {
+        let accounted = book.accounted(node);
+        if let Some(c) = book.open_contact(node) {
+            if accounted {
+                c.accounted_at.get_or_insert(now);
+            }
             return;
         }
-        if let Some(c) = book.open_contact(node) {
-            c.accounted_at.get_or_insert(now);
+        if book.contacts.iter().any(|c| c.node == node) {
+            self.reconcile_items(g, node, false);
         }
     }
 
@@ -346,7 +360,9 @@ impl Kernel {
                 rec.bytes = s.config_gen as u64;
                 self.log(rec);
                 let Some(book) = self.book_mut(g) else { return };
-                let newer = book.sats.get(&h.node).is_none_or(|o| o.sampled <= s.at);
+                // Only a strictly newer sample replaces the observation: a duplicate of the same
+                // sample keeps the time ground first received it.
+                let newer = book.sats.get(&h.node).is_none_or(|o| o.sampled < s.at);
                 if newer {
                     book.sats.insert(
                         h.node,
@@ -523,86 +539,120 @@ impl Kernel {
     /// Closes the contact with `node` and accounts for every known item.
     pub(crate) fn ground_reconcile(&mut self, g: NodeIx, node: AssetId) {
         let now = self.now();
+        let unresolved = self.reconcile_items(g, node, true);
+        let Some(book) = self.book_mut(g) else { return };
+        if let Some(c) = book.open_contact(node) {
+            c.closed = Some(now);
+            c.unresolved = unresolved;
+        }
+    }
+
+    /// Accounts for every item about `node` on the evidence held now: terminal items are
+    /// `Resolved`, the rest `Unresolved` (a command's state becomes `Unresolved`). At the end of
+    /// a contact (`every`) each item is logged; afterwards only items whose account changes
+    /// are, and the last contact with `node` takes the new unresolved count and, once nothing
+    /// is unresolved, its accounting time. Returns the number of unresolved items.
+    fn reconcile_items(&mut self, g: NodeIx, node: AssetId, every: bool) -> u32 {
+        let now = self.now();
         let Some(book) = self.w.nodes[g].ops.book.as_ref() else {
-            return;
+            return 0;
         };
-        let commands: Vec<(CommandId, bool)> = book
+        let account = |done: bool| {
+            if done {
+                Accounting::Resolved
+            } else {
+                Accounting::Unresolved
+            }
+        };
+        let commands: Vec<(CommandId, Accounting, Accounting)> = book
             .commands
             .iter()
             .filter(|(_, c)| c.target == node)
-            .map(|(id, c)| (*id, c.state.is_terminal()))
+            .map(|(id, c)| (*id, c.accounting, account(c.state.is_terminal())))
             .collect();
-        let attempts: Vec<(AttemptId, bool)> = book
+        let attempts: Vec<(AttemptId, Accounting, Accounting)> = book
             .attempts
             .iter()
             .filter(|(a, _)| a.issuer == node)
-            .map(|(a, x)| (*a, x.is_terminal()))
+            .map(|(a, x)| (*a, x.accounting, account(x.is_terminal())))
             .collect();
-        let incidents: Vec<(u32, bool)> = book
+        let incidents: Vec<(u32, Accounting, Accounting)> = book
             .incidents
             .values()
             .filter(|i| i.node == node)
-            .map(|i| (i.ordinal, i.record_received.is_some()))
+            .map(|i| {
+                (
+                    i.ordinal,
+                    i.accounting,
+                    account(i.record_received.is_some()),
+                )
+            })
             .collect();
         let mut unresolved = 0u32;
-        let mut note = |k: &mut Kernel, subject: Subject, done: bool| {
+        let mut note = |k: &mut Kernel, subject: Subject, was: Accounting, now: Accounting| {
+            if now == Accounting::Unresolved {
+                unresolved += 1;
+            }
+            if !every && was == now {
+                return;
+            }
             let mut rec = k.ground_record(g, RecordKind::Reconciled, subject);
             rec.peer = Some(node);
-            rec.outcome = if done {
+            rec.outcome = if now == Accounting::Resolved {
                 Outcome::Resolved
             } else {
-                unresolved += 1;
                 Outcome::Unresolved
             };
             k.log(rec);
         };
-        for (id, done) in &commands {
-            note(self, Subject::Command { id: *id }, *done);
+        for (id, was, to) in &commands {
+            note(self, Subject::Command { id: *id }, *was, *to);
         }
-        for (a, done) in &attempts {
-            note(self, Subject::Attempt(*a), *done);
+        for (a, was, to) in &attempts {
+            note(self, Subject::Attempt(*a), *was, *to);
         }
-        for (ordinal, done) in &incidents {
+        for (ordinal, was, to) in &incidents {
             note(
                 self,
                 Subject::Incident {
                     node,
                     ordinal: *ordinal,
                 },
-                *done,
+                *was,
+                *to,
             );
         }
-        let Some(book) = self.book_mut(g) else { return };
-        for (id, done) in commands {
+        let Some(book) = self.book_mut(g) else {
+            return unresolved;
+        };
+        for (id, _, to) in commands {
             if let Some(c) = book.commands.get_mut(&id) {
-                if !done {
+                c.accounting = to;
+                if to == Accounting::Unresolved && c.state != CmdState::Unresolved {
                     c.state = CmdState::Unresolved;
                     c.state_at = now;
                 }
             }
         }
-        for (a, done) in attempts {
+        for (a, _, to) in attempts {
             if let Some(x) = book.attempts.get_mut(&a) {
-                x.accounting = if done {
-                    Accounting::Resolved
-                } else {
-                    Accounting::Unresolved
-                };
+                x.accounting = to;
             }
         }
-        for (ordinal, done) in incidents {
+        for (ordinal, _, to) in incidents {
             if let Some(i) = book.incidents.get_mut(&(node, ordinal)) {
-                i.accounting = if done {
-                    Accounting::Resolved
-                } else {
-                    Accounting::Unresolved
-                };
+                i.accounting = to;
             }
         }
-        if let Some(c) = book.open_contact(node) {
-            c.closed = Some(now);
-            c.unresolved = unresolved;
+        if !every {
+            if let Some(c) = book.contacts.iter_mut().rev().find(|c| c.node == node) {
+                c.unresolved = unresolved;
+                if unresolved == 0 {
+                    c.accounted_at.get_or_insert(now);
+                }
+            }
         }
+        unresolved
     }
 }
 

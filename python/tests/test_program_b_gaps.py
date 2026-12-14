@@ -185,3 +185,126 @@ def test_a_truncated_final_line_is_skipped(tmp_path):
     with p.open("a") as f:
         f.write('{"policy": "tru')
     assert len(b.load_rows(p)) == len(rows)
+
+
+# ----- the reporting rules on constructed counts ------------------------------------------
+
+
+def curve(k_by_gap, n=640, policy="query_deadline", mode="fixed", split="eval"):
+    """One policy/workload/relay/mode curve with ``k_by_gap[g]`` successes of ``n`` parents at
+    each listed gap (gaps left out are untested)."""
+    first = 210_000 if split == "eval" else 200_000
+    rows = [
+        row(
+            policy,
+            "light",
+            "reserved",
+            mode,
+            g,
+            first + i,
+            success=i < k,
+            reasons=() if i < k else ("service_floor",),
+            split=split,
+        )
+        for g, k in k_by_gap.items()
+        for i in range(n)
+    ]
+    cells, curves = b.analyse(rows)
+    assert len(curves) == 1
+    return {c.gap: c for c in cells}, curves[0].range
+
+
+def statement(rng):
+    return b.range_statement(rng)
+
+
+def test_the_pass_count_is_627_of_640_and_matches_the_bound():
+    assert (b.PASS_SUCCESSES, b.PASS_TRIALS) == (627, 640)
+    assert b.PASS_TRIALS == b.EVAL_PARENTS
+    assert b.lower_bound(627, 640) >= b.TARGET > b.lower_bound(626, 640)
+    assert b.passes(627, 640, b.lower_bound(627, 640))
+    assert not b.passes(626, 640, b.lower_bound(626, 640))
+    # A cell with fewer parents never passes, even when its bound would clear.
+    assert b.lower_bound(600, 600) >= b.TARGET
+    assert not b.passes(600, 600, b.lower_bound(600, 600))
+
+
+def test_gap_zero_failing_prints_no_demonstrated_range_even_if_later_gaps_pass():
+    cells, rng = curve({0: 626, 10: 640, 30: 640, 60: 640, 120: 640, 240: 640})
+    assert rng.longest is None
+    assert statement(rng) == "no demonstrated range"
+    assert all(c.status == "not demonstrated" for c in cells.values())
+    assert cells[10].clears  # the bound clears, but the walk has already stopped
+
+
+def test_a_zero_only_pass_prints_0_minutes_only():
+    cells, rng = curve({0: 627, 10: 626, 30: 640, 60: 640, 120: 640, 240: 640})
+    assert rng.longest == 0.0
+    assert statement(rng) == "0 minutes only"
+    assert cells[0].status == "demonstrated"
+    assert [cells[g].status for g in (10, 30, 60, 120, 240)] == ["not demonstrated"] * 5
+
+
+def test_the_walk_stops_permanently_at_the_first_failing_cell():
+    cells, rng = curve({0: 640, 10: 640, 30: 627, 60: 626, 120: 640, 240: 640})
+    assert rng.longest == 30.0
+    assert statement(rng) == "demonstrated from 0 to 30 minutes"
+    assert [cells[g].status for g in b.GAPS] == ["demonstrated"] * 3 + ["not demonstrated"] * 3
+    assert "gap 60" in rng.reason and "626/640" in rng.reason
+    # Every gap passing demonstrates the whole tested prefix.
+    _, rng = curve({g: 640 for g in b.GAPS})
+    assert rng.longest == 240.0 and statement(rng) == "demonstrated from 0 to 240 minutes"
+
+
+def test_a_passing_cell_needs_all_640_parents():
+    # 630 of 639 is 98.6 %, but a cell short of the 640 held-out parents never passes.
+    rows_k = {0: 640, 10: 630}
+    rows = []
+    for g, k in rows_k.items():
+        n = 640 if g == 0 else 639
+        rows += [
+            row("trust", "heavy", "shared", "fixed", g, 210_000 + i, success=i < k, split="eval")
+            for i in range(n)
+        ]
+    cells, curves = b.analyse(rows)
+    by = {c.gap: c for c in cells}
+    assert by[10].trials == 639
+    assert curves[0].range.longest == 0.0
+    assert by[10].status == "not demonstrated"
+    assert "fewer than 627/640" in curves[0].range.reason
+    # Development parents (30 per cell) never demonstrate anything.
+    _, rng = curve({g: 30 for g in b.GAPS}, n=30, split="dev")
+    assert statement(rng) == "no demonstrated range"
+
+
+def test_untested_gaps_are_never_classified():
+    # Only 0, 10 and 60 tested: 30 lies between two demonstrated gaps but is unclassified.
+    cells, rng = curve({0: 640, 10: 640, 60: 640})
+    assert rng.longest == 60.0
+    assert sorted(cells) == [0.0, 10.0, 60.0]
+    assert all(c.status == "demonstrated" for c in cells.values())
+    assert rng.classify(30) == "unclassified"
+    assert rng.classify(45) == "unclassified" and rng.classify(300) == "unclassified"
+    assert set(rng.status) == {0.0, 10.0, 60.0}
+    # Gap zero untested: nothing is demonstrated and untested gaps stay unclassified.
+    _, rng = curve({10: 640, 30: 640})
+    assert rng.longest is None and statement(rng) == "no demonstrated range"
+    assert rng.classify(0) == "unclassified"
+
+
+def test_each_curve_is_walked_on_its_own():
+    # Two curves of one policy that differ only in deadline mode get separate verdicts.
+    rows = []
+    for mode, k in (("fixed", {0: 640, 10: 626}), ("next_return", {0: 640, 10: 640})):
+        for g, kk in k.items():
+            rows += [
+                row(
+                    "trust", "light", "reserved", mode, g, 210_000 + i, success=i < kk, split="eval"
+                )
+                for i in range(640)
+            ]
+    _, curves = b.analyse(rows)
+    got = {c.mode: statement(c.range) for c in curves}
+    assert got == {"fixed": "0 minutes only", "next_return": "demonstrated from 0 to 10 minutes"}
+    table = {r["deadline_mode"]: r["statement"] for r in b.ranges_table(curves)}
+    assert table == got
