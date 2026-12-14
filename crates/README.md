@@ -265,6 +265,44 @@ Turning a constraint off is a scenario treatment, never a fidelity setting. The 
 5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent. For the embedding the run digest cannot be equal, because it chains every record of the parent; the suite (`oal-conformance/tests/embedding.rs`) checks instead that the roles' decision records, a BLAKE3 chain over the ledger projected onto the roles, and their outcomes are byte-identical alone and in the parent, and that each role has the same peer aliases in both for several seeds (the alias permutation depends only on the seed, the node and its neighbour set, which a slice keeps through its stubs).
 6. A stale-generation command has no effect. A current-generation command in a healthy control succeeds.
 
+## Performance
+
+**Ledger storage.** A `Record` is 192 bytes inline. Almost every record has one observer, held in a `Vec` with its own 32-byte heap block, so a stored record costs about 224 bytes. A 4.56-million-record mission arm grows by about 945 MiB. Records are kept in sealed chunks of 256 behind `Arc`s, plus an open tail. A clone shares the sealed chunks and copies only the tail, so forking an engine costs about the same at any ledger length. `Ledger::records()` returns a `Records` view rather than a slice. `slice(a..b)`, indexing, `iter()` and comparisons with slices and vectors behave like the old `&[Record]`. The snapshot format is unchanged.
+
+**Retention and folds.** `Engine::set_retention(Retention::Kinds(set))` keeps only the listed kinds, plus `KERNEL_KINDS`, which the kernel reads back. `Retention::digest_only()` keeps just those kernel kinds. Every record is still hashed into the chain, numbered, passed to the sink and counted (`Ledger::appended()`). So the digest, the stats and every count stay the same. `Engine::add_fold(Box<dyn Fold>)` registers an accumulator that sees every record as it is appended; `Engine::fold::<T>(i)` reads it back. Use a fold when a scorer needs a sum over a kind that is not retained. `oal-conformance/tests/retention_forks.rs` checks across five scenarios and two seeds that retention changes nothing but what is stored. The default is `Retention::All`.
+
+**Verification.** `Ledger::verify()` returns at once for a ledger built by `append` in this process. In release builds it does not recompute the chain; debug builds still do. `append` is the only way a record is stored, it hashes exactly the bytes it stores, and stored records are never mutated. A ledger read from a snapshot is recomputed in full. A filtered ledger cannot be recomputed and reports whether it was built in process.
+
+**Restores in a batch.** `BatchEnv::restore` keeps the last blob it parsed and the engine parsed from it. Restoring the same bytes again clones that engine instead of parsing JSON. A fork loop restores one blob into every slot, so it parses once.
+
+**Measuring.** `cargo run --release -p oal-batch --bin oal-bench -- MODE ...` provides these modes:
+
+| Mode | What it reports |
+|---|---|
+| `sizes` | Type sizes |
+| `episode MANIFEST [--retain all\|digest]` | Events, records, bytes per record, observer heap, CPU, events per CPU second, peak RSS, records by kind |
+| `family` | A split family under a rule policy |
+| `fork MANIFEST` | Clone, snapshot and restore cost at barriers, with fork digests checked |
+| `forks MANIFEST --slots K` | A demonstration fork loop |
+| `batch MANIFEST --episodes E --workers W` | `BatchEnv` decisions per wall and CPU second under random valid choices |
+
+Counts are deterministic. Times depend on the host.
+
+Measured on a shared 24-thread host under load, average 38 to 66. Figures are the minimum CPU of at least five runs except where marked. "Before" is commit f068172.
+
+| Workload | Before | After |
+|---|---|---|
+| Split sweep `oal sweep --seeds dev:4 --workers 1`, CPU | 2.43 s | 1.88 to 2.02 s |
+| geo96 episode (651,844 events), events per CPU second | 0.82 to 0.90 M | 0.99 to 1.01 M |
+| Split family under greedy_pull (1,320 episodes), CPU per episode | 1.04 ms | 0.98 to 1.01 ms |
+| geo96 clone at 162,754 records | 29.6 ms | 0.33 ms |
+| split24 fork loop, 32 slots per barrier, CPU per barrier (mean) | 70 ms | 27 ms |
+| `BatchEnv` split24, 4,096 episodes, decisions per CPU second | 18 to 23 k | 21 to 27 k |
+| geo96 peak RSS, `--retain digest` | 228 MiB | 12 MiB |
+| Mission arm, 8 warm-up cycles, peak RSS with the scorer's kinds retained | 1,000 MiB | 54 MiB (measured with an uncommitted change to `oal_eval::mission`, not yet adopted) |
+
+`BatchEnv` throughput depends on the episodes (the engine's own work) and on how many cores the process can get. On the shared host the agent's cgroup received about 2.5 cores, so 8 and 16 workers measure contention, not scaling.
+
 ## Checks
 
 ```sh
