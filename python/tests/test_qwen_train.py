@@ -162,7 +162,7 @@ def test_constrained_decode_always_returns_a_listed_id(tiny_parts):
     model.eval()
     with torch.no_grad():
         for row in rows[:4]:
-            ids = [m["id"] for m in row["local"]["menu"]]
+            ids = [m["id"] for m in row["local"]["candidates"]]
             cands = {i: response_ids(tok, i, cfg) for i in ids}
             choice = constrained_decode(model, "cpu", prompt_ids(tok, row["local"], cfg), cands)
             assert choice in ids

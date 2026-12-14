@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "oal.f.freeze/1",
+  "title": "Experiment F freeze manifest (runs/program/f/<mode>/freeze.json)",
+  "description": "Written by `python -m oal.program.f_corpus audit` (python/oal/program/f_audit.py). The corpus files stay under runs/ (git-ignored); this schema and the summary fields are what is committed and reviewed. status is `frozen` only for a production run with every leakage check passing, regeneration and double assembly identical, no stop condition, full quotas and a clean tree.",
+  "type": "object",
+  "required": [
+    "schema", "protocol", "profile", "status", "reasons", "evidence", "created", "git",
+    "config", "rstar", "teacher", "sampler", "native", "renderer", "inputs", "hashes",
+    "checks", "quotas", "shortfall", "stop", "oversize_rate", "stratum_loss", "statistics",
+    "cost_measured"
+  ],
+  "properties": {
+    "schema": {"const": "oal.f.freeze/1"},
+    "protocol": {"type": "string"},
+    "profile": {"enum": ["development", "production"]},
+    "status": {"enum": ["development", "not_frozen", "frozen"]},
+    "reasons": {"type": "array", "items": {"type": "string"}},
+    "evidence": {"const": "simulated"},
+    "created": {"type": "string"},
+    "git": {
+      "type": "object",
+      "required": ["revision", "clean"],
+      "properties": {"revision": {"type": "string"}, "clean": {"type": "boolean"}}
+    },
+    "config": {
+      "type": "object",
+      "required": ["path", "sha256"],
+      "properties": {"path": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "rstar": {
+      "type": "object",
+      "required": ["rule", "file_sha256"],
+      "properties": {"rule": {"type": "string"}, "file_sha256": {"$ref": "#/$defs/sha256"}}
+    },
+    "teacher": {
+      "type": "object",
+      "required": ["name", "revision", "continuation_policy", "salts", "k_effective",
+                   "label_rule", "share_tie_tolerance"],
+      "properties": {
+        "name": {"const": "fork-v1"},
+        "revision": {"type": "string"},
+        "continuation_policy": {"type": "string"},
+        "salts": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2},
+        "k_effective": {"type": "integer", "minimum": 2},
+        "label_rule": {"type": "string"},
+        "share_tie_tolerance": {"type": "number", "minimum": 0}
+      }
+    },
+    "sampler": {
+      "type": "object",
+      "required": ["select_scheme", "stratum_scheme", "regime_scheme",
+                   "max_decisions_per_parent", "decision_roles", "min_feasible_actions"]
+    },
+    "native": {
+      "type": "object",
+      "required": ["obs_schema", "schema_digest", "module_sha256", "oal_cli_sha256",
+                   "layout_sha256"]
+    },
+    "renderer": {
+      "type": "object",
+      "required": ["revision", "record_schema", "counter", "max_tokens", "template_overhead",
+                   "tokenizer_revision"]
+    },
+    "inputs": {
+      "type": "object",
+      "required": ["families", "seeds_toml_sha256", "rows_sha256", "tensors_sha256",
+                   "ledger_sha256", "parents_sha256"]
+    },
+    "hashes": {
+      "type": "object",
+      "required": ["dataset_sha256", "split_sha256", "qwen_files", "numeric_sha256", "numeric",
+                   "row_hashes_sha256", "snapshot_audit_sha256", "outcome_audit_sha256",
+                   "leakage_sha256"],
+      "properties": {
+        "dataset_sha256": {"$ref": "#/$defs/sha256"},
+        "split_sha256": {"$ref": "#/$defs/sha256"},
+        "numeric_sha256": {"$ref": "#/$defs/sha256"},
+        "row_hashes_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "checks": {
+      "type": "object",
+      "required": ["leakage", "regeneration", "double_assembly"],
+      "properties": {
+        "leakage": {
+          "type": "object",
+          "minProperties": 10,
+          "maxProperties": 10,
+          "additionalProperties": {"enum": ["pass", "fail", "not_applicable"]}
+        }
+      }
+    },
+    "quotas": {"type": "object", "additionalProperties": {"type": "integer"}},
+    "shortfall": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["quota", "accepted", "missing"]
+      }
+    },
+    "stop": {"type": "array", "items": {"type": "string"}},
+    "oversize_rate": {"type": "number"},
+    "stratum_loss": {"type": "object"},
+    "statistics": {"type": "object", "required": ["splits", "rejected_decisions", "parents"]},
+    "cost_measured": {"type": "object", "required": ["wall_s", "continuations", "fork_transitions"]}
+  },
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}
