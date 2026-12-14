@@ -192,3 +192,16 @@ def test_demo_row_encodes_within_byte_bound(tiny_parts):
     enc = encode_row(tok, row, cfg)
     assert len(enc.input_ids) <= byte_length(row) + cfg["sequence"]["template_overhead_tokens"]
     assert json.loads(tok.decode(list(enc.input_ids[-enc.n_response : -1]))) == {"action": 1}
+
+
+def test_token_fit_checks_every_valid_response_against_the_token_limit(tiny_parts):
+    """The GPU-host token check (oal.qwen.token_fit), here with the tiny local tokenizer: every
+    row with every valid response, the chat template and one end token."""
+    from oal.qwen.token_fit import fit
+
+    tok, _, cfg, rows, _ = tiny_parts
+    res = fit(tok, rows, cfg, 3072)
+    assert res["passed"] and res["rows"] == len(rows) and res["longest"] <= 3072
+    assert res["min_bytes_per_token"] is not None
+    tight = fit(tok, rows, cfg, res["longest"] - 1)
+    assert not tight["passed"] and tight["over_count"] >= 1

@@ -250,10 +250,14 @@ def validate_row(row: Any) -> list[str]:
 
 
 def byte_length(row: dict) -> int:
-    """UTF-8 bytes of the rendered messages plus response. Template tokens excluded."""
+    """UTF-8 bytes of the rendered messages plus the longest valid response (any menu ID, not
+    only the target, so the length screen never depends on the label). Template tokens
+    excluded. Byte-level BPE gives at least one byte per token, so this bounds the token count
+    of prompt and response."""
     msgs = messages_for(row["local"])
-    text = "".join(m["content"] for m in msgs) + response_text(row["target"])
-    return len(text.encode("utf-8"))
+    ids = [c["id"] for c in row["local"]["candidates"]] or [row["target"]]
+    longest = max(len(response_text(i).encode("utf-8")) for i in ids)
+    return len("".join(m["content"] for m in msgs).encode("utf-8")) + longest
 
 
 def split_of(parent: str) -> str:

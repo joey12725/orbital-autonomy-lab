@@ -1,35 +1,49 @@
-# Experiment F corpus configuration (protocol OAL-CPU-01, docs/preregistration.md, section 7).
+# Experiment F corpus configuration (protocol OAL-CPU-01, docs/preregistration.md, sections 4
+# and 7, as amended by the author's F rulings of 14 December 2026: deviation entries 58-75).
 #
-# The one file that fixes the shared demonstration corpus: teacher, rule, salts, quotas,
-# parent sources and the stratum list. Read by python/oal/program/f_corpus.py; the run is
-# experiments/program/run_f.sh. A stratum whose scenario family does not exist yet in this
-# commit is listed with status = "missing" and gets no rows: its parents are skipped and logged
-# (`stratum_unavailable`), and every other stratum's rows are unchanged. Adding the family here
-# and rerunning completes the stratum without moving any parent between splits, because
-# stratum, family, regime and split are keyed functions of the parent alone.
+# The one file that fixes the shared demonstration corpus: teacher, rules, salts, tiers,
+# parent sources, the regime mix, training weights, rental gates and the stratum list. Read by
+# python/oal/program/f_corpus.py; the run is experiments/program/run_f.sh. A stratum whose
+# scenario family (or rule) does not exist yet in this commit gets no rows: its parents are
+# skipped and logged (`stratum_unavailable`), and every other stratum's rows are unchanged.
+# Adding the family (or the rule file) and rerunning completes the stratum without moving any
+# parent between splits, because stratum, family, regime and split are keyed functions of the
+# parent alone.
 
-schema = 1
+schema = 2
 protocol = "OAL-CPU-01"
 teacher = "fork-v1"
+# Must equal oal.ranker.demonstrations.FORK_V1_REVISION and TIE_BREAK (the run refuses a
+# mismatch). fork-v1/2: after the outcome-optimal set O (steps 1-4), prefer the stratum's rule
+# choice r, then fewer nominal input bytes, then the lowest menu index (ruling 1).
+teacher_revision = "fork-v1/2"
+tie_break = ["rule", "input_bytes", "index"]
 
-# R*: the frozen strongest rule of Experiment A. Behaviour and continuation policy for the
-# ordinary split strata (protocol section 4, "Demonstration protocol"). The run refuses to start
-# if frozen/rstar.json names a different rule.
-rule = "edf_pull"
+# The rules, read from frozen files with no default. R* (Experiment A's frozen strongest rule,
+# key `rstar`) drives behaviour and every continuation in every stratum, and is the rule
+# preference r for ordinary and hardware decisions. R*_age (Experiment C's age-tuned rule) is
+# r and the behaviour choice for the judgment stratum's common focal decision only; while its
+# file is missing the judgment stratum is unavailable.
 rstar_file = "frozen/rstar.json"
+rstar_age_file = "frozen/rstar_age.json"
+rstar_age_key = "rstar_age"
 
-# Hidden-future salts of the four matched continuations; every candidate sees the same four.
+# Hidden-future salts of the four matched continuations; every candidate sees the same four,
+# in this order (the ruling requires exactly [1, 2, 3, 4]; salt 0 is the identity).
 salts = [1, 2, 3, 4]
 
 max_decisions_per_parent = 4
 # A decision is eligible when its node has one of these scenario roles (the island workers of
 # the split families, whose decisions the split share scores) and at least this many valid
-# menu entries.
+# menu entries. Uniform keyed priorities among eligible decisions; no difficulty filter.
 decision_roles = ["D", "E", "F"]
 min_feasible_actions = 2
 
-# Rendered-length bound (tokens) and the chat-template reserve; the dataset tooling's UTF-8 byte
-# counter is an upper bound on any byte-level BPE token count.
+# Length screen: prompt plus the longest valid response, in UTF-8 bytes, at most
+# max_tokens - template_overhead = 3,008. Byte-level BPE gives at least one byte per token, so
+# the screen is conservative by construction (assumed bound: >= 1.0 UTF-8 byte per token, and
+# at most 64 tokens of chat template and end token). The exact token check
+# (python -m oal.qwen.token_fit) runs on the GPU host once the tokenizer is pinned.
 max_tokens = 3072
 template_overhead = 64
 
@@ -39,70 +53,140 @@ template_overhead = 64
 oversize_stop_rate = 0.05
 stratum_loss_stop_rate = 0.10
 
-# Parent sources. `production` is the protocol's shared demonstration stream; `development` is
-# the integration namespace, used to prove the pipeline at reduced size without touching any
-# production parent. Both must be namespaces of experiments/program/seeds.toml.
-[sources.production]
+# Parent sources and the tiers each profile may run. `production` is the protocol's shared
+# demonstration stream (100,000-index cap); `development` is the integration namespace, used
+# to prove the pipeline without touching any production parent.
+[profiles.production]
 stream = "demonstrations"
 start = 0
 stop = 100000
+tiers = ["full", "half", "quarter"]
+default_tier = "full"
 
-[sources.development]
+[profiles.development]
 namespace = "integration"
 start = 1000
 stop = 2000
+tiers = ["smoke", "pilot", "quarter", "half", "full"]
+default_tier = "smoke"
 
-# Accepted rows per split. Ordinary splits are shared equally by the ordinary strata.
-[quotas.production]
+# Accepted rows per split (train/dev/test, then the hardware holdout). Ordinary splits are
+# shared equally by the four ordinary strata. full/half/quarter are the author's fixed tiers
+# (docs/amendments.md ruling 7, item 54): at least rows/4 distinct parents per split, all strata,
+# keyed mixture, assignment order, four salts and every check. Below quarter is harness only:
+# smoke and pilot are development tiers. The stratum draw always uses the full tier's weights,
+# so a parent's assignment never depends on the tier.
+[tiers.full]
 train = 3584
 dev = 768
 test = 768
 holdout = 512
 
-[quotas.development]
+[tiers.half]
+train = 1792
+dev = 384
+test = 384
+holdout = 256
+
+[tiers.quarter]
+train = 896
+dev = 192
+test = 192
+holdout = 128
+
+[tiers.pilot]
+train = 1024
+dev = 256
+test = 256
+holdout = 128
+
+[tiers.smoke]
 train = 128
 dev = 32
 test = 32
 holdout = 16
 
+# Regime draws for A1-A3 parents and the hardware variant (ruling 2): the return condition and
+# the cut length are two independent keyed draws of the parent, with these weights, in every
+# split. A stratum with regimes = "family" uses its family file's own probabilities instead.
+[regime_mix]
+return = { ample = 4, scarce = 3, impossible = 1, uncut = 4 }
+cut = { c02 = 1, c10 = 1, c30 = 1 }
+
+# Qwen training-loss weight (ruling 3): response-token cross-entropy is multiplied by this on
+# decisive training rows (O a proper subset of the menu) and by 1 otherwise; development, test
+# and holdout rows carry unit weight. The ranker (numeric companion) is unweighted.
+[weights]
+qwen_decisive_train = 3.0
+
+# Rental go/no-go gates on the frozen corpus (docs/amendments-experiment-f.md, "Go/no-go for the rental"),
+# machine-checked in freeze.json. They apply to the full tier only; any other tier fails
+# `tier`. They are computed once and never used to refill, rebalance or tune.
+[rental_gates]
+tier = "full"
+accepted_rows = 5632
+max_index_decided_share = 0.05
+max_largest_action_type_share = 0.70
+test_rows = 768
+min_test_decisive = 150
+min_test_rule_out = 75
+
+# Scoring (python -m oal.program.f_score): parent-clustered paired bootstrap.
+[scoring]
+draws = 50000
+seed = 20261214
+
 # Ordinary strata each take an equal share of the ordinary quotas (25% each). The holdout
 # stratum fills the holdout quota; its parents go entirely to `holdout-hardware`.
-# A parent's stratum is a keyed draw with weights proportional to the stratum's total quota.
+# A parent's stratum is a keyed draw with weights proportional to the stratum's full-tier quota.
 
 [[strata]]
 name = "A1"
 kind = "ordinary"
-status = "available"
 description = "A1 compute surprise (Experiment A development family)"
 families = [{ file = "scenarios/families/prereg-a/prereg-a1.toml", name = "prereg_a1" }]
+regimes = "mix"
+focal_rule = "rstar"
 
 [[strata]]
 name = "A2"
 kind = "ordinary"
-status = "available"
 description = "A2 communication uncertainty (Experiment A development family)"
 families = [{ file = "scenarios/families/prereg-a/prereg-a2.toml", name = "prereg_a2" }]
+regimes = "mix"
+focal_rule = "rstar"
 
 [[strata]]
 name = "A3"
 kind = "ordinary"
-status = "available"
 description = "A3 coupled resources (Experiment A development family)"
 families = [{ file = "scenarios/families/prereg-a/prereg-a3.toml", name = "prereg_a3" }]
+regimes = "mix"
+focal_rule = "rstar"
 
+# Experiment C's controlled stale-advertisement scenario. Available the moment its family files
+# match the glob and R*_age's frozen file exists. One decision per parent: the common focal
+# decision (the `ordinal`-th eligible decision of the focal role whose trigger is not listed),
+# decided by R*_age in behaviour and as r; R* everywhere else. The §4 judgment mixture is the
+# family file's own regime probabilities. The focal definition is provisional until C's
+# family states its own.
 [[strata]]
 name = "judgment"
 kind = "ordinary"
-status = "missing"
-description = "Controlled stale-advertisement judgment scenario of Experiment C, R*_age behaviour"
-reason = "the Experiment C controlled scenario (E/D/F, eight age-load cells) and R*_age are not in this commit"
-families = []
+description = "Controlled stale-advertisement judgment scenario of Experiment C, R*_age focal choice"
+families_glob = "scenarios/families/prereg-c*.toml"
+regimes = "family"
+focal_rule = "rstar_age"
+focal = { role = "E", ordinal = 0, exclude_triggers = ["advert"] }
 
+# Held-out hardware: the A3 design on an unseen hardware type (experiments/fleet/holdout.toml)
+# with tighter cooling and headroom, island and far asset ids 1000-1999, disjoint from every
+# training parent's (A1/A2 use 999, 42, 1; A3 draws 0-999; far nodes 0, 7, 113).
 [[strata]]
 name = "hardware"
 kind = "holdout"
 holdout_name = "hardware"
-status = "missing"
-description = "Separate held-out hardware family: unseen type mixture, tighter thermal family"
-reason = "no held-out hardware-type or tight-thermal scenario family exists in this commit"
-families = []
+description = "Held-out hardware family: unseen compute type, tighter thermal family, disjoint asset ids"
+families = [{ file = "scenarios/families/prereg-f/f-hardware.toml", name = "prereg_f_hardware" }]
+regimes = "mix"
+focal_rule = "rstar"

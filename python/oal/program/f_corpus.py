@@ -2,13 +2,15 @@
 
 One corpus feeds both the numerical ranker and the Qwen fine-tuning run. Every row is a local
 decision of a native-engine behaviour episode run by the frozen strongest rule R*, labelled by
-the fork-v1 teacher: one snapshot at the decision's barrier, every valid candidate tried under
-the same four re-keyed hidden futures with R* deciding everything else, and the six-step
-tie-break of section 7 for the Qwen target. Configuration: experiments/program/f_corpus.toml.
+the amended fork-v1 teacher (revision `fork-v1/2`, the author's F rulings of 14 December
+2026): one snapshot at the decision's barrier, every valid candidate tried under the same four
+re-keyed hidden futures with R* deciding everything else, the outcome-optimal set O (steps
+1-4), then the stratum rule's own choice r if it is in O, fewer nominal input bytes, the lowest
+menu index. Configuration: experiments/program/f_corpus.toml.
 
-    python -m oal.program.f_corpus run    --profile development --out DIR [--jobs 8]
+    python -m oal.program.f_corpus run    --profile development --out DIR [--tier T] [--jobs 8]
     python -m oal.program.f_corpus assemble DIR [--into SUBDIR]
-    python -m oal.program.f_corpus audit  DIR      # leakage checks, regeneration, freeze
+    python -m oal.program.f_corpus audit  DIR      # leakage checks, regeneration, gates, freeze
     python -m oal.program.f_corpus verify DIR      # recompute every hash of a freeze
 
 Order of operations, fixed before any fork:
@@ -17,9 +19,11 @@ Order of operations, fixed before any fork:
    development: the integration namespace).
 2. Each parent's stratum, family, regime and split are keyed functions of the parent alone
    (`assign`). The split is the dataset tooling's SHA-256 rule (`oal.qwen.dataset.split_of`);
-   a held-out family takes the whole parent. A parent is never moved to meet a quota.
+   a held-out family takes the whole parent. A parent is never moved to meet a quota. A1-A3
+   and hardware regimes are two independent keyed draws (return 4:3:1:4, cut equiprobable).
 3. The behaviour episode is run once to list eligible decisions (an island-role node with at
-   least two valid menu entries). At most four are selected by keyed priority
+   least two valid menu entries; in the judgment stratum only the common focal decision) and
+   the stratum rule's choice r at each. At most four are selected by keyed priority
    (`SELECT_SCHEME`), never by outcome.
 4. The episode is replayed; at each selected barrier one snapshot, the canonical record and the
    tensors are captured, then every (candidate, salt) continuation is forked.
@@ -33,6 +37,8 @@ its status, including rejected, oversize and quota-full ones.
 from __future__ import annotations
 
 import argparse
+import functools
+import glob
 import hashlib
 import json
 import math
@@ -52,10 +58,12 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[3]
 PROGRAM = REPO / "experiments" / "program"
 CONFIG = PROGRAM / "f_corpus.toml"
-CORPUS_SCHEMA = "oal.f.corpus/1"
+CORPUS_SCHEMA = "oal.f.corpus/2"
 SELECT_SCHEME = "oal.f.select/1"
 STRATUM_SCHEME = "oal.f.stratum/1"
-REGIME_SCHEME = "oal.f.regime/1"
+FAMILY_SCHEME = "oal.f.family/1"
+# Two independent keyed draws per parent: `<scheme>:return:<parent>` and `<scheme>:cut:<parent>`.
+REGIME_SCHEME = "oal.f.regime/2"
 SPLITS = ("train", "dev", "test")
 OBS = ("self_job", "peers", "history", "candidates", "valid")
 
@@ -66,26 +74,97 @@ OBS = ("self_job", "peers", "history", "candidates", "valid")
 
 
 def load_config(path: Path | str = CONFIG) -> dict:
+    """Read and check the corpus configuration, resolving each stratum's families, rule and
+    availability (`_families`, `_available`, `_reason`)."""
+    from oal.ranker.demonstrations import FORK_V1_REVISION, FORK_V1_SALTS, TIE_BREAK
+
     with Path(path).open("rb") as fh:
         cfg = tomllib.load(fh)
-    if cfg.get("schema") != 1 or cfg.get("teacher") != "fork-v1":
-        raise ValueError(f"{path}: schema 1 with teacher fork-v1 expected")
+    if cfg.get("schema") != 2 or cfg.get("teacher") != "fork-v1":
+        raise ValueError(f"{path}: schema 2 with teacher fork-v1 expected")
+    if cfg.get("teacher_revision") != FORK_V1_REVISION:
+        raise ValueError(f"{path}: teacher_revision must be {FORK_V1_REVISION}")
+    if tuple(cfg.get("tie_break", ())) != TIE_BREAK:
+        raise ValueError(f"{path}: tie_break must be {list(TIE_BREAK)} (the teacher's constant)")
+    if cfg.get("salts") != list(FORK_V1_SALTS):
+        raise ValueError(f"fork-v1 uses exactly the salts {list(FORK_V1_SALTS)} in order")
     names = [s["name"] for s in cfg["strata"]]
     if len(set(names)) != len(names):
         raise ValueError(f"{path}: a stratum name repeats")
-    for s in cfg["strata"]:
-        if s["kind"] not in ("ordinary", "holdout"):
-            raise ValueError(f"stratum {s['name']}: kind must be ordinary or holdout")
-        if s["status"] not in ("available", "missing"):
-            raise ValueError(f"stratum {s['name']}: status must be available or missing")
-        if s["status"] == "available" and not s["families"]:
-            raise ValueError(f"stratum {s['name']}: an available stratum needs families")
     if sum(s["kind"] == "holdout" for s in cfg["strata"]) > 1:
         raise ValueError("at most one holdout stratum")
-    if len(cfg["salts"]) != 4 or len(set(cfg["salts"])) != 4:
-        raise ValueError("fork-v1 uses four distinct salts")
+    for prof in cfg["profiles"].values():
+        for t in prof["tiers"]:
+            if t not in cfg["tiers"]:
+                raise ValueError(f"profile tier {t} is not defined")
+        if prof["default_tier"] not in prof["tiers"]:
+            raise ValueError("a profile's default tier must be one of its tiers")
+    if "full" not in cfg["tiers"]:
+        raise ValueError("the full tier fixes the stratum weights and must exist")
     cfg["_path"] = str(Path(path).resolve())
+    cfg["_rules"] = load_rules(cfg)
+    for s in cfg["strata"]:
+        _resolve_stratum(cfg, s)
     return cfg
+
+
+def _program_path(p: str) -> Path:
+    return Path(p) if Path(p).is_absolute() else PROGRAM / p
+
+
+def _repo_path(p: str) -> Path:
+    return Path(p) if Path(p).is_absolute() else REPO / p
+
+
+def load_rules(cfg: dict) -> dict:
+    """The rule specifications, read from the frozen files with no default: `rstar` (required)
+    and `rstar_age` (None while its file is missing)."""
+    path = _program_path(cfg["rstar_file"])
+    if not path.is_file():
+        raise SystemExit(f"{path} is missing: run experiments/program/run_a.sh dev first")
+    doc = json.loads(path.read_text())
+    if doc.get("schema") != "oal.program.a.rstar/1" or not isinstance(doc.get("rstar"), str):
+        raise SystemExit(f"{path}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
+    rules = {"rstar": doc["rstar"], "rstar_age": None}
+    files = {"rstar": str(path)}
+    age = _program_path(cfg["rstar_age_file"])
+    if age.is_file():
+        d = json.loads(age.read_text())
+        key = cfg["rstar_age_key"]
+        if not isinstance(d.get(key), str):
+            raise SystemExit(f"{age}: expected an `{key}` rule spec")
+        rules["rstar_age"] = d[key]
+        files["rstar_age"] = str(age)
+    return rules | {"_files": files}
+
+
+def _resolve_stratum(cfg: dict, s: dict) -> None:
+    if s["kind"] not in ("ordinary", "holdout"):
+        raise ValueError(f"stratum {s['name']}: kind must be ordinary or holdout")
+    if s.get("regimes") not in ("mix", "family"):
+        raise ValueError(f"stratum {s['name']}: regimes must be mix or family")
+    if s.get("focal_rule") not in ("rstar", "rstar_age"):
+        raise ValueError(f"stratum {s['name']}: focal_rule must be rstar or rstar_age")
+    if "families_glob" in s:
+        files = sorted(glob.glob(str(_repo_path(s["families_glob"]))))
+        fams = []
+        for f in files:
+            with open(f, "rb") as fh:
+                fams.append({"file": f, "name": tomllib.load(fh)["family"]["name"]})
+    else:
+        fams = [dict(f) for f in s.get("families", [])]
+    reason = ""
+    missing = [f["file"] for f in fams if not _repo_path(f["file"]).is_file()]
+    if not fams:
+        reason = f"no family file matches {s.get('families_glob', s.get('families'))}"
+    elif missing:
+        reason = f"family files missing: {missing}"
+    elif cfg["_rules"][s["focal_rule"]] is None:
+        reason = f"{cfg['rstar_age_file']} (R*_age) is missing"
+    s["_families"] = fams
+    s["_available"] = not reason
+    s["_reason"] = reason
+    s["_rule"] = cfg["_rules"][s["focal_rule"]]
 
 
 def config_sha256(cfg: dict) -> str:
@@ -100,11 +179,23 @@ def holdout_stratum(cfg: dict) -> dict | None:
     return next((s for s in cfg["strata"] if s["kind"] == "holdout"), None)
 
 
-def quotas(cfg: dict, profile: str) -> dict[tuple[str, str], int]:
-    """Accepted rows per (split, stratum): ordinary splits shared equally by the ordinary
-    strata, the holdout quota to the holdout stratum. Missing strata keep their quota (it
-    becomes the recorded shortfall)."""
-    q = cfg["quotas"][profile]
+def stratum(cfg: dict, name: str) -> dict:
+    return next(s for s in cfg["strata"] if s["name"] == name)
+
+
+def profile_tier(cfg: dict, profile: str, tier: str | None) -> str:
+    prof = cfg["profiles"][profile]
+    tier = tier or prof["default_tier"]
+    if tier not in prof["tiers"]:
+        raise SystemExit(f"tier {tier} is not allowed for the {profile} profile: {prof['tiers']}")
+    return tier
+
+
+def quotas(cfg: dict, tier: str) -> dict[tuple[str, str], int]:
+    """Accepted rows per (split, stratum) for a tier: ordinary splits shared equally by the
+    ordinary strata, the holdout quota to the holdout stratum. Unavailable strata keep their
+    quota (it becomes the recorded shortfall)."""
+    q = cfg["tiers"][tier]
     out: dict[tuple[str, str], int] = {}
     ords = ordinary(cfg)
     for split in SPLITS:
@@ -141,20 +232,35 @@ def _pick(u: float, weighted: list[tuple[Any, float]]) -> Any:
     return weighted[-1][0]
 
 
-def family_regimes(cfg: dict, stratum: dict) -> list[tuple[tuple[str, str, str], float]]:
-    """((family file, family name, regime), weight) for a stratum: families equally
-    weighted, regimes by the family file's own probabilities."""
-    out = []
-    fams = stratum["families"]
-    for f in fams:
-        path = REPO / f["file"]
-        with path.open("rb") as fh:
-            doc = tomllib.load(fh)
-        if doc["family"]["name"] != f["name"]:
-            raise ValueError(f"{path}: family name {doc['family']['name']} != {f['name']}")
-        for r in doc["regimes"]:
-            out.append(((str(path), f["name"], r["label"]), float(r["probability"]) / len(fams)))
-    return out
+def _family_doc(f: dict) -> dict:
+    return _read_family(str(_repo_path(f["file"])), f["name"])
+
+
+@functools.lru_cache(maxsize=64)
+def _read_family(path: str, name: str) -> dict:
+    with open(path, "rb") as fh:
+        doc = tomllib.load(fh)
+    if doc["family"]["name"] != name:
+        raise ValueError(f"{path}: family name {doc['family']['name']} != {name}")
+    return doc
+
+
+def regime_of(cfg: dict, s: dict, f: dict, parent: str) -> str:
+    """The parent's regime in family `f` of stratum `s`. `mix`: return condition and cut
+    length are independent keyed draws with the configured weights (labels `cNN_<return>`);
+    `family`: the family file's own regime probabilities."""
+    doc = _family_doc(f)
+    labels = [r["label"] for r in doc["regimes"]]
+    if s["regimes"] == "family":
+        weighted = [(r["label"], float(r["probability"])) for r in doc["regimes"]]
+        return _pick(keyed_unit(REGIME_SCHEME, "family", parent), weighted)
+    mix = cfg["regime_mix"]
+    ret = _pick(keyed_unit(REGIME_SCHEME, "return", parent), list(mix["return"].items()))
+    cut = _pick(keyed_unit(REGIME_SCHEME, "cut", parent), list(mix["cut"].items()))
+    label = f"{cut}_{ret}"
+    if label not in labels:
+        raise ValueError(f"{f['file']}: the regime mix needs regime {label}")
+    return label
 
 
 @dataclass(frozen=True)
@@ -170,10 +276,11 @@ class Assignment:
 
 
 def assign(cfg: dict, parent: str, _cache: dict | None = None) -> Assignment:
-    """Stratum, family, regime and split of a parent: keyed on the parent only."""
+    """Stratum, family, regime and split of a parent: keyed on the parent only. The stratum
+    weights are the full tier's quotas whatever tier runs."""
     from oal.qwen.dataset import split_of
 
-    q = cfg["quotas"]["production"]
+    q = cfg["tiers"]["full"]
     ords = ordinary(cfg)
     weights = [(s, (q["train"] + q["dev"] + q["test"]) / len(ords)) for s in ords]
     h = holdout_stratum(cfg)
@@ -181,20 +288,28 @@ def assign(cfg: dict, parent: str, _cache: dict | None = None) -> Assignment:
         weights.append((h, float(q["holdout"])))
     s = _pick(keyed_unit(STRATUM_SCHEME, parent), weights)
     split = holdout_split(s) if s["kind"] == "holdout" else split_of(parent)
-    if s["status"] != "available":
+    if not s["_available"]:
         return Assignment(parent, s["name"], s["kind"], False, split, None, None, None)
+    fams = s["_families"]
+    f = (
+        fams[0]
+        if len(fams) == 1
+        else _pick(keyed_unit(FAMILY_SCHEME, parent), [(x, 1.0) for x in fams])
+    )
+    key = (s["name"], f["name"], parent)
     cache = _cache if _cache is not None else {}
-    if s["name"] not in cache:
-        cache[s["name"]] = family_regimes(cfg, s)
-    file, fam, regime = _pick(keyed_unit(REGIME_SCHEME, parent), cache[s["name"]])
-    return Assignment(parent, s["name"], s["kind"], True, split, file, fam, regime)
+    if key not in cache:
+        cache[key] = regime_of(cfg, s, f, parent)
+    return Assignment(
+        parent, s["name"], s["kind"], True, split, str(_repo_path(f["file"])), f["name"], cache[key]
+    )
 
 
 def source_parents(cfg: dict, profile: str) -> list[tuple[int, int]]:
     """(index, parent seed) of the profile's source, in index order."""
     from oal.env import demo_seeds
 
-    src = cfg["sources"][profile]
+    src = cfg["profiles"][profile]
     idx = range(int(src["start"]), int(src["stop"]))
     if "stream" in src:
         if src["stream"] != "demonstrations":
@@ -204,7 +319,7 @@ def source_parents(cfg: dict, profile: str) -> list[tuple[int, int]]:
 
 
 def source_namespace(cfg: dict, profile: str) -> str:
-    src = cfg["sources"][profile]
+    src = cfg["profiles"][profile]
     return src.get("stream") or src["namespace"]
 
 
@@ -279,20 +394,58 @@ def factory_for(manifest: str, rule: str, workers: int):
     return f
 
 
-def behaviour_pass(env, seed: int, rule: str, eligible_assets: set[int], min_actions: int):
-    """Run the behaviour episode; return eligible decisions (barrier, node, seq), the number
-    of decisions and the outcome."""
+def behaviour_pass(
+    env,
+    seed: int,
+    rule: str,
+    focal_rule: str,
+    asset_role: dict[int, str],
+    roles: tuple[str, ...],
+    min_actions: int,
+    focal: dict | None,
+):
+    """Run the behaviour episode with R* (`rule`). Returns the eligible decisions as
+    (barrier, node, seq, r, role, n_valid), the number of decisions, barriers and the outcome.
+
+    r is `focal_rule`'s own choice at that decision, computed from the pre-decision local record
+    (rule policies keep no memory: the choice is a function of the row). Eligible: a node with
+    a role in `roles` and at least `min_actions` valid entries; with `focal` (judgment) only the
+    `ordinal`-th such decision of the focal role whose trigger is not excluded. When the focal
+    rule differs from R*, the focal rule applies the eligible decision in behaviour too."""
     from oal.env import outcome_rows
 
     b = env.reset(np.array([seed], np.uint64))
     barrier, rows, eligible = 0, 0, []
+    focal_seen, focal_done = 0, False
     while len(b):
-        for i in range(len(b)):
-            node, seq = int(b.keys[i, 1]), int(b.keys[i, 2])
-            if node in eligible_assets and int(b.valid[i].sum()) >= min_actions:
-                eligible.append((barrier, node, seq))
+        ch = np.asarray(env.rule_choices(rule), np.int16).copy()
+        idx = [
+            i
+            for i in range(len(b))
+            if asset_role.get(int(b.keys[i, 1])) in roles and int(b.valid[i].sum()) >= min_actions
+        ]
+        if focal is not None:
+            keep = []
+            recs = env.records_json(idx) if idx and focal.get("exclude_triggers") else None
+            for j, i in enumerate(idx):
+                if focal_done or asset_role[int(b.keys[i, 1])] != focal["role"]:
+                    continue
+                if recs and json.loads(recs[j])["trigger"] in focal["exclude_triggers"]:
+                    continue
+                if focal_seen == int(focal["ordinal"]):
+                    keep.append(i)
+                    focal_done = True
+                focal_seen += 1
+            idx = keep
+        if idx:
+            fch = ch if focal_rule == rule else np.asarray(env.rule_choices(focal_rule), np.int16)
+            for i in idx:
+                node, seq = int(b.keys[i, 1]), int(b.keys[i, 2])
+                r = int(fch[i])
+                eligible.append((barrier, node, seq, r, asset_role[node], int(b.valid[i].sum())))
+                ch[i] = r
         rows += len(b)
-        b = env.step(env.rule_choices(rule))
+        b = env.step(ch)
         barrier += 1
     (out,) = outcome_rows(env.outcomes())
     return eligible, rows, barrier, out
@@ -358,7 +511,10 @@ def _process_parent(task: dict) -> dict:
         FORK_V1,
         FORK_V1_REVISION,
         SHARE_TIE_TOLERANCE,
+        TIE_BREAK,
+        EngineRule,
         Focal,
+        candidate_means,
         fork_continuations,
         fork_v1_label,
         tensor_row_sha256,
@@ -366,26 +522,35 @@ def _process_parent(task: dict) -> dict:
     )
 
     t0 = time.perf_counter()
-    seed, parent, rule = task["seed"], task["parent"], task["rule"]
+    seed, parent, rule, focal_rule = task["seed"], task["parent"], task["rule"], task["focal_rule"]
     manifest = generate_manifest(
         Path(task["oal_bin"]), task["family_file"], task["family"], task["regime"], seed
     )
-    roles = role_assets(manifest)
-    eligible_assets = {roles[r] for r in task["decision_roles"] if r in roles}
+    assets = role_assets(manifest)
+    asset_role = {a: r for r, a in assets.items()}
     f = factory_for(manifest, rule, 1)
     env = f(1)
     physics = str(env.physics_digest)
     eligible, n_rows, n_barriers, beh = behaviour_pass(
-        env, seed, rule, eligible_assets, task["min_feasible_actions"]
+        env,
+        seed,
+        rule,
+        focal_rule,
+        asset_role,
+        tuple(task["decision_roles"]),
+        task["min_feasible_actions"],
+        task.get("focal"),
     )
-    prio = {(n, s): keyed_u64(SELECT_SCHEME, parent, n, s) for _, n, s in eligible}
+    info = {(n, s): (r, role, nv) for _, n, s, r, role, nv in eligible}
+    prio = {(n, s): keyed_u64(SELECT_SCHEME, parent, n, s) for _, n, s, *_ in eligible}
     chosen = sorted(eligible, key=lambda e: (prio[(e[1], e[2])], e[1], e[2]))
     chosen = chosen[: task["max_decisions_per_parent"]]
     t_beh = time.perf_counter() - t0
 
-    # Replay; capture snapshot, record and tensors at each selected barrier.
-    want = {}
-    for barrier, n, s in chosen:
+    # Replay with the same choices; capture snapshot, record and tensors at each selected
+    # barrier.
+    want: dict[int, list] = {}
+    for barrier, n, s, *_ in chosen:
         want.setdefault(barrier, []).append((n, s))
     captured: dict[tuple[int, int], dict] = {}
     b = env.reset(np.array([seed], np.uint64))
@@ -405,22 +570,29 @@ def _process_parent(task: dict) -> dict:
                     "time_us": int(b.time_us[i]),
                     "valid": [int(x) for x in np.flatnonzero(b.valid[i])],
                 }
-        b = env.step(env.rule_choices(rule))
+        ch = np.asarray(env.rule_choices(rule), np.int16).copy()
+        if focal_rule != rule:
+            for i in range(len(b)):
+                key = (int(b.keys[i, 1]), int(b.keys[i, 2]))
+                if key in info:
+                    ch[i] = info[key][0]
+        b = env.step(ch)
         barrier += 1
     (replay,) = [o for o in _outcomes(env)]
     if replay["digest"] != beh["digest"]:
         raise RuntimeError("the behaviour replay diverged from the first pass")
 
     t1 = time.perf_counter()
-    keys = [(n, s) for _, n, s in chosen]
+    keys = [(n, s) for _, n, s, *_ in chosen]
     focals = [
         Focal(n, s, captured[(n, s)]["blob"], tuple(captured[(n, s)]["valid"])) for n, s in keys
     ]
+    # R* explicitly decides every other simultaneous and every later choice (never abstention).
     forks = fork_continuations(
         factory_for(manifest, rule, task["fork_workers"]),
         focals,
         tuple(task["salts"]),
-        None,
+        EngineRule(rule),
     )
     t_fork = time.perf_counter() - t1
     layout = native_layout()
@@ -428,6 +600,7 @@ def _process_parent(task: dict) -> dict:
     rows = []
     for (n, s), fr in zip(keys, forks["focals"], strict=True):
         cap = captured[(n, s)]
+        r_action, role, n_valid = info[(n, s)]
         record = json.loads(cap["record_json"])
         audit = {
             "parent_index": task["index"],
@@ -435,6 +608,9 @@ def _process_parent(task: dict) -> dict:
             "split": task["split"],
             "node": n,
             "seq": s,
+            "role": role,
+            "n_valid": n_valid,
+            "assets": assets,
             "barrier": cap["barrier"],
             "time_us": cap["time_us"],
             "selection_priority": prio[(n, s)],
@@ -447,21 +623,22 @@ def _process_parent(task: dict) -> dict:
             "prefork_tensor_identical": fr["tensor_sha256"] == cap["tensor_sha256"],
             "prefork_all_slots_identical": fr["prefork_identical"],
             "join_errors": join_check(record, cap["tensors"], layout, cap["time_us"]),
+            "requested_applied": [[c["id"], c["applied_as"]] for c in fr["candidates"]],
             "candidate_applied": all(all(c["applied"]) for c in fr["candidates"]),
+            "continuation_digests": [c["digest"] for c in fr["candidates"]],
             "continuation_digests_sha256": _sha(_canon([c["digest"] for c in fr["candidates"]])),
         }
         cands = []
         for c in fr["candidates"]:
-            cands.append(
-                {
-                    "id": c["id"],
-                    "input_bytes": transferred_input_bytes(record, c["id"]),
-                    "share": c["share"],
-                    "receipt": c["receipt"],
-                    "trouble": c["trouble"],
-                    "violation": c["violation"],
-                }
-            )
+            e = {
+                "id": c["id"],
+                "input_bytes": transferred_input_bytes(record, c["id"]),
+                "share": c["share"],
+                "receipt": c["receipt"],
+                "trouble": c["trouble"],
+                "violation": c["violation"],
+            }
+            cands.append(e | {"mean": candidate_means(e)})
         # Did the four hidden futures differ at all (any continuation digest), and did
         # they change a scored outcome of some candidate?
         audit["salt_changed_episode"] = any(len(set(c["digest"])) > 1 for c in fr["candidates"])
@@ -469,7 +646,12 @@ def _process_parent(task: dict) -> dict:
             len(set(zip(c["share"], c["receipt"], c["trouble"], c["violation"], strict=True))) > 1
             for c in cands
         )
-        label = fork_v1_label(cands, SHARE_TIE_TOLERANCE)
+        menu = [c["id"] for c in record["candidates"]]
+        label = fork_v1_label(cands, SHARE_TIE_TOLERANCE, r_action, TIE_BREAK)
+        decisive = label is not None and len(label["optimal"]) < len(menu)
+        weight = (
+            float(task["qwen_decisive_train"]) if decisive and task["split"] == "train" else 1.0
+        )
         row = {
             "schema": 1,
             "parent": parent,
@@ -478,18 +660,23 @@ def _process_parent(task: dict) -> dict:
             "local": record,
             "target": None if label is None else label["target"],
             "teacher": FORK_V1,
-            "weight": 1.0,
+            "weight": weight,
             "family": task["family"],
             "stratum": task["stratum"],
             "regime": task["regime"],
             "fork": {
                 "revision": FORK_V1_REVISION,
                 "rule": rule,
+                "focal_rule": task["focal_rule_name"],
+                "focal_rule_spec": focal_rule,
+                "rule_action": r_action,
                 "continuation": f"rule/{rule}",
                 "salts": list(task["salts"]),
                 "tie_tolerance": SHARE_TIE_TOLERANCE,
+                "tie_break": list(TIE_BREAK),
                 "candidates": cands,
                 "label": label,
+                "decisive": decisive,
                 "audit": audit,
             },
         }
@@ -498,6 +685,10 @@ def _process_parent(task: dict) -> dict:
         length = None
         if label is None:
             status = "all_candidates_violate"
+        elif r_action not in menu:
+            status, detail = "rule_choice_invalid", f"r = {r_action} is not in the menu {menu}"
+        elif not audit["candidate_applied"]:
+            status, detail = "not_applied", f"requested/applied {audit['requested_applied']}"
         elif not (
             audit["prefork_record_identical"]
             and audit["prefork_tensor_identical"]
@@ -530,6 +721,7 @@ def _process_parent(task: dict) -> dict:
         "status": "processed",
         "physics_digest": physics,
         "manifest_sha256": _sha(manifest),
+        "assets": assets,
         "behaviour": {
             "split_share": float(beh["split_share"]),
             "digest": beh["digest"],
@@ -562,34 +754,51 @@ def _init_worker() -> None:
 # ----------------------------------------------------------------------------
 
 
+def stratum_task(cfg: dict, a: Assignment) -> dict:
+    """The per-parent fields of a task: assignment, the stratum's focal rule and focal
+    definition."""
+    st = stratum(cfg, a.stratum)
+    return {
+        "parent": a.parent,
+        "split": a.split,
+        "stratum": a.stratum,
+        "family": a.family,
+        "family_file": a.family_file,
+        "regime": a.regime,
+        "focal_rule": st["_rule"],
+        "focal_rule_name": st["focal_rule"],
+        "focal": st.get("focal"),
+    }
+
+
 def run(
     cfg: dict,
     profile: str,
     out: Path,
     *,
+    tier: str | None = None,
     jobs: int = 8,
     fork_workers: int = 1,
     max_parents: int | None = None,
     log=print,
 ) -> dict:
     out.mkdir(parents=True, exist_ok=True)
-    rstar = json.loads((PROGRAM / cfg["rstar_file"]).read_text())
-    if rstar["rstar"] != cfg["rule"]:
-        raise SystemExit(f"f_corpus.toml rule {cfg['rule']} is not the frozen R* {rstar['rstar']}")
+    tier = profile_tier(cfg, profile, tier)
+    rules = cfg["_rules"]
     binary = oal_binary()
     if not binary.exists():
         raise SystemExit(f"oal binary {binary} not found; build it or set OAL_BIN")
     from oal.qwen.dataset import SPLIT_SCHEME
 
-    quota = quotas(cfg, profile)
+    quota = quotas(cfg, tier)
     left = dict(quota)
-    available = {s["name"] for s in cfg["strata"] if s["status"] == "available"}
+    available = {s["name"] for s in cfg["strata"] if s["_available"]}
     max_length = int(cfg["max_tokens"]) - int(cfg["template_overhead"])
     parents = source_parents(cfg, profile)
     if max_parents is not None:
         parents = parents[:max_parents]
     common = {
-        "rule": cfg["rule"],
+        "rule": rules["rstar"],
         "salts": list(cfg["salts"]),
         "decision_roles": list(cfg["decision_roles"]),
         "min_feasible_actions": int(cfg["min_feasible_actions"]),
@@ -598,6 +807,7 @@ def run(
         "oal_bin": str(binary),
         "fork_workers": fork_workers,
         "source": source_namespace(cfg, profile),
+        "qwen_decisive_train": float(cfg["weights"]["qwen_decisive_train"]),
     }
     cache: dict = {}
     ledger: list[dict] = []
@@ -630,16 +840,7 @@ def run(
                 if not a.available or left[key] <= 0:
                     plan.append((index, seed, a, None))
                 else:
-                    task = common | {
-                        "index": index,
-                        "seed": seed,
-                        "parent": str(seed),
-                        "split": a.split,
-                        "stratum": a.stratum,
-                        "family": a.family,
-                        "family_file": a.family_file,
-                        "regime": a.regime,
-                    }
+                    task = common | stratum_task(cfg, a) | {"index": index, "seed": seed}
                     plan.append((index, seed, a, task))
             futures = {
                 i: pool.submit(process_parent, t) for i, (_, _, _, t) in enumerate(plan) if t
@@ -680,6 +881,7 @@ def run(
                         "status": "processed",
                         "physics_digest": res["physics_digest"],
                         "manifest_sha256": res["manifest_sha256"],
+                        "assets": res["assets"],
                         "behaviour": res["behaviour"],
                         "eligible": res["eligible"],
                         "selected": res["selected"],
@@ -713,6 +915,7 @@ def run(
                         "detail": r["detail"],
                         "length": r["length"],
                         "target": row["target"],
+                        "rule_action": row["fork"]["rule_action"],
                         "label": row["fork"]["label"],
                         "audit": row["fork"]["audit"],
                         "candidates": row["fork"]["candidates"],
@@ -767,8 +970,24 @@ def run(
         "select_scheme": SELECT_SCHEME,
         "stratum_scheme": STRATUM_SCHEME,
         "regime_scheme": REGIME_SCHEME,
-        "rule": cfg["rule"],
+        "rules": {k: v for k, v in rules.items() if k != "_files"},
+        "rule_files_sha256": {
+            k: hashlib.sha256(Path(v).read_bytes()).hexdigest() for k, v in rules["_files"].items()
+        },
+        "strata": {
+            st["name"]: {
+                "available": st["_available"],
+                "reason": st["_reason"],
+                "families": st["_families"],
+                "focal_rule": st["focal_rule"],
+                "regimes": st["regimes"],
+            }
+            for st in cfg["strata"]
+        },
         "salts": list(cfg["salts"]),
+        "tier": tier,
+        "tier_quotas": cfg["tiers"][tier],
+        "index_cap": int(cfg["profiles"][profile]["stop"]),
         "quotas": {f"{k[0]}/{k[1]}": v for k, v in quota.items()},
         "shortfall": shortfall,
         "stats": dict(stats),
@@ -839,10 +1058,10 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
         tens = {k: z[k] for k in OBS}
     h = holdout_stratum(cfg)
     holdout = dataset.HoldoutSpec(
-        {h["holdout_name"]: sorted({f["name"] for f in h["families"]})} if h else {}
+        {h["holdout_name"]: sorted({f["name"] for f in h["_families"]})}
+        if h and h["_families"]
+        else {}
     )
-    if h and not h["families"]:
-        holdout = dataset.HoldoutSpec({})
     max_length = int(cfg["max_tokens"]) - int(cfg["template_overhead"])
     built = dataset.build(list(enumerate(rows, start=1)), holdout=holdout, max_length=max_length)
     built.input_sha256 = file_sha256(run_dir / "rows.jsonl")
@@ -878,6 +1097,11 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
                 "schema": CORPUS_SCHEMA,
                 "split": split,
                 "teacher": "fork-v1",
+                "teacher_revision": rows[idx[0]]["fork"]["revision"] if idx else None,
+                "weights": "unweighted (the ranker's loss is not weighted; ruling 3)",
+                "rule_action": [rows[i]["fork"]["rule_action"] for i in idx],
+                "optimal": [rows[i]["fork"]["label"]["optimal"] for i in idx],
+                "target": [rows[i]["target"] for i in idx],
                 "k_effective": len(cfg["salts"]),
                 "salts": list(cfg["salts"]),
                 "example_ids": [e.example_id for e in examples],
@@ -930,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--profile", choices=("development", "production"), required=True)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--config", type=Path, default=CONFIG)
+    r.add_argument("--tier", default=None, help="quota tier (default: the profile's)")
     r.add_argument("--jobs", type=int, default=8)
     r.add_argument("--fork-workers", type=int, default=1)
     r.add_argument("--max-parents", type=int, default=None)
@@ -952,6 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg,
             args.profile,
             args.out,
+            tier=args.tier,
             jobs=args.jobs,
             fork_workers=args.fork_workers,
             max_parents=args.max_parents,

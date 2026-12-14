@@ -164,23 +164,27 @@ Not established here: CUDA behaviour, bf16 numerics, peak GPU memory, Unsloth, t
 
 ## Go/no-go checklist
 
-This is the CPU go/no-go gate of protocol OAL-CPU-01 ([preregistration, "CPU go/no-go gate"](../docs/preregistration.md#cpu-gono-go-gate)), item by item. The training corpus is Experiment F's frozen fork-v1 corpus, built in one command by `experiments/program/run_f.sh production`. That command generates the corpus, audits it, freezes it, verifies the freeze and runs the exact-resume dry run on the corpus rows. **Current verdict: no-go.** The open items below block a rental.
+This is the CPU go/no-go gate of protocol OAL-CPU-01 ([preregistration, "CPU go/no-go gate"](../docs/preregistration.md#cpu-gono-go-gate)), item by item, as amended by the Experiment F ruling (`docs/amendments-experiment-f.md`). The training corpus is Experiment F's frozen fork-v1/2 corpus, built in one command from a clean tree by `experiments/program/run_f.sh eval --workers 8` (full tier, 5,632 rows; `--tier half` or `--tier quarter` select the smaller tiers, recorded in the freeze). That command generates the corpus, audits it, freezes it, verifies the freeze and runs the exact-resume dry run on the corpus rows. Outputs go to `runs/program/f/eval/`. **Current verdict: no-go.** The open items below block a rental.
 
-Status words: **verified on CPU** means checked on this desktop on the development corpus (`run_f.sh development`, integration seeds 1000-1999, 144 rows) or by the test suite. **Open** means not yet established. **No-go** means it is known to fail now.
+The freeze machine-checks the ruling's rental conditions and writes them to `freeze.json` under `rental` (`python -m oal.program.f_audit verify` prints the decision). The corpus gates are: tier `full` with 5,632 accepted rows and 768 test rows; at most 5% of labels decided by the lowest-index tie-break; no action type above 70% of labels; at least 150 decisive and 75 rule-out test rows. The freeze also requires all ten leakage checks, the 1% regeneration, the stochastic probe and identical double assembly to pass. Any item it cannot check on the CPU (listed under `rental.unverified`) keeps the decision at no-go until the GPU host checks it. A pass permits consideration for imitation research only, never delivery evidence on this distribution (ruling 5).
+
+The four-baseline table (majority type, always `run_local`, the rule's choice r, exact uniform expectation) is computed from the frozen corpus by `python -m oal.program.f_score baselines DIR`. Its hash is sealed in the freeze. A production table is shown only with `--unseal`, which is logged. Model answers are scored later by `python -m oal.program.f_score score DIR ANSWERS --model NAME`.
+
+Status words: **verified on CPU** means checked on this desktop on the development corpus (`run_f.sh dev --tier pilot`, integration seeds 1000-1999, 1,152 ordinary rows plus the hardware holdout stratum) or by the test suite. **Open** means not yet established. **No-go** means it is known to fail now.
 
 **Dataset and model**
 
 | Item | Status |
 |---|---|
-| Required row and parent quotas met | **No-go.** Strata A1, A2 and A3 fill their development quotas. The judgment stratum (needs Experiment C's controlled scenario and R*_age) and the hardware holdout family do not exist yet, so `freeze.json` records a shortfall. No production corpus has been generated. |
-| No leakage | Verified on CPU on the development corpus. Nine of the ten section 7 checks pass (`audit/leakage.json`). Check 8 (freshness-redacted view) is not applicable until the judgment stratum exists. |
-| No unsupported labels | Verified on CPU. Every row's fork-v1 label is recomputed from its stored outcomes (`validate_fork`). Rows where every candidate violates a hard constraint go to the ledger. Caution, measured on the development corpus: 83% of labels are decided only by the lowest-index tie-break. The label is then `run_local` whenever that action is offered. Review this before training on the corpus. |
-| No unverified continuation behaviour | Verified on CPU (`tests/test_f_g4.py`). Abstention applies the manifest fallback (`defer`) natively. The continuation is therefore R* (`edf_pull`), supplied as explicit menu indices, which reproduces the engine's rule-only digest. |
-| Independent regeneration passes | Verified on CPU. A keyed 1% parent sample reproduces records, targets and labels byte for byte. Re-observing whole barriers under three salts gives identical rows. |
+| Required row and parent quotas met; rental corpus gates pass | **No-go.** No production corpus has been generated. Strata A1, A2, A3 and the hardware holdout fill their development quotas. The judgment stratum is config-driven: it picks up `scenarios/families/prereg-c*.toml` and `frozen/rstar_age.json` when Experiment C writes them. Neither exists yet, so `freeze.json` records a shortfall. |
+| No leakage | Verified on CPU on the development corpus. Nine of the ten checks pass (`audit/leakage.json`). Check 3 is exact and structural: a record allowlist, an identifier search and a perturbation of non-input fields. Check 8 (freshness-redacted view) is not applicable until the judgment stratum exists, which is itself a no-go. |
+| No unsupported labels | Verified on CPU. Every row's fork-v1/2 label (tie-break: rule, then input bytes, then index) is recomputed from its stored outcomes, the stored rule choice r and the stored optimal set O (`validate_fork`). Rows where every candidate violates a hard constraint go to the ledger. The index-decided share is a rental gate. |
+| No unverified continuation behaviour | Verified on CPU (`tests/test_f_g4.py`). The continuation is R* from `frozen/rstar.json`, supplied as explicit menu indices. Salt 0 is the identity; the teacher uses salts 1-4. |
+| Independent regeneration passes | Verified on CPU. A keyed 1% parent sample reproduces records, targets, weights and labels byte for byte. Selected barriers are re-observed under swap salts 0, 7, 99 and 1 and give identical prompts. |
 | Model repository and 40-character revision pinned | **No-go.** `model.id` and `model.revision` are `TODO-PIN`. |
 | Checkpoint access and licence | Open. |
 | Real tokenizer: chat template, single end-of-turn token, menu outputs | Open. This needs the pinned tokenizer, which means a download. |
-| All accepted records fit tokenizer and template | Partly verified. Every accepted row is at most 3,008 UTF-8 bytes (3,072 minus 64). The measured maximum is 2,315 bytes on a 1,152-row pilot. A byte-level tokenizer cannot exceed the byte count. Checking against the real tokenizer is open. |
+| All accepted records fit tokenizer and template | Partly verified. Every accepted row's prompt plus its longest valid response is at most 3,008 UTF-8 bytes (3,072 tokens minus a 64-token template reserve). This assumes at least one byte per token, which holds for byte-level BPE. On the GPU host, `python -m oal.qwen.token_fit --config CONFIG --data runs/program/f/eval/assembly-a/qwen --out token_fit.json` checks every prompt with every valid response against the pinned tokenizer. It must pass before training. |
 | LoRA target modules present | Verified on the tiny Qwen3-architecture model only. Open for the pinned checkpoint. |
 | Locked GPU dependencies match the source lockfile | Not re-checked in Experiment F. `freeze.py` and `check_env.py` enforce it at freeze and on the instance. |
 
@@ -188,11 +192,11 @@ Status words: **verified on CPU** means checked on this desktop on the developme
 
 | Item | Status |
 |---|---|
-| Tiny-model CPU dry run passes | Verified on CPU, on synthetic rows (`oal.qwen.dryrun`) and on corpus rows (`oal.qwen.dryrun --data runs/program/f/development/assembly-a/qwen`). |
-| 20 updates equal 10 + fresh process + 10: examples, losses, adapter, optimizer, decoded actions | Verified on CPU, on the development corpus rows. |
+| Tiny-model CPU dry run passes | Verified on CPU, on synthetic rows (`oal.qwen.dryrun`) and on corpus rows (`oal.qwen.dryrun --data runs/program/f/dev/assembly-a/qwen`). |
+| 20 updates equal 10 + fresh process + 10, with loss weights: examples, losses, adapter, optimizer, decoded actions | Verified on CPU, on the development corpus rows. Decisive training rows carry loss weight 3.0 and all others 1.0; the trainer normalises by summed response-token weight. |
 | Collator, response-only loss mask and evaluation parsing tests | Verified on CPU (`tests/test_qwen_train.py`, `tests/test_qwen_render.py`, `tests/test_qwen_dataset.py`). |
 | Production dataset paths consumed by the training and evaluation loaders | Verified on CPU for the corpus layout (`assembly-a/qwen/{train,dev,test}.jsonl` and `report.json`). The production corpus itself is open. |
-| Clean-tree production freeze and verification for each size | Open. `run_f.sh production` refuses a dirty tree. `freeze.py write` then freezes per size. |
+| Clean-tree production freeze and verification for each size | Open. `run_f.sh eval` refuses a dirty tree. `freeze.py write` then freezes per size. |
 
 **Rental controls**
 

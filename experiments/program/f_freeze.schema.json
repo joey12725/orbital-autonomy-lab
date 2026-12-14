@@ -1,111 +1,379 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "oal.f.freeze/1",
+  "$id": "oal.f.freeze/2",
   "title": "Experiment F freeze manifest (runs/program/f/<mode>/freeze.json)",
-  "description": "Written by `python -m oal.program.f_corpus audit` (python/oal/program/f_audit.py). The corpus files stay under runs/ (git-ignored); this schema and the summary fields are what is committed and reviewed. status is `frozen` only for a production run with every leakage check passing, regeneration and double assembly identical, no stop condition, full quotas and a clean tree.",
+  "description": "Written by `python -m oal.program.f_corpus audit` (python/oal/program/f_audit.py). The corpus files stay under runs/ (git-ignored); this schema and the summary fields are what is committed and reviewed. status is `frozen` only for a production run with every stratum available, every leakage check passing, regeneration (with the actual-barrier probes), the stochastic probe and double assembly identical, no stop condition, full quotas for its tier and a clean tree; a build missing a stratum or check 8 stays `development` (F ruling 6). `rental` holds the machine-checked rental gates (F rulings, 'Go/no-go for the rental') and lists what only the GPU host can verify; the four-baseline table is sealed in sealed/baselines.json and only its hash appears here.",
   "type": "object",
   "required": [
-    "schema", "protocol", "profile", "status", "reasons", "evidence", "created", "git",
-    "config", "rstar", "teacher", "sampler", "native", "renderer", "inputs", "hashes",
-    "checks", "quotas", "shortfall", "stop", "oversize_rate", "stratum_loss", "statistics",
+    "schema",
+    "protocol",
+    "profile",
+    "tier",
+    "tier_quotas",
+    "index_cap",
+    "status",
+    "reasons",
+    "evidence",
+    "created",
+    "git",
+    "config",
+    "rstar",
+    "rules",
+    "strata",
+    "teacher",
+    "sampler",
+    "native",
+    "renderer",
+    "inputs",
+    "hashes",
+    "checks",
+    "rental",
+    "quotas",
+    "shortfall",
+    "stop",
+    "oversize_rate",
+    "stratum_loss",
+    "statistics",
     "cost_measured"
   ],
   "properties": {
-    "schema": {"const": "oal.f.freeze/1"},
-    "protocol": {"type": "string"},
-    "profile": {"enum": ["development", "production"]},
-    "status": {"enum": ["development", "not_frozen", "frozen"]},
-    "reasons": {"type": "array", "items": {"type": "string"}},
-    "evidence": {"const": "simulated"},
-    "created": {"type": "string"},
+    "schema": {
+      "const": "oal.f.freeze/2"
+    },
+    "protocol": {
+      "type": "string"
+    },
+    "profile": {
+      "enum": [
+        "development",
+        "production"
+      ]
+    },
+    "status": {
+      "enum": [
+        "development",
+        "not_frozen",
+        "frozen"
+      ]
+    },
+    "reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "evidence": {
+      "const": "simulated"
+    },
+    "created": {
+      "type": "string"
+    },
     "git": {
       "type": "object",
-      "required": ["revision", "clean"],
-      "properties": {"revision": {"type": "string"}, "clean": {"type": "boolean"}}
+      "required": [
+        "revision",
+        "clean"
+      ],
+      "properties": {
+        "revision": {
+          "type": "string"
+        },
+        "clean": {
+          "type": "boolean"
+        }
+      }
     },
     "config": {
       "type": "object",
-      "required": ["path", "sha256"],
-      "properties": {"path": {"type": "string"}, "sha256": {"$ref": "#/$defs/sha256"}}
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
     },
     "rstar": {
       "type": "object",
-      "required": ["rule", "file_sha256"],
-      "properties": {"rule": {"type": "string"}, "file_sha256": {"$ref": "#/$defs/sha256"}}
+      "required": [
+        "rule",
+        "file_sha256"
+      ],
+      "properties": {
+        "rule": {
+          "type": "string"
+        },
+        "file_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
     },
     "teacher": {
       "type": "object",
-      "required": ["name", "revision", "continuation_policy", "salts", "k_effective",
-                   "label_rule", "share_tie_tolerance"],
+      "required": [
+        "name",
+        "revision",
+        "tie_break",
+        "continuation_policy",
+        "salts",
+        "k_effective",
+        "label_rule",
+        "share_tie_tolerance",
+        "qwen_loss_weights"
+      ],
       "properties": {
-        "name": {"const": "fork-v1"},
-        "revision": {"type": "string"},
-        "continuation_policy": {"type": "string"},
-        "salts": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2},
-        "k_effective": {"type": "integer", "minimum": 2},
-        "label_rule": {"type": "string"},
-        "share_tie_tolerance": {"type": "number", "minimum": 0}
+        "name": {
+          "const": "fork-v1"
+        },
+        "revision": {
+          "const": "fork-v1/2"
+        },
+        "continuation_policy": {
+          "type": "string"
+        },
+        "salts": {
+          "const": [
+            1,
+            2,
+            3,
+            4
+          ]
+        },
+        "k_effective": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "label_rule": {
+          "type": "string"
+        },
+        "share_tie_tolerance": {
+          "type": "number",
+          "minimum": 0
+        },
+        "tie_break": {
+          "const": [
+            "rule",
+            "input_bytes",
+            "index"
+          ]
+        }
       }
     },
     "sampler": {
       "type": "object",
-      "required": ["select_scheme", "stratum_scheme", "regime_scheme",
-                   "max_decisions_per_parent", "decision_roles", "min_feasible_actions"]
+      "required": [
+        "select_scheme",
+        "stratum_scheme",
+        "family_scheme",
+        "regime_scheme",
+        "regime_mix",
+        "max_decisions_per_parent",
+        "decision_roles",
+        "min_feasible_actions"
+      ]
     },
     "native": {
       "type": "object",
-      "required": ["obs_schema", "schema_digest", "module_sha256", "oal_cli_sha256",
-                   "layout_sha256"]
+      "required": [
+        "obs_schema",
+        "schema_digest",
+        "module_sha256",
+        "oal_cli_sha256",
+        "layout_sha256"
+      ]
     },
     "renderer": {
       "type": "object",
-      "required": ["revision", "record_schema", "counter", "max_tokens", "template_overhead",
-                   "tokenizer_revision"]
+      "required": [
+        "revision",
+        "record_schema",
+        "counter",
+        "max_tokens",
+        "template_overhead",
+        "max_length_bytes",
+        "assumed_bytes_per_token",
+        "tokenizer_revision"
+      ]
     },
     "inputs": {
       "type": "object",
-      "required": ["families", "seeds_toml_sha256", "rows_sha256", "tensors_sha256",
-                   "ledger_sha256", "parents_sha256"]
+      "required": [
+        "families",
+        "seeds_toml_sha256",
+        "rows_sha256",
+        "tensors_sha256",
+        "ledger_sha256",
+        "parents_sha256"
+      ]
     },
     "hashes": {
       "type": "object",
-      "required": ["dataset_sha256", "split_sha256", "qwen_files", "numeric_sha256", "numeric",
-                   "row_hashes_sha256", "snapshot_audit_sha256", "outcome_audit_sha256",
-                   "leakage_sha256"],
+      "required": [
+        "dataset_sha256",
+        "split_sha256",
+        "qwen_files",
+        "numeric_sha256",
+        "numeric",
+        "row_hashes_sha256",
+        "snapshot_audit_sha256",
+        "outcome_audit_sha256",
+        "leakage_sha256",
+        "labels_sha256",
+        "audit_fields_sha256",
+        "baselines_sealed"
+      ],
       "properties": {
-        "dataset_sha256": {"$ref": "#/$defs/sha256"},
-        "split_sha256": {"$ref": "#/$defs/sha256"},
-        "numeric_sha256": {"$ref": "#/$defs/sha256"},
-        "row_hashes_sha256": {"$ref": "#/$defs/sha256"}
+        "dataset_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "split_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "numeric_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "row_hashes_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
       }
     },
     "checks": {
       "type": "object",
-      "required": ["leakage", "regeneration", "double_assembly"],
+      "required": [
+        "leakage",
+        "regeneration",
+        "stochastic_probe",
+        "double_assembly",
+        "distinct_parents_per_split"
+      ],
       "properties": {
         "leakage": {
           "type": "object",
           "minProperties": 10,
           "maxProperties": 10,
-          "additionalProperties": {"enum": ["pass", "fail", "not_applicable"]}
+          "additionalProperties": {
+            "enum": [
+              "pass",
+              "fail",
+              "not_applicable"
+            ]
+          }
         }
       }
     },
-    "quotas": {"type": "object", "additionalProperties": {"type": "integer"}},
+    "quotas": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer"
+      }
+    },
     "shortfall": {
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["quota", "accepted", "missing"]
+        "required": [
+          "quota",
+          "accepted",
+          "missing"
+        ]
       }
     },
-    "stop": {"type": "array", "items": {"type": "string"}},
-    "oversize_rate": {"type": "number"},
-    "stratum_loss": {"type": "object"},
-    "statistics": {"type": "object", "required": ["splits", "rejected_decisions", "parents"]},
-    "cost_measured": {"type": "object", "required": ["wall_s", "continuations", "fork_transitions"]}
+    "stop": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "oversize_rate": {
+      "type": "number"
+    },
+    "stratum_loss": {
+      "type": "object"
+    },
+    "statistics": {
+      "type": "object",
+      "required": [
+        "splits",
+        "rejected_decisions",
+        "parents"
+      ]
+    },
+    "cost_measured": {
+      "type": "object",
+      "required": [
+        "wall_s",
+        "continuations",
+        "fork_transitions"
+      ]
+    },
+    "tier": {
+      "enum": [
+        "full",
+        "half",
+        "quarter",
+        "pilot",
+        "smoke"
+      ]
+    },
+    "tier_quotas": {
+      "type": "object",
+      "required": [
+        "train",
+        "dev",
+        "test",
+        "holdout"
+      ]
+    },
+    "index_cap": {
+      "type": "integer"
+    },
+    "rules": {
+      "type": "object",
+      "required": [
+        "rstar",
+        "rstar_age",
+        "files_sha256",
+        "focal_rule_by_stratum"
+      ]
+    },
+    "strata": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "available",
+          "reason",
+          "families",
+          "focal_rule",
+          "regimes"
+        ]
+      }
+    },
+    "rental": {
+      "type": "object",
+      "required": [
+        "conditions",
+        "corpus_gates",
+        "unverified",
+        "decision",
+        "scope"
+      ],
+      "properties": {
+        "decision": {
+          "type": "string"
+        }
+      }
+    }
   },
   "$defs": {
-    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
   }
 }

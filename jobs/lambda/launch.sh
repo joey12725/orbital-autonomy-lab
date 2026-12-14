@@ -33,6 +33,8 @@
 # GPU environment, and refuses any API base that is not on loopback. Used by
 # python/tests/test_qwen_launch_rehearsal.py. Rehearsal-only knobs for the failure
 # tests: OAL_REHEARSAL_API_TIMEOUT, OAL_REHEARSAL_GRACE_S, OAL_REHEARSAL_WATCHDOG_FIRE_S.
+# OAL_PYTHON sets the rehearsal's CPU interpreter (default python/.venv/bin/python, which
+# a git worktree lacks).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -286,7 +288,7 @@ fi
 
 log "6/8 start run_job.sh; training deadline $(date -u -d "@${TRAIN_DEADLINE%.*}" +%FT%TZ)"
 JOB_ENV=""
-[[ $MODE == rehearsal ]] && JOB_ENV="OAL_REHEARSAL=1 OAL_PYTHON='$REPO/python/.venv/bin/python' OAL_THREADS=2"
+[[ $MODE == rehearsal ]] && JOB_ENV="OAL_REHEARSAL=1 OAL_PYTHON='${OAL_PYTHON:-$REPO/python/.venv/bin/python}' OAL_THREADS=2"
 remote "$JOB_ENV setsid nohup bash jobs/lambda/run_job.sh --manifest frozen/manifest.json \
   --rental frozen/rental.json --config '$CONFIG_REL' --data frozen/data --out out \
   --train-deadline-unix $TRAIN_DEADLINE --seed-indices '$SEEDS' </dev/null >out/run_job.log 2>&1 &"

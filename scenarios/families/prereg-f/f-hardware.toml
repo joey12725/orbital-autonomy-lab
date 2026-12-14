@@ -1,0 +1,128 @@
+# Protocol OAL-CPU-01, Experiment F, held-out hardware family (section 7, "hardware holdout").
+# The A3 coupled-resources design (scenarios/families/prereg-a/prereg-a3.toml) with the hardware
+# shift marked below; python/tests/test_f_corpus.py checks every other line equals A3's. Its
+# parents go entirely to the `holdout-hardware` split. All numbers are synthetic.
+# Regime labels are cNN_<return>: cut minutes and return condition; F draws them 4:3:1:4 by
+# return condition and equiprobably by cut length (experiments/program/f_corpus.toml).
+
+[family]
+version = 1
+name = "prereg_f_hardware"
+description = "F held-out hardware: the A3 design on an unseen compute type with tighter cooling and disjoint asset IDs."
+generator = "split"
+success_floor = 0.5
+
+[base]
+# Shared by A1, A2 and A3 (protocol section 2, "The following numerical choices").
+# Median reference service 60 s; each island worker's service time is multiplied by an
+# independent draw from 0.85 to 1.15.
+service_s = 60
+bottleneck_ppm = 1000000
+service_jitter_ppm = { min = 850000, max = 1150000 }
+# One independently chosen worker is derated to 40-70% of nominal speed 1 s into the cut,
+# after the first placement decisions.
+derate = true
+derate_at_s = 1
+derate_ppm = { min = 400000, max = 700000 }
+# Concentrated holder in half of parents, inputs spread over D, E and F in the other half.
+placement = { choice = ["concentrated", "spread"] }
+input_ratio = { choice = [2, 5, 10] }
+# 30 s of return opportunity, then 600 s of observation for recovery diagnostics.
+return_window_s = 30
+post_s = 600
+# Equal simulated decision latency for every policy (protocol section 1.4): 10 ms, no cost.
+decision_delay_ms = 10
+# A2 and A3: advertisement ages and transfer-receipt loss, drawn once per parent.
+stale_age_s = { choice = [2, 30, 90, 180] }
+stale_all = true
+stale_load_jobs = 0
+fresh_load_jobs = 0
+receipt_loss_ppm = { choice = [0, 50000, 150000] }
+# A3 only. Island assets and service rates from the parent fleet, modelled battery and heat.
+hardware = "fleet"
+power = "modelled"
+thermal = "modelled"
+radio_mw = 20000
+# Each island node is eclipsed from the start of the cut for 30-100% of it, starts a drawn
+# 0.25-1.25 of the nominal cut drain above its payload reserve, and has cooling scaled to
+# 0.78-0.88 of sampled (headroom below the hot limit is set per cut length below).
+energy = "eclipse_cut"
+eclipse_end_ppm = { min = 300000, max = 1000000 }
+soc_margin_ppm = { min = 250000, max = 1250000 }
+cooling_ppm = { min = 700000, max = 780000 }
+# Experiment F hardware shift (the only differences from A3 besides the name): the held-out
+# parent fleet, island assets 1000-1999 and far assets offset by 1000 (disjoint from every
+# training parent's IDs), and sampled cooling scaled to 0.70-0.78 instead of 0.78-0.88.
+fleet = "holdout"
+island_asset_min = 1000
+island_asset_max = 1999
+far_asset_offset = 1000
+# Return through the relay. The cut closes the relay's gateway; the island can stage results
+# in the relay's finite store. Connected-side traffic (one far job per far node, released at
+# the start) takes 25% of the gross return capacity; ample and scarce size the net.
+relay = "relay"
+relay_staging = true
+competing_ppm = 250000
+far_holders = "all"
+far_jobs = 1
+far_release = "start"
+
+[[regimes]]
+label = "c02_ample"
+probability = 0.083333
+set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "cut", temp_headroom_mk = { min = 200, max = 1000 } }
+
+[[regimes]]
+label = "c02_scarce"
+probability = 0.083333
+set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 500000, cut = "cut", temp_headroom_mk = { min = 200, max = 1000 } }
+
+[[regimes]]
+label = "c02_impossible"
+probability = 0.083333
+set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "impossible", temp_headroom_mk = { min = 200, max = 1000 } }
+
+[[regimes]]
+label = "c02_uncut"
+probability = 0.083333
+set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "uncut", temp_headroom_mk = { min = 200, max = 1000 } }
+
+[[regimes]]
+label = "c10_ample"
+probability = 0.083333
+set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "cut", temp_headroom_mk = { min = 500, max = 4000 } }
+
+[[regimes]]
+label = "c10_scarce"
+probability = 0.083333
+set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 500000, cut = "cut", temp_headroom_mk = { min = 500, max = 4000 } }
+
+[[regimes]]
+label = "c10_impossible"
+probability = 0.083333
+set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "impossible", temp_headroom_mk = { min = 500, max = 4000 } }
+
+[[regimes]]
+label = "c10_uncut"
+probability = 0.083333
+set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "uncut", temp_headroom_mk = { min = 500, max = 4000 } }
+
+[[regimes]]
+label = "c30_ample"
+probability = 0.083333
+set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "cut", temp_headroom_mk = { min = 1000, max = 10000 } }
+
+[[regimes]]
+label = "c30_scarce"
+probability = 0.083333
+set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 500000, cut = "cut", temp_headroom_mk = { min = 1000, max = 10000 } }
+
+[[regimes]]
+label = "c30_impossible"
+probability = 0.083333
+set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "impossible", temp_headroom_mk = { min = 1000, max = 10000 } }
+
+[[regimes]]
+label = "c30_uncut"
+probability = 0.083337
+set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "uncut", temp_headroom_mk = { min = 1000, max = 10000 } }

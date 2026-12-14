@@ -47,7 +47,8 @@ applies the candidate to the sampled decision only and the frozen rule to every
 other simultaneous request and to every later decision, and reads the focal
 job's qualifying receipt, the executor's reserve crossing, the episode split
 share and hard violations per continuation; `fork_v1_label` applies the
-protocol's six-step tie-break; `validate_fork` checks a stored row.
+amended seven-step procedure (`fork-v1/2`: outcome-optimal set O, then the rule's
+own choice, nominal bytes, lowest index); `validate_fork` checks a stored row.
 """
 
 from __future__ import annotations
@@ -355,14 +356,27 @@ def _empty(k: str, shapes) -> np.ndarray:
 
 FORK_V1 = "fork-v1"
 # Bump when the continuation protocol, the extracted outcomes or the label rule change.
-FORK_V1_REVISION = "fork-v1/1"
-# Four re-keyed hidden futures, the same for every candidate of every row. Salt 0
-# (the behaviour run's own future) is not used, so all four are fresh draws.
+# fork-v1/1: six steps, lowest menu index after nominal bytes. fork-v1/2 (OAL-CPU-01 amendment,
+# docs/amendments-experiment-f.md ruling 1): the frozen rule's own choice r is preferred within the outcome-optimal
+# set O before nominal bytes; r and O are stored with every row.
+FORK_V1_REVISION = "fork-v1/2"
+# Four re-keyed hidden futures, the same for every candidate of every row, in this order (the
+# ruling requires exactly [1, 2, 3, 4]). Salt 0 is the identity (the behaviour run's own
+# future, `reseed_future(j, 0)` changes nothing) and is reserved for that check.
 FORK_V1_SALTS = (1, 2, 3, 4)
-# Mean split shares closer than this are an equal-share tie (step 3 of the label).
+# Mean split shares closer than this to the maximum are an equal-share tie (step 2).
 SHARE_TIE_TOLERANCE = 1e-9
-DECIDED_BY = ("only", "share", "receipt", "trouble", "input_bytes", "index")
+# The seven steps of the amended procedure, in order. Steps 1-4 are outcome steps; their
+# survivors are the outcome-optimal set O. The deciding step is the first that leaves one
+# candidate.
+OUTCOME_STEPS = ("violation", "share", "receipt", "trouble")
+# The tie-break after O, in order. The one switch for the ruling: fork-v1/1 was
+# ("input_bytes", "index").
+TIE_BREAK = ("rule", "input_bytes", "index")
+DECIDED_BY = (*OUTCOME_STEPS, *TIE_BREAK)
 FORK_OUTCOMES = ("share", "receipt", "trouble", "violation")
+# Per-candidate four-fork means stored with every row (the numeric targets).
+FORK_MEANS = ("share", "receipt", "trouble")
 
 
 def tensor_row_sha256(batch: DecisionBatch, i: int) -> str:
@@ -464,7 +478,13 @@ def fork_continuations(
     result = []
     for fi, f in enumerate(focals):
         per_c = {
-            c: {"id": int(c), **{k: [] for k in FORK_OUTCOMES}, "applied": [], "digest": []}
+            c: {
+                "id": int(c),
+                **{k: [] for k in FORK_OUTCOMES},
+                "applied": [],
+                "applied_as": [],
+                "digest": [],
+            }
             for c in f.candidates
         }
         for j, (pfi, c, _s) in enumerate(plan):
@@ -481,6 +501,7 @@ def fork_continuations(
             e["trouble"].append(int(bool(trouble)))
             e["violation"].append(int(o["hard_violations"] > 0))
             e["applied"].append(applied[j] == c)
+            e["applied_as"].append(applied[j])
             e["digest"].append(str(o["digest"]))
         rec, tsha = seen[fi]
         result.append(
@@ -498,66 +519,86 @@ def _mean(xs) -> float:
     return math.fsum(float(x) for x in xs) / len(xs)
 
 
-def fork_v1_label(candidates: list[dict], tolerance: float = SHARE_TIE_TOLERANCE) -> dict | None:
-    """The categorical label of protocol OAL-CPU-01 section 7, or None to reject.
+def candidate_means(c: dict) -> dict[str, float]:
+    """The four-fork means of one candidate's stored per-salt outcomes."""
+    return {k: _mean(c[k]) for k in FORK_MEANS}
 
-    1. Exclude candidates with a hard violation in any continuation.
-    2. Prefer the highest mean split delivery share (within `tolerance`).
-    3. Then the higher qualifying-receipt probability of the focal job.
-    4. Then the lower executor reserve-crossing probability.
-    5. Then fewer transferred input bytes (the job's input for an offer, else 0).
-    6. Then the lowest valid menu index.
 
-    Each candidate is a dict with `id`, `input_bytes` and per-continuation lists
-    `share`, `receipt`, `trouble`, `violation`. Returns the target, the step that
-    decided it, and the candidates still tied before that step.
+def fork_v1_label(
+    candidates: list[dict],
+    tolerance: float = SHARE_TIE_TOLERANCE,
+    rule_action: int | None = None,
+    tie_break: tuple[str, ...] = TIE_BREAK,
+) -> dict | None:
+    """The categorical label of protocol OAL-CPU-01 section 7 as amended (`fork-v1/2`), or
+    None to reject the row.
+
+    1. Remove candidates with a hard violation in any continuation (empty: reject).
+    2. Retain mean split shares within `tolerance` of the remaining maximum.
+    3. Retain the maximum mean focal qualifying receipt among survivors.
+    4. Retain the minimum mean executor reserve crossing. The survivors are O.
+    5. If the rule's own choice `rule_action` (r) is in O, select it.
+    6. Otherwise minimize nominal input bytes within O (the job's input for an offer, else 0).
+    7. Resolve any remaining tie by the lowest menu index.
+
+    Each candidate is a dict with `id`, `input_bytes` and per-continuation lists `share`,
+    `receipt`, `trouble`, `violation`. Returns the target, the deciding step (the first that
+    leaves one candidate), O (`optimal`), the excluded ids, r, whether r is in O, the
+    candidates still tied before the deciding step, and the nominal bytes the target sends
+    beyond the cheapest member of O (`bytes_excess`).
     """
     eligible = [c for c in candidates if not any(c["violation"])]
     excluded = sorted(int(c["id"]) for c in candidates if any(c["violation"]))
     if not eligible:
         return None
     pool = sorted(eligible, key=lambda c: int(c["id"]))
-    if len(pool) == 1:
-        return {
-            "target": int(pool[0]["id"]),
-            "decided_by": "only",
-            "tied": [],
-            "excluded": excluded,
-        }
+    decided: str | None = "violation" if len(pool) == 1 else None
+    tied: list[int] = [int(c["id"]) for c in pool] if decided is None else []
+
+    def step(name: str, keep) -> None:
+        nonlocal pool, decided, tied
+        before = [int(c["id"]) for c in pool]
+        pool = [c for c in pool if keep(c)]
+        if decided is None and len(pool) == 1:
+            decided, tied = name, before
+
     best = max(_mean(c["share"]) for c in pool)
-    steps = (
-        ("share", lambda c: _mean(c["share"]) >= best - tolerance),
-        ("receipt", None),
-        ("trouble", None),
-        ("input_bytes", None),
-    )
-    tied: list[int] = [int(c["id"]) for c in pool]
-    for name, keep in steps:
-        if name == "share":
-            nxt = [c for c in pool if keep(c)]
-        elif name == "receipt":
-            top = max(_mean(c["receipt"]) for c in pool)
-            nxt = [c for c in pool if _mean(c["receipt"]) == top]
-        elif name == "trouble":
-            low = min(_mean(c["trouble"]) for c in pool)
-            nxt = [c for c in pool if _mean(c["trouble"]) == low]
+    step("share", lambda c: _mean(c["share"]) >= best - tolerance)
+    top = max(_mean(c["receipt"]) for c in pool)
+    step("receipt", lambda c: _mean(c["receipt"]) == top)
+    low = min(_mean(c["trouble"]) for c in pool)
+    step("trouble", lambda c: _mean(c["trouble"]) == low)
+    optimal = [int(c["id"]) for c in pool]
+    cheapest = min(int(c["input_bytes"]) for c in pool)
+    for name in tie_break:
+        if len(pool) == 1:
+            break
+        if name == "rule":
+            if rule_action is not None and int(rule_action) in optimal:
+                step("rule", lambda c: int(c["id"]) == int(rule_action))
+        elif name == "input_bytes":
+            low_b = min(int(c["input_bytes"]) for c in pool)
+            step("input_bytes", lambda c, lb=low_b: int(c["input_bytes"]) == lb)
+        elif name == "index":
+            first = int(pool[0]["id"])
+            step("index", lambda c, f0=first: int(c["id"]) == f0)
         else:
-            low = min(int(c["input_bytes"]) for c in pool)
-            nxt = [c for c in pool if int(c["input_bytes"]) == low]
-        if len(nxt) == 1:
-            return {
-                "target": int(nxt[0]["id"]),
-                "decided_by": name,
-                "tied": tied if name != "share" else [],
-                "excluded": excluded,
-            }
-        pool = nxt
-        tied = [int(c["id"]) for c in pool]
-    return {"target": int(pool[0]["id"]), "decided_by": "index", "tied": tied, "excluded": excluded}
+            raise ValueError(f"unknown tie-break step {name!r}")
+    target = pool[0]
+    return {
+        "target": int(target["id"]),
+        "decided_by": decided or "index",
+        "tied": tied if decided not in ("violation", "share") else [],
+        "excluded": excluded,
+        "optimal": optimal,
+        "rule_action": None if rule_action is None else int(rule_action),
+        "rule_in_optimal": rule_action is not None and int(rule_action) in optimal,
+        "bytes_excess": int(target["input_bytes"]) - cheapest,
+    }
 
 
 def transferred_input_bytes(record: dict, menu_index: int) -> int:
-    """Input bytes a menu entry sends away: the job's input for an offer, else 0."""
+    """Nominal input bytes a menu entry sends away: the job's input for an offer, else 0."""
     entry = record["candidates"][menu_index]
     action = entry["action"]
     if isinstance(action, dict) and "offer" in action:
@@ -565,15 +606,33 @@ def transferred_input_bytes(record: dict, menu_index: int) -> int:
     return 0
 
 
+LABEL_KEYS = (
+    "target",
+    "decided_by",
+    "tied",
+    "excluded",
+    "optimal",
+    "rule_action",
+    "rule_in_optimal",
+    "bytes_excess",
+)
+
+
 def validate_fork(fork: Any, menu_ids: list[int], target: Any) -> list[str]:
-    """Problems with a stored fork-v1 target block; empty means valid. The label is
-    recomputed from the stored outcomes and must equal `target`."""
+    """Problems with a stored fork-v1 target block; empty means valid. The label, r, O, the
+    exclusions, the byte costs and the four-fork means are recomputed from the stored
+    outcomes and must equal what is stored."""
     if not isinstance(fork, dict):
         return ["fork must be an object"]
     errors = []
     salts = fork.get("salts")
-    if not isinstance(salts, list) or len(salts) < 2 or len(set(salts)) != len(salts):
-        return ["fork.salts must list at least two distinct salts (k_effective = 1 fails)"]
+    if salts != list(FORK_V1_SALTS):
+        return [
+            (
+                f"fork.salts must be exactly {list(FORK_V1_SALTS)} in order "
+                "(k_effective = 1 or reordered salts fail)"
+            )
+        ]
     if fork.get("revision") != FORK_V1_REVISION:
         errors.append(f"fork.revision must be {FORK_V1_REVISION}")
     cands = fork.get("candidates")
@@ -581,6 +640,9 @@ def validate_fork(fork: Any, menu_ids: list[int], target: Any) -> list[str]:
         menu_ids
     ):
         return [*errors, "fork.candidates must list every menu id in order"]
+    r = fork.get("rule_action")
+    if type(r) is not int or r not in menu_ids:
+        errors.append("fork.rule_action must be a valid menu id (abstention is not a rule choice)")
     k = len(salts)
     for c in cands:
         for name in FORK_OUTCOMES:
@@ -602,12 +664,15 @@ def validate_fork(fork: Any, menu_ids: list[int], target: Any) -> list[str]:
             errors.append(f"fork candidate {c['id']}: input_bytes must be a non-negative integer")
     if errors:
         return errors
-    label = fork_v1_label(cands, fork.get("tie_tolerance", SHARE_TIE_TOLERANCE))
+    for c in cands:
+        if c.get("mean") != candidate_means(c):
+            errors.append(f"fork candidate {c['id']}: stored means differ from the outcomes")
+    label = fork_v1_label(cands, fork.get("tie_tolerance", SHARE_TIE_TOLERANCE), r)
     if label is None:
         return ["every candidate violates a hard constraint; the row must be rejected"]
     if label["target"] != target:
         errors.append(f"target {target!r} is not the fork-v1 label {label['target']}")
     stored = fork.get("label")
-    if not isinstance(stored, dict) or stored.get("decided_by") != label["decided_by"]:
+    if not isinstance(stored, dict) or any(stored.get(k) != label[k] for k in LABEL_KEYS):
         errors.append("fork.label does not match the recomputed label")
     return errors

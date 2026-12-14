@@ -16,6 +16,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 
@@ -74,7 +75,9 @@ def launch_cmd(rental_path, manifest) -> list[str]:
 
 
 def launch_env(**extra: str) -> dict:
-    return dict(os.environ, LAMBDA_API_KEY=KEY, OAL_REHEARSAL_EXPORT_EVERY="2", **extra)
+    # The rehearsal's CPU interpreter is the one running the tests (a worktree has no venv).
+    env = {"OAL_PYTHON": sys.executable, **extra}
+    return dict(os.environ, LAMBDA_API_KEY=KEY, OAL_REHEARSAL_EXPORT_EVERY="2", **env)
 
 
 def only_run_dir(tmp_path):

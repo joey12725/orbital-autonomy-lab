@@ -109,6 +109,33 @@ def test_reseed_future_on_a_lossy_link(lossy_manifest):
     assert len(changed) >= 2, f"salts that changed a later receipt draw: {changed}"
 
 
+def test_salt_zero_is_the_identity_and_the_teacher_uses_salts_one_to_four(lossy_manifest):
+    """Salt 0 reproduces the unsalted continuation under identical actions (checked on the
+    stochastic lossy parent, where any other salt changes later draws), so the teacher reserves
+    it for that check and forks four fresh futures 1-4 in that order."""
+    from oal.ranker.demonstrations import FORK_V1_SALTS
+
+    assert FORK_V1_SALTS == (1, 2, 3, 4)
+    env = native(lossy_manifest, 1, **{"policy.default": RSTAR})
+    env.reset(np.array([LOSSY["seed"]], np.uint64))
+    for _ in range(3):
+        env.step(env.rule_choices(RSTAR))
+    blob = env.snapshot(0)
+    pair = native(lossy_manifest, 2, **{"policy.default": RSTAR})
+    pair.restore(0, blob)
+    pair.restore(1, blob)
+    pair.reseed_future(1, 0)
+    b = pair.observe()
+    while len(b):
+        choices = pair.rule_choices(RSTAR)
+        rows0 = [i for i in range(len(b)) if int(b.keys[i, 0]) == 0]
+        rows1 = [i for i in range(len(b)) if int(b.keys[i, 0]) == 1]
+        assert [int(choices[i]) for i in rows0] == [int(choices[i]) for i in rows1]
+        b = pair.step(choices)
+    a, z = sorted(outcome_rows(pair.outcomes()), key=lambda o: int(o["episode"]))
+    assert a["digest"] == z["digest"] and a["decision_outcomes"] == z["decision_outcomes"]
+
+
 def test_decision_outcomes_are_readable_only_after_the_episode_ends():
     env = native(SPLIT24, 1, **{"policy.default": RSTAR})
     b = env.reset([4])
