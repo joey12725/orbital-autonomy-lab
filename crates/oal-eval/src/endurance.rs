@@ -31,6 +31,9 @@
 //! **Isolation.** Every island-ground transmission start, transmission end, delivery or link-up
 //! inside the forced gap `[return - g, return)` is an isolation violation.
 //!
+//! Failed measurements and self-tests are counted per incident; a command's own verification
+//! measurement (subject a command) is not a recovery failure.
+//!
 //! Everything else the protocol asks to be recorded separately (review requests, unresolved
 //! incidents, false recoveries, censored verification, stale-command outcomes, duplicate
 //! worker-minutes, operator-visible delay, displaced customer work) is a field of
@@ -120,7 +123,10 @@ pub struct Endurance {
     // Condition 5.
     pub required_reviews: u64,
     pub missed_reviews: u64,
+    /// Distinct incidents (node, incident ordinal) that requested review.
     pub review_requests: u64,
+    /// Every review request, repeats of one incident included.
+    pub review_request_count: u64,
     // Condition 6.
     pub interventions: u64,
     // Recorded separately.
@@ -336,16 +342,23 @@ pub fn score(e: &Engine, spec: &EnduranceSpec) -> Endurance {
     // ----- condition 5: required reviews --------------------------------------------------
     let mut triggers: Vec<(AssetId, Time)> = Vec::new();
     for &n in &island {
-        let mut failed = 0;
+        // Failed measurements and self-tests of each incident. A command's verification
+        // measurement names the command, not an incident, and is not a recovery failure.
+        let mut failed: BTreeMap<u32, u32> = BTreeMap::new();
         for r in ledger.records().iter().filter(|r| r.actor == Some(n)) {
-            match (r.kind, r.outcome) {
-                (RecordKind::Measurement | RecordKind::SelfTest, Outcome::Failed) => {
-                    failed += 1;
-                    if failed == 2 {
+            match (r.kind, r.outcome, r.subject) {
+                (
+                    RecordKind::Measurement | RecordKind::SelfTest,
+                    Outcome::Failed,
+                    Subject::Incident { ordinal, .. },
+                ) => {
+                    let k = failed.entry(ordinal).or_insert(0);
+                    *k += 1;
+                    if *k == 2 {
                         triggers.push((n, r.time));
                     }
                 }
-                (RecordKind::FalseRecovery, _) => triggers.push((n, r.time)),
+                (RecordKind::FalseRecovery, _, _) => triggers.push((n, r.time)),
                 _ => {}
             }
         }
@@ -406,7 +419,15 @@ pub fn score(e: &Engine, spec: &EnduranceSpec) -> Endurance {
             missed_reviews += 1;
         }
     }
-    let review_requests = ledger.of_kind(RecordKind::ReviewRequested).count() as u64;
+    let review_request_count = ledger.of_kind(RecordKind::ReviewRequested).count() as u64;
+    let review_requests = ledger
+        .of_kind(RecordKind::ReviewRequested)
+        .filter_map(|r| match r.subject {
+            Subject::Incident { node, ordinal } => Some((node, ordinal)),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
 
     // ----- condition 6: human action ------------------------------------------------------
     let interventions = books
@@ -481,6 +502,7 @@ pub fn score(e: &Engine, spec: &EnduranceSpec) -> Endurance {
         required_reviews: triggers.len() as u64,
         missed_reviews,
         review_requests,
+        review_request_count,
         interventions,
         unresolved_incidents,
         unresolved_items: summary
