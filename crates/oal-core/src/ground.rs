@@ -24,6 +24,7 @@ impl Kernel {
             model_version,
             checksum,
             created,
+            transfer,
         } = msg.payload
         else {
             return;
@@ -73,7 +74,7 @@ impl Kernel {
             n,
             msg.from,
             Payload::Receipt {
-                custody: Custody::Result(attempt),
+                custody: Custody::Result(attempt, transfer),
                 advert: None,
             },
             0,

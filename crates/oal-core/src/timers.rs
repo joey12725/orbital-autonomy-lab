@@ -22,6 +22,16 @@ pub enum TimerKind {
     AdvertRefresh,
     /// One of the node's own contact forecasts has closed, so its route may have changed.
     ForecastClosed,
+    /// The custody receipt for this transfer of a result is overdue, or the back-off after a
+    /// refusal of this transfer has ended: route the result again.
+    Custody { attempt: AttemptId, transfer: u32 },
+    /// An offer went unanswered, or an accepted input never left: withdraw the attempt.
+    Offer { attempt: AttemptId },
+    /// A worker's reservation for an input that has not arrived runs out.
+    Lease { attempt: AttemptId },
+    /// The advert last heard from a peer has expired, so routes and waiting offers through it
+    /// no longer count.
+    AdvertExpired { alias: u8 },
     /// Reserved for later subsystems (operations, power, heat).
     Custom(u32),
     /// Operations: protective controller, recovery procedure, return-window plan and ground

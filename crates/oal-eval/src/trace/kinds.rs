@@ -21,7 +21,7 @@ pub struct KindInfo {
 }
 
 /// Every kind this exporter describes, in canonical code order.
-const KNOWN: [RecordKind; 85] = [
+const KNOWN: [RecordKind; 91] = [
     RecordKind::EpisodeStart,
     RecordKind::EpisodeEnd,
     RecordKind::JobReleased,
@@ -107,6 +107,12 @@ const KNOWN: [RecordKind; 85] = [
     RecordKind::ThermalRecovered,
     RecordKind::ThermalTripped,
     RecordKind::ThermalTripCleared,
+    RecordKind::ResultRetransmitted,
+    RecordKind::CustodyRefused,
+    RecordKind::MsgWithdrawn,
+    RecordKind::AttemptWithdrawn,
+    RecordKind::ReservationReleased,
+    RecordKind::WindowSkipped,
 ];
 
 /// The snake-case name of a kind.
@@ -145,7 +151,7 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::ResultStaged => ("result bytes, B", "none", "A result is held by a node with a ground contact."),
         K::ResultForwarded => ("result bytes, B", "none", "A result was queued toward the next hop."),
         K::ResultReceived => ("result bytes, B", "none", "A node took custody of a result from a peer."),
-        K::ResultDiscarded => ("unused", "none", "A result was refused because this node already handled one for the same job; outcome is duplicate."),
+        K::ResultDiscarded => ("unused", "none", "A node acknowledged a copy of a result it does not keep, because it holds the job's result or a station acknowledged the job to it; outcome is duplicate."),
         K::CustodyReleased => ("unused", "storage, negative", "A node released custody of an input or result and freed its storage."),
         K::GroundReceived => ("result bytes, B", "none", "A ground station received a result; outcome is credited, late, duplicate or invalid."),
         K::WindowOpened => ("window index", "none", "A scripted or computed contact window opened."),
@@ -209,6 +215,12 @@ pub fn kind_info(k: RecordKind) -> KindInfo {
         K::ThermalRecovered => ("temperature, mK", "none", "The thermal throttle released."),
         K::ThermalTripped => ("temperature, mK", "none", "The thermal trip engaged and the payload stopped."),
         K::ThermalTripCleared => ("temperature, mK", "none", "The thermal trip was reset."),
+        K::ResultRetransmitted => ("result bytes, B", "none", "A node sent a result again because its custody receipt was overdue or the next hop refused it; peer is the new next hop."),
+        K::CustodyRefused => ("result bytes, B", "none", "A node short of storage refused custody of a result; the sender keeps it."),
+        K::MsgWithdrawn => ("bytes already sent, B", "none", "A queued message was taken off its link before it finished; bytes already sent are dropped."),
+        K::AttemptWithdrawn => ("unused", "none", "A holder withdrew an attempt whose input had not left; outcome duplicate (job complete) or expired (no answer, silent peer, input never left)."),
+        K::ReservationReleased => ("input bytes, B", "none", "A worker released a reservation whose input never arrived; outcome expired (lease) or status (input missing)."),
+        K::WindowSkipped => ("window index", "none", "A zero-length window, or one wholly before the episode start, carried nothing."),
     };
     KindInfo {
         name: kind_name(k),
@@ -246,7 +258,7 @@ mod tests {
         }
         assert_eq!(
             KNOWN.last().copied(),
-            Some(RecordKind::ThermalTripCleared),
+            Some(RecordKind::WindowSkipped),
             "a kind was appended to RecordKind; describe it here"
         );
         let table = kind_table(&BTreeSet::new());

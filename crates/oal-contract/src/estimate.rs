@@ -93,10 +93,14 @@ pub fn own_eta(r: &LocalRecord) -> Option<Time> {
 pub fn route(r: &LocalRecord) -> Route {
     choose_route(
         own_eta(r),
-        r.peers.iter().filter_map(|p| {
-            let a = p.advert.as_ref()?;
-            Some((p.alias, a.ground_eta?, a.ground_hops))
-        }),
+        // As in the engine, a neighbour carries a result only while its link is up.
+        r.peers
+            .iter()
+            .filter(|p| p.link == LinkState::Up)
+            .filter_map(|p| {
+                let a = p.advert.as_ref()?;
+                Some((p.alias, a.ground_eta?, a.ground_hops))
+            }),
     )
 }
 

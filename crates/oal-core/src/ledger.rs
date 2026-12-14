@@ -212,6 +212,24 @@ pub enum RecordKind {
     ThermalRecovered,
     ThermalTripped,
     ThermalTripCleared,
+    /// A node sent a result it had transmitted before, because the custody receipt did not
+    /// arrive in time or the next hop refused custody. `peer` is the new next hop.
+    ResultRetransmitted,
+    /// A node declined custody of a result because its storage was short. `bytes` is the
+    /// result's size; the sender keeps its copy.
+    CustodyRefused,
+    /// A queued message was taken off its link before it finished. `bytes` counts bytes already
+    /// sent, which are dropped.
+    MsgWithdrawn,
+    /// A holder withdrew an attempt: the job completed (`duplicate`), or the offer went
+    /// unanswered, the peer fell silent or the input never left (`expired`).
+    AttemptWithdrawn,
+    /// A worker released a reservation whose input never arrived: its lease ran out
+    /// (`expired`) or it told the holder the input is missing. `bytes` is the reserved input.
+    ReservationReleased,
+    /// A contact window of zero length, or one lying wholly before the episode start, carried
+    /// nothing. `bytes` is the window index.
+    WindowSkipped,
 }
 
 /// Why the fallback replaced a response.
@@ -256,6 +274,8 @@ pub enum Outcome {
     Resolved,
     /// Reconciliation found the item unresolved.
     Unresolved,
+    /// A lease, an offer or an advert ran out before the expected message arrived.
+    Expired,
 }
 
 /// Resource changes attributed to the record.
@@ -452,6 +472,7 @@ fn canon_outcome(x: &Outcome, o: &mut Vec<u8>) {
         }
         Outcome::Resolved => o.push(16),
         Outcome::Unresolved => o.push(17),
+        Outcome::Expired => o.push(18),
     }
 }
 

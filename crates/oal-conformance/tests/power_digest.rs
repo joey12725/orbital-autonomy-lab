@@ -15,15 +15,15 @@ use std::sync::{Arc, Mutex};
 const PINNED: [(&str, &str); 3] = [
     (
         "local_only",
-        "f61b4c45ec74ed35619decee0b687164c6d7187a82ecbc7ab18ff0a8d75a1377",
+        "0403c74aab7f66d326f38d36164e8f4523473c51c4a48ff96424cc303af662d9",
     ),
     (
         "static_split",
-        "5a85229d517e539b0318e6cf9e5212e4421774bf1b76e9aa6efb416c61fcda24",
+        "f64a40e4575e4a8c8908f6bdf631a9b234f77a63549c5c88efe212fcd7abe9bf",
     ),
     (
         "greedy_pull",
-        "bb2e27c6546b1a4715219861f531c1468c9ceed31c13728d9837d67b3c2722f3",
+        "21137d2ee933f255f91021eb2e5f2d4a9bde87feb5a0845edd87ba45098331ca",
     ),
 ];
 

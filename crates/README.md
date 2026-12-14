@@ -27,7 +27,7 @@ One headless Rust event loop owns causality at every scale. This page fixes the 
 - `Time(i64)` and `Dur(i64)` count **microseconds** from the scenario epoch. Every event time is an integer. Fixture times are exact.
 - `AssetId(u32)` is the parent fleet ID, the same number `fleet_sample::Fleet::sample` takes. Slices keep parent IDs. Ground stations, gateways and external relays are nodes with IDs at and above `0xF000_0000`.
 - Every counter a node can observe is owner-local: message numbers, attempt ordinals and decision sequence numbers count per node. A global counter would leak hidden activity.
-- Random draws are stateless and keyed by `(seed, process, asset or pair, semantic event identity, draw index)`. A retry cannot resample the weather, and one process cannot shift another's draws. No draw is keyed by a global event count.
+- Random draws are stateless and keyed by `(seed, process, asset or pair, semantic event identity, draw index)`. A retry cannot resample the weather, and one process cannot shift another's draws. No draw is keyed by a global event count. A private message injection's draw is keyed by the message's identity and a stable hash of the injection's own fields, never its position in the list, so adding an unrelated injection changes no other fate.
 - Transcendental functions come from the `libm` crate, never the platform, so digests are portable.
 
 ## Event order
@@ -112,6 +112,15 @@ Every committed change appends one record: sequence, time, phase, kind, actor, s
 
 Trace export `oal.trace/1` is a directory: `header.json` (schema, units, time origin, manifest digests, chain head, label), `events.jsonl`, `decisions.jsonl` (record, menu, choice, delay, applied or fallback) and `segments.jsonl` for geometric runs. The four views read this and nothing else. As built (`oal_eval::trace`, [views/README.md](../views/README.md)) it also holds `observations.jsonl` (each node's observation stream, passed to a sink at capture level full), `provision.json`, `jobs.json`, `kinds.json` and, for scripted contacts, `topology.json`. `oal trace verify DIR` recomputes the chain from the exported records.
 
+## Links, placement and result custody
+
+- A contact window with `end <= start`, or one wholly before the epoch, carries nothing: it is logged `WindowSkipped` and the next window is scheduled. A window that closes while its link is still acquiring is sensed `Down` at both ends.
+- Routing, in the engine and in the contract's estimator, considers only neighbours whose link the node senses `Up`. An advert's route expires with the advert; the expiry is a node-local timer.
+- A holder's offer is answered within `query_timeout` plus two link delays, or withdrawn (`AttemptWithdrawn`, `Expired`) and the job reopens. An outbox attempt is withdrawn the same way when its peer's advert expires. Attempts still in the outbox, offered, or accepted with the input not yet transmitting are withdrawn (`Duplicate`) once the job's result is in hand.
+- A worker's reservation is a lease: released (`ReservationReleased`) when it reports the input missing, or when the input has not arrived by `receipt_timeout` plus the input's airtime, `query_timeout` and two link delays.
+- Every result message carries a per-copy transfer number. Only a receipt from the peer the copy was sent to, echoing that number, releases custody (`CustodyReleased` names that peer). A copy whose receipt is overdue after `receipt_timeout` is sent again (`ResultRetransmitted`), perhaps by a new route. A repeated copy is acknowledged again and stored once. A node short of storage refuses custody (`CustodyRefused`); the sender keeps the copy and retries after `receipt_timeout`. A copy queued but not yet transmitting is pulled back (`MsgWithdrawn`) and re-routed when the route changes, the link drops, the advert expires or a forecast closes.
+- The last-feasible retry deadline is re-armed whenever the node's knowledge changes: an advert, a link change, a closed forecast, a reply, a denial, a query or offer timeout. It never reads world truth.
+
 ## Manifests
 
 A manifest has five independently versioned and digested blocks: `scenario` (mission, contacts, jobs, faults, ground, treatments), `population`, `fidelity`, `policy`, `capture`. The physics digest covers the first four. Capture is excluded. Interventions and hidden causes live under `scenario.private` and never reach a record.
@@ -121,7 +130,7 @@ Turning a constraint off is a scenario treatment, never a fidelity setting. The 
 ## Invariants the suite enforces
 
 1. Both fixtures: on-time counts `min(6,W)`, `min(22,W)`, `min(24,W)` for every `W` in `0..=30`, and all twelve cells of the job 42 table.
-2. Bytes, energy and work are conserved. Terminals are exclusive. One credit per job ID.
+2. Bytes, energy and work are conserved. Terminals are exclusive. One credit per job ID. Every finished result is accounted for at every barrier: received at ground, held by a node, in flight, or dropped with a logged reason (`Engine::custody`).
 3. The local decision record at minute 25 is byte-identical across the three hidden causes.
 4. Changing hidden traffic on the far side of a cut leaves the island's records and actions identical until a causal message arrives.
 5. Digest equality: run twice, capture off and full, one worker and many, snapshot then continue, and the six roles embedded in a causally disjoint larger parent.

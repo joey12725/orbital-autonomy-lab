@@ -7,7 +7,7 @@
 use crate::comms::{ByteBalance, ByteCounters};
 use crate::cycle::CycleCheck;
 use crate::event::{Phase, Queue};
-use crate::ids::NodeIx;
+use crate::ids::{AttemptId, NodeIx};
 use crate::kernel::{Cursor, Kernel, Stats};
 use crate::ledger::{Capture, Digest, Ledger, Record, RecordKind, Sink, Subject};
 use crate::scenario::{ContactSource, NodeKind, Scenario};
@@ -506,7 +506,14 @@ impl Engine {
                 return Err(format!("credit for unknown {}", c.job));
             }
         }
+        k.custody_census()?;
         Ok(())
+    }
+
+    /// Where each finished result stands now, in attempt order; an error names a result that
+    /// was lost. See [`crate::protocol::CustodyState`].
+    pub fn custody(&self) -> Result<Vec<(AttemptId, crate::protocol::CustodyState)>, String> {
+        self.k.custody_census()
     }
 }
 
