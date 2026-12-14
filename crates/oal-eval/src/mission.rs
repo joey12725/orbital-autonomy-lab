@@ -36,7 +36,8 @@ pub struct Tolerances {
     pub temp_tol_k: f64,
     /// Fraction of one cycle's offered work.
     pub pending_tol: f64,
-    /// Fraction of one cycle's offered jobs.
+    /// Fraction of one cycle's offered jobs; the amended protocol sets 0, so the unresolved
+    /// count may not grow at all.
     pub backlog_tol: f64,
 }
 
@@ -96,10 +97,12 @@ pub struct CycleCheck {
     pub cycle: u32,
     pub max_soc_change_ppm: u32,
     pub max_temp_change_mk: i32,
-    /// Change of pending work, fraction of one cycle's offered work.
+    /// Absolute change of pending work, fraction of one cycle's offered work.
     pub pending_change: f64,
     /// Growth of unresolved jobs, fraction of one cycle's offered jobs.
     pub backlog_growth: f64,
+    /// Change of the unresolved count, jobs.
+    pub unresolved_change: i64,
     pub bus_violations: u64,
     pub within: bool,
     /// The criteria that failed, by name.
@@ -111,10 +114,14 @@ pub struct CycleCheck {
 pub struct Convergence {
     pub checks: Vec<CycleCheck>,
     /// First boundary at which `consecutive` cycles in a row were within tolerance, at or after
-    /// `min_cycles`.
+    /// `min_cycles` (first eligibility; recorded, never used to stop the warm-up).
     pub first_converged: Option<u32>,
+    /// The cycles the verdict at the incident is judged on: the last `consecutive` ones.
+    pub judged_cycles: Vec<u32>,
     /// The last `consecutive` cycles before the incident were within tolerance.
     pub at_incident: bool,
+    /// The criteria that failed in any judged cycle, by name, sorted (empty when converged).
+    pub failing: Vec<String>,
     /// Why the arm is not periodic at the incident, when it is not.
     pub reason: Option<String>,
 }
@@ -144,8 +151,9 @@ pub fn assess(
             .max()
             .unwrap_or(0);
         let pending =
-            (c.pending_work as f64 - p.pending_work as f64).abs() / (work_per_cycle.max(1) as f64);
-        let backlog = (c.unresolved as f64 - p.unresolved as f64) / (jobs_per_cycle.max(1) as f64);
+            c.pending_work.abs_diff(p.pending_work) as f64 / (work_per_cycle.max(1) as f64);
+        let grew = c.unresolved as i64 - p.unresolved as i64;
+        let backlog = grew as f64 / (jobs_per_cycle.max(1) as f64);
         let mut failed = Vec::new();
         if (soc as f64) >= tol.soc_tol * PPM as f64 {
             failed.push("charge".to_string());
@@ -168,6 +176,7 @@ pub fn assess(
             max_temp_change_mk: temp,
             pending_change: pending,
             backlog_growth: backlog,
+            unresolved_change: grew,
             bus_violations: c.bus_violations,
             within: failed.is_empty(),
             failed,
@@ -183,27 +192,37 @@ pub fn assess(
     let last = checks.len();
     let first_converged = (1..=last).find(|k| converged_at(*k)).map(|k| k as u32);
     let at_incident = last > 0 && converged_at(last);
+    let judged = &checks[last.saturating_sub(n)..];
+    let failing: Vec<String> = judged
+        .iter()
+        .flat_map(|c| c.failed.iter().cloned())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
     let reason = if at_incident {
         None
-    } else if last < tol.min_cycles as usize {
+    } else if last < tol.min_cycles as usize || last < n {
         Some(format!(
             "warm-up of {last} cycles is shorter than the minimum of {}",
-            tol.min_cycles
+            tol.min_cycles.max(n as u32)
+        ))
+    } else if last > tol.max_cycles as usize {
+        Some(format!(
+            "warm-up of {last} cycles is longer than the cap of {}",
+            tol.max_cycles
         ))
     } else {
-        let mut why: BTreeSet<String> = BTreeSet::new();
-        for c in &checks[last.saturating_sub(n)..] {
-            why.extend(c.failed.iter().cloned());
-        }
         Some(format!(
             "outside tolerance in the last {n} cycles: {}",
-            why.into_iter().collect::<Vec<_>>().join(", ")
+            failing.join(", ")
         ))
     };
     Convergence {
+        judged_cycles: judged.iter().map(|c| c.cycle).collect(),
         checks,
         first_converged,
         at_incident,
+        failing,
         reason,
     }
 }
@@ -287,10 +306,12 @@ pub struct FrozenSplit {
     pub outstanding_value: u64,
 }
 
-/// Scores the frozen cohort with the split qualification rule of [`crate::summarize`].
+/// Scores the frozen cohort with the split qualification rule of [`crate::summarize`]. One pass
+/// over the ledger by reference; only the cohort's own attempts are kept.
 pub fn frozen_split(e: &Engine, cohort: &[JobId]) -> FrozenSplit {
     let s = &e.scenario().scoring;
     let island: BTreeSet<AssetId> = s.island.iter().copied().collect();
+    let cohort: BTreeSet<JobId> = cohort.iter().copied().collect();
     let value: BTreeMap<JobId, u64> = e
         .scenario()
         .jobs
@@ -578,7 +599,9 @@ where
     let at_incident = at_incident.ok_or("no state at the incident start")?;
 
     // ----- ledger pass -------------------------------------------------------------------
-    let sc = e.scenario().clone();
+    // One pass over the engine's own ledger by reference: no copy of the ledger or of the
+    // scenario, and per-job (not per-record) state only.
+    let sc = e.scenario();
     let clock_jobs: BTreeSet<JobId> = sc
         .jobs
         .iter()
@@ -857,6 +880,11 @@ where
     })
 }
 
+/// BLAKE3 of `bytes`, for run fingerprints (binary, frozen-rule record, schema).
+pub fn digest_of(bytes: &[u8]) -> oal_core::Digest {
+    oal_core::Digest(*blake3::hash(bytes).as_bytes())
+}
+
 /// Kinds of the satellites in plan order, for reports.
 pub fn kinds(sc: &Scenario, plan: &Plan) -> Vec<NodeKind> {
     plan.satellites()
@@ -877,7 +905,7 @@ mod tests {
             soc_tol: 0.005,
             temp_tol_k: 0.5,
             pending_tol: 0.01,
-            backlog_tol: 0.01,
+            backlog_tol: 0.0,
         }
     }
 
@@ -951,5 +979,41 @@ mod tests {
         let c = assess(&short, &tol(), 100_000, 1_000);
         assert!(!c.at_incident);
         assert!(c.reason.unwrap().contains("shorter"));
+    }
+
+    #[test]
+    fn one_more_unresolved_job_in_a_judged_cycle_fails_convergence() {
+        // The amended rule: the unresolved count may not grow at all. One job more than at the
+        // previous boundary, out of 1000 offered per cycle (0.1%, inside the former 1%
+        // allowance), fails that cycle; a falling or flat count passes.
+        let mut v: Vec<BoundaryInput> = (0..=24).map(|_| b(900_000, 300_000)).collect();
+        (v[23].unresolved, v[24].unresolved) = (9, 9);
+        let c = assess(&v, &tol(), 100_000, 1_000);
+        assert!(c.at_incident, "a falling then flat count is nonincreasing");
+        assert_eq!(c.judged_cycles, vec![22, 23, 24]);
+        assert!(c.failing.is_empty() && c.reason.is_none());
+        assert_eq!(c.checks[22].unresolved_change, -1);
+        assert_eq!(c.checks[23].unresolved_change, 0);
+        v[24].unresolved = 11;
+        let c = assess(&v, &tol(), 100_000, 1_000);
+        assert!(!c.at_incident);
+        assert_eq!(c.failing, vec!["backlog_growth".to_string()]);
+        assert_eq!(c.checks[23].unresolved_change, 2);
+        assert_eq!(
+            c.first_converged,
+            Some(8),
+            "first eligibility is still recorded"
+        );
+        // Every criterion is named when it fails in a judged cycle.
+        let mut w: Vec<BoundaryInput> = (0..=24).map(|_| b(900_000, 300_000)).collect();
+        w[22].soc_ppm[1] = 895_000;
+        w[23].temp_mk[0] = 300_500;
+        w[24].pending_work = 2_000;
+        w[24].bus_violations = 1;
+        let c = assess(&w, &tol(), 100_000, 1_000);
+        assert_eq!(
+            c.failing,
+            ["bus_violation", "charge", "pending_work", "temperature"].map(String::from)
+        );
     }
 }

@@ -2,23 +2,34 @@
 # Experiment E (protocol OAL-CPU-01, section 6): battery storage, thermal limits and useful
 # mission service on the 96-node parent under scripted periodic illumination.
 #
-#   experiments/program/run_e.sh dev  [--workers N] [--parents N]   # 8 development parents
-#   experiments/program/run_e.sh eval [--workers N]                 # 64 held-out parents, once
+#   experiments/program/run_e.sh dev  [--workers N] [--parents N] [--arms SEL] [--max-rss-gb G]
+#   experiments/program/run_e.sh eval [--workers N] [--arms TIER] [--max-rss-gb G]
 #
-# Twelve arms per parent. Parents come from the seed registry (namespaces mission_dev and
-# mission_eval of experiments/program/seeds.toml). eval runs only from a clean, committed tree
-# and with the committed configuration: `oal-mission run --scored` refuses otherwise.
+# SEL: all (twelve arms per parent, the default), e1 (the six periodic arms) or a list of arm
+# labels. An eval run takes one tier of the drop order, fixed before results: all, e1, or
+# E1-nominal-1.00,E1-nominal-1.25 (the minimum tier, 128 arms). Never a shortened warm-up.
 #
-# Placement is held at the frozen strongest rule R* of experiments/program/frozen/rstar.json
-# (written by run_a.sh dev); the runner refuses to start without it, and `oal-mission` records
-# the rule and its source in run.json.
+# Parents come from the seed registry (namespaces mission_dev and mission_eval of
+# experiments/program/seeds.toml). eval runs only from a clean, committed tree and with the
+# committed configuration: `oal-mission run --scored` refuses otherwise.
 #
-# Resumable: finished arms are kept in the output directory and skipped on a rerun. Output goes
-# to $OAL_RUNS/program/e/<split>/ (default runs/, git-ignored), then the analysis writes
-# analysis.json and report.html there. Development output never carries a confirmatory verdict.
+# Placement is the frozen strongest rule R*: the full specification under the `rstar` key of
+# experiments/program/frozen/rstar.json (written by run_a.sh dev). There is no default; the
+# runner refuses to start without it, and every row records the rule and its record's digest.
 #
-# Memory: an E1 arm keeps its whole ledger in memory, about 2.4 GiB at peak for the 24-cycle
-# warm-up (measured); choose --workers so that workers x 2.4 GiB fits in free memory.
+# Memory: an E1 arm keeps its whole ledger in memory (about 2.4 GiB at peak for the 24-cycle
+# warm-up, measured before the fix waves). `oal-mission` runs the heaviest arm alone first,
+# measures its peak, and then runs at most budget / peak arms at once, never more than
+# --workers. The budget is --max-rss-gb, never more than the memory available at start less
+# 5 GiB reserved for the host; give --max-rss-gb when other studies share the machine.
+#
+# Resumable: finished arms are kept in the output directory and skipped on a rerun, after the
+# runner has checked each against the run's fingerprint (revision and dirty flag, binary,
+# configuration, rule, schema, scenario digest); a mismatched row is refused. Output goes to
+# $OAL_RUNS/program/e/<split>/ (default runs/, git-ignored), then the analysis writes
+# analysis.json and report.html there. The eval analysis reads the development run of the same
+# build ($OAL_RUNS/program/e/dev/) for periodic eligibility. Development output never carries a
+# confirmatory verdict.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh.
@@ -27,21 +38,33 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 program_init e "" "$@"
-[[ ${#PROGRAM_REST[@]} -eq 0 ]] || program_usage
+arms=all
+memory=()
+set -- "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"
+while [[ $# -gt 0 ]]; do
+    case $1 in
+    --arms) arms=${2:?--arms needs a value}; shift 2 ;;
+    --max-rss-gb) memory=(--max-rss-gb "${2:?--max-rss-gb needs a value}"); shift 2 ;;
+    *) program_usage ;;
+    esac
+done
 program_require_clean
 program_rstar >/dev/null
 
 case $PROGRAM_SPLIT in
-dev) seeds=$(program_seeds mission_dev); extra=() ;;
-eval) seeds=$(program_seeds mission_eval); extra=(--scored) ;;
+dev) seeds=$(program_seeds mission_dev); extra=(); analysis=() ;;
+eval)
+    seeds=$(program_seeds mission_eval); extra=(--scored)
+    analysis=(--dev "$(dirname "$PROGRAM_OUT")/dev")
+    ;;
 esac
 
-echo "== experiment E, $PROGRAM_SPLIT parents $seeds, $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
+echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
 program_build
-# oal-mission reads experiments/program/frozen/rstar.json of its own source tree by default, and
-# the scored run accepts only that path.
-"$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms all --workers "$PROGRAM_WORKERS" \
-    --out "$PROGRAM_OUT" "${extra[@]+"${extra[@]}"}"
+# oal-mission reads experiments/program/frozen/rstar.json of its own source tree, and the
+# scored run accepts only that path.
+"$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms "$arms" --workers "$PROGRAM_WORKERS" \
+    --out "$PROGRAM_OUT" "${memory[@]+"${memory[@]}"}" "${extra[@]+"${extra[@]}"}"
 
-program_py -m oal.program.e_mission "$PROGRAM_OUT"
+program_py -m oal.program.e_mission "$PROGRAM_OUT" "${analysis[@]+"${analysis[@]}"}"
 echo "== done: $PROGRAM_OUT/report.html" >&2

@@ -2,42 +2,115 @@
 //! scripted periodic illumination.
 //!
 //! ```text
-//! oal-mission run   --seeds dev|eval|A..B|a,b,c [--arms all|e1|LABEL,..] [--workers N]
-//!                   --out DIR [--config FILE] [--frozen FILE] [--warm-cycles K] [--scored]
+//! oal-mission run   --seeds dev|eval|A..B|a,b,c --out DIR [--arms all|e1|LABEL,..]
+//!                   [--workers N] [--max-rss-gb G] [--config FILE] [--frozen FILE] [--scored]
 //! oal-mission episode --seed S [--arm LABEL] [--config FILE]
 //! ```
 //!
-//! `run` is resumable: each finished arm is appended to `DIR/rows.jsonl` (one JSON object per
-//! line, no timing), its trajectory to `DIR/trajectories.jsonl` and its measured cost to
-//! `DIR/timing.jsonl`; arms already in `rows.jsonl` are skipped. `DIR/run.json` records the
-//! configuration digest, placement rule and its source, seeds, arms, worker count, revision and
-//! host. Rows depend only on the inputs, never on the worker count or the order arms finish.
+//! **Placement** is the frozen strongest rule R*: the full specification under the `rstar` key
+//! of `experiments/program/frozen/rstar.json` (or `--frozen FILE` outside a scored run). There
+//! is no default and no fallback; the runner refuses to start without it.
 //!
-//! Held-out evaluation seeds run only with `--scored`, which also demands a clean tree, the
-//! committed configuration and no warm-up override.
+//! **Warm-up.** Every E1 arm warms for the configuration's one common rung (24 periods in
+//! `scenarios/mission-e.toml`); there is no override, so no run has a shortened warm-up.
+//!
+//! **Arms.** `all` (12 per parent), `e1` (the six periodic arms) or a list of labels. A scored
+//! run takes only the reduced tiers of the protocol's drop order, fixed before results: `all`,
+//! `e1`, or `E1-nominal-1.00,E1-nominal-1.25`.
+//!
+//! **Memory.** An arm keeps its whole ledger, so arms in flight are bounded by measured peak
+//! memory. The budget is `--max-rss-gb` (default: everything available) less nothing for the
+//! runner itself, never more than the memory available at start less 5 GiB reserved for the
+//! host. The first arm (the heaviest of the selection: tight before nominal, lowest battery
+//! factor first, periodic before cold starts) runs alone and its peak is measured; then at most
+//! `budget / peak` arms run at once, never more than `--workers`. A budget that cannot hold one
+//! arm is refused.
+//!
+//! **Resume and provenance.** Each finished arm is appended to `DIR/rows.jsonl` (one JSON object
+//! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
+//! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Every row
+//! carries the run's fingerprint: git revision and dirty flag, BLAKE3 of this binary, the
+//! configuration digest, generator revision, the placement rule with the digest of its frozen
+//! record, the warm-up and the row schema digest; and its own scenario digest. A rerun with the
+//! same selection skips finished arms after checking every one of them: a row whose fingerprint
+//! differs, whose scenario digest no longer matches a regenerated world, that lies outside the
+//! selection or repeats another, or a directory whose `run.json` records another selection, is
+//! refused. `DIR/run.json` holds the fingerprint and selection, `DIR/invocations.jsonl` one line
+//! per invocation (workers, memory budget, admitted concurrency), `DIR/batches.jsonl` the
+//! measured cost of each invocation. Rows depend only on the inputs, never on the worker count
+//! or the order arms finish.
+//!
+//! Held-out evaluation seeds run only with `--scored`, which also demands exactly the
+//! evaluation namespace, a clean tree (untracked files included), the committed configuration
+//! and frozen record, and one of the three tiers.
 
 use oal_core::Scenario;
-use oal_eval::mission::{run_arm, Plan};
+use oal_eval::mission::{digest_of, run_arm, Plan};
 use oal_scenario::mission_gen::{
-    arms, dev_seeds, eval_seeds, generate, placement_rule, Arm, Config, Parent, Start,
+    arms, dev_seeds, eval_seeds, frozen_rule, generate, Arm, Config, Cooling, FrozenRule, Parent,
+    Start, GENERATOR_REVISION, ILLUMINATION_LABEL,
 };
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
+/// Version of the row layout below. Bump it whenever a key is added, removed or changes meaning.
+const ROW_SCHEMA: &str = "oal.program.e.row/2";
+/// Every top-level key of a row, sorted. The schema digest covers this list, and a row whose
+/// keys differ is refused before it is written.
+const ROW_KEYS: [&str; 31] = [
+    "arm",
+    "battery_factor",
+    "config_digest",
+    "convergence",
+    "cooling",
+    "decisions",
+    "diagnostics",
+    "digest",
+    "events",
+    "evidence",
+    "exogenous",
+    "experiment",
+    "fingerprint",
+    "generator",
+    "illumination",
+    "illumination_digest",
+    "island_at_cut",
+    "island_at_cut_end",
+    "island_initial_usable_kwh",
+    "layout",
+    "mission",
+    "placement",
+    "records",
+    "scenario_digest",
+    "score",
+    "seed",
+    "split",
+    "split_scorer",
+    "split_share",
+    "start",
+    "study_status",
+];
+/// Memory reserved for the host, never given to arms.
+const HOST_RESERVE_MIB: f64 = 5.0 * 1024.0;
+/// The reduced tiers a scored run may take, in the protocol's drop order.
+const TIERS: [&str; 3] = ["all", "e1", "E1-nominal-1.00,E1-nominal-1.25"];
+
 struct Opts {
     seeds: Vec<u64>,
     split: String,
     arms: Vec<Arm>,
+    /// The tier name when the arms are one of [`TIERS`].
+    tier: Option<&'static str>,
     workers: usize,
+    max_rss_gb: Option<f64>,
     out: PathBuf,
     config: PathBuf,
     frozen: PathBuf,
-    warm: Option<u32>,
     scored: bool,
 }
 
@@ -46,11 +119,11 @@ fn repo() -> PathBuf {
 }
 
 fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
-    match s {
-        "dev" => Ok((dev_seeds().collect(), "dev".into())),
-        "eval" => Ok((eval_seeds().collect(), "eval".into())),
+    let v: Vec<u64> = match s {
+        "dev" => dev_seeds().collect(),
+        "eval" => eval_seeds().collect(),
         _ => {
-            let v: Vec<u64> = if let Some((a, b)) = s.split_once("..") {
+            if let Some((a, b)) = s.split_once("..") {
                 let a: u64 = a.parse().map_err(|_| format!("bad seed range `{s}`"))?;
                 let b: u64 = b.parse().map_err(|_| format!("bad seed range `{s}`"))?;
                 (a..b).collect()
@@ -58,39 +131,74 @@ fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
                 s.split(',')
                     .map(|x| x.trim().parse().map_err(|_| format!("bad seed `{x}`")))
                     .collect::<Result<_, _>>()?
-            };
-            let split = if v.iter().all(|x| dev_seeds().contains(x)) {
-                "dev"
-            } else if v.iter().all(|x| eval_seeds().contains(x)) {
-                "eval"
-            } else {
-                "other"
-            };
-            Ok((v, split.into()))
+            }
         }
+    };
+    let set: BTreeSet<u64> = v.iter().copied().collect();
+    if set.len() != v.len() || v.is_empty() {
+        return Err(format!("--seeds `{s}` is empty or repeats a parent"));
     }
+    let split = if v.iter().all(|x| dev_seeds().contains(x)) {
+        "dev"
+    } else if v.iter().all(|x| eval_seeds().contains(x)) {
+        "eval"
+    } else {
+        "other"
+    };
+    Ok((set.into_iter().collect(), split.into()))
 }
 
-fn parse_arms(s: &str, factors: &[f64]) -> Result<Vec<Arm>, String> {
+/// The selected arms in protocol order, and the tier they form, if any.
+fn parse_arms(s: &str, factors: &[f64]) -> Result<(Vec<Arm>, Option<&'static str>), String> {
     let all = arms(factors);
-    match s {
-        "all" => Ok(all),
-        "e1" => Ok(all.into_iter().filter(|a| a.start == Start::E1).collect()),
-        _ => s
-            .split(',')
-            .map(|x| Arm::parse(x.trim()).ok_or_else(|| format!("bad arm `{x}`")))
+    let chosen: Vec<Arm> = match s {
+        "all" => all.clone(),
+        "e1" => all
+            .iter()
+            .copied()
+            .filter(|a| a.start == Start::E1)
             .collect(),
-    }
+        _ => {
+            let mut labels = BTreeSet::new();
+            for x in s.split(',') {
+                let a = Arm::parse(x.trim()).ok_or_else(|| format!("bad arm `{x}`"))?;
+                if !all.iter().any(|p| p.label() == a.label()) {
+                    return Err(format!("`{x}` is not one of the protocol's twelve arms"));
+                }
+                if !labels.insert(a.label()) {
+                    return Err(format!("arm `{x}` is listed twice"));
+                }
+            }
+            all.iter()
+                .copied()
+                .filter(|a| labels.contains(&a.label()))
+                .collect()
+        }
+    };
+    let label_set = |v: &[Arm]| v.iter().map(Arm::label).collect::<BTreeSet<_>>();
+    let tier = TIERS.into_iter().find(|t| {
+        let tier_arms = match *t {
+            "all" => all.clone(),
+            "e1" => all
+                .iter()
+                .copied()
+                .filter(|a| a.start == Start::E1)
+                .collect(),
+            list => list.split(',').filter_map(Arm::parse).collect(),
+        };
+        label_set(&tier_arms) == label_set(&chosen)
+    });
+    Ok((chosen, tier))
 }
 
 fn opts(args: &[String]) -> Result<Opts, String> {
     let mut seeds = None;
     let mut arms_s = "all".to_string();
     let mut workers = 1usize;
+    let mut max_rss_gb = None;
     let mut out = None;
     let mut config = repo().join("scenarios/mission-e.toml");
     let mut frozen = repo().join("experiments/program/frozen/rstar.json");
-    let mut warm = None;
     let mut scored = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -99,16 +207,26 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--seeds" => seeds = Some(val()?),
             "--arms" => arms_s = val()?,
             "--workers" => workers = val()?.parse().map_err(|_| "bad --workers")?,
+            "--max-rss-gb" => {
+                let g: f64 = val()?.parse().map_err(|_| "bad --max-rss-gb")?;
+                if !(g.is_finite() && g > 0.0) {
+                    return Err("--max-rss-gb needs a positive number of GiB".into());
+                }
+                max_rss_gb = Some(g);
+            }
             "--out" => out = Some(PathBuf::from(val()?)),
             "--config" => config = PathBuf::from(val()?),
             "--frozen" => frozen = PathBuf::from(val()?),
-            "--warm-cycles" => warm = Some(val()?.parse().map_err(|_| "bad --warm-cycles")?),
             "--scored" => scored = true,
             x => return Err(format!("unknown option `{x}`")),
         }
     }
+    if workers == 0 {
+        return Err("--workers needs a positive integer".into());
+    }
     let cfg = Config::from_path(&config)?;
     let (seeds, split) = parse_seeds(&seeds.ok_or("--seeds is required")?)?;
+    let (arms, tier) = parse_arms(&arms_s, &cfg.mission.battery_factors)?;
     let touches_eval = seeds.iter().any(|s| eval_seeds().contains(s));
     if touches_eval && !scored {
         return Err(
@@ -116,55 +234,53 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         );
     }
     if scored {
-        if split != "eval" {
-            return Err("--scored takes exactly the evaluation seeds".into());
+        if seeds != eval_seeds().collect::<Vec<_>>() {
+            return Err("--scored takes exactly the evaluation seeds (--seeds eval)".into());
         }
-        if warm.is_some()
-            || config != repo().join("scenarios/mission-e.toml")
+        if config != repo().join("scenarios/mission-e.toml")
             || frozen != repo().join("experiments/program/frozen/rstar.json")
         {
             return Err("the scored run uses the committed configuration unchanged".into());
         }
-        if tree_dirty() {
+        if tier.is_none() {
+            return Err(format!(
+                "a scored run takes one tier of the drop order, fixed before results: {}",
+                TIERS.join(" | ")
+            ));
+        }
+        if tree_dirty()? {
             return Err("the scored run needs a clean, committed tree".into());
         }
     }
     Ok(Opts {
         seeds,
         split,
-        arms: parse_arms(&arms_s, &cfg.mission.battery_factors)?,
-        workers: workers.max(1),
+        arms,
+        tier,
+        workers,
+        max_rss_gb,
         out: out.ok_or("--out is required")?,
         config,
         frozen,
-        warm,
         scored,
     })
 }
 
-fn load_config(o: &Opts) -> Result<Config, String> {
-    let mut cfg = Config::from_path(&o.config)?;
-    if let Some(k) = o.warm {
-        cfg.mission.warm_cycles = k;
-        cfg.mission.warm_ladder = vec![k];
-    }
-    Ok(cfg)
-}
+// ----- measurement ---------------------------------------------------------------------------
 
 /// CPU seconds this process has used (user + system), from `/proc/self/stat` at 100 ticks per
 /// second; `None` off Linux.
 fn process_cpu_s() -> Option<f64> {
-    let s = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let rest = &s[s.rfind(')')? + 2..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
-    let utime: f64 = f.get(11)?.parse().ok()?;
-    let stime: f64 = f.get(12)?.parse().ok()?;
-    Some((utime + stime) / 100.0)
+    stat_cpu_s("/proc/self/stat")
 }
 
 /// CPU seconds of the calling thread, from `/proc/thread-self/stat`.
 fn thread_cpu_s() -> Option<f64> {
-    let s = std::fs::read_to_string("/proc/thread-self/stat").ok()?;
+    stat_cpu_s("/proc/thread-self/stat")
+}
+
+fn stat_cpu_s(path: &str) -> Option<f64> {
+    let s = std::fs::read_to_string(path).ok()?;
     let rest = &s[s.rfind(')')? + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
     let utime: f64 = f.get(11)?.parse().ok()?;
@@ -172,34 +288,148 @@ fn thread_cpu_s() -> Option<f64> {
     Some((utime + stime) / 100.0)
 }
 
-/// Peak resident set of this process, MiB, from `/proc/self/status`; `None` off Linux.
-fn peak_rss_mib() -> Option<f64> {
-    let s = std::fs::read_to_string("/proc/self/status").ok()?;
-    let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
+/// A `kB` field of a `/proc` status file, in MiB.
+fn proc_mib(path: &str, field: &str) -> Option<f64> {
+    let s = std::fs::read_to_string(path).ok()?;
+    let line = s.lines().find(|l| l.starts_with(field))?;
     let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb / 1024.0)
 }
 
-/// Whether the working tree has uncommitted changes outside `out`.
-fn tree_dirty() -> bool {
-    std::process::Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=no"])
-        .current_dir(repo())
-        .output()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(true)
+/// Peak resident set of this process since start or the last [`reset_peak`], MiB.
+fn peak_rss_mib() -> Option<f64> {
+    proc_mib("/proc/self/status", "VmHWM:")
 }
 
-fn git_rev() -> String {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
+fn rss_mib() -> Option<f64> {
+    proc_mib("/proc/self/status", "VmRSS:")
+}
+
+/// Resets the peak resident set to the current one (Linux `clear_refs` value 5). Returns
+/// whether it worked; when it does not, the next peak still bounds the arm from above.
+fn reset_peak() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// The memory arms may use, MiB: `--max-rss-gb` when given, never more than what is available
+/// at start less [`HOST_RESERVE_MIB`].
+fn memory_budget_mib(max_rss_gb: Option<f64>) -> Result<(f64, Value), String> {
+    let avail = proc_mib("/proc/meminfo", "MemAvailable:")
+        .ok_or("cannot read MemAvailable from /proc/meminfo")?;
+    let host_cap = avail - HOST_RESERVE_MIB;
+    let asked = max_rss_gb.map(|g| g * 1024.0);
+    let budget = asked.map_or(host_cap, |a| a.min(host_cap));
+    let info = json!({
+        "evidence": "measured",
+        "mem_available_mib": avail,
+        "host_reserve_mib": HOST_RESERVE_MIB,
+        "max_rss_mib_requested": asked,
+        "budget_mib": budget,
+    });
+    Ok((budget, info))
+}
+
+/// How many arms may run at once: as many whole arms of `per_arm_mib` as fit in the budget
+/// above the runner's own `baseline_mib`, never more than `workers`. Refuses a budget that does
+/// not hold one arm.
+fn admit(
+    workers: usize,
+    budget_mib: f64,
+    baseline_mib: f64,
+    per_arm_mib: f64,
+) -> Result<usize, String> {
+    let room = budget_mib - baseline_mib;
+    let fit = if per_arm_mib > 0.0 {
+        (room / per_arm_mib).floor()
+    } else {
+        workers as f64
+    };
+    if fit < 1.0 {
+        return Err(format!(
+            "the memory budget of {budget_mib:.0} MiB (runner at {baseline_mib:.0} MiB) does not \
+             hold one arm of {per_arm_mib:.0} MiB measured peak"
+        ));
+    }
+    Ok(workers.min(fit as usize))
+}
+
+// ----- provenance ----------------------------------------------------------------------------
+
+fn git(args: &[&str]) -> Result<String, String> {
+    let o = std::process::Command::new("git")
+        .args(args)
         .current_dir(repo())
         .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
+        .map_err(|e| format!("git: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
+
+/// Whether the working tree has uncommitted changes, untracked files included (ignored files,
+/// such as run outputs under `runs/`, are not changes).
+fn tree_dirty() -> Result<bool, String> {
+    Ok(!git(&["status", "--porcelain"])?.is_empty())
+}
+
+/// The schema digest: the row schema version, its key list and the convergence rule's
+/// criteria, so a change to any of them changes every new row's fingerprint.
+fn schema_digest() -> String {
+    let text = format!(
+        "{ROW_SCHEMA}\n{}\ncriteria: charge temperature pending_work backlog_growth bus_violation",
+        ROW_KEYS.join(",")
+    );
+    digest_of(text.as_bytes()).to_string()
+}
+
+/// The run's fingerprint: everything that, with a row's own seed, arm and scenario digest,
+/// decides that row.
+fn fingerprint(
+    cfg: &Config,
+    rule: &FrozenRule,
+    split: &str,
+    scored: bool,
+) -> Result<Value, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this binary: {e}"))?;
+    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    Ok(json!({
+        "schema": ROW_SCHEMA,
+        "schema_digest": schema_digest(),
+        "revision": git(&["rev-parse", "HEAD"])?,
+        "tree_dirty": tree_dirty()?,
+        "binary_digest": digest_of(&bytes).to_string(),
+        "config_digest": cfg.digest.to_string(),
+        "generator": GENERATOR_REVISION,
+        "illumination": ILLUMINATION_LABEL,
+        "warm_cycles": cfg.mission.warm_cycles,
+        "placement": rule.spec,
+        "policy_digest": digest_of(rule.spec.as_bytes()).to_string(),
+        "rstar_file_digest": rule.file_digest.to_string(),
+        "split": split,
+        "scored": scored,
+    }))
+}
+
+/// The keys of `a` and `b` whose values differ.
+fn differing(a: &Value, b: &Value) -> Vec<String> {
+    let keys: BTreeSet<&String> = a
+        .as_object()
+        .into_iter()
+        .chain(b.as_object())
+        .flat_map(|m| m.keys())
+        .collect();
+    keys.into_iter()
+        .filter(|k| a.get(k.as_str()) != b.get(k.as_str()))
+        .cloned()
+        .collect()
+}
+
+// ----- one arm -------------------------------------------------------------------------------
 
 /// One arm's row, trajectory and timing.
 pub struct ArmOut {
@@ -212,7 +442,7 @@ fn run_one(
     cfg: &Config,
     parent: &Parent,
     arm: Arm,
-    rule: &str,
+    fp: &Value,
     split: &str,
 ) -> Result<ArmOut, String> {
     let wall = Instant::now();
@@ -223,17 +453,29 @@ fn run_one(
             .map_err(|e| e.to_string())?;
     let build_s = wall.elapsed().as_secs_f64();
     let sc: &Scenario = &ep.scenario;
-    let spec = rule.to_string();
+    let rule = fp["placement"]
+        .as_str()
+        .ok_or("fingerprint has no placement")?;
     let run = run_arm(sc, &plan, parent.seed, |_| {
-        oal_policy::by_name(&spec).expect("placement rule resolves")
+        oal_policy::by_name(rule).expect("placement rule resolves")
     })?;
     let wall_s = wall.elapsed().as_secs_f64();
     let cpu_s = match (cpu0, thread_cpu_s()) {
         (Some(a), Some(b)) => Some(b - a),
         _ => None,
     };
-    let key = json!({"seed": parent.seed, "arm": arm.label()});
-    let mut row = json!({
+    // Starting usable energy above reserve for the island (E3 disclosure).
+    let usable: Vec<f64> = ep
+        .layout
+        .island
+        .iter()
+        .filter_map(|a| ep.scenario.energy.node(*a).and_then(|e| e.power.clone()))
+        .map(|p| {
+            let reserve = p.capacity_uj as f64 * p.payload_reserve_ppm as f64 / 1e6;
+            (p.initial_uj as f64 - reserve) / 3.6e9
+        })
+        .collect();
+    let row = json!({
         "evidence": "simulated",
         "study_status": if split == "eval" { "scored" } else { "development" },
         "split": split,
@@ -246,6 +488,7 @@ fn run_one(
         "illumination": ep.layout.illumination,
         "generator": ep.layout.generator,
         "placement": rule,
+        "fingerprint": fp,
         "config_digest": ep.config_digest.to_string(),
         "scenario_digest": ep.scenario_digest.to_string(),
         "illumination_digest": ep.illumination_digest.to_string(),
@@ -273,29 +516,31 @@ fn run_one(
         "mission": run.mission,
         "convergence": {
             "first_converged": run.convergence.first_converged,
+            "judged_cycles": run.convergence.judged_cycles,
             "at_incident": run.convergence.at_incident,
+            "failing": run.convergence.failing,
             "reason": run.convergence.reason,
             "checks": run.convergence.checks,
         },
         "island_at_cut": run.island_at_cut,
         "island_at_cut_end": run.island_at_cut_end,
+        "island_initial_usable_kwh": usable,
         "digest": run.digest,
         "events": run.events,
         "records": run.records,
         "decisions": run.decisions,
     });
-    // Starting usable energy above reserve for the island (E3 disclosure).
-    let usable: Vec<f64> = ep
-        .layout
-        .island
-        .iter()
-        .filter_map(|a| ep.scenario.energy.node(*a).and_then(|e| e.power.clone()))
-        .map(|p| {
-            let reserve = p.capacity_uj as f64 * p.payload_reserve_ppm as f64 / 1e6;
-            (p.initial_uj as f64 - reserve) / 3.6e9
-        })
-        .collect();
-    row["island_initial_usable_kwh"] = json!(usable);
+    let keys: Vec<&str> = row
+        .as_object()
+        .map(|m| m.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    if sorted != ROW_KEYS {
+        return Err(format!(
+            "row keys {sorted:?} differ from schema {ROW_SCHEMA}"
+        ));
+    }
     let trajectory = json!({
         "seed": parent.seed,
         "arm": arm.label(),
@@ -304,8 +549,8 @@ fn run_one(
         "ticks": run.trajectory,
     });
     let timing = json!({
-        "seed": key["seed"],
-        "arm": key["arm"],
+        "seed": parent.seed,
+        "arm": arm.label(),
         "evidence": "measured",
         "build_s": build_s,
         "wall_s": wall_s,
@@ -322,15 +567,7 @@ fn run_one(
     })
 }
 
-fn existing(path: &Path) -> BTreeSet<(u64, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeSet::new();
-    };
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| Some((v["seed"].as_u64()?, v["arm"].as_str()?.to_string())))
-        .collect()
-}
+// ----- files ---------------------------------------------------------------------------------
 
 fn append(path: &Path, v: &Value) -> Result<(), String> {
     let mut f = std::fs::OpenOptions::new()
@@ -341,100 +578,129 @@ fn append(path: &Path, v: &Value) -> Result<(), String> {
     writeln!(f, "{v}").map_err(|e| e.to_string())
 }
 
-/// Reads `(seed, arm, warm) -> (row, trajectory)` from the E1 attempt file.
-fn attempts(path: &Path) -> BTreeMap<(u64, String, u32), (Value, Value)> {
+/// The finished arms of `rows.jsonl`, each checked against the current run: every line a row,
+/// with this run's fingerprint, inside the selection, not repeated, and with the scenario digest
+/// the generator gives its seed and arm today.
+fn finished(
+    path: &Path,
+    fp: &Value,
+    cfg: &Config,
+    parents: &[Parent],
+    selected: &BTreeSet<(u64, String)>,
+) -> Result<BTreeSet<(u64, String)>, String> {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
+        return Ok(BTreeSet::new());
     };
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter_map(|v| {
-            let key = (
-                v["seed"].as_u64()?,
-                v["arm"].as_str()?.to_string(),
-                v["warm"].as_u64()? as u32,
-            );
-            Some((key, (v["row"].clone(), v["trajectory"].clone())))
-        })
-        .collect()
+    let mut done = BTreeSet::new();
+    for (i, line) in text.lines().enumerate() {
+        let at = format!("{} line {}", path.display(), i + 1);
+        let v: Value = serde_json::from_str(line)
+            .map_err(|e| format!("{at} is not a row ({e}): remove it or use a fresh directory"))?;
+        let key = (
+            v["seed"].as_u64().ok_or(format!("{at}: no seed"))?,
+            v["arm"]
+                .as_str()
+                .ok_or(format!("{at}: no arm"))?
+                .to_string(),
+        );
+        let diff = differing(&v["fingerprint"], fp);
+        if !diff.is_empty() {
+            return Err(format!(
+                "{at} ({} {}) was made by a different run (fingerprint differs in {}): \
+                 refusing to mix it with this one; use a fresh directory",
+                key.0,
+                key.1,
+                diff.join(", ")
+            ));
+        }
+        if !selected.contains(&key) {
+            return Err(format!(
+                "{at} ({} {}) is outside this run's selection",
+                key.0, key.1
+            ));
+        }
+        let parent = parents
+            .iter()
+            .find(|p| p.seed == key.0)
+            .ok_or(format!("{at}: unknown parent"))?;
+        let arm = Arm::parse(&key.1).ok_or(format!("{at}: bad arm"))?;
+        let want = generate(cfg, parent, arm)?.scenario_digest.to_string();
+        if v["scenario_digest"].as_str() != Some(want.as_str()) {
+            return Err(format!(
+                "{at} ({} {}): its scenario digest is not the world this build generates",
+                key.0, key.1
+            ));
+        }
+        if !done.insert(key.clone()) {
+            return Err(format!("{at} repeats {} {}", key.0, key.1));
+        }
+    }
+    Ok(done)
 }
 
-/// One unit of work: an arm of a parent at an E1 warm-up rung (`None` for E2 and E3).
-#[derive(Clone, Copy)]
-struct Task {
-    seed: u64,
-    arm: Arm,
-    warm: Option<u32>,
+/// Heaviest first: periodic before cold starts, tight before nominal, lower battery factor
+/// first (the development measurements: tight 0.75 arms run longest and hold the most).
+fn heaviness(a: &Arm) -> (u8, u8, i64) {
+    let start = match a.start {
+        Start::E1 => 0,
+        Start::E2 | Start::E3 => 1,
+    };
+    let cooling = match a.cooling {
+        Cooling::Tight => 0,
+        Cooling::Nominal => 1,
+    };
+    (start, cooling, (a.factor * 1000.0).round() as i64)
 }
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let o = opts(args)?;
-    let cfg = load_config(&o)?;
-    let (rule, source) = placement_rule(&cfg, &o.frozen)?;
-    if oal_policy::by_name(&rule).is_none() {
-        return Err(format!("placement rule `{rule}` does not resolve"));
+    let cfg = Config::from_path(&o.config)?;
+    let rule = frozen_rule(&o.frozen)?;
+    if oal_policy::by_name(&rule.spec).is_none() {
+        return Err(format!("frozen rule `{}` does not resolve", rule.spec));
+    }
+    let fp = fingerprint(&cfg, &rule, &o.split, o.scored)?;
+    let (budget_mib, memory) = memory_budget_mib(o.max_rss_gb)?;
+    let baseline_mib = rss_mib().unwrap_or(0.0);
+    // Refuse a budget that cannot even hold the runner before any arm starts.
+    if budget_mib <= baseline_mib {
+        return Err(format!(
+            "the memory budget of {budget_mib:.0} MiB leaves no room for an arm (runner at \
+             {baseline_mib:.0} MiB; {HOST_RESERVE_MIB:.0} MiB is reserved for the host)"
+        ));
     }
     std::fs::create_dir_all(&o.out).map_err(|e| e.to_string())?;
-    let rows = o.out.join("rows.jsonl");
-    let attempt_file = o.out.join("attempts.jsonl");
-    let done = existing(&rows);
-    let ladder = cfg.mission.warm_ladder.clone();
-    let e1: Vec<Arm> = o
-        .arms
-        .iter()
-        .copied()
-        .filter(|a| a.start == Start::E1)
-        .collect();
-    let others: Vec<Task> = o
-        .seeds
-        .iter()
-        .flat_map(|s| o.arms.iter().map(move |a| (*s, *a)))
-        .filter(|(s, a)| a.start != Start::E1 && !done.contains(&(*s, a.label())))
-        .map(|(seed, arm)| Task {
-            seed,
-            arm,
-            warm: None,
-        })
-        .collect();
-    let mut pending: Vec<u64> = o
-        .seeds
-        .iter()
-        .copied()
-        .filter(|s| e1.iter().any(|a| !done.contains(&(*s, a.label()))))
-        .collect();
-    eprintln!(
-        "{} E2/E3 arms and the E1 arms of {} parents to run ({} rows already done), {} workers, \
-         warm-up ladder {ladder:?}, placement `{rule}` from {source}",
-        others.len(),
-        pending.len(),
-        done.len(),
-        o.workers
-    );
     let parents: Vec<Parent> = o
         .seeds
         .iter()
         .map(|s| Parent::resolve(&cfg, *s))
         .collect::<Result<_, _>>()?;
+    let selection = json!({
+        "seeds": o.seeds,
+        "arms": o.arms.iter().map(Arm::label).collect::<Vec<_>>(),
+        "tier": o.tier,
+    });
     let manifest = json!({
         "experiment": "E",
         "protocol": "OAL-CPU-01 section 6",
         "evidence": "simulated",
         "split": o.split,
         "scored": o.scored,
-        "tree_dirty": tree_dirty(),
-        "illumination": oal_scenario::mission_gen::ILLUMINATION_LABEL,
-        "generator": oal_scenario::mission_gen::GENERATOR_REVISION,
+        "tree_dirty": fp["tree_dirty"],
+        "revision": fp["revision"],
+        "fingerprint": fp,
+        "selection": selection,
+        "seeds": o.seeds,
+        "arms": selection["arms"],
+        "tier": o.tier,
+        "illumination": ILLUMINATION_LABEL,
+        "generator": GENERATOR_REVISION,
         "config": o.config.display().to_string(),
         "config_digest": cfg.digest.to_string(),
-        "warm_ladder": ladder,
-        "warm_override": o.warm,
-        "placement": rule,
-        "placement_source": source,
-        "seeds": o.seeds,
-        "arms": o.arms.iter().map(|a| a.label()).collect::<Vec<_>>(),
-        "workers": o.workers,
-        "revision": git_rev(),
-        "host_threads": std::thread::available_parallelism().map_or(0, |n| n.get()),
+        "warm_ladder": cfg.mission.warm_ladder,
+        "convergence": cfg.mission.convergence,
+        "placement": rule.spec,
+        "placement_source": rule.source.display().to_string(),
         "parents": parents.iter().map(|p| json!({
             "seed": p.seed,
             "plane": p.plane,
@@ -442,115 +708,127 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "assets": p.slots.iter().map(|s| s.asset).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
+    let run_json = o.out.join("run.json");
+    if let Ok(text) = std::fs::read_to_string(&run_json) {
+        let old: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", run_json.display()))?;
+        let diff = differing(&old["fingerprint"], &fp);
+        if !diff.is_empty() {
+            return Err(format!(
+                "{} records a different run (fingerprint differs in {}): use a fresh directory",
+                o.out.display(),
+                diff.join(", ")
+            ));
+        }
+        if old["selection"] != selection {
+            return Err(format!(
+                "{} records another selection of parents and arms: use a fresh directory",
+                o.out.display()
+            ));
+        }
+    }
+    let selected: BTreeSet<(u64, String)> = o
+        .seeds
+        .iter()
+        .flat_map(|s| o.arms.iter().map(move |a| (*s, a.label())))
+        .collect();
+    let rows = o.out.join("rows.jsonl");
+    let done = finished(&rows, &fp, &cfg, &parents, &selected)?;
     std::fs::write(
-        o.out.join("run.json"),
+        &run_json,
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(o.workers)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let lock = Mutex::new(attempts(&attempt_file));
+
+    // Heaviest arms first, parents in order within each arm.
+    let mut order: Vec<Arm> = o.arms.clone();
+    order.sort_by_key(heaviness);
+    let tasks: Vec<(u64, Arm)> = order
+        .iter()
+        .flat_map(|a| o.seeds.iter().map(move |s| (*s, *a)))
+        .filter(|(s, a)| !done.contains(&(*s, a.label())))
+        .collect();
+    eprintln!(
+        "{} arms to run ({} already done), placement `{}` from {}, warm-up {} periods, up to {} \
+         workers, memory budget {budget_mib:.0} MiB",
+        tasks.len(),
+        done.len(),
+        rule.spec,
+        rule.source.display(),
+        cfg.mission.warm_cycles,
+        o.workers
+    );
+    let writer = Mutex::new(());
+    let write = |t: (u64, Arm), out: ArmOut, solo_peak: Option<f64>| -> Result<(), String> {
+        let _g = writer.lock().expect("lock");
+        let mut timing = out.timing;
+        timing["solo_peak_rss_mib"] = json!(solo_peak);
+        append(&o.out.join("trajectories.jsonl"), &out.trajectory)?;
+        append(&o.out.join("timing.jsonl"), &timing)?;
+        append(&rows, &out.row)?;
+        eprintln!(
+            "{} {}: share {:.4}, converged at incident {} ({}), cpu {:.1}s{}",
+            t.0,
+            t.1.label(),
+            out.row["split_share"].as_f64().unwrap_or(f64::NAN),
+            out.row["convergence"]["at_incident"],
+            out.row["convergence"]["failing"],
+            timing["thread_cpu_s"].as_f64().unwrap_or(f64::NAN),
+            solo_peak.map_or(String::new(), |p| format!(", peak {p:.0} MiB alone"))
+        );
+        Ok(())
+    };
+    let parent_of = |s: u64| parents.iter().find(|p| p.seed == s).expect("resolved");
+    // Runs one arm alone, measuring its own peak above the runner's resident set.
+    let solo = |t: (u64, Arm)| -> Result<f64, String> {
+        let reset = reset_peak();
+        let before = rss_mib().unwrap_or(0.0);
+        let out = run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split)
+            .map_err(|e| format!("{} {}: {e}", t.0, t.1.label()))?;
+        let peak = (peak_rss_mib().unwrap_or(0.0) - if reset { before } else { 0.0 }).max(0.0);
+        write(t, out, Some(peak))?;
+        Ok(peak)
+    };
+
     let wall = Instant::now();
     let cpu0 = process_cpu_s();
     let mut errors: Vec<String> = Vec::new();
-    let mut ran = 0usize;
-    for (rung, &k) in ladder.iter().enumerate() {
-        let mut tasks: Vec<Task> = Vec::new();
-        {
-            let have = lock.lock().expect("lock");
-            for s in &pending {
-                for a in &e1 {
-                    if !have.contains_key(&(*s, a.label(), k)) {
-                        tasks.push(Task {
-                            seed: *s,
-                            arm: *a,
-                            warm: Some(k),
-                        });
-                    }
+    let mut admitted = None;
+    let mut per_arm_mib = None;
+    if let Some((first, rest)) = tasks.split_first() {
+        let peak = solo(*first)?;
+        per_arm_mib = Some(peak);
+        let n = admit(o.workers, budget_mib, baseline_mib, peak)?;
+        admitted = Some(n);
+        if n < o.workers {
+            eprintln!(
+                "admitting {n} of {} workers: one arm peaks at {peak:.0} MiB, budget \
+                 {budget_mib:.0} MiB",
+                o.workers
+            );
+        }
+        if n == 1 {
+            for t in rest {
+                if let Err(e) = solo(*t) {
+                    errors.push(e);
                 }
             }
-        }
-        if rung == 0 {
-            tasks.extend(others.iter().copied());
-        }
-        ran += tasks.len();
-        let rung_cfg = cfg.with_warm(k);
-        let errs: Vec<String> = pool.install(|| {
-            tasks
-                .par_iter()
-                .filter_map(|t| {
-                    let parent = parents.iter().find(|p| p.seed == t.seed).expect("resolved");
-                    let out = match run_one(&rung_cfg, parent, t.arm, &rule, &o.split) {
-                        Ok(out) => out,
-                        Err(e) => return Some(format!("{} {}: {e}", t.seed, t.arm.label())),
-                    };
-                    let mut have = lock.lock().expect("lock");
-                    let mut timing = out.timing.clone();
-                    timing["warm"] = json!(t.warm);
-                    let r = append(&o.out.join("timing.jsonl"), &timing).and_then(|_| {
-                        if let Some(w) = t.warm {
-                            have.insert(
-                                (t.seed, t.arm.label(), w),
-                                (out.row.clone(), out.trajectory.clone()),
-                            );
-                            append(
-                                &attempt_file,
-                                &json!({"seed": t.seed, "arm": t.arm.label(), "warm": w,
-                                        "row": out.row, "trajectory": out.trajectory}),
-                            )
-                        } else {
-                            append(&o.out.join("trajectories.jsonl"), &out.trajectory)
-                                .and_then(|_| append(&rows, &out.row))
-                        }
-                    });
-                    eprintln!(
-                        "{} {} (warm {:?}): share {:.4}, converged at incident {}, wall {:.1}s",
-                        t.seed,
-                        t.arm.label(),
-                        t.warm,
-                        out.row["split_share"].as_f64().unwrap_or(f64::NAN),
-                        out.row["convergence"]["at_incident"],
-                        out.timing["wall_s"].as_f64().unwrap_or(0.0)
-                    );
-                    r.err()
-                })
-                .collect()
-        });
-        errors.extend(errs);
-        // Promote every parent whose six E1 arms all converged at this rung, or that has reached
-        // the last rung.
-        let have = lock.lock().expect("lock");
-        let last = rung + 1 == ladder.len();
-        let mut next = Vec::new();
-        for s in pending {
-            let got: Option<Vec<&(Value, Value)>> =
-                e1.iter().map(|a| have.get(&(s, a.label(), k))).collect();
-            let Some(got) = got else {
-                continue; // an arm failed; reported below
-            };
-            let converged = got
-                .iter()
-                .all(|(r, _)| r["convergence"]["at_incident"].as_bool() == Some(true));
-            if !(converged || last) {
-                next.push(s);
-                continue;
-            }
-            for (a, (row, traj)) in e1.iter().zip(got) {
-                if done.contains(&(s, a.label())) {
-                    continue;
-                }
-                let mut row = row.clone();
-                row["warm_trail"] = json!(ladder[..=rung]);
-                row["warm_ladder_exhausted"] = json!(!converged);
-                append(&o.out.join("trajectories.jsonl"), traj)?;
-                append(&rows, &row)?;
-            }
-        }
-        pending = next;
-        if pending.is_empty() {
-            break;
+        } else {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .map_err(|e| e.to_string())?;
+            let errs: Vec<String> = pool.install(|| {
+                rest.par_iter()
+                    .filter_map(|t| {
+                        run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split)
+                            .and_then(|out| write(*t, out, None))
+                            .err()
+                            .map(|e| format!("{} {}: {e}", t.0, t.1.label()))
+                    })
+                    .collect()
+            });
+            errors.extend(errs);
         }
     }
     let wall_s = wall.elapsed().as_secs_f64();
@@ -560,14 +838,26 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     };
     let summary = json!({
         "evidence": "measured",
-        "arms_run": ran,
+        "arms_run": tasks.len(),
         "errors": errors.len(),
-        "workers": o.workers,
+        "workers_requested": o.workers,
+        "workers_admitted": admitted,
+        "per_arm_peak_mib": per_arm_mib,
+        "memory": memory,
         "wall_s": wall_s,
         "process_cpu_s": cpu,
-        "cpu_s_per_arm": cpu.map(|c| c / ran.max(1) as f64),
+        "cpu_s_per_arm": cpu.map(|c| c / tasks.len().max(1) as f64),
         "peak_rss_mib": peak_rss_mib(),
+        "host_threads": std::thread::available_parallelism().map_or(0, |n| n.get()),
     });
+    append(
+        &o.out.join("invocations.jsonl"),
+        &json!({
+            "fingerprint": fp,
+            "selection": selection,
+            "summary": summary,
+        }),
+    )?;
     append(&o.out.join("batches.jsonl"), &summary)?;
     eprintln!("{summary}");
     if !errors.is_empty() {
@@ -629,5 +919,58 @@ fn main() {
     if let Err(e) = r {
         eprintln!("oal-mission: {e}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_divides_the_budget_by_the_measured_peak() {
+        // 20 GiB budget, runner at 100 MiB, 2.4 GiB per arm: eight arms fit.
+        assert_eq!(admit(12, 20_480.0, 100.0, 2_457.6), Ok(8));
+        assert_eq!(
+            admit(3, 20_480.0, 100.0, 2_457.6),
+            Ok(3),
+            "never above --workers"
+        );
+        assert!(
+            admit(4, 2_000.0, 100.0, 2_457.6).is_err(),
+            "not one arm fits"
+        );
+        assert_eq!(admit(4, 2_600.0, 100.0, 2_457.6), Ok(1));
+    }
+
+    #[test]
+    fn the_scored_tiers_are_the_drop_order() {
+        let f = [0.75, 1.0, 1.25];
+        assert_eq!(parse_arms("all", &f).unwrap().1, Some("all"));
+        assert_eq!(parse_arms("e1", &f).unwrap().1, Some("e1"));
+        let (a, t) = parse_arms("E1-nominal-1.25,E1-nominal-1.00", &f).unwrap();
+        assert_eq!(t, Some("E1-nominal-1.00,E1-nominal-1.25"), "order-free");
+        assert_eq!(
+            a.iter().map(Arm::label).collect::<Vec<_>>(),
+            ["E1-nominal-1.00", "E1-nominal-1.25"]
+        );
+        assert_eq!(parse_arms("E1-nominal-1.00", &f).unwrap().1, None);
+        assert_eq!(
+            parse_arms("E1-nominal-1.00,E1-tight-1.00", &f).unwrap().1,
+            None
+        );
+        assert!(
+            parse_arms("E1-nominal-0.50", &f).is_err(),
+            "not a protocol arm"
+        );
+        assert!(parse_arms("E1-nominal-1.00,E1-nominal-1.00", &f).is_err());
+    }
+
+    #[test]
+    fn the_heaviest_arm_runs_first() {
+        let mut v = arms(&[0.75, 1.0, 1.25]);
+        v.sort_by_key(heaviness);
+        assert_eq!(v[0].label(), "E1-tight-0.75");
+        assert_eq!(v[3].label(), "E1-nominal-0.75");
+        assert!(v[6..].iter().all(|a| a.start != Start::E1));
     }
 }
