@@ -80,8 +80,8 @@ fn run(a: Args) -> Result<String, String> {
     if let Some(p) = &a.policy {
         oal_policy::by_name(p).ok_or_else(|| {
             format!(
-                "unknown policy `{p}`; known: {}",
-                oal_policy::NAMES
+                "unknown policy `{p}`; known: {}, or a rule spec `rule[k=v,...]+ablation`",
+                oal_policy::rules::RULES
                     .iter()
                     .chain(&oal_policy::INCIDENT_NAMES)
                     .copied()

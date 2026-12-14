@@ -37,7 +37,6 @@ publish = false
 [workspace.dependencies]
 oal-contract = { path = "crates/oal-contract" }
 oal-core = { path = "crates/oal-core" }
-oal-orbit = { path = "crates/oal-orbit" }
 oal-scenario = { path = "crates/oal-scenario" }
 oal-policy = { path = "crates/oal-policy" }
 oal-eval = { path = "crates/oal-eval" }
@@ -48,7 +47,6 @@ toml = "0.8"
 blake3 = "1"
 libm = "0.2"
 rayon = "1"
-proptest = "1"
 
 [profile.release]
 opt-level = 3

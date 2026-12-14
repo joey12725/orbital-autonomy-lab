@@ -258,4 +258,23 @@ mod tests {
         }
         assert!(by_name("oracle").is_none());
     }
+
+    #[test]
+    fn rule_specs_resolve_beside_incident_names() {
+        // The rule field and its ablations resolve through `by_name`, hyphenated or not.
+        for n in rules::RULES {
+            assert_eq!(by_name(n).unwrap().name(), n);
+            assert_eq!(by_name(&n.replace('_', "-")).unwrap().name(), n);
+        }
+        assert!(by_name("greedy_pull+no_msgs").is_some());
+        // A negative knob keeps its sign: the spec is parsed as given before hyphens are read
+        // as underscores.
+        let spec = "earliest_delivery[margin=-10]";
+        assert!(rules::by_spec(spec).is_ok());
+        assert_eq!(
+            by_name(spec).unwrap().name(),
+            rules::by_spec(spec).unwrap().name()
+        );
+        assert!(by_name("earliest_delivery[margin=x]").is_none());
+    }
 }
