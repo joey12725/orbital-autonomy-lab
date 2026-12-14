@@ -132,7 +132,9 @@ fn staged_here(r: &LocalRecord, finish: Time) -> Option<Time> {
         Route::Local { .. } => Some(finish),
         Route::Peer { alias, .. } => {
             let p = r.peer(alias)?;
-            Some(finish + xfer(r.job.result_bytes, p.rate_out)? + p.delay)
+            finish
+                .checked_add(xfer(r.job.result_bytes, p.rate_out)?)?
+                .checked_add(p.delay)
         }
         Route::Unknown => None,
     }
@@ -155,12 +157,14 @@ fn staged_at_peer(r: &LocalRecord, p: &PeerView, finish: Time) -> Option<Time> {
         (Some((eta, hops)), m)
             if m.is_none_or(|(me, mh)| (eta, hops) < (me, mh.saturating_add(1))) =>
         {
-            let per_hop = xfer(r.job.result_bytes, p.rate_in)? + p.delay;
-            Some(finish + per_hop.checked_mul(hops as i64)?)
+            let per_hop = xfer(r.job.result_bytes, p.rate_in)?.checked_add(p.delay)?;
+            finish.checked_add(per_hop.checked_mul(hops as i64)?)
         }
         // The result comes back through this node.
         (_, Some(_)) => {
-            let back = finish + xfer(r.job.result_bytes, p.rate_in)? + p.delay;
+            let back = finish
+                .checked_add(xfer(r.job.result_bytes, p.rate_in)?)?
+                .checked_add(p.delay)?;
             staged_here(r, back)
         }
         _ => None,
@@ -183,7 +187,7 @@ fn slack(r: &LocalRecord, staged: Option<Time>) -> Option<Dur> {
             .next()
             .unwrap_or(0);
         if let Some(d) = xfer(r.job.result_bytes, rate) {
-            delivery = delivery + d;
+            delivery = delivery.checked_add(d)?;
         }
     }
     r.job.deadline.checked_since(delivery)
@@ -195,15 +199,17 @@ pub fn estimate(r: &LocalRecord, action: &Action) -> Estimate {
         Action::RunLocal => {
             let own = &r.own;
             let idle = own.busy < own.workers && own.queue_len == 0;
+            // A paused or stalled node reports unbounded service: no finish time then.
             let start = if idle {
-                r.now
+                Some(r.now)
             } else {
-                r.now + ceil_div(own.backlog, own.workers.max(1) as i64)
+                r.now
+                    .checked_add(ceil_div(own.backlog, own.workers.max(1) as i64))
             };
-            let finish = start + own.service;
-            let staged = staged_here(r, finish);
+            let finish = start.and_then(|s| s.checked_add(own.service));
+            let staged = finish.and_then(|f| staged_here(r, f));
             Estimate {
-                finish: Some(finish),
+                finish,
                 staged,
                 slack: slack(r, staged),
                 info_age: Some(Dur::ZERO),
@@ -245,9 +251,12 @@ fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
         let svc = service_for(r.job.work, adv.service);
         let step = ceil_div(svc, w);
         let handshake = p.delay.checked_mul(2)?;
-        let mut free = r.now.max(adv.sampled + ceil_div(adv.backlog, w));
+        // Checked throughout: a stalled peer advertises unbounded backlog and service.
+        let mut free = r
+            .now
+            .max(adv.sampled.checked_add(ceil_div(adv.backlog, w))?);
         let others = adv.reserved.saturating_sub(p.inflight) as i64;
-        free = free + step.checked_mul(others)?;
+        free = free.checked_add(step.checked_mul(others)?)?;
         let mut link = r.now;
         let queue = |link: &mut Time, free: &mut Time, n: u8, total: u64, hs: Dur| -> Option<()> {
             if n == 0 {
@@ -257,9 +266,11 @@ fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
             let first = per + total % n as u64;
             for k in 0..n {
                 let bytes = if k == 0 { first } else { per };
-                *link = *link + hs + xfer(bytes, p.rate_out)?;
-                let start = (*link + p.delay).max(*free);
-                *free = start + step;
+                *link = link
+                    .checked_add(hs)?
+                    .checked_add(xfer(bytes, p.rate_out)?)?;
+                let start = link.checked_add(p.delay)?.max(*free);
+                *free = start.checked_add(step)?;
             }
             Some(())
         };
@@ -271,9 +282,11 @@ fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
             Dur::ZERO,
         )?;
         queue(&mut link, &mut free, p.pending, p.pending_bytes, handshake)?;
-        link = link + handshake + xfer(r.job.input_bytes, p.rate_out)?;
-        let start = (link + p.delay).max(free);
-        Some(start + svc)
+        link = link
+            .checked_add(handshake)?
+            .checked_add(xfer(r.job.input_bytes, p.rate_out)?)?;
+        let start = link.checked_add(p.delay)?.max(free);
+        start.checked_add(svc)
     };
     if let Some(finish) = calc() {
         est.finish = Some(finish);
@@ -340,7 +353,8 @@ pub fn placement_menu(r: &LocalRecord) -> (Vec<Candidate>, usize) {
         .iter()
         .any(|a| a.peer.is_none() && is_live(a.state));
     let mut actions = Vec::new();
-    if r.own.workers > 0 && r.own.mode != Mode::Safe && under_lease && !local_live {
+    // Limited and safe configurations keep the payload off new work: only nominal runs here.
+    if r.own.workers > 0 && r.own.mode == Mode::Nominal && under_lease && !local_live {
         actions.push(Action::RunLocal);
     }
     if under_lease {
@@ -512,6 +526,46 @@ mod tests {
         assert!(menu
             .iter()
             .all(|c| !matches!(c.action, Action::Offer { .. } | Action::RunLocal)));
+    }
+
+    #[test]
+    fn unbounded_service_gives_no_estimate_instead_of_overflowing() {
+        let mut r = sample_record();
+        r.own.service = Dur::MAX;
+        r.own.backlog = Dur::MAX;
+        assert_eq!(estimate(&r, &Action::RunLocal).finish, None);
+        let a = r.peers[0].advert.as_mut().unwrap();
+        a.service = Dur::MAX;
+        a.backlog = Dur::MAX;
+        let e = estimate(
+            &r,
+            &Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+        );
+        assert_eq!((e.finish, e.staged), (None, None));
+    }
+
+    #[test]
+    fn menu_runs_locally_only_in_nominal_mode() {
+        let mut r = sample_record();
+        for (mode, local) in [
+            (Mode::Nominal, true),
+            (Mode::Limited, false),
+            (Mode::Safe, false),
+        ] {
+            r.own.mode = mode;
+            let (menu, _) = placement_menu(&r);
+            assert_eq!(
+                menu.iter().any(|c| c.action == Action::RunLocal),
+                local,
+                "{mode:?}"
+            );
+            assert!(menu
+                .iter()
+                .any(|c| matches!(c.action, Action::Offer { .. })));
+        }
     }
 
     #[test]

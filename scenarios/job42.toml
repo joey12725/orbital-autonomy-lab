@@ -1,0 +1,248 @@
+# Job 42 and the lost receipt (docs/lost-receipt.md), with the operations around it.
+#
+# A two-hour cut. Job 42 starts on E at minute 0. E's payload worker stalls at minute 12: the
+# protective controller detects it, stops the work (12 minutes of progress are lost), keeps the
+# bus powered, enters the limited configuration (generation 17 -> 18) and asks for review.
+# Verification over minutes 35-36 (two fresh measurements and a self-test) and a five-minute
+# dwell recover limited service at minute 41. Limited service cannot take new work, so E cannot
+# restart 42 locally.
+#
+# E offers 42 to D at minute 15; the 300 MB input moves over minutes 15-20. The D-E link is
+# half-duplex: from minute 20 to minute 26 only E can transmit, so nothing D learns reaches E
+# before minute 26. F's window opens at minute 25 and its advert raises E's decision. The
+# hidden cause (parameter `hidden`) decides what happened, and E's evidence at minute 25 is the
+# same in all three:
+#
+#   receipt  D committed the input at minute 20; the positive receipt is lost.
+#   lost     The input is lost; a status query gets a negative reply at minute 26.
+#   late     The input is lost and the negative reply arrives at minute 50, the query timeout.
+#
+# D and F need 70 minutes per job, a result takes 1 minute back to E, an input 5 minutes to F.
+# E's forecast puts the return contact with G at minute 120 for 30 s, which makes minute 44 the
+# last feasible start for a copy; the retry deadline fires `retry_margin_s` earlier, at 43.
+#
+# Ground queued "return to full load", conditional on generation 17, at 01:55, valid to 02:10.
+# The return contact is split into reserved slots: 0-2 s command, 2-6 s health and command
+# status, 6-26 s one result, 26-30 s the incident record.
+#
+# Healthy control: `--set fault=none` (no stall; E runs 42 itself and the command applies).
+# Units: seconds. All timings are simulated.
+
+[scenario]
+version = 1
+name = "job42"
+horizon_s = 7800
+
+[scenario.params]
+min = 60
+hidden = "receipt"
+fault = "stall"
+
+[scenario.treatments]
+power = "unconstrained"
+thermal = "unconstrained"
+
+[scenario.protocol]
+control_bytes = 64
+advert_ttl_s = 7200
+advert_refresh_s = 0
+receipt_timeout_s = 300
+query_timeout_s = 1500
+lease = 2
+resume = true
+retry_margin_s = 60
+
+# Half-duplex D-E: both directions for minutes 15-20, E to D only for 20-26, both afterwards.
+[[scenario.links]]
+a = "E"
+b = "D"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [["15 * $min", "130 * $min"]]
+slots = [
+    { from_s = 0, to_s = 300, dir = "both" },
+    { from_s = 300, to_s = 660, dir = "forward" },
+    { from_s = 660, to_s = 6900, dir = "both" },
+]
+
+[[scenario.links]]
+a = "E"
+b = "F"
+rate = 1_000_000
+control_airtime_s = 0
+windows = [["25 * $min", "130 * $min"]]
+
+# The return contact at minute 120, and the next one at minute 215, after the horizon. Their
+# slots come from the return plan below.
+[[scenario.links]]
+a = "E"
+b = "G"
+rate = 3_000_000
+control_airtime_s = 0
+windows = [["120 * $min", "120 * $min + 30"], ["215 * $min", "215 * $min + 30"]]
+
+[[scenario.jobs]]
+holder = "E"
+first_id = 42
+release_s = 0
+deadline_s = "120 * $min + 30"
+input_bytes = 300_000_000
+result_bytes = 60_000_000
+work = 1.0
+value = 1
+
+[[scenario.forecasts]]
+node = "E"
+station = "G"
+opens_s = "120 * $min"
+closes_s = "120 * $min + 30"
+rate = 3_000_000
+
+[[scenario.forecasts]]
+node = "E"
+station = "G"
+opens_s = "215 * $min"
+closes_s = "215 * $min + 30"
+rate = 3_000_000
+
+[scenario.private]
+faults = []
+injections = []
+
+[scenario.scoring]
+cut_s = [0, 7200]
+island = ["D", "E", "F"]
+
+[scenario.ops.protect]
+detect_after_s = 0
+limited_ppm = 500_000
+settle_s = 1380
+measurements = 2
+interval_s = 30
+self_test_s = 60
+dwell_s = 300
+timeout_s = 3600
+retries = 1
+retry_after_s = 300
+monitor_s = 600
+
+[scenario.ops.operator]
+stale_after_s = 3600
+last_reports = [
+    { node = "E", station = "G", sampled_s = -600, config_gen = 17, mode = "nominal" },
+]
+
+[[scenario.ops.commands]]
+id = 1
+station = "G"
+target = "E"
+queue_at_s = "115 * $min"
+valid_until_s = "130 * $min"
+requires_gen = 17
+action = "return_to_full_load"
+authority = "operator"
+
+[[scenario.ops.return_plans]]
+node = "E"
+station = "G"
+slots = [
+    { use = "command", from_s = 0, to_s = 2 },
+    { use = "health", from_s = 2, to_s = 6 },
+    { use = "result", from_s = 6, to_s = 26 },
+    { use = "incident", from_s = 26, to_s = 30 },
+]
+
+# Hidden causes. Attempt 2 is E's offer to D (attempt 1 was E's own local run).
+[[scenario.cases.hidden.receipt.private.injections]]
+sender = "D"
+to = "E"
+kind = "receipt"
+job = 42
+attempt_issuer = "E"
+attempt_ordinal = 2
+effect = "drop"
+
+[[scenario.cases.hidden.lost.private.injections]]
+sender = "E"
+to = "D"
+kind = "input"
+job = 42
+attempt_issuer = "E"
+attempt_ordinal = 2
+effect = "drop"
+
+[[scenario.cases.hidden.late.private.injections]]
+sender = "E"
+to = "D"
+kind = "input"
+job = 42
+attempt_issuer = "E"
+attempt_ordinal = 2
+effect = "drop"
+
+# The negative reply leaves D at minute 26 and arrives at minute 50.
+[[scenario.cases.hidden.late.private.injections]]
+sender = "D"
+to = "E"
+kind = "reply"
+job = 42
+attempt_issuer = "E"
+attempt_ordinal = 2
+effect = "delay"
+delay_s = 1440
+
+[[scenario.cases.fault.stall.private.faults]]
+at_s = "12 * $min"
+node = "E"
+stall = "transient"
+
+[scenario.cases.fault.none]
+
+[population]
+version = 1
+fleet = "../experiments/fleet/mixed.toml"
+
+[[population.roles]]
+role = "D"
+asset = 999
+kind = "compute"
+seconds_per_job = 4200
+buffer_slots = 1
+
+[[population.roles]]
+role = "E"
+asset = 42
+kind = "compute"
+seconds_per_job = 4200
+buffer_slots = 1
+config_gen = 17
+
+[[population.roles]]
+role = "F"
+asset = 1
+kind = "compute"
+seconds_per_job = 4200
+buffer_slots = 1
+
+[[population.roles]]
+role = "G"
+asset = 0xF000_0000
+kind = "ground"
+terminals = 8
+
+[fidelity]
+version = 1
+contacts = "scripted"
+round_ceiling = 4096
+cycle_check_after = 64
+
+[policy]
+version = 1
+default = "query_deadline"
+fallback = "defer"
+delay_s = 0
+cost_mw = 0
+
+[capture]
+version = 1
+level = "off"

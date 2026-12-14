@@ -62,7 +62,7 @@ impl Compute {
         }
     }
 
-    fn ticks_per_unit(&self) -> u128 {
+    pub(crate) fn ticks_per_unit(&self) -> u128 {
         self.rate.num as u128 * 1_000_000
     }
 

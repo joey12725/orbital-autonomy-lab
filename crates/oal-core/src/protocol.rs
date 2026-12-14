@@ -166,6 +166,9 @@ pub struct Proto {
     /// Per peer alias: the last advert sent, to send only changes.
     pub last_advert: Vec<Option<AdvertMsg>>,
     pub idents: crate::ids::SortedMap<IdentKey, u32>,
+    /// Per job: the retry-deadline time currently armed and its timer.
+    #[serde(default)]
+    pub retry_armed: crate::ids::SortedMap<JobId, (Time, u32)>,
 }
 
 impl Proto {
@@ -351,7 +354,7 @@ impl Kernel {
         }
     }
 
-    fn set_stage(&mut self, n: NodeIx, a: AttemptId, stage: Stage, evidence: bool) {
+    pub(crate) fn set_stage(&mut self, n: NodeIx, a: AttemptId, stage: Stage, evidence: bool) {
         if let Some(o) = self.w.nodes[n].proto.out.get_mut(&a) {
             o.stage = stage;
         }
@@ -687,6 +690,9 @@ impl Kernel {
                 self.take_advert(n, alias, advert);
                 self.on_reply(n, alias, attempt, query, status);
             }
+            Payload::Command(cmd) => self.ops_on_command(n, from, cmd),
+            // Reports travel from satellites to ground; a satellite ignores them.
+            Payload::CommandStatus(_) | Payload::Health(_) | Payload::Incident(_) => {}
         }
     }
 
@@ -734,6 +740,7 @@ impl Kernel {
         if changed {
             self.local_event(n, LocalEventKind::Advert, Some(al), None);
             self.trigger(n, Trigger::Advert);
+            self.rearm_retry_deadlines(n);
             if self.route(n).0 != before {
                 // The route this node advertises changed: tell the neighbours, and send any
                 // result that was waiting for a route.
@@ -1077,6 +1084,7 @@ impl Kernel {
                 let alias = self.peer_alias(n, msg.to);
                 self.local_event(n, LocalEventKind::ResultSent, alias, Some(attempt.job));
             }
+            Payload::Command(c) => self.ground_command_sent(n, c.id),
             _ => {}
         }
     }
@@ -1084,7 +1092,7 @@ impl Kernel {
     /// The link from `n` to `other` came up or went down.
     pub(crate) fn protocol_on_link(&mut self, n: NodeIx, other: NodeIx, up: bool) {
         if self.w.nodes[n].kind == NodeKind::Ground {
-            return;
+            return self.operator_on_link(n, other, up);
         }
         if let Some(al) = self.peer_alias(n, other) {
             if up {
@@ -1311,7 +1319,7 @@ impl Kernel {
                 self.advert_dirty.insert(n);
                 self.reroute_waiting(n);
             }
-            TimerKind::Custom(_) => {}
+            TimerKind::Custom(_) | TimerKind::Ops(_) => {}
         }
     }
 
@@ -1324,7 +1332,10 @@ impl Kernel {
             .map(|p| p.0)
     }
 
-    /// Sets the last-feasible-retry timer for a job from the node's own forecast and estimates.
+    /// Sets the last-feasible-retry timer for a job from the node's own forecast and estimates,
+    /// `retry_margin` before the latest feasible start. An armed timer is moved when the
+    /// estimate changes, so the deadline always reflects the node's latest knowledge (for
+    /// example a capacity advertisement that arrives after the receipt timeout).
     fn arm_retry_deadline(&mut self, n: NodeIx, job: JobId) {
         let Some((rec, _)) = self.local_record(n, job, Trigger::ReceiptTimeout) else {
             return;
@@ -1335,8 +1346,32 @@ impl Kernel {
         let Some(at) = latest.checked_sub(self.sc.protocol.retry_margin) else {
             return;
         };
-        if at > self.now() {
-            self.set_timer(n, at, TimerKind::RetryDeadline { job });
+        let armed = self.w.nodes[n].proto.retry_armed.get(&job).copied();
+        if armed.is_some_and(|(t, _)| t == at) || at <= self.now() {
+            return;
+        }
+        if let Some((_, id)) = armed {
+            self.cancel_timer(n, id);
+        }
+        let id = self.set_timer(n, at, TimerKind::RetryDeadline { job });
+        self.w.nodes[n].proto.retry_armed.insert(job, (at, id));
+    }
+
+    /// Re-arms the retry deadline of every open job with an attempt whose receipt is overdue.
+    fn rearm_retry_deadlines(&mut self, n: NodeIx) {
+        let jobs: Vec<JobId> = self.w.nodes[n]
+            .proto
+            .out
+            .values()
+            .filter(|o| o.stage == Stage::Unknown)
+            .map(|o| o.id.job)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for job in jobs {
+            if self.is_open(n, job) {
+                self.arm_retry_deadline(n, job);
+            }
         }
     }
 

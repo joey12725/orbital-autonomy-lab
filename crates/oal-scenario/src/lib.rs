@@ -29,6 +29,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
+pub mod cases;
+mod ops;
+
 /// The five block names, in order.
 pub const BLOCKS: [&str; 5] = ["scenario", "population", "fidelity", "policy", "capture"];
 
@@ -140,7 +143,14 @@ impl Manifest {
     }
 
     /// Sets a dotted key, for example `scenario.params.return_window_s`, to a parsed value.
+    /// A bare key with no dot, for example `hidden`, means `scenario.params.hidden`.
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let bare = format!("scenario.params.{key}");
+        let key = if key.contains('.') {
+            key
+        } else {
+            bare.as_str()
+        };
         let parts: Vec<&str> = key.split('.').collect();
         if parts.len() < 2 || !BLOCKS.contains(&parts[0]) {
             return Err(format!(
@@ -201,8 +211,16 @@ impl Manifest {
     /// Resolves the manifest into a scenario the engine can run.
     pub fn resolve(&self) -> Result<Loaded, String> {
         let digests = self.digests();
-        let params = params_of(&self.blocks["scenario"])?;
-        let sub = |b: &str| substitute(&self.blocks[b], &params);
+        let scenario_block = cases::apply(&self.blocks["scenario"])?;
+        let params = params_of(&scenario_block)?;
+        let sub = |b: &str| {
+            let v = if b == "scenario" {
+                &scenario_block
+            } else {
+                &self.blocks[b]
+            };
+            substitute(v, &params)
+        };
         let sc: ScenarioBlock = sub("scenario")?
             .try_into()
             .map_err(|e| format!("scenario: {e}"))?;
@@ -253,7 +271,8 @@ pub fn load<S: AsRef<str>>(path: &Path, sets: &[S]) -> Result<Loaded, String> {
 fn params_of(scenario: &Value) -> Result<BTreeMap<String, i64>, String> {
     let mut out = BTreeMap::new();
     if let Some(t) = scenario.get("params").and_then(Value::as_table) {
-        for (k, v) in t {
+        // String parameters select cases; see [`cases`].
+        for (k, v) in t.iter().filter(|(_, v)| !v.is_str()) {
             let i = v
                 .as_integer()
                 .ok_or_else(|| format!("parameter `{k}` must be an integer"))?;
@@ -439,7 +458,7 @@ struct ScenarioBlock {
     horizon_s: Secs,
     #[serde(default)]
     #[allow(dead_code)]
-    params: BTreeMap<String, i64>,
+    params: BTreeMap<String, Value>,
     #[serde(default)]
     treatments: TreatmentsBlock,
     #[serde(default)]
@@ -454,6 +473,8 @@ struct ScenarioBlock {
     private: PrivateBlock,
     #[serde(default)]
     scoring: Option<ScoringBlock>,
+    #[serde(default)]
+    ops: ops::OpsBlock,
 }
 
 #[derive(Default, Deserialize)]
@@ -494,6 +515,9 @@ struct LinkBlock {
     acquisition_s: Secs,
     #[serde(default)]
     windows: Vec<[Secs; 2]>,
+    /// Half-duplex slots for every window of the link.
+    #[serde(default)]
+    slots: Vec<ops::SlotBlock>,
 }
 
 #[derive(Deserialize)]
@@ -558,6 +582,10 @@ struct FaultBlock {
     link_enabled: Option<bool>,
     mode: Option<String>,
     config_gen: Option<u32>,
+    /// `transient` or `persistent`: the payload worker stops progressing.
+    stall: Option<String>,
+    /// The payload computer reboots and is down this long.
+    reboot_down_s: Option<Secs>,
 }
 
 #[derive(Deserialize)]
@@ -805,6 +833,7 @@ fn build(
             .copied()
             .ok_or_else(|| format!("unknown role `{name}`"))
     };
+    let ops_spec = ops::ops_spec(&sb.ops, &role, mode_of)?;
     let mut contacts = ScriptedContacts::default();
     for l in &sb.links {
         let (a, b) = (role(&l.a)?, role(&l.b)?);
@@ -825,12 +854,17 @@ fn build(
             ba,
             acquisition: l.acquisition_s.dur(),
         });
+        let mut slots = ops::link_slots(&l.slots)?;
+        slots.extend(ops::plan_slots(&ops_spec, a, b));
         contacts.add(
             a,
             b,
             l.windows
                 .iter()
-                .map(|[s, e]| ContactWindow::new(s.time(), e.time()))
+                .map(|[s, e]| ContactWindow {
+                    slots: slots.clone(),
+                    ..ContactWindow::new(s.time(), e.time())
+                })
                 .collect(),
         );
     }
@@ -899,8 +933,20 @@ fn build(
                 mode: mode_of(m)?,
                 config_gen: f.config_gen.unwrap_or(1),
             }
+        } else if let Some(s) = &f.stall {
+            FaultEffect::Stall {
+                persistent: match s.as_str() {
+                    "transient" => false,
+                    "persistent" => true,
+                    x => return Err(format!("stall `{x}` is not transient or persistent")),
+                },
+            }
+        } else if let Some(d) = f.reboot_down_s {
+            FaultEffect::Reboot { down: d.dur() }
         } else {
-            return Err("a fault needs throttle_ppm, link_peer or mode".into());
+            return Err(
+                "a fault needs throttle_ppm, link_peer, mode, stall or reboot_down_s".into(),
+            );
         };
         private.faults.push(FaultSpec {
             at: f.at_s.time(),
@@ -926,7 +972,12 @@ fn build(
             "delay" => {
                 InjectionEffect::Delay(i.delay_s.ok_or("a delay injection needs delay_s")?.dur())
             }
-            x => return Err(format!("injection effect `{x}` is not drop or delay")),
+            "duplicate" => InjectionEffect::Duplicate(i.delay_s.map_or(Dur::ZERO, Secs::dur)),
+            x => {
+                return Err(format!(
+                    "injection effect `{x}` is not drop, delay or duplicate"
+                ))
+            }
         };
         private.injections.push(Injection {
             sender: role(&i.sender)?,
@@ -942,6 +993,7 @@ fn build(
         });
     }
     sc.private = private;
+    sc.ops = ops_spec;
     if let Some(s) = &sb.scoring {
         sc.scoring = Scoring {
             cut_start: s.cut_s[0].time(),
@@ -997,6 +1049,39 @@ mod tests {
         m.set("capture.level", "full").unwrap();
         assert_eq!(m.digests().physics, after.physics);
         assert_ne!(m.digests().capture, after.capture);
+    }
+
+    #[test]
+    fn job42_cases_resolve_from_bare_overrides() {
+        use oal_core::ContactSource;
+        let path = scenarios_dir().join("job42.toml");
+        let base = Manifest::from_path(&path).unwrap().digests();
+        let mut m = Manifest::from_path(&path).unwrap();
+        m.apply_sets(&["hidden=late"]).unwrap();
+        assert_ne!(m.digests().scenario, base.scenario);
+        let l = m.resolve().unwrap();
+        let sc = &l.scenario;
+        // The late case drops the input and delays the reply; the stall is the default fault.
+        assert_eq!(sc.private.injections.len(), 2);
+        assert_eq!(
+            sc.private.injections[1].effect,
+            InjectionEffect::Delay(Dur::secs(1440))
+        );
+        assert_eq!(sc.private.faults.len(), 1);
+        assert_eq!(sc.ops.commands[0].requires_gen, Some(17));
+        assert_eq!(sc.ops.return_plans[0].slots.len(), 4);
+        // The return plan becomes the slots of the E-G windows; D-E has its own slots.
+        let eg = sc.contacts.windows(AssetId(42), AssetId(0xF000_0000));
+        assert_eq!(eg[0].slots.len(), 4);
+        assert_eq!(eg[0].start, Time::secs(7200));
+        let ed = sc.contacts.windows(AssetId(42), AssetId(999));
+        assert_eq!(ed[0].slots.len(), 3);
+        // No case selected for an undefined value.
+        let mut bad = Manifest::from_path(&path).unwrap();
+        bad.apply_sets(&["hidden=nowhere"]).unwrap();
+        assert!(bad.resolve().is_err());
+        let none = load(&path, &["fault=none"]).unwrap();
+        assert!(none.scenario.private.faults.is_empty());
     }
 
     #[test]

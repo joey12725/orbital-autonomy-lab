@@ -11,7 +11,7 @@
 //! | `Change` | `WindowClose`, `SlotEdge`, `WindowOpen`, `Acquired`, `Fault`, `Release` |
 //! | `Deliver` | `Arrive` |
 //! | `Timeout` | `Timer` |
-//! | `Apply` | `Apply` |
+//! | `Apply` | `Apply`, `OpsApply` |
 //! | `Decide` | not an event: the barrier at the end of each round |
 //!
 //! New kinds (threshold crossings, commands) get the next free code in their phase.
@@ -115,6 +115,12 @@ pub enum Event {
         node: NodeIx,
         seq: u32,
     },
+    /// A received ground command is rechecked and, if it still passes, executed. See
+    /// [`crate::command`].
+    OpsApply {
+        node: NodeIx,
+        id: u32,
+    },
 }
 
 impl Event {
@@ -129,7 +135,7 @@ impl Event {
             | Event::Release { .. } => Phase::Change,
             Event::Arrive { .. } => Phase::Deliver,
             Event::Timer { .. } => Phase::Timeout,
-            Event::Apply { .. } => Phase::Apply,
+            Event::Apply { .. } | Event::OpsApply { .. } => Phase::Apply,
         }
     }
 
@@ -147,6 +153,7 @@ impl Event {
             Event::Arrive { .. } => 0,
             Event::Timer { .. } => 0,
             Event::Apply { .. } => 0,
+            Event::OpsApply { .. } => 1,
         }
     }
 
@@ -164,6 +171,7 @@ impl Event {
             Event::Arrive { .. } => "arrive",
             Event::Timer { .. } => "timer",
             Event::Apply { .. } => "apply",
+            Event::OpsApply { .. } => "ops_apply",
         }
     }
 }

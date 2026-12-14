@@ -202,11 +202,7 @@ impl World {
                 loads: Loads::default(),
                 power: Power::new(sc.treatments.power, &spec.hardware),
                 thermal: Thermal::new(sc.treatments.thermal),
-                ops: Ops {
-                    mode: spec.mode,
-                    config_gen: spec.config_gen,
-                    fault_scale_ppm: oal_contract::PPM,
-                },
+                ops: Ops::new(spec.mode, spec.config_gen),
                 seq: 0,
             });
         }

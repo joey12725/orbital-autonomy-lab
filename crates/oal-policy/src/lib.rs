@@ -6,15 +6,32 @@
 
 use oal_contract::{Action, Choice, LocalRecord, Policy};
 
+pub mod incident;
+
 /// Policy names accepted by [`by_name`].
 pub const NAMES: [&str; 3] = ["local_only", "static_split", "greedy_pull"];
 
-/// A fresh instance of the named policy.
+/// The incident rules' names, also accepted by [`by_name`].
+pub const INCIDENT_NAMES: [&str; 4] = [
+    "query_first",
+    "retry_immediately",
+    "trust",
+    "query_deadline",
+];
+
+/// A fresh instance of the named policy. Hyphens and underscores are interchangeable.
 pub fn by_name(name: &str) -> Option<Box<dyn Policy>> {
-    match name {
+    let name = name.replace('-', "_");
+    match name.as_str() {
         "local_only" => Some(Box::new(LocalOnly)),
         "static_split" => Some(Box::new(StaticSplit)),
         "greedy_pull" => Some(Box::new(GreedyPull)),
+        "query_first" => Some(Box::new(incident::QueryFirst::default())),
+        "retry_immediately" => Some(Box::new(incident::RetryImmediately)),
+        "trust" => Some(Box::new(incident::Trust)),
+        "query_deadline" | "query_with_deadline" => {
+            Some(Box::new(incident::QueryWithDeadline::default()))
+        }
         _ => None,
     }
 }
@@ -228,8 +245,9 @@ mod tests {
 
     #[test]
     fn names_resolve() {
-        for n in NAMES {
+        for n in NAMES.into_iter().chain(INCIDENT_NAMES) {
             assert_eq!(by_name(n).unwrap().name(), n);
+            assert_eq!(by_name(&n.replace('_', "-")).unwrap().name(), n);
         }
         assert!(by_name("oracle").is_none());
     }

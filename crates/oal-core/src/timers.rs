@@ -24,6 +24,9 @@ pub enum TimerKind {
     ForecastClosed,
     /// Reserved for later subsystems (operations, power, heat).
     Custom(u32),
+    /// Operations: protective controller, recovery procedure, return-window plan and ground
+    /// segment. See [`crate::ops::OpsTimer`].
+    Ops(crate::ops::OpsTimer),
 }
 
 /// A node's live timers.
@@ -57,7 +60,10 @@ impl Kernel {
         rec.observers = vec![self.asset(n)];
         let seq = self.log(rec);
         let prev = self.cause.replace(seq);
-        self.protocol_on_timer(n, kind);
+        match kind {
+            TimerKind::Ops(t) => self.ops_on_timer(n, t),
+            k => self.protocol_on_timer(n, k),
+        }
         self.cause = prev;
     }
 }

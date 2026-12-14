@@ -488,6 +488,14 @@ impl Kernel {
                     rec.cause = Some(seq);
                     self.log(rec);
                 }
+                if let Some(InjectionEffect::Duplicate(extra)) = effect {
+                    self.duplicate_copy(
+                        l,
+                        d,
+                        &msg,
+                        now.saturating_add(delay).saturating_add(extra),
+                    );
+                }
                 self.w.bytes.propagating += msg.bytes;
                 self.schedule(
                     at,
@@ -499,6 +507,31 @@ impl Kernel {
                 );
             }
         }
+    }
+
+    /// A private duplication: a second copy of `msg`, under a fresh transport sequence, arrives
+    /// at `at`. Its bytes count as sent once more.
+    fn duplicate_copy(&mut self, l: LinkIx, d: Dir, msg: &Message, at: Time) {
+        let mut copy = msg.clone();
+        let ch = &mut self.w.links[l].ch[d.index()];
+        ch.next_seq += 1;
+        copy.seq = ch.next_seq;
+        let mut rec = Record::new(RecordKind::MsgDuplicated, msg_subject(&copy));
+        rec.actor = Some(msg.sender);
+        rec.peer = Some(self.asset(msg.to));
+        rec.bytes = copy.bytes;
+        rec.cause = msg.cause;
+        copy.cause = Some(self.log(rec));
+        self.w.bytes.sent += copy.bytes;
+        self.w.bytes.propagating += copy.bytes;
+        self.schedule(
+            at,
+            Event::Arrive {
+                link: l,
+                dir: d,
+                msg: Box::new(copy),
+            },
+        );
     }
 
     /// The private injection that applies to a message, if any. Draws are keyed by sender and

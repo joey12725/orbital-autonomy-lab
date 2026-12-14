@@ -177,6 +177,7 @@ impl Kernel {
             }
             Event::Timer { node, id } => (self.node_owner(*node), *id as u64),
             Event::Apply { node, seq } => (self.node_owner(*node), *seq as u64),
+            Event::OpsApply { node, id } => (self.node_owner(*node), *id as u64),
         };
         let key = EventKey {
             time: at,
@@ -210,6 +211,7 @@ impl Kernel {
             Event::Arrive { link, dir, msg } => self.on_arrive(link, dir, *msg),
             Event::Timer { node, id } => self.on_timer(node, id),
             Event::Apply { node, seq } => self.on_apply(node, seq),
+            Event::OpsApply { node, id } => self.on_ops_apply(node, id),
         }
     }
 

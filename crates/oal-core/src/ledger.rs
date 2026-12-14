@@ -84,6 +84,15 @@ pub enum Subject {
     Fault {
         index: u32,
     },
+    /// A ground command by its command ID.
+    Command {
+        id: u64,
+    },
+    /// An incident by the node that declared it and its node-local ordinal.
+    Incident {
+        node: AssetId,
+        ordinal: u32,
+    },
 }
 
 /// Kinds of committed change.
@@ -140,6 +149,47 @@ pub enum RecordKind {
     LinkEnableChanged,
     ModeChanged,
     StorageOverflow,
+    /// The protective controller found a payload worker making no progress.
+    StallDetected,
+    /// Running work was stopped and its progress discarded.
+    AttemptAborted,
+    /// A recovery procedure changed phase. The outcome is the new phase.
+    ProcedureChanged,
+    /// A fresh independent measurement. The outcome is `Passed` or `Failed`.
+    Measurement,
+    /// A self-test finished. The outcome is `Passed` or `Failed`.
+    SelfTest,
+    /// A declared recovery was contradicted by a later detection.
+    FalseRecovery,
+    /// A node asked ground for review. Counted when raised, whether or not it can be delivered.
+    ReviewRequested,
+    /// Ground queued a command for transmission.
+    CommandQueued,
+    /// A command arrived at its target. One record per transport arrival.
+    CommandReceived,
+    /// The target rejected a command. The outcome carries the reason.
+    CommandRejected,
+    CommandAccepted,
+    CommandStarted,
+    CommandCompleted,
+    /// An independent measurement taken after completion confirmed the commanded state.
+    CommandVerified,
+    /// Ground updated its record of a command from a satellite report.
+    CommandStatusReceived,
+    /// A satellite sent a health summary.
+    HealthReported,
+    /// Ground received a health summary. `sampled` is the composition time.
+    HealthReceived,
+    /// A satellite sent its incident record.
+    IncidentReported,
+    IncidentReceived,
+    /// Ground's account of one item at the end of a contact. Outcome `Resolved` or `Unresolved`.
+    Reconciled,
+    NodeRebooted,
+    /// Work preserved across a reboot started again on a worker.
+    WorkRestarted,
+    /// A message was delivered twice; the copy carries a fresh transport sequence.
+    MsgDuplicated,
 }
 
 /// Why the fallback replaced a response.
@@ -171,6 +221,19 @@ pub enum Outcome {
     /// The chosen action no longer fitted the state and was rejected.
     Stale(Action),
     Status(ReplyStatus),
+    /// A measurement or self-test passed.
+    Passed,
+    Failed,
+    /// A command was rejected.
+    Rejected(crate::command::RejectReason),
+    /// A recovery procedure entered this phase.
+    Phase(crate::protect::ProcPhase),
+    /// A command's state as reported or recorded.
+    Command(crate::command::CmdState),
+    /// Reconciliation found the item terminal.
+    Resolved,
+    /// Reconciliation found the item unresolved.
+    Unresolved,
 }
 
 /// Resource changes attributed to the record.
@@ -313,6 +376,15 @@ fn canon_subject(s: &Subject, o: &mut Vec<u8>) {
             o.push(7);
             index.canon(o);
         }
+        Subject::Command { id } => {
+            o.push(8);
+            id.canon(o);
+        }
+        Subject::Incident { node, ordinal } => {
+            o.push(9);
+            node.canon(o);
+            ordinal.canon(o);
+        }
     }
 }
 
@@ -342,6 +414,22 @@ fn canon_outcome(x: &Outcome, o: &mut Vec<u8>) {
             o.push(10);
             o.push(*s as u8);
         }
+        Outcome::Passed => o.push(11),
+        Outcome::Failed => o.push(12),
+        Outcome::Rejected(r) => {
+            o.push(13);
+            o.push(*r as u8);
+        }
+        Outcome::Phase(p) => {
+            o.push(14);
+            o.push(*p as u8);
+        }
+        Outcome::Command(c) => {
+            o.push(15);
+            c.canon_into(o);
+        }
+        Outcome::Resolved => o.push(16),
+        Outcome::Unresolved => o.push(17),
     }
 }
 

@@ -217,6 +217,7 @@ impl Engine {
                 );
             }
         }
+        k.ops_start();
         k.change_dirty = true;
         k.stabilize()
     }
@@ -418,6 +419,16 @@ impl Engine {
     /// Energy a node has used, microjoules, as of its last load change.
     pub fn energy_used_uj(&self, asset: AssetId) -> Option<u64> {
         Some(self.k.w.nodes[self.k.ix_of(asset)?].loads.used_uj())
+    }
+
+    /// A node's operations state: mode, configuration generation, incidents and commands.
+    pub fn ops_of(&self, asset: AssetId) -> Option<&crate::ops::Ops> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].ops)
+    }
+
+    /// A ground station's operator records.
+    pub fn operator_book(&self, station: AssetId) -> Option<&crate::operator::OperatorBook> {
+        self.k.w.nodes[self.k.ix_of(station)?].ops.book.as_ref()
     }
 
     /// Checks the conservation and exclusivity invariants on the current state.

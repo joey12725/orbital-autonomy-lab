@@ -14,12 +14,17 @@
 //! | [`decision`] | Raising requests at the barrier, revalidation, fallback, application |
 //! | [`timers`] | Node-local timers |
 //! | [`loads`], [`power`], [`thermal`], [`ops`] | Load registry, energy, heat, mode and cells |
+//! | [`protect`] | The protective controller and the recovery procedure |
+//! | [`command`] | Ground commands: authority, age, generation and margin checks, lifecycle |
+//! | [`operator`] | Ground's operator records, satellite reports and reconciliation |
+//! | [`return_window`] | Reserved-slot plans for a return contact |
 //! | [`ledger`] | Records, the BLAKE3 chain, capture sinks |
 //! | [`engine`] | The public API |
 //!
 //! Ground validation lives in `ground`, keyed draws in [`rng`], zero-time cycle detection in
 //! `cycle`.
 
+pub mod command;
 pub mod comms;
 pub mod compute;
 mod cycle;
@@ -35,10 +40,13 @@ pub mod knowledge;
 pub mod ledger;
 pub mod loads;
 pub mod message;
+pub mod operator;
 pub mod ops;
 pub mod power;
+pub mod protect;
 pub mod protocol;
 pub mod record;
+pub mod return_window;
 pub mod rng;
 pub mod scenario;
 pub mod thermal;
