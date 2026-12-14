@@ -1,10 +1,19 @@
 //! `oal-judgment`: the native half of Experiment C (protocol OAL-CPU-01, section 4).
 //!
 //! ```text
-//! oal-judgment rows --items FILE --salts 0|1,2,3,4 [--rule SPEC]... [--threads N]
+//! oal-judgment rows --rstar SPEC --items FILE --salts 0|1,2,3,4 [--rule SPEC]... [--threads N]
 //!                   [--family FILE] --out FILE
+//! oal-judgment identity --rstar SPEC [--family FILE]
 //! oal-judgment manifest --parent P --cell LABEL [--family FILE]
 //! ```
+//!
+//! `--rstar` is the frozen `rstar` spec of `experiments/program/frozen/rstar.json`, passed by the
+//! caller without a default. This binary's `R*` is fixed at build time
+//! ([`judgment_gen::RSTAR`], `edf_pull`): it runs every continuation, it is every generated
+//! manifest's default policy and `R*age` (`edf_pull_age`) is its age extension. A different
+//! `--rstar` is refused before anything runs, so a re-selected `R*` can never be paired silently
+//! with `edf_pull` continuations and an `edf_pull`-based `R*age`. `identity` prints the binary's
+//! `R*`, the `R*age` base and the family digest as JSON (the caller records them in its freeze).
 //!
 //! `rows` reads `FILE`, one `PARENT CELL` pair per line (`CELL` is a cell label or `all`), and
 //! writes one JSON object per parent-cell to `--out`, in input order:
@@ -16,7 +25,7 @@
 //! - the focal choice of every `--rule` spec on that record (ablated specs see the projected
 //!   record, so an ablated fallback sees the same redacted input as its ranker);
 //! - for every valid candidate and every salt, the outcome of the episode run to the end with
-//!   that candidate at the focal decision and `R*` (`edf_pull`) everywhere else, including the
+//!   that candidate at the focal decision and `R*` (`--rstar`) everywhere else, including the
 //!   other requests of the focal barrier. Salt 0 is the parent's own future; salts above 0
 //!   re-key the hidden future draws (`Engine::reseed_future`) after the focal barrier.
 //!
@@ -33,7 +42,7 @@ use oal_contract::{
     Policy, Tensors, Time, Trigger,
 };
 use oal_core::{Boundary, Capture, Engine, JobId, Scenario};
-use oal_scenario::judgment_gen::{generate, Cell, JudgmentEpisode, JudgmentFamily};
+use oal_scenario::judgment_gen::{self, generate, Cell, JudgmentEpisode, JudgmentFamily};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,9 +50,43 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// The continuation policy everywhere except the focal decision.
-const RSTAR: &str = "edf_pull";
+/// The continuation policy everywhere except the focal decision: the generator's `R*`, which is
+/// also the base `R*age` extends (checked at compile time).
+const RSTAR: &str = judgment_gen::RSTAR;
+const _: () = assert!(const_str_eq(RSTAR, oal_policy::age::BASE));
 const TREATMENTS: [&str; 3] = ["full", "no_fresh", "no_msgs"];
+
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Refuses a frozen `R*` other than the one this binary runs.
+pub fn check_rstar(frozen: Option<&str>) -> Result<(), String> {
+    match frozen {
+        None => Err(format!(
+            "--rstar is required: pass the frozen `rstar` spec of experiments/program/frozen/rstar.json \
+             (this binary runs R* = `{RSTAR}`)"
+        )),
+        Some(s) if s == RSTAR => Ok(()),
+        Some(s) => Err(format!(
+            "the frozen R* is `{s}`, but oal-judgment runs R* = `{RSTAR}` (every continuation, the \
+             generated manifests' default policy and the base of R*age `{}`); refusing rather than \
+             mixing them. Rebuild the C construction for the new R* first",
+            oal_policy::age::NAME
+        )),
+    }
+}
 
 fn rstar() -> Box<dyn Policy> {
     oal_policy::by_name(RSTAR).expect("edf_pull is registered")
@@ -382,7 +425,7 @@ fn default_rules() -> Vec<String> {
         "local_only",
         "static_split",
         "greedy_pull",
-        "edf_pull",
+        RSTAR,
         "earliest_delivery",
         "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
     ]
@@ -458,6 +501,7 @@ fn run_rows(o: Opts) -> Result<(), String> {
         writeln!(file, "{r}").map_err(|e| e.to_string())?;
     }
     let stats = json!({
+        "rstar": RSTAR,
         "rows": rows.len(),
         "rejected": rejected,
         "episode_runs": runs,
@@ -474,8 +518,9 @@ fn run_rows(o: Opts) -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "usage: oal-judgment rows --items FILE --salts 0|1,2,3,4 [--rule SPEC]... [--threads N] \
-     [--family FILE] --out FILE\n       oal-judgment manifest --parent P --cell LABEL [--family FILE]"
+    "usage: oal-judgment rows --rstar SPEC --items FILE --salts 0|1,2,3,4 [--rule SPEC]... \
+     [--threads N] [--family FILE] --out FILE\n       oal-judgment identity --rstar SPEC \
+     [--family FILE]\n       oal-judgment manifest --parent P --cell LABEL [--family FILE]"
         .into()
 }
 
@@ -497,6 +542,7 @@ fn real_main(args: &[String]) -> Result<(), String> {
     let mut out = None;
     let mut parent = None;
     let mut cell = None;
+    let mut frozen_rstar = None;
     let mut it = args[1..].iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -518,11 +564,13 @@ fn real_main(args: &[String]) -> Result<(), String> {
             "--out" => out = Some(PathBuf::from(val()?)),
             "--parent" => parent = Some(val()?.parse::<u64>().map_err(|_| "bad --parent")?),
             "--cell" => cell = Some(val()?),
+            "--rstar" => frozen_rstar = Some(val()?),
             x => return Err(format!("unknown argument `{x}`\n{}", usage())),
         }
     }
     match cmd.as_str() {
         "rows" => {
+            check_rstar(frozen_rstar.as_deref())?;
             if rules.is_empty() {
                 rules = default_rules();
             }
@@ -540,6 +588,25 @@ fn real_main(args: &[String]) -> Result<(), String> {
                 out: out.ok_or("rows needs --out")?,
             })
         }
+        "identity" => {
+            check_rstar(frozen_rstar.as_deref())?;
+            let fam = JudgmentFamily::from_path(&family)?;
+            println!(
+                "{}",
+                json!({
+                    "binary": "oal-judgment",
+                    "rstar": RSTAR,
+                    "rstar_age_base": oal_policy::age::BASE,
+                    "rstar_age_grid": oal_policy::age::GRID_MILLI
+                        .iter()
+                        .map(|b| oal_policy::age::spec_name(*b))
+                        .collect::<Vec<_>>(),
+                    "family_digest": fam.digest,
+                    "family_path": family.display().to_string(),
+                })
+            );
+            Ok(())
+        }
         "manifest" => {
             let fam = JudgmentFamily::from_path(&family)?;
             let c = Cell::parse(&cell.ok_or("manifest needs --cell")?).ok_or("bad --cell")?;
@@ -555,6 +622,49 @@ fn real_main(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_frozen_rstar_other_than_the_binarys_is_refused_before_anything_runs() {
+        assert_eq!(RSTAR, oal_policy::age::BASE);
+        assert!(check_rstar(Some(RSTAR)).is_ok());
+        let e = check_rstar(Some("earliest_delivery")).unwrap_err();
+        assert!(
+            e.contains("earliest_delivery") && e.contains("edf_pull"),
+            "{e}"
+        );
+        assert!(check_rstar(None)
+            .unwrap_err()
+            .contains("--rstar is required"));
+        // `rows` refuses before it reads its (nonexistent) items file or writes anything.
+        let out = std::env::temp_dir().join("oal-judgment-never-written.jsonl");
+        for rstar in [None, Some("earliest_delivery")] {
+            let mut a = args(&["rows", "--items", "/nonexistent/items", "--out"]);
+            a.push(out.display().to_string());
+            if let Some(r) = rstar {
+                a.extend(args(&["--rstar", r]));
+            }
+            let e = real_main(&a).unwrap_err();
+            assert!(e.contains("--rstar") || e.contains("refusing"), "{e}");
+            assert!(!out.exists());
+        }
+        let e = real_main(&args(&["identity", "--rstar", "greedy_pull"])).unwrap_err();
+        assert!(e.contains("refusing"), "{e}");
+    }
+
+    #[test]
+    fn the_generated_manifest_decides_by_the_binarys_rstar() {
+        let fam = JudgmentFamily::prereg().unwrap();
+        let ep = generate(&fam, 300_003, fam.cells()[0]).unwrap();
+        assert!(
+            ep.text.contains(&format!("default = \"{RSTAR}\"")),
+            "{}",
+            ep.text
+        );
+    }
 
     #[test]
     fn a_cell_reaches_its_focal_decision_and_every_candidate_finishes() {

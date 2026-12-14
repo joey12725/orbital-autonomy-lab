@@ -7,7 +7,7 @@ use oal_contract::{to_json, to_tensors, Action, AssetId, Choice, LocalRecord, Ti
 use oal_core::ledger::{RecordKind, Subject};
 use oal_core::{Boundary, Capture, Engine, JobId};
 use oal_policy::ablation::project;
-use oal_scenario::judgment_gen::{generate, Cell, JudgmentEpisode, JudgmentFamily, FOCAL_ID};
+use oal_scenario::judgment_gen::{self, generate, Cell, JudgmentEpisode, JudgmentFamily, FOCAL_ID};
 use std::collections::BTreeMap;
 
 fn fam() -> JudgmentFamily {
@@ -15,7 +15,22 @@ fn fam() -> JudgmentFamily {
 }
 
 fn rstar(r: &LocalRecord) -> Choice {
-    oal_policy::by_name("edf_pull").unwrap().decide(r)
+    oal_policy::by_name(judgment_gen::RSTAR).unwrap().decide(r)
+}
+
+/// One `R*` for the whole construction: the generated manifests' default policy, the
+/// continuations (`oal-judgment` takes `judgment_gen::RSTAR`) and the base `R*age` extends.
+/// `oal-judgment --rstar` and `c_judgment` refuse a frozen `rstar` other than this one.
+#[test]
+fn the_construction_has_one_rstar_and_rstar_age_extends_it() {
+    assert_eq!(judgment_gen::RSTAR, oal_policy::age::BASE);
+    assert!(oal_policy::by_name(judgment_gen::RSTAR).is_some());
+    let f = fam();
+    for c in f.cells() {
+        let ep = generate(&f, 300_001, c).unwrap();
+        let want = format!("default = \"{}\"", judgment_gen::RSTAR);
+        assert!(ep.text.contains(&want), "{}: {}", c.label(), ep.text);
+    }
 }
 
 /// The engine at E's focal decision, the focal record and the role of each peer alias.

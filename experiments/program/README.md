@@ -12,6 +12,7 @@ One runner per experiment, all with the same arguments, environment and output l
 ```sh
 experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
 experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
+experiments/program/run_c.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment C, section 4 (pilot only)
 experiments/program/run_e.sh dev|eval [--workers N] [--parents N] [--arms SEL] [--max-rss-gb G]   # Experiment E
 experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment F, section 7
 ```
@@ -47,6 +48,7 @@ seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run not
 | --- | --- | --- |
 | `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
+| `run_c.sh` | `judgment_dev`, `judgment_eval`; demonstrations from `demonstrations` (`demo_seeds`) | `rstar_age_rows.jsonl` (dev), `demo_rows.jsonl`, `models/`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
 | `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `audit/`, `assembly-a/`, `freeze.json`, `dryrun.json`, `wall.json` |
 
@@ -219,6 +221,32 @@ out of the inference.
 `crates/oal-scenario/src/incident_gen.rs`, the rules `crates/oal-policy/src/held.rs`, the
 scorer `crates/oal-eval/src/endurance.rs`. Its success definition scores all offered value
 (condition 1), not the split cohort.
+
+## Experiment C (judgment about stale messages): pilot only
+
+`run_c.sh dev [--parents N] [--demo-parents N] [--train-seeds a,b,c] [--epochs E]` refits
+R*_age on the 128 `judgment_dev` parents × 8 cells and rewrites `frozen/rstar_age.json` (with
+the family digest and the `oal-judgment` binary's sha256), builds a private demonstration set
+(4,096 `demo_seeds` parents by default, one judgment focal decision each, four salts), trains
+the three information treatments × seeds 2101-2103, picks one threshold triple per treatment on
+the validation parents, and evaluates 15 policies on the first N development parents.
+`run_c.sh eval [--tier 1024|512|256]` does the same on `judgment_eval` from a clean committed
+tree, with the registered seeds, 60 epochs and the default 4,096 demonstration parents only, and
+refuses a stale `rstar_age.json` (another family digest, binary or R*: rerun `dev` and commit).
+Both read R* from `frozen/rstar.json` without a default, pass it to `oal-judgment` as
+`--rstar`, and refuse any R* but `edf_pull`, the rule C's construction runs in every
+continuation and builds R*_age on. Code: `python/oal/program/c_judgment.py`,
+`crates/oal-cli/src/bin/oal-judgment.rs`, `crates/oal-scenario/src/judgment_gen.rs`,
+`crates/oal-policy/src/age.rs`. **What the verdict can be.** Development output is
+"development only". Every evaluation output is a **pilot** (`study_status = "pilot"` on every
+policy row, table and the report): section 4 trains the rankers on identical 3,584 decisions of
+the frozen, audited Experiment F corpus with a judgment stratum, which does not exist yet (F
+ruling 6, deviation log entries 54-55), and tiers 512 and 256 are pilots in any case. The
+verdict therefore names its blockers and never states "evidence for useful judgment", "no
+evidence for useful judgment" or a ruled-out five-point advantage as a result; those readings
+become reachable only when `verdict()` is given the provenance of that F corpus. The models and
+thresholds are fitted inside the run that scores them, before any evaluation row exists;
+`manifest.json` records their hashes, the binary, the family digest and the frozen rule files.
 
 ## Experiment E (battery storage and thermal limits on the 96-node parent)
 

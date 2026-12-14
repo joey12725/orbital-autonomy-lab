@@ -146,10 +146,229 @@ def test_verdicts_refuse_development_and_reduced_tiers():
     assert not ev["parts"]["c2_lower_above_zero"]
     assert not ev["useful_judgment"]
     ok = {"a": True}
-    assert c.verdict("dev", 1024, ev, ok).startswith("development only")
-    assert c.verdict("eval", 256, ev, ok).startswith("pilot")
-    assert c.verdict("eval", 1024, ev, {"a": False}).startswith("no mechanism verdict")
-    assert c.verdict("eval", 1024, ev, ok).startswith("beneficial overall")
+    f = _f_corpus()
+    assert c.verdict("dev", 1024, ev, ok, f).startswith("development only")
+    assert c.verdict("eval", 256, ev, ok, f).startswith("pilot")
+    assert c.verdict("eval", 1024, ev, {"a": False}, f).startswith("no mechanism verdict")
+    assert c.verdict("eval", 1024, ev, ok, f).startswith("beneficial overall")
+
+
+def _f_corpus(**over):
+    """A training-corpus provenance that meets section 4 (a fixture: no such corpus exists)."""
+    d = {
+        "source": c.F_CORPUS_SOURCE,
+        "f_corpus_manifest_sha256": "ab" * 32,
+        "f_production": True,
+        "f_audited": True,
+        "f_judgment_stratum": True,
+        "training_decisions": c.REGISTERED_TRAINING_DECISIONS,
+    }
+    return d | over
+
+
+def _strong_evidence():
+    names = sorted(
+        (
+            "c1_full_minus_rule_weighted",
+            "c2_full_minus_no_fresh_weighted",
+            "c3_full_minus_no_msgs_weighted",
+            "c4_full_minus_rule_stale_misleading",
+            "c5_advantage_stale_misleading_minus_fresh_accurate",
+        )
+    )
+    return c.evidence({k: {"estimate": 6.0, "lower": 1.0, "upper": 11.0} for k in names}, 0)
+
+
+def test_a_full_tier_without_the_frozen_f_corpus_is_a_pilot_not_a_verdict():
+    """judgment-1: F ruling 6 and deviation 54 make C a pilot unless its rankers were trained
+    on the frozen, audited F corpus with a judgment stratum, whatever the number of parents."""
+    ev = _strong_evidence()
+    assert ev["useful_judgment"]
+    ok = {"a": True}
+    private = c.private_corpus(4096, {"train": 2887, "dev": 603, "test": 606})
+    for corpus in (private, None, {}):
+        v = c.verdict("eval", c.FULL_EVAL_PARENTS, ev, ok, corpus)
+        assert v.startswith("pilot") and "no confirmatory verdict" in v, v
+    assert "Experiment F corpus" in c.verdict("eval", 1024, ev, ok, private)
+    for over in (
+        {"f_production": False},
+        {"f_audited": False},
+        {"f_judgment_stratum": False},
+        {"f_corpus_manifest_sha256": None},
+        {"training_decisions": 2887},
+    ):
+        assert c.verdict("eval", 1024, ev, ok, _f_corpus(**over)).startswith("pilot"), over
+    assert c.verdict("eval", 1024, ev, ok, _f_corpus()).startswith("evidence for useful")
+    # The study status of every row and table follows the same rule.
+    for split, n in (("dev", 128), ("eval", 1024), ("eval", 256)):
+        assert c.study_status(split, n, private) == "pilot"
+    assert c.study_status("dev", 128, _f_corpus()) == "development"
+    assert c.study_status("eval", 512, _f_corpus()) == "pilot"
+    assert c.study_status("eval", 1024, _f_corpus()) == "scored"
+
+
+def _synthetic_run(n_parents=12):
+    """Synthetic eval rows and policy rows (fixtures; no result): the ranker gains in stale
+    misleading cells."""
+    menu = ["run_local", "offer:D", "offer:F", "defer"]
+    rules = {c.age_spec(b): (1 if b else 2) for b in c.AGE_GRID_MILLI}
+    rules |= {"edf_pull": 2, "local_only": 0, "greedy_pull": 1}
+    rows, prows = [], []
+    rng = np.random.default_rng(1)
+    for p in range(n_parents):
+        for cell in c.CELLS:
+            age, adv, act = c.parse_cell(cell)
+            shares = [0.7, 0.8 + 0.05 * (not act), 0.75 + 0.1 * act, 0.6]
+            r = _row(300000 + p, cell, rules, shares, menu)
+            r["focal"]["record_digest"] = {
+                "full": f"{age}{adv}",
+                "no_fresh": f"{adv}",
+                "no_msgs": f"{age}",
+            }
+            rows.append(r)
+            for name in ("rstar_age", "local_only"):
+                prows.append(c._policy_row(r, name, None, None, r["rules"][c.age_spec(500)]))
+            for t in c.TREATMENTS:
+                for seed in (2101, 2102):
+                    pick = 1 + int(rng.random() < 0.5)
+                    prows.append(c._policy_row(r, f"ranker_{t}", t, seed, pick))
+    return rows, prows
+
+
+def _synthetic_analysis(split="eval", corpus=None):
+    rows, prows = _synthetic_run()
+    corpus = corpus or c.private_corpus(4096, {"train": 2887, "dev": 603, "test": 606})
+    th = {
+        t: {
+            "std_max": 0.025,
+            "margin_min": 0.0,
+            "trouble_max": 0.1,
+            "mean_share": 0.9,
+            "violations": 0,
+            "fallback_rate": 0.0,
+        }
+        for t in c.TREATMENTS
+    }
+    extra = {"rstar_age": c.age_comparison(rows, "edf_pull")}
+    return c.analyse(
+        rows, prows, split, "rstar_age", {}, th, [], {"decisions": 0}, {"threads": 1}, extra, corpus
+    )
+
+
+def test_every_table_reads_pilot_and_the_report_says_what_the_rankers_were_trained_on():
+    """judgment-1 and judgment-2: the analysis and report.md label every table pilot, describe
+    the private demonstration set as such (never as the protocol's demonstrations) and say the
+    scored run trains its own models and thresholds."""
+    for split in ("eval", "dev"):
+        a = _synthetic_analysis(split)
+        assert a["study_status"] == "pilot"
+        assert a["training_corpus"]["source"] == c.PRIVATE_SOURCE and a["corpus_blockers"]
+        for name in (
+            "contrasts",
+            "contrasts_equal_value",
+            "contrasts_uniform_cells",
+            "policies",
+            "equal_value_policies",
+            "per_seed",
+            "thresholds",
+        ):
+            assert a[name] and all(v["study_status"] == "pilot" for v in a[name].values()), name
+        assert a["headroom"]["study_status"] == "pilot"
+        text = c.render(a)
+        assert "protocol's demonstrations" not in text and "protocol run" not in text
+        assert "study_status: **pilot**" in text
+        assert "private Experiment C demonstration set" in text
+        assert "3,584" in text and "F ruling 6" in text
+        assert "trained and chosen inside this run" in text and "manifest.json" in text
+        assert "pilot reading, not a confirmatory result" in text
+        table_rows = [
+            ln
+            for ln in text.splitlines()
+            if ln.startswith("| ") and not ln.startswith(("| Contrast |", "| Policy |", "| Spec |"))
+        ]
+        assert table_rows and all(ln.endswith("| pilot |") for ln in table_rows)
+    assert _synthetic_analysis("eval")["verdict"].startswith("pilot: rankers not trained")
+
+
+def test_the_eval_guard_does_not_call_the_private_set_the_protocols():
+    with pytest.raises(SystemExit) as e:
+        c.main(["run", "--split", "eval", "--out", "x", "--bin", "x", "--demo-parents", "64"])
+    msg = str(e.value)
+    assert "protocol's demonstrations" not in msg
+    assert "private demonstration set" in msg and "pilot" in msg
+
+
+def _identity(**over):
+    return {"sha256": "b" * 64, "rstar": "edf_pull", "family_digest": "f" * 64} | over
+
+
+def test_frozen_rstar_age_records_family_and_binary_and_eval_refuses_a_stale_one(tmp_path):
+    """judgment-2: rstar_age.json binds R*age to the family digest, the binary and R*; the
+    held-out split refuses one refitted with another, or one that records neither."""
+    rows, _ = _synthetic_run(2)
+    comp = c.age_comparison(rows, "edf_pull")
+    path = tmp_path / "rstar_age.json"
+    d = c.freeze_age(comp, "rows", _identity(), path)
+    assert d["family_digest"] == "f" * 64 and d["binary"]["sha256"] == "b" * 64
+    assert d["rstar"] == "edf_pull"
+    assert c.load_frozen_age(path, _identity(), "edf_pull")["rstar_age"] == comp["selected"]
+    for ident, rstar, what in (
+        (_identity(family_digest="0" * 64), "edf_pull", "family_digest"),
+        (_identity(sha256="c" * 64), "edf_pull", "binary sha256"),
+        (_identity(), "greedy_pull", "rstar"),
+    ):
+        with pytest.raises(c.Refused, match=what):
+            c.load_frozen_age(path, ident, rstar)
+    # A freeze from before this record (the committed file until the next dev run) is stale.
+    old = {k: v for k, v in d.items() if k not in ("family_digest", "binary", "rstar")}
+    path.write_text(__import__("json").dumps(old))
+    with pytest.raises(c.Refused, match="stale"):
+        c.load_frozen_age(path, _identity(), "edf_pull")
+    assert c.load_frozen_age(path)["rstar_age"] == comp["selected"]  # development reads it
+
+
+def test_the_run_manifest_hashes_the_models_and_the_thresholds(tmp_path):
+    """judgment-2: manifest.json records every model file's and the threshold triples' hashes,
+    written before evaluation, and the training corpus."""
+    (tmp_path / "models").mkdir()
+    files = {}
+    for t in c.TREATMENTS:
+        f = tmp_path / "models" / f"ranker_{t}_s2101.pt"
+        f.write_bytes(t.encode())
+        files[f"ranker_{t}_s2101"] = f
+    (tmp_path / "demo_rows.jsonl").write_text("{}\n")
+    th = {t: {"std_max": 0.025, "margin_min": 0.0, "trouble_max": 0.1} for t in c.TREATMENTS}
+    corpus = c.private_corpus(64, {"train": 40, "dev": 12, "test": 12})
+    age = {"rstar_age": "edf_pull_age[b=0.5]", "family_digest": "f" * 64, "binary": {}}
+    m = c.run_manifest("dev", "pilot", _identity(), age, corpus, tmp_path, files, th, {})
+    assert m["schema"] == c.MANIFEST_SCHEMA and m["study_status"] == "pilot"
+    assert m["trained_in_run"] and m["fitted_before_evaluation"]
+    assert m["training_corpus"]["source"] == c.PRIVATE_SOURCE
+    for k, f in files.items():
+        assert m["models"][k]["sha256"] == c.file_sha256(f)
+    assert m["thresholds_sha256"] == c.thresholds_sha256(th)
+    th2 = th | {"full": th["full"] | {"std_max": 0.05}}
+    assert c.thresholds_sha256(th2) != m["thresholds_sha256"]
+    assert m["binary"]["sha256"] == "b" * 64 and m["frozen_rstar"]["rstar"] == "edf_pull"
+    c.write_manifest(tmp_path, m)
+    assert (tmp_path / "manifest.json").is_file()
+
+
+def test_a_frozen_rstar_other_than_the_constructions_is_refused(tmp_path, monkeypatch):
+    """judgment-3: C reads R* without a default and refuses one its construction (continuations,
+    manifest default, R*age base) does not run."""
+    import json
+
+    d = json.loads(c.FROZEN_RSTAR.read_text())
+    assert c.load_frozen_rstar()["rstar"] == c.AGE_BASE == "edf_pull"
+    d["rstar"] = "earliest_delivery"
+    p = tmp_path / "rstar.json"
+    p.write_text(json.dumps(d))
+    monkeypatch.setattr(c, "FROZEN_RSTAR", p)
+    with pytest.raises(c.Refused, match="earliest_delivery"):
+        c.rule_specs()
+    with pytest.raises(c.Refused, match="earliest_delivery"):
+        c.load_frozen_rstar()
 
 
 def _binary() -> Path | None:
@@ -179,6 +398,7 @@ def native_rows(tmp_path_factory):
 def test_native_rows_pass_the_forbidden_change_checks(native_rows):
     rows, _, stats = native_rows
     assert stats["rejected"] == 0 and stats["rows"] == 16
+    assert stats["rstar"] == "edf_pull"
     assert all(c.ablation_validity(rows).values())
     for r in rows:
         assert r["focal"]["trigger"] == "Release"
@@ -221,3 +441,23 @@ def test_headroom_orders_the_information_levels(native_rows):
     eps = 1e-12
     assert h["oracle"] + eps >= h["information_optimal"] >= h["age_blind"] - eps
     assert h["age_blind"] + eps >= h["message_blind"]
+
+
+def test_the_binary_reports_its_identity_and_refuses_another_rstar(tmp_path, native_rows):
+    """judgment-3 (native): `oal-judgment` takes the frozen R* as --rstar and refuses any rule
+    it does not run, before writing a row; `identity` gives the family digest recorded in
+    rstar_age.json (judgment-2)."""
+    import subprocess
+
+    _, _, stats = native_rows
+    b = _binary()
+    ident = c.binary_identity(b, "edf_pull")
+    assert ident["rstar"] == ident["rstar_age_base"] == "edf_pull"
+    assert ident["family_digest"] == stats["family_digest"]
+    assert ident["sha256"] == c.file_sha256(b)
+    with pytest.raises(c.Refused, match="earliest_delivery"):
+        c.binary_identity(b, "earliest_delivery")
+    out = tmp_path / "never.jsonl"
+    with pytest.raises(subprocess.CalledProcessError):
+        c.run_rows(b, [(300000, "all")], [0], 1, out, rstar="earliest_delivery")
+    assert not out.exists()

@@ -66,6 +66,13 @@ use std::path::{Path, PathBuf};
 /// The generator name in a family manifest.
 pub const GENERATOR: &str = "judgment";
 
+/// The strongest rule `R*` this construction is built for: every generated manifest's default
+/// policy (so every role but E's focal choice decides by it), and the rule `oal-judgment` runs
+/// every continuation with. It must equal the frozen `rstar` of
+/// `experiments/program/frozen/rstar.json`; `oal-judgment --rstar` and
+/// `oal.program.c_judgment` refuse to run when it does not, rather than disagree silently.
+pub const RSTAR: &str = "edf_pull";
+
 /// The engine's work quantum at a 60 s reference service time: one micro-unit of work.
 const QUANTUM_US: i64 = 60;
 
@@ -767,7 +774,7 @@ pub fn generate(
     // Every role decides by the frozen R*; the experiment takes over E's focal decision only.
     writeln!(
         w,
-        "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"edf_pull\"\nfallback = \"defer\"\ndelay_s = {}\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n",
+        "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"{RSTAR}\"\nfallback = \"defer\"\ndelay_s = {}\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n",
         secs_us(delay_us)
     )
     .expect("write");

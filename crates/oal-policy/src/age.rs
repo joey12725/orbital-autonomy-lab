@@ -30,6 +30,11 @@ use oal_contract::{Action, Candidate, Choice, Dur, LocalRecord, Policy, Time};
 /// The base name of the age-tuned rule.
 pub const NAME: &str = "edf_pull_age";
 
+/// The rule `R*_age` extends: `edf_pull_age[b=0]` is this rule decision for decision. `R*_age`
+/// is the age extension of the frozen `R*` only while the frozen `rstar` is this spec;
+/// `oal-judgment` and `oal.program.c_judgment` refuse any other.
+pub const BASE: &str = "edf_pull";
+
 /// The age at which the penalty reaches its full size.
 pub const FULL_AGE: Dur = Dur::secs(90);
 

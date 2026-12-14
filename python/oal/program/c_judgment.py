@@ -36,8 +36,25 @@ Stages (each timed, every number labelled ``simulated`` or ``measured``):
    ten-bin calibration with ``targets="fraction"`` and ``continuations=4``, individual-outcome
    Brier scores and split-share prediction error.
 
-Development output is labelled development and never carries a verdict. An evaluation run on
-fewer than 1,024 parents is a pilot.
+Development output is labelled development and never carries a verdict.
+
+**Every run of this module is a pilot.** Section 4 trains the rankers on the shared dataset of
+Experiment F: identical 3,584 training decisions of the frozen, audited F corpus with a judgment
+stratum (the F training provision). That stratum does not exist yet, so the rankers here are
+trained on a private demonstration set (stage 2: ``demo_seeds``, one judgment focal decision per
+parent, no ordinary strata). Under F ruling 6 and deviation 54 a C run without the full audited
+F corpus is a pilot whatever its size: :func:`verdict` takes the training-corpus provenance
+(:func:`private_corpus`) and returns ``pilot`` unless :func:`corpus_blockers` is empty, and every
+policy row and every table carries ``study_status = "pilot"`` (:func:`study_status`). An
+evaluation run on fewer than 1,024 parents is a pilot too.
+
+The rankers and thresholds are fitted inside the run that scores them (stages 2-4, on
+demonstration parents, before any evaluation row exists); they are not loaded from an earlier
+freeze. ``manifest.json`` records their hashes with the binary, the family digest and the frozen
+rule files. ``R*`` is read from ``frozen/rstar.json`` without a default and must be the rule
+``oal-judgment`` runs (``edf_pull``, :data:`AGE_BASE`): it is passed to the binary as
+``--rstar``, and both refuse a different one. ``rstar_age.json`` records the family digest and
+the binary identity it was refitted with; the evaluation split refuses a stale one.
 """
 
 from __future__ import annotations
@@ -51,7 +68,7 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -64,9 +81,13 @@ from oal.stats.paired import bootstrap_means, percentile_interval
 
 SCHEMA = "oal.program.c/1"
 AGE_SCHEMA = "oal.program.c.rstar_age/1"
+MANIFEST_SCHEMA = "oal.program.c.manifest/1"
+RSTAR_SCHEMA = "oal.program.a.rstar/1"
 REPO = Path(__file__).resolve().parents[3]
 FROZEN_RSTAR = REPO / "experiments" / "program" / "frozen" / "rstar.json"
 FROZEN_AGE = REPO / "experiments" / "program" / "frozen" / "rstar_age.json"
+# Passed to oal-judgment explicitly, so a binary built in another checkout never reads its own.
+FAMILY = REPO / "scenarios" / "families" / "prereg-c-judgment.toml"
 
 RESAMPLES = 50_000
 BOOT_SEED = 20261214
@@ -84,6 +105,20 @@ DEMO_SALTS = (1, 2, 3, 4)
 FULL_EVAL_PARENTS = 1024
 TIERS = (1024, 512, 256)
 DEFAULT_DEMO_PARENTS = 4096
+# The rule oal-judgment runs everywhere but the focal choice, and the base R*age extends
+# (oal_scenario::judgment_gen::RSTAR, oal_policy::age::BASE).
+AGE_BASE = "edf_pull"
+# Section 4 / the F training provision: all C treatments train on these many identical
+# decisions of the frozen, audited Experiment F corpus.
+REGISTERED_TRAINING_DECISIONS = 3584
+F_CORPUS_SOURCE = "f_frozen_corpus"
+PRIVATE_SOURCE = "c_private_demonstrations"
+
+
+class Refused(ValueError):
+    """A run this module will not start: a frozen input disagrees with the binary or is stale."""
+
+
 RULES = ("local_only", "static_split", "greedy_pull", "rstar_age", "earliest_delivery")
 AGES = (2, 90)
 
@@ -143,8 +178,26 @@ def demo_cell(parent: int) -> str:
 # ----- native rows ------------------------------------------------------------------------
 
 
+def load_frozen_rstar(path: Path | None = None) -> dict:
+    """The frozen ``R*`` record, read without a default. Refuses a record whose ``rstar`` is not
+    the rule the C construction and ``oal-judgment`` are built on (:data:`AGE_BASE`): the
+    continuations, the generated manifests' default policy and ``R*age`` would otherwise
+    silently stay ``edf_pull`` while the comparator is labelled from the file."""
+    path = Path(path) if path is not None else FROZEN_RSTAR
+    d = json.loads(path.read_text())
+    if d.get("schema") != RSTAR_SCHEMA or not isinstance(d.get("rstar"), str):
+        raise Refused(f"{path}: expected schema {RSTAR_SCHEMA} with an `rstar` spec")
+    if d["rstar"] != AGE_BASE:
+        raise Refused(
+            f"{path}: the frozen R* is `{d['rstar']}`, but Experiment C's construction runs "
+            f"`{AGE_BASE}` in every continuation and builds R*age on it; refusing rather than "
+            "mixing them (rebuild the C construction for the new R* first)"
+        )
+    return d
+
+
 def rule_specs(rstar_age: str | None = None) -> list[str]:
-    frozen = json.loads(FROZEN_RSTAR.read_text())
+    frozen = load_frozen_rstar()
     specs = ["local_only", "static_split", "greedy_pull", frozen["rstar"], "earliest_delivery"]
     specs.append(frozen["resource_aware"])
     for b in AGE_GRID_MILLI:
@@ -169,14 +222,21 @@ def run_rows(
     threads: int,
     out: Path,
     rules: Sequence[str] | None = None,
+    rstar: str | None = None,
 ) -> tuple[list[dict], dict]:
-    """Runs ``oal-judgment rows`` and loads its output and measured cost."""
+    """Runs ``oal-judgment rows`` with the frozen ``R*`` (``--rstar``) and loads its output and
+    measured cost."""
+    rstar = rstar if rstar is not None else load_frozen_rstar()["rstar"]
     out.parent.mkdir(parents=True, exist_ok=True)
     items_path = out.with_suffix(".items")
     items_path.write_text("".join(f"{p} {c}\n" for p, c in items))
     cmd = [
         str(binary),
         "rows",
+        "--rstar",
+        rstar,
+        "--family",
+        str(FAMILY),
         "--items",
         str(items_path),
         "--salts",
@@ -193,8 +253,27 @@ def run_rows(
     wall = time.perf_counter() - t0
     rows = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
     stats = json.loads(Path(str(out) + ".stats.json").read_text())
+    if stats.get("rstar") != rstar:
+        raise RuntimeError(f"{binary} ran R* {stats.get('rstar')!r}, not the frozen {rstar!r}")
     stats["process_wall_s"] = wall
     return rows, stats
+
+
+def binary_identity(binary: Path, rstar: str) -> dict:
+    """``oal-judgment identity``: the binary's R*, the R*age base and the family digest, with the
+    binary's sha256. The binary refuses a frozen R* other than its own."""
+    r = subprocess.run(
+        [str(binary), "identity", "--rstar", rstar, "--family", str(FAMILY)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        raise Refused(r.stderr.strip() or f"{binary} identity failed ({r.returncode})")
+    ident = json.loads(r.stdout)
+    if ident.get("rstar") != rstar or ident.get("rstar_age_base") != rstar:
+        raise Refused(f"{binary}: R* {ident.get('rstar')!r} is not the frozen {rstar!r}")
+    return {"sha256": file_sha256(binary), "family_sha256": file_sha256(FAMILY), **ident}
 
 
 def file_sha256(path: Path) -> str:
@@ -293,13 +372,20 @@ def age_comparison(rows: Sequence[Mapping], rstar: str) -> dict:
     }
 
 
-def freeze_age(comparison: Mapping, rows_sha: str, path: Path = FROZEN_AGE) -> dict:
+def freeze_age(
+    comparison: Mapping, rows_sha: str, identity: Mapping, path: Path = FROZEN_AGE
+) -> dict:
+    """Freezes R*age with the comparison, the R* it extends, the family digest and the identity
+    (sha256) of the ``oal-judgment`` binary that produced the rows."""
     d = {
         "schema": AGE_SCHEMA,
         "protocol": "OAL-CPU-01",
         "evidence": "simulated",
         "seeds": {"namespace": "judgment_dev", "count": comparison["parents"]},
         "rstar_age": comparison["selected"],
+        "rstar": comparison["rstar"],
+        "family_digest": identity["family_digest"],
+        "binary": {"name": "oal-judgment", "sha256": identity["sha256"]},
         "comparison": comparison,
         "rows_sha256": rows_sha,
     }
@@ -307,10 +393,39 @@ def freeze_age(comparison: Mapping, rows_sha: str, path: Path = FROZEN_AGE) -> d
     return d
 
 
-def load_frozen_age(path: Path = FROZEN_AGE) -> dict:
+def load_frozen_age(
+    path: Path = FROZEN_AGE, identity: Mapping | None = None, rstar: str | None = None
+) -> dict:
+    """The frozen R*age. With ``identity`` (the evaluation split), refuses a stale freeze: one
+    that records no family digest or binary identity, or whose R*, family digest or binary differ
+    from the ones about to be scored."""
     d = json.loads(Path(path).read_text())
     if d.get("schema") != AGE_SCHEMA or not isinstance(d.get("rstar_age"), str):
-        raise ValueError(f"{path}: expected schema {AGE_SCHEMA} with an `rstar_age` spec")
+        raise Refused(f"{path}: expected schema {AGE_SCHEMA} with an `rstar_age` spec")
+    if identity is None:
+        return d
+    frozen = {
+        "rstar": d.get("rstar"),
+        "family_digest": d.get("family_digest"),
+        "binary sha256": (d.get("binary") or {}).get("sha256"),
+    }
+    now = {
+        "rstar": rstar,
+        "family_digest": identity.get("family_digest"),
+        "binary sha256": identity.get("sha256"),
+    }
+    missing = [k for k, v in frozen.items() if not v]
+    if missing:
+        raise Refused(
+            f"{path} is stale: it records no {', '.join(missing)}; rerun run_c.sh dev to refit "
+            "and freeze R*age with this binary and family, and commit it"
+        )
+    changed = [f"{k} {frozen[k]} -> {now[k]}" for k in frozen if frozen[k] != now[k]]
+    if changed:
+        raise Refused(
+            f"{path} is stale: R*age was refitted with a different {'; '.join(changed)}; "
+            "rerun run_c.sh dev and commit the refreeze before a held-out run"
+        )
     return d
 
 
@@ -506,6 +621,7 @@ class PolicyRow:
     hard_violations: int
     fallback: bool = False
     reason: str = ""
+    study_status: str = ""
 
 
 def evaluate_rules(rows: Sequence[Mapping], specs: Mapping[str, str]) -> list[PolicyRow]:
@@ -657,11 +773,75 @@ def evidence(ci: Mapping[str, Mapping], hard: int) -> dict:
     return {"parts": parts, "useful_judgment": all(parts.values()), "c1_reading": c1_reading}
 
 
-def verdict(split: str, parents: int, ev: Mapping, validity: Mapping) -> str:
+def private_corpus(demo_parents: int, split_sizes: Mapping[str, int]) -> dict:
+    """Provenance of the training corpus this module builds itself (stage 2): a private
+    demonstration set, not the frozen Experiment F corpus."""
+    return {
+        "source": PRIVATE_SOURCE,
+        "description": (
+            f"private Experiment C demonstration set: {demo_parents} demonstration parents "
+            "(demo_seeds), one judgment focal decision each, cell drawn with the section 4 "
+            "weights; no ordinary strata; generated and trained inside this run"
+        ),
+        "demo_parents": int(demo_parents),
+        "decisions": {k: int(v) for k, v in split_sizes.items()},
+        "training_decisions": int(split_sizes.get("train", 0)),
+        "registered_training_decisions": REGISTERED_TRAINING_DECISIONS,
+        "f_corpus_manifest_sha256": None,
+        "f_production": False,
+        "f_audited": False,
+        "f_judgment_stratum": False,
+    }
+
+
+def corpus_blockers(corpus: Mapping | None) -> list[str]:
+    """Why the training corpus does not support a confirmatory C verdict (empty when it does):
+    section 4 and the F training provision require the rankers to be trained on identical
+    3,584 decisions of the frozen, audited, production Experiment F corpus with a judgment
+    stratum; F ruling 6 and deviation 54 make C a pilot otherwise."""
+    if not corpus:
+        return ["no training-corpus provenance"]
+    if corpus.get("source") != F_CORPUS_SOURCE:
+        src = corpus.get("source", "an unknown corpus")
+        return [
+            f"rankers not trained on the frozen, audited Experiment F corpus (trained on {src})"
+        ]
+    out = []
+    if not corpus.get("f_corpus_manifest_sha256"):
+        out.append("no F corpus manifest hash")
+    if corpus.get("f_production") is not True:
+        out.append("F corpus is not at production status")
+    if corpus.get("f_audited") is not True:
+        out.append("F corpus is not audited")
+    if corpus.get("f_judgment_stratum") is not True:
+        out.append("F corpus has no judgment stratum")
+    if corpus.get("training_decisions") != REGISTERED_TRAINING_DECISIONS:
+        out.append(
+            f"{corpus.get('training_decisions')} training decisions, not "
+            f"{REGISTERED_TRAINING_DECISIONS}"
+        )
+    return out
+
+
+def study_status(split: str, parents: int, corpus: Mapping | None) -> str:
+    """``pilot`` whenever the training corpus is not the frozen F corpus or a held-out run is
+    below the full tier; otherwise ``development`` or ``scored``."""
+    if corpus_blockers(corpus) or (split == "eval" and parents < FULL_EVAL_PARENTS):
+        return "pilot"
+    return "scored" if split == "eval" else "development"
+
+
+def verdict(split: str, parents: int, ev: Mapping, validity: Mapping, corpus: Mapping) -> str:
     if split != "eval":
         return "development only: no verdict on development seeds"
+    why = corpus_blockers(corpus)
     if parents < FULL_EVAL_PARENTS:
-        return f"pilot: {parents} of {FULL_EVAL_PARENTS} held-out parents, no confirmatory verdict"
+        why.append(f"{parents} of {FULL_EVAL_PARENTS} held-out parents")
+    if why:
+        return (
+            f"pilot: {'; '.join(why)}; no confirmatory verdict "
+            "(F ruling 6, deviation log entries 54-55)"
+        )
     if not all(validity.values()):
         bad = ", ".join(k for k, v in validity.items() if not v)
         return f"no mechanism verdict: {bad}"
@@ -808,10 +988,31 @@ def summarize_policies(tab, parents) -> dict:
     return out
 
 
+def _stamp(table: Mapping[str, Any], status: str) -> dict[str, Any]:
+    """A copy of a table keyed by row name with ``study_status`` in every row (a mapping).
+    Copies, so the inputs (thresholds, threshold tables hashed in the manifest) stay as they
+    were."""
+    return {
+        k: ({**v, "study_status": status} if isinstance(v, Mapping) else v)
+        for k, v in table.items()
+    }
+
+
 def analyse(
-    rows, prows, split, rule_name, models, thresholds, test_rows, demo_rows_k, timings, extra
+    rows,
+    prows,
+    split,
+    rule_name,
+    models,
+    thresholds,
+    test_rows,
+    demo_rows_k,
+    timings,
+    extra,
+    corpus,
 ) -> dict:
     parents = sorted({int(r["parent"]) for r in rows})
+    status = study_status(split, len(parents), corpus)
     hard = int(sum(p.hard_violations for p in prows))
     tab = _table(prows, "share")
     eq = _table(prows, "equal_share")
@@ -824,6 +1025,9 @@ def analyse(
     validity = {
         **ablation_validity(rows),
         "age_capable_comparator": bool(extra["rstar_age"]["age_capable"]),
+        "zero_penalty_reproduces_rstar": bool(
+            extra["rstar_age"].get("zero_penalty_reproduces_rstar", False)
+        ),
         "all_five_contrasts": len(ci) == 5,
         "complete_matrix": all(len(by) == len(parents) for by in tab.values()),
     }
@@ -835,9 +1039,19 @@ def analyse(
         if test_rows
         else {}
     )
+    per_seed_tab = _stamp(per_seed(prows, rule_name, parents), status)
+    ci, eq_ci, uni_ci = (_stamp(x, status) for x in (ci, eq_ci, uni_ci))
+    thresholds = _stamp(thresholds, status)
+    policies = _stamp(summarize_policies(tab, parents), status)
+    eq_policies = _stamp(summarize_policies(eq, parents), status)
+    head = headroom(rows)
+    head["study_status"] = status
     return {
         "schema": SCHEMA,
         "protocol": "OAL-CPU-01 section 4",
+        "study_status": status,
+        "training_corpus": dict(corpus),
+        "corpus_blockers": corpus_blockers(corpus),
         "split": split,
         "label": "development (simulated)"
         if split != "eval"
@@ -848,21 +1062,21 @@ def analyse(
         "cells": list(CELLS),
         "weights": WEIGHTS,
         "rule_comparator": rule_name,
-        "policies": summarize_policies(tab, parents),
-        "equal_value_policies": summarize_policies(eq, parents),
+        "policies": policies,
+        "equal_value_policies": eq_policies,
         "contrasts": ci,
         "contrasts_equal_value": eq_ci,
         "contrasts_uniform_cells": uni_ci,
         "evidence_rule": ev,
         "validity": validity,
-        "verdict": verdict(split, len(parents), ev, validity),
+        "verdict": verdict(split, len(parents), ev, validity, corpus),
         "hard_violations": hard,
-        "per_seed": per_seed(prows, rule_name, parents),
+        "per_seed": per_seed_tab,
         "diagnostics": diagnostics(prows),
         "calibration": calib,
         "thresholds": thresholds,
         "k_effective": demo_rows_k,
-        "headroom": headroom(rows),
+        "headroom": head,
         "timings_measured": timings,
         **extra,
     }
@@ -893,50 +1107,94 @@ def _ci(x: Mapping) -> str:
     return f"{x['estimate']:+.2f} [{x['lower']:+.2f}, {x['upper']:+.2f}]"
 
 
+def corpus_text(a: Mapping) -> str:
+    """The report's account of what the rankers were trained on and why that makes the run a
+    pilot; also says that the run trains its own models and thresholds."""
+    c = a["training_corpus"]
+    blockers = a.get("corpus_blockers") or corpus_blockers(c)
+    if c.get("source") == PRIVATE_SOURCE:
+        d = c.get("decisions", {})
+        what = (
+            f"a private Experiment C demonstration set built by this run: {c['demo_parents']} "
+            "demonstration parents (demo_seeds), one judgment focal decision each, "
+            f"{d.get('train', 0)} training / {d.get('dev', 0)} validation / {d.get('test', 0)} "
+            "test decisions, no ordinary strata"
+        )
+    else:
+        what = f"`{c.get('source')}` (F corpus manifest {c.get('f_corpus_manifest_sha256')})"
+    text = (
+        f"The rankers were trained on {what}. Section 4 trains every C treatment on the shared "
+        f"Experiment F dataset: identical {REGISTERED_TRAINING_DECISIONS:,} training decisions of "
+        "the frozen, audited F corpus with a judgment stratum. "
+    )
+    if blockers:
+        text += (
+            "This run does not meet that (" + "; ".join(blockers) + "), so under F ruling 6 and "
+            "deviation log entries 54-55 every number here is a **pilot**, whatever the number "
+            "of held-out parents, and no confirmatory verdict is drawn. "
+        )
+    text += (
+        "The models and threshold triples were trained and chosen inside this run, on "
+        "demonstration parents only and before any evaluation row was generated; they were not "
+        "loaded from an earlier freeze. Their hashes, the binary's, the family digest and the "
+        "frozen rule files' are in `manifest.json`."
+    )
+    return text
+
+
 def render(a: Mapping) -> str:
     lab = a["label"]
+    st = a["study_status"]
+    reading = a["evidence_rule"]["c1_reading"]
+    if st == "pilot":
+        reading = f"{reading} (pilot reading, not a confirmatory result)"
     lines = [
         "# Experiment C: judgment about stale messages",
         "",
         (
-            f"**{a['verdict']}.** Split `{a['split']}`, {a['parents']} parents x 8 cells; every "
-            f"score below is {lab}. Rule comparator: `{a['rule_comparator']}` = "
-            f"`{a['rstar_age']['selected']}`."
+            f"**{a['verdict']}.** study_status: **{st}**. Split `{a['split']}`, "
+            f"{a['parents']} parents x 8 cells; every score below is {lab}, study_status {st}. "
+            f"Rule comparator: `{a['rule_comparator']}` = `{a['rstar_age']['selected']}`."
         ),
+        "",
+        "## Training corpus and freeze (study_status " + st + ")",
+        "",
+        corpus_text(a),
         "",
         "## Contrasts (points, 99% paired-parent bootstrap, seeds averaged within parent)",
         "",
-        "| Contrast | Weighted (primary) | Equal-value jobs | Uniform cells |",
-        "|---|---|---|---|",
+        "| Contrast | Weighted (primary) | Equal-value jobs | Uniform cells | study_status |",
+        "|---|---|---|---|---|",
     ]
     uni = {k.replace("_uniform", "_weighted"): v for k, v in a["contrasts_uniform_cells"].items()}
     for k, v in a["contrasts"].items():
         u = uni.get(k)
         lines.append(
-            f"| {k} | {_ci(v)} | {_ci(a['contrasts_equal_value'][k])} | {_ci(u) if u else '-'} |"
+            f"| {k} | {_ci(v)} | {_ci(a['contrasts_equal_value'][k])} | {_ci(u) if u else '-'} "
+            f"| {v['study_status']} |"
         )
     lines += [
         "",
         "Evidence rule: " + ", ".join(f"{k}={v}" for k, v in a["evidence_rule"]["parts"].items()),
         "",
     ]
-    lines += [f"Contrast 1 reading: {a['evidence_rule']['c1_reading']}.", ""]
+    lines += [f"Contrast 1 reading: {reading}.", ""]
     lines += [
         "## Policies (weighted mean split share, " + lab + ")",
         "",
-        "| Policy | Weighted | Uniform | " + " | ".join(CELLS) + " |",
-        "|---" * (3 + len(CELLS)) + "|",
+        "| Policy | Weighted | Uniform | " + " | ".join(CELLS) + " | study_status |",
+        "|---" * (4 + len(CELLS)) + "|",
     ]
     for pol, v in a["policies"].items():
         lines.append(
             f"| {pol} | {v['weighted_mean']:.4f} | {v['uniform_mean']:.4f} | "
             + " | ".join(f"{v['per_cell_mean'][c]:.3f}" for c in CELLS)
-            + " |"
+            + f" | {v['study_status']} |"
         )
     h = a["headroom"]
     lines += [
         "",
-        "## Headroom (" + lab + ", best focal action with less information)",
+        f"## Headroom ({lab}, study_status {h['study_status']}, best action, less information)",
         "",
         (
             f"oracle {h['oracle']:.4f}; information-optimal {h['information_optimal']:.4f}; "
@@ -949,18 +1207,22 @@ def render(a: Mapping) -> str:
         "",
         "## R*age (development, simulated)",
         "",
-        "| Spec | Weighted | Uniform | Focal choices differing from R* |",
-        "|---|---|---|---|",
+        "| Spec | Weighted | Uniform | Focal choices differing from R* | study_status |",
+        "|---|---|---|---|---|",
     ]
     for spec, v in a["rstar_age"]["grid"].items():
         lines.append(
-            f"| {spec} | {v['weighted_mean']:.4f} | {v['uniform_mean']:.4f} | {v['focal_choices_differing_from_rstar']} |"
+            f"| {spec} | {v['weighted_mean']:.4f} | {v['uniform_mean']:.4f} | "
+            f"{v['focal_choices_differing_from_rstar']} | {st} |"
         )
     lines.append(
-        f"| R* `{a['rstar_age']['rstar']}` | {a['rstar_age']['rstar_weighted_mean']:.4f} | {a['rstar_age']['rstar_uniform_mean']:.4f} | 0 |"
+        f"| R* `{a['rstar_age']['rstar']}` | {a['rstar_age']['rstar_weighted_mean']:.4f} | "
+        f"{a['rstar_age']['rstar_uniform_mean']:.4f} | 0 | {st} |"
     )
-    lines += ["", "## Per training seed", ""] + [f"- {k}: {v}" for k, v in a["per_seed"].items()]
-    lines += ["", "## Thresholds (validation parents)", ""] + [
+    lines += ["", f"## Per training seed (study_status {st})", ""] + [
+        f"- {k}: {v}" for k, v in a["per_seed"].items()
+    ]
+    lines += ["", f"## Thresholds (validation parents, study_status {st})", ""] + [
         f"- {t}: std_max={v['std_max']}, margin_min={v['margin_min']}, trouble_max={v['trouble_max']} "
         f"(validation mean {v['mean_share']:.4f}, fallback {v['fallback_rate']:.3f}, violations {v['violations']})"
         for t, v in a["thresholds"].items()
@@ -1006,23 +1268,34 @@ def run(args) -> dict:
         "cpu": platform.processor() or platform.machine(),
     }
     binary = Path(args.bin)
-    frozen = json.loads(FROZEN_RSTAR.read_text())
+    if args.split == "eval" and not args.scored:
+        raise SystemExit("held-out evaluation needs --scored (run_c.sh eval)")
+    # R* without a default; it must be the rule oal-judgment runs, which refuses any other too.
+    frozen = load_frozen_rstar()
     rstar = frozen["rstar"]
+    ident = binary_identity(binary, rstar)
+    eval_parents = _split_parents(args.split, args.parents)
 
     # 1. R*age on all 128 development parents.
     t0 = time.perf_counter()
     if args.split == "dev":
         dev_parents = _split_parents("dev", None)
         rows_age, st = run_rows(
-            binary, [(p, "all") for p in dev_parents], [0], threads, out / "rstar_age_rows.jsonl"
+            binary,
+            [(p, "all") for p in dev_parents],
+            [0],
+            threads,
+            out / "rstar_age_rows.jsonl",
+            rstar=rstar,
         )
         comp = age_comparison(rows_age, rstar)
         frozen_age = freeze_age(
-            comp, file_sha256(out / "rstar_age_rows.jsonl"), Path(args.frozen_age)
+            comp, file_sha256(out / "rstar_age_rows.jsonl"), ident, Path(args.frozen_age)
         )
         timings["rstar_age"] = {**st, "stage_wall_s": time.perf_counter() - t0}
     else:
-        frozen_age = load_frozen_age(Path(args.frozen_age))
+        # A held-out run refuses an R*age refitted with another family, binary or R*.
+        frozen_age = load_frozen_age(Path(args.frozen_age), ident, rstar)
         comp = frozen_age["comparison"]
     rstar_age = frozen_age["rstar_age"]
 
@@ -1033,7 +1306,13 @@ def run(args) -> dict:
     demo_parents = [int(x) for x in demo_seeds(range(int(args.demo_parents)))]
     items = [(p, demo_cell(p)) for p in demo_parents]
     demo_rows, st = run_rows(
-        binary, items, DEMO_SALTS, threads, out / "demo_rows.jsonl", rule_specs(rstar_age)
+        binary,
+        items,
+        DEMO_SALTS,
+        threads,
+        out / "demo_rows.jsonl",
+        rule_specs(rstar_age),
+        rstar=rstar,
     )
     rejected = [r for r in demo_rows if "rejected" in r]
     demo_rows = [r for r in demo_rows if "rejected" not in r]
@@ -1056,6 +1335,7 @@ def run(args) -> dict:
     cfg = RankerConfig(epochs=int(args.epochs), threads=min(threads, 8))
     seeds_ = [int(s) for s in str(args.train_seeds).split(",")]
     models: dict[str, dict[int, Any]] = {t: {} for t in TREATMENTS}
+    model_files: dict[str, Path] = {}
     per_model = []
     for t in TREATMENTS:
         ds = demo_dataset(parts["train"], t)
@@ -1070,9 +1350,9 @@ def run(args) -> dict:
                     "decisions": len(ds),
                 }
             )
-            save_ranker(
-                out / "models" / f"ranker_{t}_s{s}.pt", ens, cfg, {"treatment": t, "seed": s}
-            )
+            path = out / "models" / f"ranker_{t}_s{s}.pt"
+            save_ranker(path, ens, cfg, {"treatment": t, "seed": s})
+            model_files[f"ranker_{t}_s{s}"] = path
             models[t][s] = ens
     timings["training"] = {
         "stage_wall_s": time.perf_counter() - t0,
@@ -1089,11 +1369,24 @@ def run(args) -> dict:
         thresholds[t] = choose_threshold(tab)
     timings["thresholds"] = {"stage_wall_s": time.perf_counter() - t0}
 
+    # The fitted models and thresholds are recorded before any evaluation row exists.
+    corpus = private_corpus(len(demo_parents), {k: len(v) for k, v in parts.items()})
+    status = study_status(args.split, len(eval_parents), corpus)
+    manifest = run_manifest(
+        args.split,
+        status,
+        ident,
+        frozen_age,
+        corpus,
+        out,
+        model_files,
+        thresholds,
+        tables,
+    )
+    write_manifest(out, manifest)
+
     # 5. Evaluation.
     t0 = time.perf_counter()
-    eval_parents = _split_parents(args.split, args.parents)
-    if args.split == "eval" and not args.scored:
-        raise SystemExit("held-out evaluation needs --scored (run_c.sh eval)")
     eval_rows, st = run_rows(
         binary,
         [(p, "all") for p in eval_parents],
@@ -1101,6 +1394,7 @@ def run(args) -> dict:
         threads,
         out / "eval_rows.jsonl",
         rule_specs(rstar_age),
+        rstar=rstar,
     )
     bad = [r for r in eval_rows if "rejected" in r]
     if bad:
@@ -1117,6 +1411,7 @@ def run(args) -> dict:
     prows = evaluate_rules(eval_rows, specs) + evaluate_rankers(
         eval_rows, models, thresholds, rstar_age
     )
+    prows = [replace(p, study_status=status) for p in prows]
     timings["evaluation"] = {
         **st,
         "stage_wall_s": time.perf_counter() - t0,
@@ -1141,6 +1436,13 @@ def run(args) -> dict:
         "epochs": cfg.epochs,
         "eval_rows_sha256": file_sha256(out / "eval_rows.jsonl"),
     }
+    manifest["evaluation"] = {
+        "eval_rows_sha256": extra["eval_rows_sha256"],
+        "policy_rows_sha256": file_sha256(out / "policy_rows.jsonl"),
+        "parents": len(eval_parents),
+    }
+    write_manifest(out, manifest)
+    extra["manifest"] = manifest
     a = analyse(
         eval_rows,
         prows,
@@ -1152,7 +1454,10 @@ def run(args) -> dict:
         k_eff,
         timings,
         extra,
+        corpus,
     )
+    if a["study_status"] != status:
+        raise RuntimeError(f"study_status {a['study_status']} != {status}")
     a["timings_measured"]["analysis_wall_s"] = time.perf_counter() - t0
     a["projection"] = project_cost(
         a["timings_measured"], len(eval_parents), int(args.demo_parents), len(seeds_)
@@ -1160,6 +1465,91 @@ def run(args) -> dict:
     (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(render(a))
     return a
+
+
+def _git(*args: str) -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(REPO), *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def thresholds_sha256(thresholds: Mapping[str, Mapping]) -> str:
+    """sha256 of the chosen triples, canonical JSON (treatment -> [std_max, margin_min,
+    trouble_max])."""
+    triples = {
+        t: [v["std_max"], v["margin_min"], v["trouble_max"]] for t, v in sorted(thresholds.items())
+    }
+    return hashlib.sha256(json.dumps(triples, sort_keys=True).encode()).hexdigest()
+
+
+def run_manifest(
+    split: str,
+    status: str,
+    identity: Mapping,
+    frozen_age: Mapping,
+    corpus: Mapping,
+    out: Path,
+    model_files: Mapping[str, Path],
+    thresholds: Mapping[str, Mapping],
+    tables: Mapping[str, Any],
+) -> dict:
+    """The run manifest (``manifest.json``): what was scored and with what. Written after the
+    models and thresholds are fitted and before any evaluation row exists, then completed with
+    the evaluation rows' hashes."""
+
+    def rel(p: Path) -> str:
+        try:
+            return str(Path(p).resolve().relative_to(REPO))
+        except ValueError:
+            return str(p)
+
+    dirty = _git("status", "--porcelain")
+    return {
+        "schema": MANIFEST_SCHEMA,
+        "protocol": "OAL-CPU-01 section 4",
+        "split": split,
+        "study_status": status,
+        "evidence": "simulated",
+        "git_revision": _git("rev-parse", "HEAD"),
+        "work_tree_clean": None if dirty is None else not dirty,
+        "binary": dict(identity),
+        "frozen_rstar": {
+            "path": rel(FROZEN_RSTAR),
+            "sha256": file_sha256(FROZEN_RSTAR),
+            "rstar": identity["rstar"],
+        },
+        "frozen_rstar_age": {
+            "rstar_age": frozen_age["rstar_age"],
+            "rows_sha256": frozen_age.get("rows_sha256"),
+            "family_digest": frozen_age.get("family_digest"),
+            "binary_sha256": (frozen_age.get("binary") or {}).get("sha256"),
+        },
+        "training_corpus": dict(corpus),
+        "trained_in_run": True,
+        "fitted_before_evaluation": True,
+        "demo_rows_sha256": file_sha256(out / "demo_rows.jsonl"),
+        "models": {
+            k: {"path": str(Path(p).relative_to(out)), "sha256": file_sha256(p)}
+            for k, p in sorted(model_files.items())
+        },
+        "thresholds": {
+            t: {k: v[k] for k in ("std_max", "margin_min", "trouble_max")}
+            for t, v in sorted(thresholds.items())
+        },
+        "thresholds_sha256": thresholds_sha256(thresholds),
+        "threshold_tables_sha256": hashlib.sha256(
+            json.dumps(tables, sort_keys=True, default=_json_default).encode()
+        ).hexdigest(),
+    }
+
+
+def write_manifest(out: Path, manifest: Mapping) -> Path:
+    path = Path(out) / "manifest.json"
+    path.write_text(json.dumps(manifest, indent=1, default=_json_default) + "\n")
+    return path
 
 
 def project_cost(t: Mapping, eval_parents: int, demo_parents: int, n_seeds: int) -> dict:
@@ -1233,18 +1623,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument("--frozen-age", default=str(FROZEN_AGE))
     r.add_argument("--scored", action="store_true", help="held-out evaluation (run_c.sh eval)")
     args = ap.parse_args(argv)
-    protocol = (
+    # The registered training seeds and epochs, and the default size of the private
+    # demonstration set. That set is not the registered training data (the frozen F corpus), so
+    # even these settings give a pilot (see the module docstring).
+    fixed_settings = (
         args.demo_parents == DEFAULT_DEMO_PARENTS
         and args.epochs == 60
         and args.train_seeds == ",".join(map(str, TRAIN_SEEDS))
     )
-    if args.split == "eval" and not protocol:
-        raise SystemExit("the held-out run uses the protocol's demonstrations, seeds and epochs")
+    if args.split == "eval" and not fixed_settings:
+        raise SystemExit(
+            "the held-out run uses the registered training seeds (2101-2103) and 60 epochs, and "
+            f"the default private demonstration set ({DEFAULT_DEMO_PARENTS:,} parents; a pilot "
+            "corpus, not the frozen Experiment F corpus)"
+        )
     os.environ.setdefault("OMP_NUM_THREADS", str(min(args.threads, 8)))
-    a = run(args)
+    try:
+        a = run(args)
+    except Refused as e:
+        raise SystemExit(f"c_judgment refused: {e}") from None
     print(
         json.dumps(
-            {"verdict": a["verdict"], "contrasts": a["contrasts"], "out": str(args.out)}, indent=1
+            {
+                "verdict": a["verdict"],
+                "study_status": a["study_status"],
+                "contrasts": a["contrasts"],
+                "out": str(args.out),
+            },
+            indent=1,
         )
     )
     return 0

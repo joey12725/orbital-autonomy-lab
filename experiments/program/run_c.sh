@@ -10,9 +10,20 @@
 # parents (dev only; it rewrites experiments/program/frozen/rstar_age.json), the four-salt focal
 # demonstrations, 3 information treatments x training seeds, the validation threshold choice,
 # the evaluation of 15 policies on every parent x 8 cells, and the analysis (analysis.json,
-# report.md). Development output never carries a verdict; an eval tier below 1,024 parents is a
-# pilot. eval runs from a clean, committed tree with the protocol's demonstrations (4,096
-# parents), seeds (2101-2103) and epochs (60), and needs the frozen rstar_age.json.
+# report.md, manifest.json). Development output never carries a verdict.
+#
+# Every C run is a PILOT (study_status "pilot" on every row and table): the rankers are trained
+# on a private demonstration set this run builds (4,096 demonstration parents, one judgment
+# focal decision each), not on the frozen, audited Experiment F corpus with a judgment stratum
+# that section 4 requires (F ruling 6, deviation log entries 54-55). An eval tier below 1,024
+# parents is a pilot for that reason too. The models and thresholds are fitted inside the run
+# that scores them; manifest.json records their hashes.
+#
+# eval runs from a clean, committed tree with the registered training seeds (2101-2103), 60
+# epochs and the default 4,096-parent private demonstration set, and needs a frozen
+# rstar_age.json refitted (run_c.sh dev, committed) with the same family and oal-judgment
+# binary; it refuses a stale one. The frozen R* (frozen/rstar.json) is passed to oal-judgment
+# as --rstar; both refuse an R* other than edf_pull, the rule C's construction is built on.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh. `oal-judgment` is taken from OAL_BIN's
