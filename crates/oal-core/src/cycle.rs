@@ -5,7 +5,13 @@
 //! raised), plus a summary of progress (open, queued, running, staged and credited work). The
 //! fingerprint leaves out counters that grow on their own (sequence numbers, attempt ordinals,
 //! generations), so an offer-deny ping-pong repeats it exactly. A repeated fingerprint at the
-//! same instant fails the run as a zero-time cycle. The round ceiling is a hard backstop.
+//! same instant fails the run as a zero-time cycle.
+//!
+//! The round ceiling is a hard backstop that counts rounds without progress. Progress is a new
+//! low in the number of open jobs at the instant: a node decides once per barrier, so a burst of
+//! N simultaneous jobs on one node legitimately takes about N rounds, each placing one job. A
+//! run fails only when `round_ceiling` rounds pass at one instant without such a low. Every low
+//! is at least one job below the last, so the rounds at one instant stay finite.
 
 use crate::event::{Event, Owner};
 use crate::kernel::Kernel;
@@ -21,6 +27,12 @@ pub struct CycleCheck {
     pub seen: BTreeSet<u64>,
     /// Semantic bytes of the current round.
     pub buf: Vec<u8>,
+    /// Fewest open jobs at the end of a checked round at `time`.
+    #[serde(default)]
+    pub low: Option<u64>,
+    /// The last round at `time` that reached a new low; the ceiling counts from here.
+    #[serde(default)]
+    pub progress_round: u32,
 }
 
 fn owner_bytes(o: Owner, b: &mut Vec<u8>) {
@@ -65,7 +77,8 @@ impl Kernel {
             | Event::Sun { node, .. }
             | Event::PowerEdge { node, .. }
             | Event::HeatEdge { node, .. }
-            | Event::Dwell { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
+            | Event::Dwell { node, .. }
+            | Event::Forecast { node, .. } => owner_bytes(Owner::Node(self.asset(*node)), &mut b),
             Event::TxDone { link, .. }
             | Event::WindowClose { link, .. }
             | Event::SlotEdge { link, .. }
@@ -98,6 +111,13 @@ impl Kernel {
         self.cycle.time = t;
         self.cycle.seen.clear();
         self.cycle.buf.clear();
+        self.cycle.low = None;
+        self.cycle.progress_round = 0;
+    }
+
+    /// Rounds at the current instant since the last progress, for the round ceiling.
+    pub(crate) fn rounds_without_progress(&self, round: u32) -> u32 {
+        round.saturating_sub(self.cycle.progress_round)
     }
 
     /// Fingerprints the round that just ended and fails on a repeat.
@@ -107,11 +127,14 @@ impl Kernel {
             return Ok(());
         }
         let mut b = std::mem::take(&mut self.cycle.buf);
+        let mut open_total = 0u64;
         for n in 0..self.w.nodes.len() {
             let node = &self.w.nodes[n];
             let p = &node.proto;
+            let open = self.open_count(n) as u64;
+            open_total += open;
             let summary = [
-                self.open_count(n) as u64,
+                open,
                 node.compute.busy() as u64,
                 node.compute.queue.len() as u64,
                 p.results.len() as u64,
@@ -164,6 +187,10 @@ impl Kernel {
             }
         }
         b.extend_from_slice(&(self.w.credits.len() as u64).to_le_bytes());
+        if self.cycle.low.is_none_or(|l| open_total < l) {
+            self.cycle.low = Some(open_total);
+            self.cycle.progress_round = self.cur.round;
+        }
         let h = blake3::hash(&b);
         let mut x = [0u8; 8];
         x.copy_from_slice(&h.as_bytes()[..8]);

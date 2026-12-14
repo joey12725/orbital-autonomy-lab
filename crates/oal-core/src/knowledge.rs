@@ -36,7 +36,7 @@ pub struct StationKnown {
     pub state: LinkState,
 }
 
-/// A provisioned forecast of one of this node's own ground contacts.
+/// A forecast of one of this node's own ground contacts, provisioned or learned when issued.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForecastKnown {
     pub station: AssetId,
@@ -119,6 +119,11 @@ pub enum Obs {
         id: AttemptId,
         pending: bool,
     },
+    /// Ground issued a forecast of this node's contacts with one station: every forecast of
+    /// the issue. It replaces what the node held from earlier issues for that station.
+    Forecast {
+        issue: Vec<ForecastKnown>,
+    },
     /// A local event for the history.
     Event {
         kind: LocalEventKind,
@@ -141,14 +146,16 @@ pub struct Knowledge {
 }
 
 impl Knowledge {
-    /// Provisioned knowledge before the episode starts.
+    /// Provisioned knowledge before the episode starts. Peers keep the given order: a peer's
+    /// alias is its position, and at most [`crate::world::MAX_ALIASED_PEERS`] are kept.
     pub fn provision(
         me: AssetId,
-        peers: Vec<PeerKnown>,
+        mut peers: Vec<PeerKnown>,
         stations: Vec<StationKnown>,
         mut forecasts: Vec<ForecastKnown>,
         history_cap: usize,
     ) -> Knowledge {
+        peers.truncate(crate::world::MAX_ALIASED_PEERS);
         forecasts.sort_by_key(|f| (f.opens, f.closes, f.station));
         Knowledge {
             me,
@@ -162,11 +169,35 @@ impl Knowledge {
         }
     }
 
+    /// The peer's alias. A neighbour without one (beyond the alias space) has none: it is never
+    /// named by another peer's alias.
     pub fn alias_of_peer(&self, asset: AssetId) -> Option<u8> {
         self.peers
             .iter()
             .position(|p| p.asset == asset)
-            .map(|i| i as u8)
+            .and_then(|i| u8::try_from(i).ok())
+    }
+
+    /// Takes in one issue of forecasts for one station: forecasts of that station from earlier
+    /// issues are dropped, and the store stays in `(opens, closes, station)` order.
+    pub fn learn_forecasts(&mut self, issue: Vec<ForecastKnown>) {
+        let Some(first) = issue.first() else {
+            return;
+        };
+        let (station, issued) = (first.station, first.issued);
+        self.forecasts
+            .retain(|f| f.station != station || f.issued > issued);
+        if self
+            .forecasts
+            .iter()
+            .any(|f| f.station == station && f.issued > issued)
+        {
+            // A later issue is already held; this one is out of date.
+            return;
+        }
+        self.forecasts.extend(issue);
+        self.forecasts
+            .sort_by_key(|f| (f.opens, f.closes, f.station, f.issued));
     }
 
     pub fn alias_of_job(&self, id: JobId) -> Option<JobAlias> {
@@ -259,6 +290,7 @@ impl Knowledge {
                     a.query_pending = pending;
                 }
             }
+            Obs::Forecast { issue } => self.learn_forecasts(issue),
             Obs::Event { kind, peer, job } => {
                 self.history.push_back(Remembered {
                     at: now,
@@ -327,6 +359,59 @@ mod tests {
         );
         assert!(k.valid_advert(0, Time::secs(610)).is_some());
         assert!(k.valid_advert(0, Time::secs(611)).is_none());
+    }
+
+    fn forecast(station: u32, issued: i64, opens: i64) -> ForecastKnown {
+        ForecastKnown {
+            station: AssetId(station),
+            issued: Time::secs(issued),
+            opens: Time::secs(opens),
+            closes: Time::secs(opens + 30),
+            rate: 1,
+        }
+    }
+
+    #[test]
+    fn a_later_issue_replaces_a_station_s_forecasts() {
+        let mut k = Knowledge::provision(AssetId(1), vec![], vec![], vec![], 8);
+        k.learn_forecasts(vec![forecast(9, 0, 600), forecast(9, 0, 1200)]);
+        k.learn_forecasts(vec![forecast(8, 0, 900)]);
+        k.observe(
+            Time::secs(300),
+            Obs::Forecast {
+                issue: vec![forecast(9, 300, 400)],
+            },
+        );
+        let held: Vec<(u32, i64)> = k
+            .forecasts
+            .iter()
+            .map(|f| (f.station.0, f.opens.0 / 1_000_000))
+            .collect();
+        assert_eq!(held, vec![(9, 400), (8, 900)]);
+        // An older issue arriving late changes nothing.
+        k.learn_forecasts(vec![forecast(9, 100, 500)]);
+        assert_eq!(k.forecasts.len(), 2);
+    }
+
+    #[test]
+    fn aliases_stop_at_the_alias_space() {
+        let peer = |a: u32| PeerKnown {
+            asset: AssetId(a),
+            node: a as usize,
+            link: a as usize,
+            state: LinkState::Down,
+            rate_out: 1,
+            rate_in: 1,
+            delay: Dur::ZERO,
+            advert: None,
+            last_heard: None,
+        };
+        let peers: Vec<PeerKnown> = (0..300).map(|i| peer(1000 + i)).collect();
+        let k = Knowledge::provision(AssetId(1), peers, vec![], vec![], 8);
+        assert_eq!(k.peers.len(), 256);
+        assert_eq!(k.alias_of_peer(AssetId(1000)), Some(0));
+        assert_eq!(k.alias_of_peer(AssetId(1255)), Some(255));
+        assert_eq!(k.alias_of_peer(AssetId(1256)), None);
     }
 
     #[test]

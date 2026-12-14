@@ -8,7 +8,7 @@
 //! | Phase | Kinds, in order |
 //! |---|---|
 //! | `Finish` | `WorkDone`, `TxDone` |
-//! | `Change` | `WindowClose`, `SlotEdge`, `WindowOpen`, `Acquired`, `Fault`, `Release`, `Sun`, `PowerEdge`, `HeatEdge`, `Dwell` |
+//! | `Change` | `WindowClose`, `SlotEdge`, `WindowOpen`, `Acquired`, `Fault`, `Release`, `Sun`, `PowerEdge`, `HeatEdge`, `Dwell`, `Forecast` |
 //! | `Deliver` | `Arrive` |
 //! | `Timeout` | `Timer` |
 //! | `Apply` | `Apply`, `OpsApply` |
@@ -39,7 +39,7 @@ pub enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Owner {
     Node(AssetId),
-    /// A link by its endpoint assets in scenario order.
+    /// A link by its canonical pair: endpoint assets, lower first, however the scenario lists it.
     Link(AssetId, AssetId),
 }
 
@@ -142,6 +142,11 @@ pub enum Event {
         latch: u8,
         gen: u64,
     },
+    /// Ground's forecast issue for one of the node's stations reaches the node at its issue time.
+    Forecast {
+        node: NodeIx,
+        station: AssetId,
+    },
 }
 
 impl Event {
@@ -157,7 +162,8 @@ impl Event {
             | Event::Sun { .. }
             | Event::PowerEdge { .. }
             | Event::HeatEdge { .. }
-            | Event::Dwell { .. } => Phase::Change,
+            | Event::Dwell { .. }
+            | Event::Forecast { .. } => Phase::Change,
             Event::Arrive { .. } => Phase::Deliver,
             Event::Timer { .. } => Phase::Timeout,
             Event::Apply { .. } | Event::OpsApply { .. } => Phase::Apply,
@@ -179,6 +185,7 @@ impl Event {
             Event::PowerEdge { .. } => 7,
             Event::HeatEdge { .. } => 8,
             Event::Dwell { .. } => 9,
+            Event::Forecast { .. } => 10,
             Event::Arrive { .. } => 0,
             Event::Timer { .. } => 0,
             Event::Apply { .. } => 0,
@@ -205,6 +212,7 @@ impl Event {
             Event::PowerEdge { .. } => "power_edge",
             Event::HeatEdge { .. } => "heat_edge",
             Event::Dwell { .. } => "dwell",
+            Event::Forecast { .. } => "forecast",
         }
     }
 }

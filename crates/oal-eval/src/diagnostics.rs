@@ -142,21 +142,10 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
     let ledger = e.ledger();
 
     // The cohort, as `summarize` freezes it.
-    let finished_before: BTreeSet<JobId> = ledger
-        .of_kind(RecordKind::WorkFinished)
-        .filter(|r| r.time < s.cut_start)
-        .filter_map(|r| match r.subject {
-            Subject::Attempt(a) => Some(a.job),
-            _ => None,
-        })
-        .collect();
-    let cohort: BTreeMap<JobId, u64> = sc
-        .jobs
+    let cohort: BTreeMap<JobId, u64> = base
+        .cohort
         .iter()
-        .filter(|j| {
-            island.contains(&j.holder) && j.release <= s.cut_end && !finished_before.contains(&j.id)
-        })
-        .map(|j| (j.id, j.value as u64))
+        .filter_map(|j| sc.job(*j).map(|spec| (*j, spec.value as u64)))
         .collect();
     let credits: BTreeMap<JobId, &oal_core::Credit> = e.credits().map(|c| (c.job, c)).collect();
 

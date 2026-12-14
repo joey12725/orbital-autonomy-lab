@@ -66,7 +66,7 @@ pub enum Subject {
     None,
     Job(JobId),
     Attempt(AttemptId),
-    /// A link by endpoint assets in scenario order.
+    /// A link by its canonical pair: endpoint assets, lower first.
     Link(AssetId, AssetId),
     Message {
         sender: AssetId,
@@ -230,6 +230,11 @@ pub enum RecordKind {
     /// A contact window of zero length, or one lying wholly before the episode start, carried
     /// nothing. `bytes` is the window index.
     WindowSkipped,
+    /// A node received a forecast issue for one of its ground stations (`peer`); `bytes` is the
+    /// number of contacts in it.
+    ForecastReceived,
+    /// Neighbours beyond a node's alias space; `bytes` is their number. They get no alias.
+    PeerUnaliased,
 }
 
 /// Why the fallback replaced a response.
@@ -523,24 +528,28 @@ pub enum Capture {
 }
 
 /// The append-only ledger and its digest chain.
+///
+/// The capture level is part of the engine's state: a snapshot carries it and a fork keeps it,
+/// so a sink attached to a restored or forked engine receives what one attached to the original
+/// would. The sink itself is never part of the state.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Ledger {
     records: Vec<Record>,
     head: Digest,
     #[serde(skip)]
     sink: Option<Box<dyn Sink>>,
-    #[serde(skip)]
+    #[serde(default)]
     capture: Capture,
 }
 
 impl Clone for Ledger {
-    /// A clone (a fork) has no sink; attach one explicitly.
+    /// A clone (a fork) keeps the capture level and has no sink; attach one explicitly.
     fn clone(&self) -> Self {
         Ledger {
             records: self.records.clone(),
             head: self.head,
             sink: None,
-            capture: Capture::Off,
+            capture: self.capture,
         }
     }
 }

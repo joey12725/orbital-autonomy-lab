@@ -16,3 +16,52 @@ fn split24_digests_are_pinned() {
     ];
     assert_eq!(got, want);
 }
+
+/// The hardware every parent asset of the mixed example fleet resolves to, as integers.
+///
+/// `experiments/fleet` samples with the platform's `f64` `exp`, `ln` and `cos`, not `libm`, and
+/// is left unmodified. Its draws feed power, compute-scale cells and records through
+/// `oal_scenario::hardware_of`. This pin turns a platform or toolchain difference in those draws
+/// into a failing test instead of a silent change of physics.
+#[test]
+fn resolved_fleet_hardware_is_pinned() {
+    let path = oal_scenario::scenarios_dir().join("../experiments/fleet/mixed.toml");
+    let fleet = fleet_sample::Fleet::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(fleet.count(), 1000);
+    let mut bytes = Vec::new();
+    for id in 0..fleet.count() {
+        let s = fleet.sample(id).unwrap();
+        let h = oal_scenario::hardware_of(&s);
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(s.kind.as_bytes());
+        bytes.push(0);
+        for x in [
+            u64::from(h.altitude_m),
+            h.link_bps,
+            h.solar_mw,
+            h.battery_uj,
+            h.cooling_mw,
+            u64::from(h.bus_mw),
+            u64::from(h.payload_mw),
+            u64::from(h.radio_mw),
+            u64::from(h.reserve_ppm),
+            h.hot_limit_mk as u64,
+        ] {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    // Three of the fixture's assets, readable, then the whole population.
+    let one = |id: u32| oal_scenario::hardware_of(&fleet.sample(id).unwrap());
+    assert_eq!(
+        [one(42).battery_uj, one(999).battery_uj, one(1).battery_uj],
+        [
+            403_796_759_472_054,
+            337_375_522_145_787,
+            344_696_423_832_833
+        ]
+    );
+    assert_eq!(
+        format!("{:016x}", oal_contract::fnv1a64(&bytes)),
+        "3bd4154a82cbd834"
+    );
+}

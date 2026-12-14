@@ -234,6 +234,51 @@ pub enum CustodyState {
     Dropped,
 }
 
+/// The attempts a node issued for one job, by a range query on the attempt key (job first), so
+/// per-job questions cost `O(log n)` rather than a scan of every attempt.
+fn attempts_of(p: &Proto, job: JobId) -> impl Iterator<Item = &OutAttempt> {
+    p.out
+        .iter_from(&first_attempt(job))
+        .take_while(move |(id, _)| id.job == job)
+        .map(|(_, a)| a)
+}
+
+/// The results a node holds in custody for one job, by the same range query.
+fn results_of(p: &Proto, job: JobId) -> impl Iterator<Item = &Staged> {
+    p.results
+        .iter_from(&first_attempt(job))
+        .take_while(move |(id, _)| id.job == job)
+        .map(|(_, s)| s)
+}
+
+/// The lowest attempt key of a job: attempts are keyed job first.
+fn first_attempt(job: JobId) -> AttemptId {
+    AttemptId {
+        job,
+        issuer: AssetId(0),
+        ordinal: 0,
+    }
+}
+
+/// The open jobs a node holds, in job order, as [`Kernel::is_open`] defines them, found in one
+/// merged pass over its held jobs and its attempts (both keyed by job first).
+fn open_held(p: &Proto) -> impl Iterator<Item = (&JobId, &Held)> {
+    let mut out = p.out.iter().peekable();
+    p.held.iter().filter(move |(id, h)| {
+        let mut open = h.has_input && !h.completed;
+        while let Some((a, o)) = out.peek() {
+            if a.job > **id {
+                break;
+            }
+            if a.job == **id && !o.stage.leaves_open() {
+                open = false;
+            }
+            out.next();
+        }
+        open
+    })
+}
+
 /// The checksum of a correct result: deterministic in job and model version.
 pub fn expected_checksum(job: JobId, model_version: u32) -> u64 {
     let mut b = Vec::with_capacity(12);
@@ -301,39 +346,23 @@ impl Kernel {
         let Some(h) = p.held.get(&job) else {
             return false;
         };
-        h.has_input
-            && !h.completed
-            && p.out
-                .values()
-                .filter(|a| a.id.job == job)
-                .all(|a| a.stage.leaves_open())
+        h.has_input && !h.completed && attempts_of(p, job).all(|a| a.stage.leaves_open())
     }
 
     /// The open job that gets the next decision.
     pub(crate) fn head_open(&self, n: NodeIx) -> Option<JobId> {
-        let p = &self.w.nodes[n].proto;
-        p.held
-            .iter()
-            .filter(|(id, _)| self.is_open(n, **id))
+        open_held(&self.w.nodes[n].proto)
             .min_by_key(|(id, h)| (h.job.deadline, h.release, **id))
             .map(|(id, _)| *id)
     }
 
     pub(crate) fn open_count(&self, n: NodeIx) -> usize {
-        self.w.nodes[n]
-            .proto
-            .held
-            .keys()
-            .filter(|id| self.is_open(n, **id))
-            .count()
+        open_held(&self.w.nodes[n].proto).count()
     }
 
     pub(crate) fn copies_outstanding(&self, n: NodeIx, job: JobId) -> u8 {
-        self.w.nodes[n]
-            .proto
-            .out
-            .values()
-            .filter(|a| a.id.job == job && a.stage.is_live())
+        attempts_of(&self.w.nodes[n].proto, job)
+            .filter(|a| a.stage.is_live())
             .count() as u8
     }
 
@@ -584,15 +613,9 @@ impl Kernel {
 
     /// Sends a status query for the unconfirmed attempt at `alias`.
     pub(crate) fn act_query(&mut self, n: NodeIx, job: JobId, alias: u8) {
-        let target = self.w.nodes[n]
-            .proto
-            .out
-            .values()
+        let target = attempts_of(&self.w.nodes[n].proto, job)
             .filter(|o| {
-                o.id.job == job
-                    && o.peer.map(|p| p.0) == Some(alias)
-                    && o.stage == Stage::Unknown
-                    && o.query.is_none()
+                o.peer.map(|p| p.0) == Some(alias) && o.stage == Stage::Unknown && o.query.is_none()
             })
             .map(|o| (o.id, o.peer.expect("peer").1))
             .last();
@@ -1102,12 +1125,11 @@ impl Kernel {
     /// Drops the holder's recoverable copy once no attempt still needs it.
     fn release_input_if_unneeded(&mut self, n: NodeIx, job: JobId) {
         let p = &self.w.nodes[n].proto;
-        let needed = p.out.values().any(|o| {
-            o.id.job == job
-                && matches!(
-                    o.stage,
-                    Stage::Outbox | Stage::Offered | Stage::Accepted | Stage::Local
-                )
+        let needed = attempts_of(p, job).any(|o| {
+            matches!(
+                o.stage,
+                Stage::Outbox | Stage::Offered | Stage::Accepted | Stage::Local
+            )
         });
         let Some(h) = p.held.get(&job) else { return };
         if needed || !h.has_input {
@@ -1149,11 +1171,7 @@ impl Kernel {
         let prev = self.cause.replace(seq);
         self.local_event(n, LocalEventKind::ResultReceived, alias, Some(a.job));
         let p = &self.w.nodes[n].proto;
-        let mine = p
-            .results
-            .values()
-            .find(|s| s.job == a.job)
-            .map(|s| (s.attempt, s.state));
+        let mine = results_of(p, a.job).next().map(|s| (s.attempt, s.state));
         let delivered = p.delivered.contains(&a.job);
         let issuer = a.issuer == self.asset(n) && self.stage(n, a).is_some();
         if mine.is_none() && !delivered && self.storage_free(n) < bytes {
@@ -1475,7 +1493,7 @@ impl Kernel {
         };
         self.free_storage(n, job.input_bytes);
         let p = &self.w.nodes[n].proto;
-        if p.results.values().any(|s| s.job == job.id) || p.delivered.contains(&job.id) {
+        if results_of(p, job.id).next().is_some() || p.delivered.contains(&job.id) {
             // This node already holds the job's result, or ground has acknowledged it here.
             self.discard_copy(n, a);
         } else {
@@ -1630,14 +1648,8 @@ impl Kernel {
     fn withdraw_unneeded(&mut self, n: NodeIx, job: JobId) {
         /// An attempt, its stage, and the alias and node of its peer.
         type Open = (AttemptId, Stage, Option<(u8, NodeIx)>);
-        let open: Vec<Open> = self.w.nodes[n]
-            .proto
-            .out
-            .values()
-            .filter(|o| {
-                o.id.job == job
-                    && matches!(o.stage, Stage::Outbox | Stage::Offered | Stage::Accepted)
-            })
+        let open: Vec<Open> = attempts_of(&self.w.nodes[n].proto, job)
+            .filter(|o| matches!(o.stage, Stage::Outbox | Stage::Offered | Stage::Accepted))
             .map(|o| (o.id, o.stage, o.peer))
             .collect();
         for (a, stage, peer) in open {

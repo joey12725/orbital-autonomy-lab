@@ -358,6 +358,15 @@ OAL.observe = function (k, now, obs) {
   else if (kind === 'issued') k.attempts.push({ id: v.id, peer: v.peer, sent: now, state: v.peer == null ? 'confirmed' : 'unknown', evidence_at: null, query_pending: false });
   else if (kind === 'attempt_state') { const a = k.attempts.find(x => sameAttempt(x.id, v.id)); if (a) { a.state = v.state; if (v.evidence) a.evidence_at = now; } }
   else if (kind === 'query_pending') { const a = k.attempts.find(x => sameAttempt(x.id, v.id)); if (a) a.query_pending = v.pending; }
+  else if (kind === 'forecast' && v.issue.length) {
+    // A station's issue replaces that station's earlier issues; an out-of-date issue is ignored.
+    const { station, issued } = v.issue[0];
+    k.forecasts = k.forecasts.filter(f => f.station !== station || f.issued > issued);
+    if (!k.forecasts.some(f => f.station === station && f.issued > issued)) {
+      k.forecasts.push(...v.issue);
+      k.forecasts.sort((x, y) => x.opens - y.opens || x.closes - y.closes || x.station - y.station || x.issued - y.issued);
+    }
+  }
   else if (kind === 'event') { k.history.push({ at: now, kind: v.kind, peer: v.peer, job: v.job }); while (k.history.length > Math.max(k.history_cap, 8)) k.history.shift(); }
   return k;
 };
@@ -448,7 +457,7 @@ OAL.mission = function (m, p, t, staleUs) {
 // ----- incident lanes --------------------------------------------------------------------
 OAL.LANES = ['jobs', 'messages', 'health', 'ground'];
 const JOB_KINDS = new Set(['job_released', 'decision_raised', 'decision_applied', 'menu_overflow', 'attempt_assigned', 'offer_accepted', 'offer_denied', 'input_committed', 'input_receipted', 'receipt_timeout', 'query_sent', 'reply_received', 'query_timeout', 'retry_deadline', 'work_queued', 'work_started', 'work_finished', 'result_staged', 'result_forwarded', 'result_received', 'result_discarded', 'custody_released']);
-const HEALTH_KINDS = new Set(['window_opened', 'window_closed', 'terminals_allocated', 'terminals_busy', 'terminals_released', 'link_up', 'link_down', 'slot_edge', 'timer_fired', 'fault_applied', 'scale_changed', 'link_enable_changed', 'mode_changed', 'storage_overflow', 'peer_overflow']);
+const HEALTH_KINDS = new Set(['window_opened', 'window_closed', 'terminals_allocated', 'terminals_busy', 'terminals_released', 'link_up', 'link_down', 'slot_edge', 'timer_fired', 'fault_applied', 'scale_changed', 'link_enable_changed', 'mode_changed', 'storage_overflow', 'peer_overflow', 'peer_unaliased', 'forecast_received']);
 /** The lane a record falls in for node `n`, or null when it does not concern n. */
 OAL.laneOf = function (m, r, n) {
   const s = OAL.subject(r);

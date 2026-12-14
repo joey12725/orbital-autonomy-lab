@@ -447,7 +447,12 @@ impl Scenario {
     }
 
     /// Checks references and ranges. The engine refuses an invalid scenario.
+    ///
+    /// Every duration must be zero or positive. A negative one is refused here, by name, so a
+    /// scenario never reaches the event loop with an event due in the past, and debug and
+    /// release builds treat it alike.
     pub fn validate(&self) -> Result<(), String> {
+        self.check_durations()?;
         let mut assets = BTreeSet::new();
         for n in &self.nodes {
             if !assets.insert(n.asset) {
@@ -508,6 +513,12 @@ impl Scenario {
             if f.closes < f.opens {
                 return Err("forecast closes before it opens".into());
             }
+            if f.issued > f.opens {
+                return Err(format!(
+                    "forecast for {} of the contact with {} opening at {} is issued after it opens",
+                    f.node, f.station, f.opens
+                ));
+            }
         }
         for f in &self.private.faults {
             if self.node(f.node).is_none() {
@@ -522,6 +533,58 @@ impl Scenario {
             return Err("round ceiling must be positive".into());
         }
         self.energy.validate(self)?;
+        Ok(())
+    }
+}
+
+/// Refuses a negative duration, naming the field.
+fn non_negative(field: &str, at: &dyn std::fmt::Display, d: Dur) -> Result<(), String> {
+    if d.0 < 0 {
+        return Err(format!("negative duration {field} ({at}): {} us", d.0));
+    }
+    Ok(())
+}
+
+impl Scenario {
+    fn check_durations(&self) -> Result<(), String> {
+        let d = &self.decision;
+        non_negative("decision.delay", &"policy", d.delay)?;
+        if let Some(t) = d.timeout {
+            non_negative("decision.timeout", &"policy", t)?;
+        }
+        for l in &self.links {
+            let at = format!("link {}-{}", l.a, l.b);
+            for dir in [&l.ab, &l.ba] {
+                non_negative("link.delay", &at, dir.delay)?;
+                if let Some(c) = dir.control_airtime {
+                    non_negative("link.control_airtime", &at, c)?;
+                }
+            }
+            non_negative("link.acquisition", &at, l.acquisition)?;
+        }
+        let p = &self.protocol;
+        for (field, v) in [
+            ("protocol.advert_ttl", p.advert_ttl),
+            ("protocol.advert_refresh", p.advert_refresh),
+            ("protocol.receipt_timeout", p.receipt_timeout),
+            ("protocol.query_timeout", p.query_timeout),
+            ("protocol.retry_margin", p.retry_margin),
+        ] {
+            non_negative(field, &"protocol", v)?;
+        }
+        for i in &self.private.injections {
+            let at = format!("injection from {}", i.sender);
+            match i.effect {
+                InjectionEffect::Drop => {}
+                InjectionEffect::Delay(x) => non_negative("injection.delay", &at, x)?,
+                InjectionEffect::Duplicate(x) => non_negative("injection.duplicate", &at, x)?,
+            }
+        }
+        for f in &self.private.faults {
+            if let FaultEffect::Reboot { down } = f.effect {
+                non_negative("fault.reboot", &format!("fault on {}", f.node), down)?;
+            }
+        }
         Ok(())
     }
 }

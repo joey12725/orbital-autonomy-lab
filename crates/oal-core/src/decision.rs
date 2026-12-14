@@ -7,6 +7,10 @@
 //! for the same job: an action no longer on the menu is rejected as stale and the node decides
 //! again. Abstention, an out-of-range index and a timeout apply the manifest fallback. Each of
 //! these is logged with its own outcome.
+//!
+//! Every decision is chained into the ledger's causes: `DecisionRaised` names the record of the
+//! trigger that made the node decide, `DecisionApplied` names its `DecisionRaised`, and the
+//! action's first effect (an attempt assigned, a query sent) names the `DecisionApplied`.
 
 use crate::event::Event;
 use crate::ids::{JobId, NodeIx};
@@ -25,6 +29,9 @@ pub struct Pending {
     pub seq: u32,
     pub job: JobId,
     pub raised: Time,
+    /// Ledger sequence of the `DecisionRaised` record, the cause of the application.
+    #[serde(default)]
+    pub raised_record: u64,
     pub record: LocalRecord,
     pub choice: Option<Choice>,
     pub timed_out: bool,
@@ -39,6 +46,9 @@ pub struct DecideState {
     pub dirty: bool,
     /// The first such trigger.
     pub trigger: Option<Trigger>,
+    /// Ledger sequence of the record that caused the first trigger.
+    #[serde(default)]
+    pub trigger_cause: Option<u64>,
     pub outstanding: Option<Pending>,
 }
 
@@ -52,10 +62,12 @@ impl Kernel {
                 continue;
             }
             let trigger = d.trigger.unwrap_or(Trigger::Continue);
+            let trigger_cause = d.trigger_cause;
             let job = self.head_open(n);
             let d = &mut self.w.nodes[n].decide;
             d.dirty = false;
             d.trigger = None;
+            d.trigger_cause = None;
             let Some(job) = job else { continue };
             let Some((record, overflow)) = self.local_record(n, job, trigger) else {
                 continue;
@@ -70,6 +82,7 @@ impl Kernel {
             rec.actor = Some(asset);
             rec.bytes = record.candidates.len() as u64;
             rec.observers = vec![asset];
+            rec.cause = trigger_cause;
             let cause = self.log(rec);
             if overflow > 0 {
                 let mut rec = Record::new(RecordKind::MenuOverflow, Subject::Decision { seq, job });
@@ -89,6 +102,7 @@ impl Kernel {
                 seq,
                 job,
                 raised: now,
+                raised_record: cause,
                 record: record.clone(),
                 choice: None,
                 timed_out: false,
@@ -106,28 +120,34 @@ impl Kernel {
         out
     }
 
-    /// Records a response and schedules its application after the decision delay.
+    /// Checks that `key` names a request still awaiting an answer, without changing anything.
+    pub(crate) fn check_response(&self, key: DecisionKey) -> Result<NodeIx, EngineError> {
+        let unknown = EngineError::UnknownKey(key);
+        if !self.awaiting.iter().any(|r| r.key == key) {
+            return Err(unknown);
+        }
+        let n = self.ix_of(key.node).ok_or(unknown.clone())?;
+        match &self.w.nodes[n].decide.outstanding {
+            Some(p) if p.seq == key.seq && p.choice.is_none() => Ok(n),
+            _ => Err(unknown),
+        }
+    }
+
+    /// Records a response and schedules its application after the decision delay. The
+    /// application is caused by the decision's `DecisionRaised` record.
     pub(crate) fn accept_response(
         &mut self,
         key: DecisionKey,
         choice: Choice,
     ) -> Result<(), EngineError> {
-        let pos = self
-            .awaiting
-            .iter()
-            .position(|r| r.key == key)
-            .ok_or(EngineError::UnknownKey(key))?;
-        self.awaiting.remove(pos);
-        let n = self.ix_of(key.node).ok_or(EngineError::UnknownKey(key))?;
+        let n = self.check_response(key)?;
+        self.awaiting.retain(|r| r.key != key);
         let profile = self.sc.decision.clone();
-        let Some(p) = self.w.nodes[n]
+        let p = self.w.nodes[n]
             .decide
             .outstanding
             .as_mut()
-            .filter(|p| p.seq == key.seq)
-        else {
-            return Err(EngineError::UnknownKey(key));
-        };
+            .expect("checked");
         let timed_out = profile.timeout.is_some_and(|t| profile.delay > t);
         let wait = if timed_out {
             profile.timeout.unwrap_or(profile.delay)
@@ -137,6 +157,7 @@ impl Kernel {
         p.choice = Some(choice);
         p.timed_out = timed_out;
         let at = p.raised.saturating_add(wait);
+        let prev = self.cause.replace(p.raised_record);
         self.schedule(
             at,
             Event::Apply {
@@ -144,6 +165,7 @@ impl Kernel {
                 seq: key.seq,
             },
         );
+        self.cause = prev;
         Ok(())
     }
 

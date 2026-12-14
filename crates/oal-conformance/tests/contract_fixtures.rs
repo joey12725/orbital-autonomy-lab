@@ -199,12 +199,19 @@ fn bounds_record() -> LocalRecord {
     }
     b.job(1, E, Time::secs(30), Time::secs(630), 5_000_000, 1_000_000);
     let sc = b.build();
-    // E offers the job to p0 once, then waits.
+    // E offers the job to P0 once, then waits. Aliases are a seed-keyed permutation, not
+    // declaration order, so P0 is found by what E can see of it: the only 40 s link.
     let rule: Pick = |r| {
         if r.attempts.is_empty() {
+            let far = r
+                .peers
+                .iter()
+                .find(|p| p.delay == Dur::secs(40))
+                .expect("P0 has an alias in E's record")
+                .alias;
             first_action(
                 r,
-                |a| matches!(a, Action::Offer { peer, .. } if peer.0 == 0),
+                |a| matches!(a, Action::Offer { peer, .. } if *peer == far),
             )
             .unwrap_or_else(Choice::abstain)
         } else {

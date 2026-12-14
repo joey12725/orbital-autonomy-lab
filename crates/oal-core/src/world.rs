@@ -9,10 +9,11 @@ use crate::loads::Loads;
 use crate::ops::Ops;
 use crate::power::Power;
 use crate::protocol::Proto;
+use crate::rng;
 use crate::scenario::{ContactSource, ContactWindow, Hardware, NodeKind, Scenario};
 use crate::thermal::Thermal;
 use crate::timers::Timers;
-use oal_contract::{AssetId, LinkState, Time};
+use oal_contract::{AssetId, Dur, LinkState, Time};
 use serde::{Deserialize, Serialize};
 
 /// One node: a satellite, relay or ground station.
@@ -89,33 +90,78 @@ fn check_windows(a: AssetId, b: AssetId, w: &[ContactWindow]) -> Result<(), Stri
     Ok(())
 }
 
+/// Most peers a node can alias: peer aliases are `u8`. Neighbours beyond this get no alias, are
+/// logged at episode start, and never share another peer's alias.
+pub const MAX_ALIASED_PEERS: usize = u8::MAX as usize + 1;
+
+/// Neighbours a node has beyond what it can show or name, logged at episode start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerOverflow {
+    pub node: NodeIx,
+    /// Neighbours beyond the record's peer bound.
+    pub beyond_record: usize,
+    /// Neighbours beyond the alias space, which get no alias at all.
+    pub unaliased: usize,
+}
+
+/// The canonical identity of a link: its endpoint assets, lower first.
+pub fn canonical_pair(a: AssetId, b: AssetId) -> (AssetId, AssetId) {
+    (a.min(b), a.max(b))
+}
+
 impl World {
-    /// Builds the world: nodes in scenario order, links in scenario order with windows from
-    /// `contacts`, and provisioned knowledge. Peers get aliases in link order. Returns the
-    /// number of neighbours each node has beyond the record's peer bound.
+    /// Builds the world: nodes in scenario order, links in canonical order with windows from
+    /// `contacts`, and provisioned knowledge. Returns the neighbours each node has beyond the
+    /// record's peer bound and beyond the alias space.
+    ///
+    /// Link identity is the canonical pair, lower asset first, whatever order and orientation
+    /// the scenario lists links in: endpoint `a` is the lower asset, and link indices follow the
+    /// canonical pairs. Event keys, ledger subjects and terminal contention (simultaneous window
+    /// openings in key order, then retries in index order when a terminal frees) all use it.
+    ///
+    /// Peer aliases are a keyed permutation of each node's neighbours: they are sorted by a
+    /// stateless draw on `(seed, node, peer)`. The order is stable for a run, independent of how
+    /// links are listed, and rotates between seeds, so a policy cannot learn a role from an
+    /// alias position.
+    ///
+    /// A forecast issued at or before the epoch is provisioned. One issued later is learned when
+    /// it is issued, through [`crate::knowledge::Obs::Forecast`].
     pub fn build(
         sc: &Scenario,
         contacts: &dyn ContactSource,
-    ) -> Result<(World, Vec<(NodeIx, usize)>), String> {
+        seed: u64,
+    ) -> Result<(World, Vec<PeerOverflow>), String> {
         sc.validate()?;
         let mut index = SortedMap::new();
         for (i, n) in sc.nodes.iter().enumerate() {
             index.insert(n.asset, i);
         }
+        let mut specs: Vec<(AssetId, AssetId, [crate::scenario::DirSpec; 2], Dur)> = sc
+            .links
+            .iter()
+            .map(|spec| {
+                if spec.a < spec.b {
+                    (spec.a, spec.b, [spec.ab, spec.ba], spec.acquisition)
+                } else {
+                    (spec.b, spec.a, [spec.ba, spec.ab], spec.acquisition)
+                }
+            })
+            .collect();
+        specs.sort_by_key(|(a, b, ..)| (*a, *b));
         let mut links = Vec::new();
         let mut incident: Vec<Vec<(LinkIx, NodeIx)>> = vec![Vec::new(); sc.nodes.len()];
-        for (l, spec) in sc.links.iter().enumerate() {
-            let a = *index.get(&spec.a).expect("validated");
-            let b = *index.get(&spec.b).expect("validated");
-            let windows = contacts.windows(spec.a, spec.b);
-            check_windows(spec.a, spec.b, &windows)?;
+        for (l, (a_asset, b_asset, dirs, acquisition)) in specs.into_iter().enumerate() {
+            let a = *index.get(&a_asset).expect("validated");
+            let b = *index.get(&b_asset).expect("validated");
+            let windows = contacts.windows(a_asset, b_asset);
+            check_windows(a_asset, b_asset, &windows)?;
             links.push(Link {
                 a,
                 b,
-                a_asset: spec.a,
-                b_asset: spec.b,
-                dirs: [spec.ab, spec.ba],
-                acquisition: spec.acquisition,
+                a_asset,
+                b_asset,
+                dirs,
+                acquisition,
                 windows,
                 next_window: 0,
                 open: None,
@@ -164,24 +210,30 @@ impl World {
                     }
                 }
             }
-            if peers.len() > oal_contract::MAX_PEERS {
-                overflow.push((i, peers.len() - oal_contract::MAX_PEERS));
+            let me = spec.asset.0 as u64;
+            peers.sort_by_key(|p| {
+                (
+                    rng::draw(seed, "peer_alias", me, p.asset.0 as u64, 0),
+                    p.asset,
+                )
+            });
+            let neighbours = peers.len();
+            peers.truncate(MAX_ALIASED_PEERS);
+            if neighbours > oal_contract::MAX_PEERS {
+                overflow.push(PeerOverflow {
+                    node: i,
+                    beyond_record: neighbours - oal_contract::MAX_PEERS,
+                    unaliased: neighbours - peers.len(),
+                });
             }
-            let forecasts = sc
-                .forecasts
-                .iter()
-                .filter(|f| f.node == spec.asset)
-                .map(|f| ForecastKnown {
-                    station: f.station,
-                    issued: f.issued,
-                    opens: f.opens,
-                    closes: f.closes,
-                    rate: f.rate,
-                })
-                .collect();
             let peer_count = peers.len();
-            let know =
-                Knowledge::provision(spec.asset, peers, stations, forecasts, sc.protocol.history);
+            let mut know =
+                Knowledge::provision(spec.asset, peers, stations, Vec::new(), sc.protocol.history);
+            for issue in forecast_issues(sc, spec.asset) {
+                if issue[0].issued <= Time::ZERO {
+                    know.learn_forecasts(issue);
+                }
+            }
             let links_here = incident[i].clone();
             nodes.push(Node {
                 asset: spec.asset,
@@ -218,4 +270,32 @@ impl World {
         };
         Ok((world, overflow))
     }
+}
+
+/// A node's forecasts grouped into issues, in issue order: every forecast for one station with
+/// one issue time is one issue, and a later issue for a station replaces the earlier ones.
+pub fn forecast_issues(sc: &Scenario, node: AssetId) -> Vec<Vec<ForecastKnown>> {
+    let mut all: Vec<ForecastKnown> = sc
+        .forecasts
+        .iter()
+        .filter(|f| f.node == node)
+        .map(|f| ForecastKnown {
+            station: f.station,
+            issued: f.issued,
+            opens: f.opens,
+            closes: f.closes,
+            rate: f.rate,
+        })
+        .collect();
+    all.sort_by_key(|f| (f.issued, f.station, f.opens, f.closes, f.rate));
+    let mut out: Vec<Vec<ForecastKnown>> = Vec::new();
+    for f in all {
+        match out.last_mut() {
+            Some(issue) if (issue[0].issued, issue[0].station) == (f.issued, f.station) => {
+                issue.push(f)
+            }
+            _ => out.push(vec![f]),
+        }
+    }
+    out
 }
