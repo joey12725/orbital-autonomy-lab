@@ -390,6 +390,51 @@ fn policy_changes_preserve_every_exogenous_digest_and_event() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// The ledger head of one run, with its reserve crossings and thermal throttles.
+fn ledger_head(sc: &Scenario, spec: &str, seed: u64) -> (String, u64, u64) {
+    let spec = Spec::parse(spec).expect("spec parses");
+    let mut e = Engine::new(sc, seed, Capture::Off).expect("engine builds");
+    let obs = run_observed(&mut e, |_| spec.build()).expect("episode runs");
+    let d = diagnose(&e, &obs);
+    (
+        format!("{:?}", e.digest()),
+        d.reserve_crossings,
+        d.thermal_throttles,
+    )
+}
+
+#[test]
+fn both_zero_penalties_reproduce_earliest_delivery_events_at_either_limit() {
+    let fams = dev_families();
+    let mut units = Vec::new();
+    for f in &fams {
+        for r in &f.regimes {
+            for seed in DEV {
+                units.push((f, r.label.clone(), seed));
+            }
+        }
+    }
+    let out = par_map(&units, |(f, regime, seed)| {
+        let ep = f.episode(regime, *seed).unwrap();
+        let sc = &ep.loaded.scenario;
+        let (ed, crossed, throttled) = ledger_head(sc, "earliest_delivery", *seed);
+        let (zero, _, _) = ledger_head(sc, GRID_CORNERS[0], *seed);
+        let at = format!("{}/{regime}/{seed}", f.name);
+        (at, ed == zero, crossed, throttled)
+    });
+    let bad: Vec<&String> = out.iter().filter(|o| !o.1).map(|o| &o.0).collect();
+    assert!(
+        bad.is_empty(),
+        "the (0, 0) grid point left earliest_delivery: {bad:#?}"
+    );
+    // The check reaches both limits: some runs cross the reserve, some throttle.
+    assert!(
+        out.iter().any(|o| o.2 > 0),
+        "no run reached the battery reserve"
+    );
+    assert!(out.iter().any(|o| o.3 > 0), "no run reached the hot limit");
+}
+
 #[test]
 fn the_evaluation_variant_is_the_development_family_plus_one_combined_parent_in_four() {
     let dev: BTreeMap<String, Family> = dev_families()
@@ -446,6 +491,128 @@ fn the_evaluation_variant_is_the_development_family_plus_one_combined_parent_in_
         assert_eq!(per_block.len() as u64, blocks, "{at}: {per_block:?}");
         assert!(per_block.values().all(|&c| c == 1), "{at}: {per_block:?}");
     }
+}
+
+/// The protocol's advertisement ages (section 2, A2 and A3).
+const AGES: [i64; 4] = [2, 30, 90, 180];
+
+/// Every decision record at the first barrier of a run, by node, with each advert's sampling
+/// time and each candidate's information age blanked: what must not depend on the advert age.
+/// Also returns the sampling times seen, by (node, peer alias), and the nodes deciding.
+type Menus = (String, BTreeMap<(u32, u8), i64>, BTreeSet<u32>);
+fn first_menus(sc: &Scenario, seed: u64) -> Menus {
+    let mut e = Engine::new(sc, seed, Capture::Off).expect("engine builds");
+    let oal_core::Boundary::Decisions(reqs) = e.advance().expect("advance") else {
+        panic!("no decision at the start");
+    };
+    let mut sampled = BTreeMap::new();
+    let mut deciding = BTreeSet::new();
+    let mut out = String::new();
+    for q in reqs {
+        deciding.insert(q.key.node.0);
+        assert_eq!(
+            q.record.now,
+            oal_contract::Time::ZERO,
+            "first barrier at the epoch"
+        );
+        let mut r = q.record.clone();
+        for p in &mut r.peers {
+            if let Some(a) = p.advert.as_mut() {
+                sampled.insert((q.key.node.0, p.alias.0), a.sampled.0);
+                a.sampled = oal_contract::Time::ZERO;
+            }
+        }
+        for c in &mut r.candidates {
+            c.estimate.info_age = None;
+        }
+        out.push_str(&format!("{:?} {r:?}\n", q.key.node));
+    }
+    (out, sampled, deciding)
+}
+
+/// Amendment 2 of the protocol's rulings: the advert-age treatment varies only the age of the
+/// sampled state. Every island node holds each island neighbour's genuine advert at the epoch,
+/// sampled at minus the age, so the first menu, the advert payloads, their receipt time and
+/// every non-treatment draw are identical across the four ages. Before the fix the first advert
+/// was itself delayed by the age and the peer was missing from every menu until it arrived.
+#[test]
+fn the_advert_age_changes_only_the_age_of_the_state_each_node_holds_at_the_epoch() {
+    let fams: Vec<Family> = dev_families()
+        .into_iter()
+        .filter(|f| f.name != "prereg_a1")
+        .collect();
+    let units: Vec<(&Family, u64)> = fams
+        .iter()
+        .flat_map(|f| DEV.take(10).map(move |s| (f, s)))
+        .collect();
+    let bad = par_map(&units, |&(f, seed)| {
+        let mut bad = Vec::new();
+        let mut base: Option<(Episode, String)> = None;
+        for age in AGES {
+            let at = format!("{}/c02_ample/{seed} age {age}", f.name);
+            let ep = f
+                .episode_with("c02_ample", seed, &[("stale_age_s", Value::Integer(age))])
+                .unwrap();
+            let sc = &ep.loaded.scenario;
+            let (menus, sampled, deciding) = first_menus(sc, seed);
+            // Every island node holds an advert from every island neighbour, dated -age and
+            // offered on its menu.
+            let island: BTreeSet<u32> = sc.scoring.island.iter().map(|a| a.0).collect();
+            for adv in &sc.epoch_adverts {
+                assert_eq!(adv.sampled, oal_contract::Time::secs(-age), "{at}");
+            }
+            let held = sc
+                .epoch_adverts
+                .iter()
+                .filter(|a| island.contains(&a.sender.0) && island.contains(&a.to.0))
+                .count();
+            if held == 0 {
+                bad.push(format!("{at}: no epoch adverts"));
+            }
+            // Each node deciding at the epoch sees every epoch advert addressed to it.
+            let want = sc
+                .epoch_adverts
+                .iter()
+                .filter(|a| deciding.contains(&a.to.0))
+                .count();
+            let seen = sampled.values().filter(|t| **t == -age * 1_000_000).count();
+            if want == 0 || seen != want {
+                bad.push(format!(
+                    "{at}: {seen} adverts sampled at -{age} s on the first menus, want {want}"
+                ));
+            }
+            match &base {
+                None => base = Some((ep, menus)),
+                Some((b, m)) => {
+                    if &menus != m {
+                        bad.push(format!("{at}: the first menus differ from age 2 s"));
+                    }
+                    let strip = |e: &Episode| {
+                        let mut d = e.draws.clone();
+                        d.as_object_mut().unwrap().remove("stale_age_s");
+                        d
+                    };
+                    if strip(&ep) != strip(b) {
+                        bad.push(format!("{at}: a non-treatment draw changed"));
+                    }
+                    let (x, y) = (&ep.exo, &b.exo);
+                    if (x.arrivals, x.placement, x.capacity, x.schedule)
+                        != (y.arrivals, y.placement, y.capacity, y.schedule)
+                    {
+                        bad.push(format!(
+                            "{at}: an exogenous digest other than faults changed"
+                        ));
+                    }
+                    if ep.roles != b.roles {
+                        bad.push(format!("{at}: roles changed"));
+                    }
+                }
+            }
+        }
+        bad
+    });
+    let bad: Vec<String> = bad.into_iter().flatten().collect();
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 #[test]

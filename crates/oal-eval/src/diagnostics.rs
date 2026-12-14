@@ -82,9 +82,14 @@ pub struct Diagnostics {
     /// Value of J accepted on time, wherever and whenever computed.
     pub on_time_value: u64,
     pub on_time_share: f64,
+    /// The funnel of [`crate::Summary`]: finished inside the cut, staged by the cut end,
+    /// staged by the deadline, accepted (the split value), and accepted but staged only after
+    /// the cut end.
     pub value_finished: u64,
     pub value_staged: u64,
+    pub value_staged_by_deadline: u64,
     pub value_accepted: u64,
+    pub value_accepted_staged_after_cut: u64,
     /// Island completions from J during the cut, by role.
     pub finished_by_role: BTreeMap<String, usize>,
     /// First ground credit at or after the cut end, seconds after it.
@@ -280,7 +285,7 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
     }
 
     let st = e.stats();
-    let on_time_value = base.value_accepted;
+    let on_time_value = base.value_on_time;
     let other_on_time = credits
         .values()
         .filter(|c| c.on_time && !cohort.contains_key(&c.job))
@@ -299,7 +304,9 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         },
         value_finished: base.value_finished,
         value_staged: base.value_staged,
+        value_staged_by_deadline: base.value_staged_by_deadline,
         value_accepted: base.value_accepted,
+        value_accepted_staged_after_cut: base.value_accepted_staged_after_cut,
         finished_by_role: base.finished_by_role,
         time_to_first_receipt_s: base.time_to_first_receipt_s,
         time_to_90pct_s,

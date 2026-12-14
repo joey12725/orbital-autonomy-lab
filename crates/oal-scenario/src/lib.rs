@@ -483,6 +483,9 @@ struct ScenarioBlock {
     jobs: Vec<JobGroup>,
     #[serde(default)]
     forecasts: Vec<ForecastBlock>,
+    /// Adverts held at the epoch, sampled at `sampled_s` (zero or negative).
+    #[serde(default)]
+    epoch_adverts: Vec<EpochAdvertBlock>,
     #[serde(default)]
     private: PrivateBlock,
     #[serde(default)]
@@ -578,6 +581,14 @@ struct ForecastBlock {
     opens_s: Secs,
     closes_s: Secs,
     rate: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochAdvertBlock {
+    sender: String,
+    to: String,
+    sampled_s: Secs,
 }
 
 #[derive(Default, Deserialize)]
@@ -917,6 +928,13 @@ fn build(
             opens: f.opens_s.time(),
             closes: f.closes_s.time(),
             rate: f.rate,
+        });
+    }
+    for a in &sb.epoch_adverts {
+        sc.epoch_adverts.push(oal_core::EpochAdvert {
+            sender: role(&a.sender)?,
+            to: role(&a.to)?,
+            sampled: a.sampled_s.time(),
         });
     }
     let d = ProtocolParams::default();

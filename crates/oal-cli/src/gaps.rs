@@ -22,6 +22,7 @@
 //!
 //! Every outcome is simulated; the run manifest's throughput block is measured on the host.
 
+use crate::provenance::{self, Build};
 use oal_core::{Capture, Engine};
 use oal_eval::endurance::{self, Endurance, EnduranceSpec};
 use oal_policy::held::{self, INCIDENT_RULES};
@@ -227,8 +228,29 @@ pub fn run_episode(ep: &IncidentEpisode, policy: &str) -> Result<Run, String> {
     })
 }
 
+/// The row schema tag; the schema digest adds the column names.
+pub const ROW_SCHEMA: &str = "oal.gaps.row/1";
+
+/// The run fingerprint of a row (see [`crate::provenance`]): the build, the row schema, the
+/// family digest, the incident rule and the canonical placement spec, and both revisions.
+fn row_fingerprint(b: &Build, family_digest: &str, rule: &str, placement: &str) -> String {
+    let placement =
+        oal_policy::Spec::parse(placement).map_or(placement.to_string(), |s| s.canonical());
+    provenance::fingerprint(
+        b,
+        &provenance::schema_digest(ROW_SCHEMA, &Row::default()),
+        &[
+            ("family_digest", family_digest),
+            ("incident_rule", rule),
+            ("placement", &placement),
+            ("generator_revision", GENERATOR_REVISION),
+            ("rules_revision", oal_policy::rules::RULES_REVISION),
+        ],
+    )
+}
+
 /// One JSON line of the Experiment B table. Column names follow `python/oal/report/load.py`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Row {
     // Identity (report columns).
     pub policy: String,
@@ -309,6 +331,8 @@ pub struct Row {
     pub arrivals_digest: String,
     pub faults_digest: String,
     pub capacity_digest: String,
+    /// Binds the row to the build and inputs that wrote it (see [`crate::provenance`]).
+    pub run_fingerprint: String,
 }
 
 fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, r: &Run) -> Row {
@@ -402,6 +426,7 @@ fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, 
         arrivals_digest: ep.exo.arrivals.to_string(),
         faults_digest: ep.exo.faults.to_string(),
         capacity_digest: ep.exo.capacity.to_string(),
+        run_fingerprint: String::new(),
     }
 }
 
@@ -465,8 +490,12 @@ fn key_of(fam: &IncidentFamily, cell: &Cell, seed: u64, rule: &str) -> Key {
     )
 }
 
-/// Rows already present. A final line cut short by an interrupted write is removed.
-fn existing(path: &Path) -> Result<BTreeSet<Key>, String> {
+/// Rows already present. A final line cut short by an interrupted write is removed. `check`
+/// sees every row with its line number and refuses the file by returning an error.
+fn existing(
+    path: &Path,
+    check: impl Fn(usize, &serde_json::Value) -> Result<(), String>,
+) -> Result<BTreeSet<Key>, String> {
     let mut out = BTreeSet::new();
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) else {
         return Ok(out);
@@ -481,9 +510,13 @@ fn existing(path: &Path) -> Result<BTreeSet<Key>, String> {
         f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         text.truncate(keep);
     }
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let v: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| format!("{}: unreadable row: {e}", path.display()))?;
+        check(n + 1, &v)?;
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         out.insert((
             s("incident_rule"),
@@ -505,14 +538,32 @@ pub struct Report {
     pub rows_skipped: usize,
     pub runs: u64,
     pub errors: Vec<serde_json::Value>,
+    /// The build and row schema every row of this run is bound to.
+    pub provenance: serde_json::Value,
 }
 
-/// Runs the sweep, appending rows to `o.out`.
+/// Runs the sweep, appending rows to `o.out`. Refuses an output holding any row this build
+/// would not have written with these families and this placement.
 pub fn sweep(o: &Opts) -> Result<Report, String> {
+    sweep_as(o, &Build::current())
+}
+
+fn sweep_as(o: &Opts, build: &Build) -> Result<Report, String> {
     check(o)?;
     let fams = load_families(&o.families)?;
     let all = units(&fams, &o.seeds);
-    let have = existing(&o.out)?;
+    let digest_of = |name: &str| {
+        fams.iter()
+            .find(|f| f.family.name == name)
+            .map(|f| f.digest.clone())
+            .ok_or_else(|| format!("family `{name}` is not in this run's family set"))
+    };
+    let have = existing(&o.out, |n, v| {
+        let s = |k: &str| v[k].as_str().unwrap_or_default();
+        let want = digest_of(s("scenario_family"))
+            .map(|d| row_fingerprint(build, &d, s("incident_rule"), s("placement")));
+        provenance::check_row(&o.out, n, v, want, build)
+    })?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.workers)
         .build()
@@ -528,6 +579,11 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
     let mut rep = Report {
         units: all.len(),
         rows_skipped: have.len(),
+        provenance: serde_json::json!({
+            "build": build.json(),
+            "row_schema": ROW_SCHEMA,
+            "row_schema_digest": provenance::schema_digest(ROW_SCHEMA, &Row::default()),
+        }),
         ..Report::default()
     };
     for chunk in all.chunks(CHUNK) {
@@ -542,7 +598,13 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
             match r {
                 UnitResult::Rows { rows, runs } => {
                     rep.runs += runs;
-                    for row in rows {
+                    for mut row in rows {
+                        row.run_fingerprint = row_fingerprint(
+                            build,
+                            &row.family_digest,
+                            &row.incident_rule,
+                            &row.placement,
+                        );
                         serde_json::to_writer(&mut buf, &row).map_err(|e| e.to_string())?;
                         buf.push(b'\n');
                         rep.rows_written += 1;
@@ -593,6 +655,7 @@ fn host_threads() -> usize {
 pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
     let o = parse_opts(args)?;
     let fams = load_families(&o.families)?;
+    let start = provenance::utc_now();
     let t0 = Instant::now();
     let c0 = cpu_seconds();
     let rep = sweep(&o)?;
@@ -617,6 +680,9 @@ pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
     let this = serde_json::json!({
+        "start_utc": start,
+        "stop_utc": provenance::utc_now(),
+        "provenance": rep.provenance,
         "wall_s": wall,
         "process_cpu_s": cpu,
         "episodes": rep.runs,
@@ -865,6 +931,23 @@ mod tests {
         let again = sweep(&one).unwrap();
         assert_eq!(again.rows_written, 1);
         assert_eq!(std::fs::read_to_string(&one.out).unwrap(), a);
+        // Another build, or a row without a fingerprint, is refused and nothing is written.
+        let mut other = Build::current();
+        other.binary_blake3 = "f".repeat(64);
+        let e = sweep_as(&one, &other).unwrap_err();
+        assert!(e.contains("Refusing to resume"), "{e}");
+        let stripped: String = a
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                assert_eq!(v["run_fingerprint"].as_str().unwrap().len(), 64);
+                v.as_object_mut().unwrap().remove("run_fingerprint");
+                format!("{v}\n")
+            })
+            .collect();
+        std::fs::write(&one.out, &stripped).unwrap();
+        assert!(sweep(&one).unwrap_err().contains("no run fingerprint"));
+        assert_eq!(std::fs::read_to_string(&one.out).unwrap(), stripped);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

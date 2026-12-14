@@ -56,6 +56,46 @@ fn rows_do_not_depend_on_the_worker_count_and_a_rerun_resumes() {
     // Resume: nothing left to run, nothing appended.
     run(&a, 2);
     assert_eq!(rows(&a), ra);
+    // Each invocation is recorded with its start and stop times.
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(a.join("run.json")).unwrap()).unwrap();
+    let inv = m["invocations"].as_array().unwrap();
+    assert_eq!(inv.len(), 2);
+    assert!(inv
+        .iter()
+        .all(|i| i["start_utc"].is_string() && i["stop_utc"].is_string()));
+    // A row or a warm-up attempt written by another run is refused, and nothing is appended.
+    assert!(ra.iter().all(|r| r["run_fingerprint"].is_string()));
+    for file in ["rows.jsonl", "attempts.jsonl"] {
+        let path = a.join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let first = text.lines().next().unwrap();
+        let fp = if file == "rows.jsonl" {
+            serde_json::from_str::<Value>(first).unwrap()["run_fingerprint"].clone()
+        } else {
+            serde_json::from_str::<Value>(first).unwrap()["row"]["run_fingerprint"].clone()
+        };
+        let fp = fp.as_str().unwrap().to_string();
+        let tampered = text.replacen(&fp, &"0".repeat(fp.len()), 1);
+        std::fs::write(&path, &tampered).unwrap();
+        let o = Command::new(bin())
+            .args(["run", "--seeds", "1,2,3", "--arms", "all", "--workers", "1"])
+            .arg("--config")
+            .arg(small())
+            .arg("--out")
+            .arg(&a)
+            .output()
+            .unwrap();
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("Refusing to resume") && err.contains(file),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
+        std::fs::write(&path, &text).unwrap();
+    }
+    assert_eq!(rows(&a), ra);
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }

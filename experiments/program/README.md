@@ -21,11 +21,17 @@ experiments/program/run_e.sh dev|eval [--workers N] [--parents N]   # Experiment
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
   (`crates/oal-scenario/src/seed_registry.rs`).
-- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json` (its `rstar`
-  spec), written by `run_a.sh dev`. They refuse to start without it.
+- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json`, written by
+  `run_a.sh dev`. Its `rstar` key is the full spec, the rule and every parameter as the
+  engine ran it (`rstar_as_run` is the same rule as spelled in `a_policies.toml`). They refuse
+  to start without it.
 - Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b` or `e`), git-ignored through
   the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
-  already written.
+  already written. A resume refuses any existing row whose run fingerprint differs from the
+  one this build would write (another binary, revision, tree state, build profile, family
+  version, policy spelling, rules revision or row schema), and each run manifest keeps one
+  entry per invocation with its start and stop times (see `crates/README.md`, "Runner
+  provenance").
 
 Environment variables, the same for every runner:
 
@@ -38,8 +44,9 @@ Environment variables, the same for every runner:
 - `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not frozen.
 
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
-seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run nothing) and
-`--refreeze` (replace a different frozen R*). A partial `--parents` run of A never freezes.
+seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
+(print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
+`--parents` run of A never freezes.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
@@ -93,6 +100,32 @@ Outputs go to `runs/program/a/<mode>/`:
 - `analysis/`, which contains `table_a1.{md,csv}`, `table_a1_aggregate.md`, `fig_a*.svg`,
   `summary.json` and `a_report.html`
 
+Figure A2 is the funnel of protocol amendment 5, one figure per stage: finished inside the
+cut, staged by the cut end, staged by the deadline and accepted (the split value), each a
+share of the cohort's full value and linked by attempt, plus all on-time value as a separate
+figure that is not a funnel stage. `summary.json` holds `funnel_check`: whether accepted lies
+within staged within finished for every rule, family, regime and parent, and every row where
+an accepted result was first staged only after the cut end. Table A1 carries the stage shares.
+
+### Exploratory forecast sensitivity
+
+```sh
+experiments/program/run_a.sh explore-forecast --workers 8
+```
+
+Protocol amendment 3 (deviation entry 12), exploratory only. The frozen six policies run on
+the 30 development parents and the nine ample conditions of
+`scenarios/families/explore-forecast/`: the A families with the return forecast (the direct
+contact, or the relay's gateway in A3) shifted, opening and closing together, by -20%, 0 or
++20% of the cut length in one equiprobable draw per parent, and the same families with that
+forecast omitted. Realized links, deadlines and other forecasts are unchanged; the sweep's
+uncut twin, whose return is open from the epoch, keeps the exact forecast. Without its
+forecast a live return contact is not used (a node routes to ground only along a forecast or an
+advertised ETA), so the omit variant measures that routing limitation. Output goes to
+`runs/program/a-explore/`: the sweep rows, `parents.jsonl`, and `analysis/rows_exploratory.jsonl`
+(every row labelled `study_status = "exploratory"`) with `analysis/explore_summary.json`
+(descriptive means per variant, policy and drawn shift). Nothing is tuned or frozen.
+
 ## Inputs
 
 | File | What it fixes |
@@ -106,7 +139,7 @@ Outputs go to `runs/program/a/<mode>/`:
 The family files are kept in a subdirectory so that the top-level conformance tests and the
 default `oal sweep` family set are unchanged.
 
-### Policy mapping (rule registry revision `rules/1`)
+### Policy mapping (rule registry revision `rules/2`)
 
 | Protocol | Spec |
 | --- | --- |

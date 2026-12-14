@@ -1,11 +1,13 @@
 # Stale advertisements (docs/policy-comparison.md, "Keep the choice fair").
 #
-# One peer's advertisements reach its neighbours 2, 30, 90 or 180 s after sampling. Its actual
-# load is drawn independently of that age: it receives 0 to 4 jobs of its own at a time drawn
-# early in the outage, which its delayed adverts do not yet show. The third node holds 1 to 3
-# jobs of its own from the start and advertises them promptly. Replies to offers carry a fresh
-# advert, so an offer reveals the truth. The island is a triangle, so the holder sees both
-# peers. All numbers are synthetic.
+# One peer's advertisements reach its neighbours 2, 30, 90 or 180 s after sampling. At the
+# epoch its neighbours already hold its advert sampled that long before, so the peer is on
+# every menu from the start and only the age differs. Its actual load is drawn independently
+# of that age: it receives 0 to 4 jobs of its own at a time drawn early in the outage, which
+# its delayed adverts do not yet show. The third node holds 1 to 3 jobs of its own from the
+# start and advertises them promptly. Replies to offers carry a fresh advert, so an offer
+# reveals the truth. The island is a triangle, so the holder sees both peers. All numbers are
+# synthetic.
 
 [family]
 version = 1

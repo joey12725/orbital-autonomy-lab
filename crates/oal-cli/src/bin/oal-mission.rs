@@ -11,16 +11,26 @@
 //! line, no timing), its trajectory to `DIR/trajectories.jsonl` and its measured cost to
 //! `DIR/timing.jsonl`; arms already in `rows.jsonl` are skipped. `DIR/run.json` records the
 //! configuration digest, placement rule and its source, seeds, arms, worker count, revision and
-//! host. Rows depend only on the inputs, never on the worker count or the order arms finish.
+//! host, and keeps one entry per invocation with its start and stop times. Rows depend only on
+//! the inputs, never on the worker count or the order arms finish.
+//!
+//! Every row and E1 warm-up attempt carries a run fingerprint over the build, the configuration
+//! digest, the placement rule, the warm-up override and the generator and rules revisions (see
+//! `crates/oal-cli/src/provenance.rs`). A rerun refuses a directory holding any row or attempt
+//! it would not have written itself.
 //!
 //! Held-out evaluation seeds run only with `--scored`, which also demands a clean tree, the
 //! committed configuration and no warm-up override.
+
+#[path = "../provenance.rs"]
+mod provenance;
 
 use oal_core::Scenario;
 use oal_eval::mission::{run_arm, Plan};
 use oal_scenario::mission_gen::{
     arms, dev_seeds, eval_seeds, generate, placement_rule, Arm, Config, Parent, Start,
 };
+use provenance::Build;
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +52,48 @@ struct Opts {
 }
 
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    provenance::repo()
+}
+
+/// The row schema tag of `rows.jsonl` and of the rows inside `attempts.jsonl`.
+const ROW_SCHEMA: &str = "oal.mission.row/1";
+
+/// The run fingerprint every row of this invocation carries.
+fn run_fingerprint(b: &Build, cfg: &Config, rule: &str, warm: Option<u32>) -> String {
+    let placement = oal_policy::Spec::parse(rule).map_or(rule.to_string(), |s| s.canonical());
+    provenance::fingerprint(
+        b,
+        &provenance::schema_digest(ROW_SCHEMA, &()),
+        &[
+            ("config_digest", &cfg.digest.to_string()),
+            ("placement", &placement),
+            ("warm_override", &format!("{warm:?}")),
+            (
+                "generator_revision",
+                oal_scenario::mission_gen::GENERATOR_REVISION,
+            ),
+            ("rules_revision", oal_policy::rules::RULES_REVISION),
+        ],
+    )
+}
+
+/// Refuses a file holding any row (found by `row_of` in each line) without `want`.
+fn check_rows(
+    path: &Path,
+    want: &str,
+    b: &Build,
+    row_of: impl Fn(&Value) -> &Value,
+) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    for (n, l) in text.lines().enumerate() {
+        let Ok(v) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
+        provenance::check_row(path, n + 1, row_of(&v), Ok(want.to_string()), b)?;
+    }
+    Ok(())
 }
 
 fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
@@ -377,6 +428,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&o.out).map_err(|e| e.to_string())?;
     let rows = o.out.join("rows.jsonl");
     let attempt_file = o.out.join("attempts.jsonl");
+    let build = Build::current();
+    let fp = run_fingerprint(&build, &cfg, &rule, o.warm);
+    check_rows(&rows, &fp, &build, |v| v)?;
+    check_rows(&attempt_file, &fp, &build, |v| &v["row"])?;
     let done = existing(&rows);
     let ladder = cfg.mission.warm_ladder.clone();
     let e1: Vec<Arm> = o
@@ -434,6 +489,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         "arms": o.arms.iter().map(|a| a.label()).collect::<Vec<_>>(),
         "workers": o.workers,
         "revision": git_rev(),
+        "provenance": { "build": build.json(), "row_schema": ROW_SCHEMA, "run_fingerprint": fp },
         "host_threads": std::thread::available_parallelism().map_or(0, |n| n.get()),
         "parents": parents.iter().map(|p| json!({
             "seed": p.seed,
@@ -442,11 +498,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "assets": p.slots.iter().map(|s| s.asset).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
-    std::fs::write(
-        o.out.join("run.json"),
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let run_json = o.out.join("run.json");
+    provenance::write_manifest(
+        &run_json,
+        manifest,
+        json!({ "start_utc": provenance::utc_now(), "workers": o.workers, "build": build.json() }),
+    )?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.workers)
         .build()
@@ -482,10 +539,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 .par_iter()
                 .filter_map(|t| {
                     let parent = parents.iter().find(|p| p.seed == t.seed).expect("resolved");
-                    let out = match run_one(&rung_cfg, parent, t.arm, &rule, &o.split) {
+                    let mut out = match run_one(&rung_cfg, parent, t.arm, &rule, &o.split) {
                         Ok(out) => out,
                         Err(e) => return Some(format!("{} {}: {e}", t.seed, t.arm.label())),
                     };
+                    out.row["run_fingerprint"] = json!(fp);
                     let mut have = lock.lock().expect("lock");
                     let mut timing = out.timing.clone();
                     timing["warm"] = json!(t.warm);
@@ -569,6 +627,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         "peak_rss_mib": peak_rss_mib(),
     });
     append(&o.out.join("batches.jsonl"), &summary)?;
+    provenance::finish_invocation(
+        &run_json,
+        None,
+        json!({ "stop_utc": provenance::utc_now(), "summary": summary }),
+    )?;
     eprintln!("{summary}");
     if !errors.is_empty() {
         for e in &errors {

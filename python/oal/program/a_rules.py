@@ -181,8 +181,37 @@ def primary_scores(m: Matrix, policy: str, seeds: Sequence[int], column: str = "
     return out
 
 
-def violations(m: Matrix, policy: str, seeds: Sequence[int]) -> int:
-    return int(sum(m.value(policy, c, "hard_violations", seeds).sum() for c in CONDITIONS))
+def violations(
+    m: Matrix, policy: str, seeds: Sequence[int], conds: Sequence[tuple[str, str]] = CONDITIONS
+) -> int:
+    return int(sum(m.value(policy, c, "hard_violations", seeds).sum() for c in conds))
+
+
+def canonical_specs(rows: Iterable[dict], specs: Sequence[str], revision: str) -> dict[str, str]:
+    """The full spec, every knob spelled out, that the engine ran for each policy.
+
+    Read from the rows' ``policy_revision`` (``<rules revision>:<canonical spec>``), which the
+    sweep writes from the rule registry itself. Refuses rows of another rules revision than the
+    policy manifest names, and a policy whose rows disagree.
+    """
+    seen: dict[str, set[str]] = defaultdict(set)
+    for r in rows:
+        if r["policy"] in specs:
+            seen[r["policy"]].add(str(r.get("policy_revision") or ""))
+    out = {}
+    for p in specs:
+        revs = seen.get(p, set())
+        if len(revs) != 1:
+            raise ValueError(f"policy {p}: expected one policy_revision in the rows, found {revs}")
+        rev = next(iter(revs))
+        head, _, canon = rev.partition(":")
+        if head != revision or not canon:
+            raise ValueError(
+                f"policy {p}: rows ran rules revision `{rev}`, the policy manifest names "
+                f"`{revision}`; rerun the sweep with the matching build"
+            )
+        out[p] = canon
+    return out
 
 
 # ----------------------------------------------------------------------------- tuning
@@ -199,6 +228,9 @@ def tune(rows: list[dict], manifest: Mapping, seeds: Sequence[int]) -> dict:
             f"tuning needs a complete development matrix; {len(m.missing)} cells missing, "
             f"first {m.missing[0]}"
         )
+    canon = canonical_specs(
+        rows, all_specs, str(manifest.get("rules_revision") or "unnamed in a_policies.toml")
+    )
     grid_out = []
     for e, t, spec in grid:
         agg = primary_scores(m, spec, seeds)
@@ -212,7 +244,11 @@ def tune(rows: list[dict], manifest: Mapping, seeds: Sequence[int]) -> dict:
                     condition_label(c): float(m.value(spec, c, "split_share", seeds).mean())
                     for c in PRIMARY
                 },
-                "hard_violations": violations(m, spec, seeds),
+                "canonical": canon[spec],
+                # The selection filter reads the nine primary conditions it scores; violations
+                # over all 36 conditions are reported beside it.
+                "hard_violations": violations(m, spec, seeds, PRIMARY),
+                "hard_violations_all_conditions": violations(m, spec, seeds),
                 "total_penalty": e + t,
             }
         )
@@ -236,19 +272,31 @@ def tune(rows: list[dict], manifest: Mapping, seeds: Sequence[int]) -> dict:
         "schema": "oal.program.a.rstar/1",
         "protocol": "OAL-CPU-01",
         "evidence": "simulated",
+        "rules_revision": manifest["rules_revision"],
         "seeds": {"namespace": "split_dev", "count": len(seeds), "list": list(seeds)},
         "selection_rule": (
             "resource-aware: highest mean split share on the nine ample conditions (weight "
-            "1/9) subject to zero hard violations, ties by lower total penalty then "
-            "lexicographic (energy, thermal); R*: highest mean among the six contenders, "
-            "exact ties in protocol order"
+            "1/9) subject to zero hard violations on those conditions, ties by lower total "
+            "penalty then lexicographic (energy, thermal); R*: highest mean among the six "
+            "contenders, exact ties in protocol order"
         ),
         "grid": grid_out,
         "resource_aware": best["spec"],
+        "resource_aware_canonical": canon[best["spec"]],
         "contenders": [
-            {"spec": p, "name": short_name(p), "mean_split_share": means[p]} for p in contenders
+            {
+                "spec": p,
+                "canonical": canon[p],
+                "name": short_name(p),
+                "mean_split_share": means[p],
+            }
+            for p in contenders
         ],
-        "rstar": rstar,
+        # The frozen R*: the full spec, rule name and every parameter, as the engine ran it.
+        # Experiments B, C and E read this key and nothing else.
+        "rstar": canon[rstar],
+        # The same rule as spelled in the policy manifest, which keys the A rows.
+        "rstar_as_run": rstar,
         "rstar_name": short_name(rstar),
         "in_sample_note": (
             "Development means are in-sample for the tuned resource-aware rule and optimistic."
@@ -465,7 +513,93 @@ TABLE_COLUMNS = (
     "reserve_crossings",
     "thermal_throttles",
     "thermal_throttle_s_mean",
+    "finished_share",
+    "staged_share",
+    "staged_by_deadline_share",
+    "accepted_share",
+    "accepted_staged_after_cut_share",
 )
+
+# Figure A2's funnel (protocol amendment 5): value of J per stage, linked by attempt, each job
+# counted once per stage. ``value_accepted`` is the split value. ``on_time_value`` (all on-time
+# value of J, wherever and whenever computed) is shown separately, never as a funnel stage.
+FUNNEL = (
+    ("value_finished", "finished", "finished_share"),
+    ("value_staged", "staged by the cut end", "staged_share"),
+    ("value_staged_by_deadline", "staged by the deadline", "staged_by_deadline_share"),
+    ("value_accepted", "accepted (split value)", "accepted_share"),
+)
+FUNNEL_REQUIRED = (
+    "value_finished",
+    "value_staged",
+    "value_staged_by_deadline",
+    "value_accepted",
+    "value_accepted_staged_after_cut",
+    "on_time_value",
+    "offered_value",
+)
+
+
+def with_funnel_shares(rows: Iterable[dict]) -> list[dict]:
+    """Copies of the rows with each funnel stage as a share of the offered value of J.
+
+    Refuses rows written before the attempt-linked funnel: their ``value_staged`` counted only
+    results queued straight to ground and their ``value_accepted`` every on-time credit.
+    """
+    out = []
+    for r in rows:
+        missing = [c for c in FUNNEL_REQUIRED if c not in r]
+        if missing:
+            raise ValueError(
+                f"row {r.get('policy')}/{r.get('scenario_family')}/{r.get('regime')}/"
+                f"{r.get('seed')} lacks {missing}: it predates the attempt-linked funnel "
+                "(protocol amendment 5); rerun the sweep into a fresh output"
+            )
+        off = float(r["offered_value"] or 0)
+        x = dict(r)
+        for col, _, share in FUNNEL:
+            x[share] = float(r[col]) / off if off else 0.0
+        x["accepted_staged_after_cut_share"] = (
+            float(r["value_accepted_staged_after_cut"]) / off if off else 0.0
+        )
+        out.append(x)
+    return out
+
+
+def funnel_check(m: Matrix, order: Sequence[str], seeds: Sequence[int]) -> dict:
+    """Checks accepted within staged within finished for every rule, family and regime.
+
+    Staged by the cut end nests when no accepted result was first staged after the cut end
+    (``value_accepted_staged_after_cut`` is zero, an exact set check made by the scorer).
+    Staging through the deadline nests whenever the scorer is right; it is checked on values.
+    Cells where staging by the cut end does not nest are listed; the credit is never reduced.
+    """
+    cells = []
+    late_rows = 0
+    late_value = 0.0
+    bad_deadline = []
+    for p in order:
+        for c in CONDITIONS:
+            for s in seeds:
+                r = m.rows[(p, c[0], c[1], s)]
+                fin, st, sd = r["value_finished"], r["value_staged"], r["value_staged_by_deadline"]
+                acc, late = r["value_accepted"], r["value_accepted_staged_after_cut"]
+                if not (acc <= sd <= fin and st <= sd):
+                    bad_deadline.append([short_name(p), condition_label(c), s])
+                if late > 0:
+                    late_rows += 1
+                    late_value += late
+                    cells.append([short_name(p), condition_label(c), s, late])
+    return {
+        "label": "funnel nesting check (simulated), accepted within staged within finished",
+        "nested_by_cut_end": late_rows == 0,
+        "nested_through_deadline": not bad_deadline,
+        "rows_checked": len(order) * len(CONDITIONS) * len(seeds),
+        "rows_accepted_staged_after_cut": late_rows,
+        "value_accepted_staged_after_cut": late_value,
+        "examples_accepted_staged_after_cut": cells[:20],
+        "rows_not_nested_through_deadline": bad_deadline[:20],
+    }
 
 
 def table_a1(
@@ -511,6 +645,16 @@ def table_a1(
                 "reserve_crossings": int(agg_sum("reserve_crossings")),
                 "thermal_throttles": int(agg_sum("thermal_throttles")),
                 "thermal_throttle_s_mean": agg_mean("thermal_throttle_s"),
+                **{
+                    share: float(primary_scores(m, p, seeds, share).mean())
+                    for share in (
+                        "finished_share",
+                        "staged_share",
+                        "staged_by_deadline_share",
+                        "accepted_share",
+                        "accepted_staged_after_cut_share",
+                    )
+                },
             }
         )
         for c in CONDITIONS:
@@ -540,6 +684,16 @@ def table_a1(
                     "thermal_throttle_s_mean": float(
                         m.value(p, c, "thermal_throttle_s", seeds).mean()
                     ),
+                    **{
+                        share: float(m.value(p, c, share, seeds).mean())
+                        for share in (
+                            "finished_share",
+                            "staged_share",
+                            "staged_by_deadline_share",
+                            "accepted_share",
+                            "accepted_staged_after_cut_share",
+                        )
+                    },
                 }
             )
     return out
@@ -608,6 +762,10 @@ def table_markdown(rows: Sequence[dict], aggregate_only: bool = False) -> str:
         "fallbacks",
         "reserve_crossings",
         "thermal_throttle_s_mean",
+        "finished_share",
+        "staged_share",
+        "staged_by_deadline_share",
+        "accepted_share",
     )
     lines = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)]
     for r in rows:
@@ -694,9 +852,17 @@ def figure_a1(
     )
 
 
-def figure_a2(order: Sequence[str], m: Matrix, seeds: Sequence[int], metric: str, mode: str) -> str:
-    """Mean share of offered value finished, staged or accepted, by return regime."""
-    title = {"value_finished": "finished", "value_staged": "staged", "value_accepted": "accepted"}
+def figure_a2(
+    order: Sequence[str],
+    m: Matrix,
+    seeds: Sequence[int],
+    metric: str,
+    mode: str,
+    check: Mapping | None = None,
+) -> str:
+    """Mean share of offered value at one funnel stage (or on time), by return regime."""
+    title = {c: t for c, t, _ in FUNNEL}
+    title["on_time_value"] = "credited on time, all (not a funnel stage)"
     chart = Chart(
         x_domain=(-0.5, len(RETURNS) - 0.5),
         y_domain=(0.0, 1.0),
@@ -724,11 +890,33 @@ def figure_a2(order: Sequence[str], m: Matrix, seeds: Sequence[int], metric: str
                     dx=dx,
                     title=f"{short_name(p)} {ret}: {v:.3f} {title[metric]}",
                 )
+    note = (
+        "Stages are linked by attempt and count each job of J once: finished on one island "
+        "node inside the cut; staged when such a result is held at, queued or forwarded to "
+        "the node or relay that carries it off the island; accepted when its on-time ground "
+        "credit is from such an attempt (the split value)."
+    )
+    if metric == "on_time_value":
+        note = (
+            "All on-time credit of J wherever and whenever computed. Not a funnel stage: it "
+            "includes work done after the cut."
+        )
+    elif check is not None and metric == "value_staged" and not check["nested_by_cut_end"]:
+        note += (
+            f" NOT NESTED: in {check['rows_accepted_staged_after_cut']} rows, accepted results "
+            f"worth {check['value_accepted_staged_after_cut']:g} were first staged after the "
+            "cut end and still earned credit; read the funnel through staging by the deadline."
+        )
+    elif metric == "value_staged_by_deadline" and check is not None:
+        note += (
+            " Staging through the deadline: "
+            + ("nests" if check["nested_through_deadline"] else "DOES NOT NEST")
+            + " (verified from events)."
+        )
     return chart.render(
         f"Figure A2: {title[metric]} share by return regime ({mode}, simulated)",
         f"{len(seeds)} parents; value-weighted over the nine family-cut conditions of each "
-        "return regime. Finished, staged and accepted together locate the limit: compute, "
-        "forwarding or return capacity.",
+        "return regime. " + note,
     )
 
 
@@ -844,17 +1032,15 @@ def sample_size_check(
             n = None
             per[p] = {"planning_sd_pp": sds, "n": None, "error": str(e)}
             continue
-        per[p] = {"planning_sd_pp": sds, "n": n}
+        per[p] = {"planning_sd_pp": sds, "n": n, "underpowered": n > 1024}
     best = max(adaptive, key=lambda p: float(scores[p].mean()))
     ni = {}
     for p in adaptive:
         if p == best:
             continue
         sd = float(np.std(100 * (scores[p] - scores[best]), ddof=1)) * 1.34
-        ni[p] = {
-            "planning_sd_pp": sd,
-            "n": paired_sample_size(max(sd, 1e-9), 2.0, alpha=alpha, power=0.8),
-        }
+        n = paired_sample_size(max(sd, 1e-9), 2.0, alpha=alpha, power=0.8)
+        ni[p] = {"planning_sd_pp": sd, "n": n, "underpowered": n > 1024}
     ns = [v["n"] for v in per.values() if v["n"] is not None]
     req = max(ns) if ns else None
     return {
@@ -866,8 +1052,13 @@ def sample_size_check(
         "controls": 2,
         "per_policy": per,
         "required_parents": req,
-        "noninferiority_2pp_vs_best": {"best": best, "per_policy": ni},
+        "noninferiority_2pp_vs_best": {
+            "best": best,
+            "per_policy": ni,
+            "underpowered": [p for p, v in ni.items() if v["underpowered"]],
+        },
         "allocation": 1024,
+        # The improvement decision; each noninferiority decision carries its own flag above.
         "underpowered": None if req is None else req > 1024,
     }
 
@@ -881,8 +1072,28 @@ def _digest(path: Path) -> str:
 
 
 def cost_from_manifest(run_manifest: Mapping | None, rows: int) -> dict | None:
+    """Measured cost. With an invocation history (a resumed sweep), worker seconds, engine
+    runs and rows are summed over the finished invocations, so each row is costed once."""
     if not run_manifest:
         return None
+    done = [
+        i
+        for i in run_manifest.get("invocations") or []
+        if i.get("stop_utc") and i.get("wall_s") is not None and i.get("engine_runs")
+    ]
+    if done:
+        ws = sum(float(i["wall_s"]) * int(i["workers"]) for i in done)
+        runs = sum(int(i["engine_runs"]) for i in done)
+        written = sum(int(i.get("rows_written") or 0) for i in done)
+        return {
+            "label": "measured (this machine, this commit)",
+            "invocations": len(done),
+            "worker_seconds": ws,
+            "engine_runs": runs,
+            "rows": written,
+            "worker_seconds_per_engine_run": ws / runs,
+            "worker_seconds_per_scored_row": ws / max(written, 1),
+        }
     t = run_manifest.get("throughput_measured", {})
     wall, runs, workers = (
         t.get("wall_s"),
@@ -921,7 +1132,9 @@ def analyse(
     conf = 1 - float(an["familywise_alpha"]) / k
     ra = rstar_doc["resource_aware"]
     order = protocol_order(manifest, ra)
-    rstar = rstar_doc["rstar"]
+    rstar = rstar_doc["rstar_as_run"]
+    if rstar not in order:
+        raise ValueError(f"frozen R* `{rstar}` is not one of the six contenders {order}")
     local = next(p["spec"] for p in manifest["policy"] if p.get("control") == "local")
     static = next(p["spec"] for p in manifest["policy"] if p.get("control") == "static")
     adaptive = [p for p in order if p not in (local, static)]
@@ -938,10 +1151,11 @@ def analyse(
         planned = list(range(int(ns["start"]), int(ns["stop"])))
     else:
         planned = seeds_present
-    m = build_matrix(rows, order, planned)
+    m = build_matrix(with_funnel_shares(r for r in rows if r["policy"] in order), order, planned)
     seeds = list(m.complete_seeds)
     if len(seeds) < 2:
         raise ValueError("fewer than two complete parents; nothing to analyse")
+    fcheck = funnel_check(m, order, seeds)
     complete = not m.missing
     status = (
         "pilot (incomplete parent matrix)"
@@ -971,9 +1185,13 @@ def analyse(
     figures = {
         "fig_a1_vs_local.svg": figure_a1(order, adaptive, local, cdiffs, agg, m, seeds, mode),
         "fig_a1_vs_static.svg": figure_a1(order, adaptive, static, cdiffs, agg, m, seeds, mode),
-        "fig_a2_finished.svg": figure_a2(order, m, seeds, "value_finished", mode),
-        "fig_a2_staged.svg": figure_a2(order, m, seeds, "value_staged", mode),
-        "fig_a2_accepted.svg": figure_a2(order, m, seeds, "value_accepted", mode),
+        "fig_a2_finished.svg": figure_a2(order, m, seeds, "value_finished", mode, fcheck),
+        "fig_a2_staged.svg": figure_a2(order, m, seeds, "value_staged", mode, fcheck),
+        "fig_a2_staged_by_deadline.svg": figure_a2(
+            order, m, seeds, "value_staged_by_deadline", mode, fcheck
+        ),
+        "fig_a2_accepted.svg": figure_a2(order, m, seeds, "value_accepted", mode, fcheck),
+        "fig_a2_on_time.svg": figure_a2(order, m, seeds, "on_time_value", mode, fcheck),
         "fig_a3_vs_static.svg": figure_a3(order, adaptive, static, scores, mode),
         "fig_a3_vs_local.svg": figure_a3(order, adaptive, local, scores, mode),
         "fig_a3_uncut.svg": fig_uncut,
@@ -1014,6 +1232,7 @@ def analyse(
         "pairwise_marginal95_descriptive": [d.as_dict() for d in agg95.values()],
         "qualification": rule,
         "uncut_zero_omitted": omitted,
+        "funnel_check": fcheck,
         "traces": traces,
         "cost": cost_from_manifest(run_manifest, len(rows)),
     }
@@ -1116,6 +1335,78 @@ def write_outputs(result: Mapping, out_dir: Path, title: str) -> None:
     (out_dir / "a_report.html").write_text(render_html(result, title))
 
 
+# ----------------------------------------------------------------------------- exploratory
+
+EXPLORE_LABEL = (
+    "exploratory forecast sensitivity (protocol amendment 3, deviation entry 12; simulated): "
+    "not a registered result and never part of a confirmatory decision"
+)
+OMIT_NOTE = (
+    "routing limitation: with the return forecast omitted no node knows a ground route, so a "
+    "live return contact goes unused; this is not robustness to a missing forecast"
+)
+
+
+def explore(rows: list[dict], parents: list[dict], order: Sequence[str]) -> tuple[list, dict]:
+    """Labelled rows and a descriptive summary of the exploratory forecast families.
+
+    Each row gains ``study_status = "exploratory"``, its variant and, for the shift variant,
+    the parent's drawn shift. The summary gives, per variant and policy, the mean split and
+    on-time shares over the nine ample conditions and the parents (equal weights), and for
+    the shift variant the same per drawn shift. Descriptive only: no interval, no decision.
+    """
+    shift_of = {}
+    for p in parents:
+        name = p.get("scenario_family", "")
+        if name.startswith("explore_shift_") and "draws" in p:
+            shift_of[(name, p["regime"], int(p["seed"]))] = int(p["draws"]["forecast_shift_ppm"])
+    out = []
+    cells: dict[tuple, list[tuple[float, float]]] = defaultdict(list)
+    for r in rows:
+        name = r["scenario_family"]
+        if not name.startswith("explore_") or r["policy"] not in order:
+            raise ValueError(f"row {name}/{r['policy']} is not an exploratory forecast row")
+        variant = name.split("_")[1]
+        x = dict(r)
+        x["study_status"] = "exploratory"
+        x["analysis_label"] = EXPLORE_LABEL
+        x["forecast_variant"] = variant
+        key = (variant, r["policy"])
+        if variant == "shift":
+            ppm = shift_of[(name, r["regime"], int(r["seed"]))]
+            x["forecast_shift_ppm"] = ppm
+            cells[(variant, r["policy"], ppm)].append((r["split_share"], r["on_time_share"]))
+        cells[key].append((r["split_share"], r["on_time_share"]))
+        out.append(x)
+    summary: dict = {"label": EXPLORE_LABEL, "variants": {}}
+    for variant in sorted({k[0] for k in cells}):
+        v: dict = {"policies": {}}
+        if variant == "omit":
+            v["note"] = OMIT_NOTE
+        for p in order:
+            xs = cells.get((variant, p), [])
+            if not xs:
+                continue
+            entry = {
+                "rows": len(xs),
+                "mean_split_share": float(np.mean([a for a, _ in xs])),
+                "mean_on_time_share": float(np.mean([b for _, b in xs])),
+            }
+            if variant == "shift":
+                entry["by_shift_ppm"] = {
+                    str(ppm): {
+                        "rows": len(cells[(variant, p, ppm)]),
+                        "mean_split_share": float(
+                            np.mean([a for a, _ in cells[(variant, p, ppm)]])
+                        ),
+                    }
+                    for ppm in sorted({k[2] for k in cells if len(k) == 3 and k[1] == p})
+                }
+            v["policies"][short_name(p)] = entry
+        summary["variants"][variant] = v
+    return out, summary
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1132,6 +1423,12 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--expect", choices=("dev", "eval"))
     a.add_argument("--policies", type=Path, default=POLICY_MANIFEST)
     a.add_argument("--resamples", type=int, help="override (tests only)")
+    ex = sub.add_parser("explore", help="label and summarise the exploratory forecast rows")
+    ex.add_argument("--rows", type=Path, required=True)
+    ex.add_argument("--parents", type=Path, required=True)
+    ex.add_argument("--rstar", type=Path, required=True)
+    ex.add_argument("--out", type=Path, required=True)
+    ex.add_argument("--policies", type=Path, default=POLICY_MANIFEST)
     sp = sub.add_parser("specs", help="the comma-separated policy list a sweep runs")
     sp.add_argument("--mode", choices=("dev", "eval"), required=True)
     sp.add_argument("--rstar", type=Path, help="frozen choice (eval)")
@@ -1150,6 +1447,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     reg = seedreg.load()
     rows = load_rows(args.rows)
+    if args.cmd == "explore":
+        order = protocol_order(manifest, json.loads(args.rstar.read_text())["resource_aware"])
+        try:
+            labelled, summary = explore(rows, load_rows(args.parents), order)
+        except (ValueError, KeyError) as e:
+            print(f"a_rules explore: {e}", file=sys.stderr)
+            return 2
+        summary["rows_sha256"] = _digest(args.rows)
+        args.out.mkdir(parents=True, exist_ok=True)
+        with (args.out / "rows_exploratory.jsonl").open("w") as fh:
+            for r in labelled:
+                fh.write(json.dumps(r) + "\n")
+        (args.out / "explore_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(f"{EXPLORE_LABEL}\nwrote {args.out}")
+        return 0
     if args.cmd == "tune":
         seeds = sorted({int(r["seed"]) for r in rows})
         if mode_of(seeds, reg) != DEVELOPMENT:

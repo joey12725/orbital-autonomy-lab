@@ -21,7 +21,12 @@ EVAL = list(range(100000, 100012))
 
 def rstar_doc(ra_spec=None, rstar="edf_pull"):
     ra = ra_spec or a_rules.grid_specs(POLICIES)[-1][2]
-    return {"resource_aware": ra, "rstar": rstar}
+    return {"resource_aware": ra, "rstar": rstar, "rstar_as_run": rstar}
+
+
+def canonical(spec):
+    """A stand-in for the registry's canonical spelling: every knob listed, here a suffix."""
+    return spec.replace("]", ",stale=0]") if "[" in spec else spec
 
 
 def synthetic_rows(seeds, effects, *, drop=(), violations=None, noise=0.05, rng_seed=7):
@@ -38,6 +43,7 @@ def synthetic_rows(seeds, effects, *, drop=(), violations=None, noise=0.05, rng_
                 rows.append(
                     {
                         "policy": p,
+                        "policy_revision": f"{POLICIES['rules_revision']}:{canonical(p)}",
                         "scenario_family": f,
                         "regime": reg,
                         "seed": s,
@@ -47,9 +53,13 @@ def synthetic_rows(seeds, effects, *, drop=(), violations=None, noise=0.05, rng_
                         "on_time_vs_uncut": v / 0.9,
                         "hard_violations": (violations or {}).get(p, 0),
                         "fallbacks": 0,
+                        "offered_value": 10.0,
                         "value_finished": 10 * v,
                         "value_staged": 9 * v,
+                        "value_staged_by_deadline": 9 * v,
                         "value_accepted": 8 * v,
+                        "value_accepted_staged_after_cut": 0.0,
+                        "on_time_value": min(10.0, 10 * v + 0.5),
                         "control_bytes": 1000,
                         "duplicate_compute_s": 0.0,
                         "reserve_crossings": 0,
@@ -82,6 +92,28 @@ def test_rendered_families_match_the_checked_in_files():
         assert 'combined = "quarter"' not in text
         assert 'combined = "quarter"' in ev[f"eval/{name}"]
         assert text.count("[[regimes]]") == 12
+
+
+def test_the_exploratory_forecast_families_are_the_development_families_on_ample_conditions():
+    dev, ex = a_families.render("dev"), a_families.render_explore()
+    assert len(ex) == 6
+    for variant, (_, setting) in a_families.EXPLORE.items():
+        mine = {k: v for k, v in ex.items() if k.startswith(f"explore_{variant}_")}
+        assert len(mine) == 3
+        for name, text in mine.items():
+            assert text.startswith("# EXPLORATORY")
+            assert text.count("[[regimes]]") == 3 and text.count("_ample") == 3
+            assert setting in text
+            # The development base, unchanged, then the one treatment setting.
+            src = dev[f"prereg-{name.removesuffix('.toml').rsplit('_', 1)[1]}.toml"]
+            base = src.split("[base]\n", 1)[1].split("\n[[regimes]]", 1)[0]
+            assert base in text
+    # Every exploratory regime is an ample regime of its development family.
+    for name, text in ex.items():
+        src = dev[f"prereg-{name.removesuffix('.toml').rsplit('_', 1)[1]}.toml"]
+        for line in text.splitlines():
+            if line.startswith("set = "):
+                assert line in src
 
 
 def test_batch_size_follows_the_protocol():
@@ -155,6 +187,48 @@ def test_tuning_excludes_grid_points_with_hard_violations():
     effects[grid[8][2]] = 0.5
     rows = synthetic_rows(DEV, effects, noise=0.0, violations={grid[8][2]: 1})
     assert a_rules.tune(rows, POLICIES, DEV)["resource_aware"] != grid[8][2]
+
+
+def test_tuning_filters_violations_on_the_nine_primary_conditions_only():
+    grid = a_rules.grid_specs(POLICIES)
+    effects = {p: 0.1 for p in a_rules.fixed_specs(POLICIES)}
+    effects.update({spec: 0.1 for _, _, spec in grid})
+    effects[grid[8][2]] = 0.5
+    rows = synthetic_rows(DEV, effects, noise=0.0)
+    stressed = next(c for c in a_rules.CONDITIONS if c not in a_rules.PRIMARY)
+    for r in rows:
+        if r["policy"] == grid[8][2] and (r["scenario_family"], r["regime"]) == stressed:
+            r["hard_violations"] = 1
+    doc = a_rules.tune(rows, POLICIES, DEV)
+    assert doc["resource_aware"] == grid[8][2]
+    g = doc["grid"][8]
+    assert g["hard_violations"] == 0
+    assert g["hard_violations_all_conditions"] == len(DEV)
+
+
+def test_the_frozen_rstar_is_the_full_spec_the_engine_ran():
+    grid = a_rules.grid_specs(POLICIES)
+    effects = {p: 0.1 for p in a_rules.fixed_specs(POLICIES)}
+    effects.update({spec: 0.1 for _, _, spec in grid})
+    effects[grid[4][2]] = 0.6
+    rows = synthetic_rows(DEV, effects, noise=0.0)
+    doc = a_rules.tune(rows, POLICIES, DEV)
+    assert doc["rstar_as_run"] == grid[4][2]
+    assert doc["rstar"] == canonical(grid[4][2]) != grid[4][2]
+    assert doc["resource_aware_canonical"] == doc["rstar"]
+    assert doc["rules_revision"] == POLICIES["rules_revision"]
+    assert all(c["canonical"] == canonical(c["spec"]) for c in doc["contenders"])
+
+    # Rows of another rules revision, or one policy run under two spellings, are refused.
+    old = copy.deepcopy(rows)
+    for r in old:
+        r["policy_revision"] = "rules/0:" + r["policy_revision"].partition(":")[2]
+    with pytest.raises(ValueError, match="rules revision"):
+        a_rules.tune(old, POLICIES, DEV)
+    mixed = copy.deepcopy(rows)
+    next(r for r in mixed if r["policy"] == "edf_pull")["policy_revision"] += "+x"
+    with pytest.raises(ValueError, match="one policy_revision"):
+        a_rules.tune(mixed, POLICIES, DEV)
 
 
 def test_tuning_refuses_an_incomplete_matrix():
@@ -253,6 +327,56 @@ def test_development_analysis_refuses_a_confirmatory_verdict(tmp_path):
         a_rules.analyse(rows, rstar_doc(ra), POLICIES, REG, n_resamples=50, expect="eval")
 
 
+def test_the_funnel_refuses_rows_written_before_the_attempt_linked_funnel():
+    ra = a_rules.grid_specs(POLICIES)[-1][2]
+    rows = synthetic_rows(list(range(10000, 10004)), six_effects(ra))
+    for r in rows:
+        del r["value_staged_by_deadline"]
+    with pytest.raises(ValueError, match="predates the attempt-linked funnel"):
+        a_rules.analyse(rows, rstar_doc(ra), POLICIES, REG, n_resamples=50)
+
+
+def test_the_funnel_nests_and_late_staging_is_shown_separately():
+    ra = a_rules.grid_specs(POLICIES)[-1][2]
+    seeds = list(range(10000, 10010))
+    rows = synthetic_rows(seeds, six_effects(ra))
+    res = a_rules.analyse(rows, rstar_doc(ra), POLICIES, REG, n_resamples=100)
+    fc = res["summary"]["funnel_check"]
+    assert fc["nested_by_cut_end"] and fc["nested_through_deadline"]
+    assert fc["rows_checked"] == 6 * 36 * len(seeds)
+    assert {
+        "fig_a2_finished.svg",
+        "fig_a2_staged.svg",
+        "fig_a2_staged_by_deadline.svg",
+        "fig_a2_accepted.svg",
+        "fig_a2_on_time.svg",
+    } <= set(res["figures"])
+    assert "not a funnel stage" in res["figures"]["fig_a2_on_time.svg"].lower()
+    agg = [r for r in res["table"] if r["condition"].startswith("PRIMARY")]
+    for r in agg:
+        assert r["accepted_share"] <= r["staged_by_deadline_share"] <= r["finished_share"]
+        assert r["staged_share"] <= r["staged_by_deadline_share"]
+
+    # An accepted result first staged after the cut end: staged by the cut end no longer
+    # holds the accepted value, the check says so, the figure says so, and credit is kept.
+    late = copy.deepcopy(rows)
+    r0 = next(r for r in late if r["policy"] == "edf_pull")
+    r0["value_staged"] = r0["value_accepted"] - 1.0
+    r0["value_accepted_staged_after_cut"] = 1.0
+    res2 = a_rules.analyse(late, rstar_doc(ra), POLICIES, REG, n_resamples=100)
+    fc2 = res2["summary"]["funnel_check"]
+    assert not fc2["nested_by_cut_end"] and fc2["nested_through_deadline"]
+    assert fc2["rows_accepted_staged_after_cut"] == 1
+    assert "NOT NESTED" in res2["figures"]["fig_a2_staged.svg"]
+    acc = {r["policy"]: r["accepted_share"] for r in agg}
+    acc2 = {
+        r["policy"]: r["accepted_share"]
+        for r in res2["table"]
+        if r["condition"].startswith("PRIMARY")
+    }
+    assert acc2 == acc
+
+
 def test_an_incomplete_evaluation_matrix_is_a_pilot_without_a_verdict():
     ra = a_rules.grid_specs(POLICIES)[-1][2]
     f, reg = a_rules.CONDITIONS[5]
@@ -283,6 +407,44 @@ def test_a_complete_evaluation_matrix_gives_a_verdict(monkeypatch):
     assert "greedy_pull" in q["qualifying"] and "earliest_delivery" not in q["qualifying"]
 
 
+def test_exploratory_rows_are_labelled_and_summarised_by_variant_and_shift():
+    ra = a_rules.grid_specs(POLICIES)[-1][2]
+    order = a_rules.protocol_order(POLICIES, ra)
+    rows, parents = [], []
+    for seed, ppm in ((10000, -200000), (10001, 0), (10002, 200000)):
+        for variant in ("shift", "omit"):
+            fam = f"explore_{variant}_a1"
+            parents.append(
+                {
+                    "scenario_family": fam,
+                    "regime": "c02_ample",
+                    "seed": seed,
+                    "draws": {"forecast_shift_ppm": ppm if variant == "shift" else 0},
+                }
+            )
+            for p in order:
+                share = 0.0 if variant == "omit" else 0.5 + ppm / 1e6
+                rows.append(
+                    {
+                        "policy": p,
+                        "scenario_family": fam,
+                        "regime": "c02_ample",
+                        "seed": seed,
+                        "split_share": share,
+                        "on_time_share": share,
+                    }
+                )
+    labelled, summary = a_rules.explore(rows, parents, order)
+    assert all(r["study_status"] == "exploratory" for r in labelled)
+    assert summary["label"].startswith("exploratory")
+    assert "routing limitation" in summary["variants"]["omit"]["note"]
+    e = summary["variants"]["shift"]["policies"]["edf_pull"]
+    assert e["rows"] == 3 and e["mean_split_share"] == pytest.approx(0.5)
+    assert e["by_shift_ppm"]["200000"]["mean_split_share"] == pytest.approx(0.7)
+    with pytest.raises(ValueError, match="not an exploratory"):
+        a_rules.explore([{**rows[0], "scenario_family": "prereg_a1"}], parents, order)
+
+
 def test_cost_is_read_from_the_run_manifest():
     c = a_rules.cost_from_manifest(
         {"throughput_measured": {"wall_s": 10.0}, "engine_runs": 1000, "workers": 8}, 500
@@ -291,6 +453,17 @@ def test_cost_is_read_from_the_run_manifest():
     assert c["worker_seconds_per_scored_row"] == pytest.approx(0.16)
     assert c["label"].startswith("measured")
     assert a_rules.cost_from_manifest(None, 5) is None
+    # A resumed sweep: each finished invocation is costed once; an unfinished one is not.
+    inv = [
+        {"stop_utc": "x", "wall_s": 10.0, "workers": 4, "engine_runs": 100, "rows_written": 50},
+        {"stop_utc": "y", "wall_s": 5.0, "workers": 8, "engine_runs": 100, "rows_written": 50},
+        {"start_utc": "z", "workers": 8},
+    ]
+    c = a_rules.cost_from_manifest({"invocations": inv}, 100)
+    assert c["worker_seconds"] == pytest.approx(80.0)
+    assert c["worker_seconds_per_engine_run"] == pytest.approx(0.4)
+    assert c["worker_seconds_per_scored_row"] == pytest.approx(0.8)
+    assert c["invocations"] == 2
 
 
 def test_role_frequencies_count_each_parent_once():

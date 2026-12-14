@@ -1,0 +1,66 @@
+# EXPLORATORY (protocol OAL-CPU-01 amendment 3, deviation entry 12). Not a
+# registered family and never part of a confirmatory result.
+# Family ../prereg-a/prereg-a2.toml on its nine ample conditions.
+# The return forecast (the direct contact, or the relay's gateway in A3) is shifted,
+# opening and closing together, by -20%, 0 or +20% of the cut length: one
+# equiprobable draw per parent, shared by every condition. Its duration and rate
+# are unchanged.
+# Rendered by python/oal/program/a_families.py; edit that table, not this file.
+# All numbers are synthetic.
+
+[family]
+version = 1
+name = "explore_shift_a2"
+description = "Exploratory forecast shift: A2 communication uncertainty: asymmetric links, stale adverts, lost receipts, a peer link down for the middle third of the cut."
+generator = "split"
+success_floor = 0.5
+
+[base]
+# Shared by A1, A2 and A3 (protocol section 2, "The following numerical choices").
+# Median reference service 60 s; each island worker's service time is multiplied by an
+# independent draw from 0.85 to 1.15.
+service_s = 60
+bottleneck_ppm = 1000000
+service_jitter_ppm = { min = 850000, max = 1150000 }
+# One independently chosen worker is derated to 40-70% of nominal speed 1 s into the cut,
+# after the first placement decisions.
+derate = true
+derate_at_s = 1
+derate_ppm = { min = 400000, max = 700000 }
+# Concentrated holder in half of parents, inputs spread over D, E and F in the other half.
+placement = { choice = ["concentrated", "spread"] }
+input_ratio = { choice = [2, 5, 10] }
+# 30 s of return opportunity, then 600 s of observation for recovery diagnostics.
+return_window_s = 30
+post_s = 600
+# Equal simulated decision latency for every policy (protocol section 1.4): 10 ms, no cost.
+decision_delay_ms = 10
+# A2 and A3: advertisement ages and transfer-receipt loss, drawn once per parent.
+stale_age_s = { choice = [2, 30, 90, 180] }
+stale_all = true
+stale_load_jobs = 0
+fresh_load_jobs = 0
+receipt_loss_ppm = { choice = [0, 50000, 150000] }
+# A2 only. Asymmetric links: each direction of each island link draws its own rate.
+island_rate_out = { min = 200000, max = 2000000 }
+island_rate_back = { min = 200000, max = 2000000 }
+# In half of parents one peer link goes down for the middle third of the cut (a private fault
+# at one endpoint) and rejoins afterwards.
+interrupt = { p = 0.5 }
+# Exploratory forecast treatment.
+forecast_shift_ppm = { choice = [-200000, 0, 200000] }
+
+[[regimes]]
+label = "c02_ample"
+probability = 0.333333
+set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "cut" }
+
+[[regimes]]
+label = "c10_ample"
+probability = 0.333333
+set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "cut" }
+
+[[regimes]]
+label = "c30_ample"
+probability = 0.333334
+set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "cut" }

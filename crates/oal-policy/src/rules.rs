@@ -25,7 +25,7 @@ pub const RULES: [&str; 6] = [
 ];
 
 /// Revision of the rule definitions in this file. Bump when a rule's behaviour changes.
-pub const RULES_REVISION: &str = "rules/1";
+pub const RULES_REVISION: &str = "rules/2";
 
 fn find(r: &LocalRecord, a: Action) -> Option<u8> {
     r.candidates.iter().find(|c| c.action == a).map(|c| c.id)
@@ -216,6 +216,9 @@ impl Knobs {
     }
 }
 
+/// Penalty, in seconds, that rules out local work past a resource limit.
+const FORBID_S: i64 = 1_000_000;
+
 /// Earliest predicted delivery, discounting stale advertisements by age.
 ///
 /// Rule: for running here and for each first-copy offer, predict ground receipt from the
@@ -246,7 +249,9 @@ impl EarliestDelivery {
         }
     }
 
-    /// Penalty on local service near the battery reserve or the hot limit, seconds.
+    /// Penalty on local service near the battery reserve or the hot limit, seconds. At or past
+    /// a limit the penalty forbids local work, but only when that resource's knob is positive:
+    /// with both knobs at zero the rule decides exactly as [`EarliestDelivery`].
     fn local_penalty(&self, r: &LocalRecord) -> i64 {
         if !self.resource {
             return 0;
@@ -256,7 +261,7 @@ impl EarliestDelivery {
         if let Some(soc) = r.own.soc_ppm {
             let margin = soc as i64 - r.own.reserve_ppm as i64;
             if margin <= 0 {
-                pen += 1_000_000;
+                pen += FORBID_S * k.soc_penalty_s.signum();
             } else if margin < k.soc_guard_ppm as i64 {
                 pen += k.soc_penalty_s * (k.soc_guard_ppm as i64 - margin) / k.soc_guard_ppm as i64;
             }
@@ -265,7 +270,7 @@ impl EarliestDelivery {
             if r.own.hot_limit_mk > 0 {
                 let margin = (r.own.hot_limit_mk - t) as i64;
                 if margin <= 0 {
-                    pen += 1_000_000;
+                    pen += FORBID_S * k.temp_penalty_s.signum();
                 } else if margin < k.temp_guard_mk as i64 {
                     pen += k.temp_penalty_s * (k.temp_guard_mk as i64 - margin)
                         / k.temp_guard_mk as i64;
@@ -290,7 +295,7 @@ impl EarliestDelivery {
         let base =
             k.soc_penalty_s * (k.soc_guard_ppm as i64 - margin.max(0)) / k.soc_guard_ppm as i64;
         let ratio = c.estimate.energy_uj as i128 * 1000 / local_energy.max(1) as i128;
-        (base as i128 * ratio / 1000).min(1_000_000) as i64
+        (base as i128 * ratio / 1000).min(FORBID_S as i128) as i64
     }
 
     fn stale_penalty(&self, c: &Candidate) -> i64 {
@@ -404,11 +409,12 @@ impl Policy for EarliestDelivery {
 /// spirit of the Equinox reference in `docs/network-split.md`.
 ///
 /// Rule: [`EarliestDelivery`], plus a penalty on running here that grows linearly from zero at
-/// `soc_guard` above the battery reserve to `soc_pen` seconds at the reserve (and forbids it
-/// below), the same for temperature against the hot limit, and a penalty on offers scaled by
-/// their radio energy relative to running here. The node sees only its own battery and heat;
-/// under unconstrained treatments both are unsensed and the rule equals [`EarliestDelivery`]
-/// with the same knobs.
+/// `soc_guard` above the battery reserve to `soc_pen` seconds at the reserve (and, when
+/// `soc_pen` is positive, forbids it at and below), the same for temperature against the hot
+/// limit, and a penalty on offers scaled by their radio energy relative to running here. The
+/// node sees only its own battery and heat. Under unconstrained treatments both are unsensed,
+/// and with `soc_pen` and `temp_pen` both zero nothing is penalized; either way the rule equals
+/// [`EarliestDelivery`] with the same knobs.
 #[derive(Clone, Debug)]
 pub struct ResourceAware(pub EarliestDelivery);
 
@@ -658,6 +664,44 @@ mod tests {
         r.own.soc_ppm = None;
         let mut e = EarliestDelivery::new(Knobs::default());
         assert_eq!(p.decide(&r), e.decide(&r));
+    }
+
+    #[test]
+    fn zero_penalties_decide_as_earliest_delivery_even_at_either_limit() {
+        let mut r = sample_record();
+        r.own.busy = 0;
+        r.own.backlog = Dur::ZERO;
+        r.own.service = Dur::secs(30);
+        r.own.reserve_ppm = 200_000;
+        r.own.hot_limit_mk = 330_000;
+        let zero = Knobs::parse("soc_pen=0,temp_pen=0").unwrap();
+        let mut e = EarliestDelivery::new(zero);
+        let mut p = ResourceAware::new(zero);
+        // At and below the reserve, at and above the hot limit, and both together.
+        for (soc, temp) in [
+            (200_000, 300_000),
+            (150_000, 300_000),
+            (900_000, 330_000),
+            (900_000, 340_000),
+            (150_000, 340_000),
+        ] {
+            r.own.soc_ppm = Some(soc);
+            r.own.temp_mk = Some(temp);
+            remenu(&mut r);
+            assert_eq!(p.decide(&r), e.decide(&r), "soc {soc} temp {temp}");
+            assert_eq!(chosen(&r, p.decide(&r)), Some(Action::RunLocal));
+        }
+        // A positive knob still forbids local work past its own limit, and only its own.
+        r.own.soc_ppm = Some(150_000);
+        r.own.temp_mk = Some(300_000);
+        remenu(&mut r);
+        let mut energy = ResourceAware::new(Knobs::parse("soc_pen=60,temp_pen=0").unwrap());
+        assert!(matches!(
+            chosen(&r, energy.decide(&r)),
+            Some(Action::Offer { .. })
+        ));
+        let mut thermal = ResourceAware::new(Knobs::parse("soc_pen=0,temp_pen=60").unwrap());
+        assert_eq!(chosen(&r, thermal.decide(&r)), Some(Action::RunLocal));
     }
 
     #[test]

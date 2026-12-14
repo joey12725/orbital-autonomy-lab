@@ -1,13 +1,13 @@
 # Experiment A policy manifest (protocol OAL-CPU-01, docs/preregistration.md, section 2).
 #
 # Fixed before any development run of the A families. The protocol's six policy descriptions
-# map once onto the rule registry (crates/oal-policy/src/rules.rs, revision "rules/1"). The
+# map once onto the rule registry (crates/oal-policy/src/rules.rs, revision "rules/2"). The
 # first five run with their registry defaults and no tuning search. Only the resource-aware
 # rule is tuned, on development parents, over the nine-point grid below.
 
 schema = 1
 protocol = "OAL-CPU-01"
-rules_revision = "rules/1"
+rules_revision = "rules/2"
 
 # Protocol order. Exact ties in the R* selection break in this order.
 [[policy]]
@@ -45,9 +45,9 @@ tuned = true
 # capacity above the payload reserve (knob soc_guard = 0.1), for heat 5 K below the hot limit
 # (temp_guard = 5000 mK); the shortfall is (guard - margin) / guard in [0, 1]. A multiplier m
 # sets the penalty at the limit to m x 60 s (knobs soc_pen and temp_pen). Every other knob is
-# the registry default, the same as earliest_delivery, so the (0, 0) point is the unpenalized
-# delivery score except for the rule's fixed exclusion of local work at or below the reserve
-# or hot limit (recorded in the deviation log).
+# the registry default, the same as earliest_delivery. At or past a limit the rule forbids
+# local work only when that resource's multiplier is positive (rules/2), so the (0, 0) point
+# reproduces earliest_delivery event for event, even at either limit.
 [resource_aware]
 reference_service_s = 60
 soc_guard = 0.1
