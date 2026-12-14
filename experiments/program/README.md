@@ -13,6 +13,7 @@ One runner per experiment, all with the same arguments, environment and output l
 experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
 experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
 experiments/program/run_e.sh dev|eval [--workers N] [--parents N]   # Experiment E, section 6
+experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment F, section 7
 ```
 
 - `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
@@ -23,14 +24,15 @@ experiments/program/run_e.sh dev|eval [--workers N] [--parents N]   # Experiment
   (`crates/oal-scenario/src/seed_registry.rs`).
 - B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json` (its `rstar`
   spec), written by `run_a.sh dev`. They refuse to start without it.
-- Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b` or `e`), git-ignored through
+- Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b`, `e` or `f`), git-ignored through
   the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
   already written.
 
 Environment variables, the same for every runner:
 
 - `OAL_PYTHON` sets the interpreter (with numpy). The default is `python/.venv/bin/python` of
-  this checkout; the runner stops if it is missing.
+  this checkout or, in a git worktree that has none, of the main checkout; the runner stops if
+  it is missing.
 - `OAL_BIN` sets a prebuilt `oal` binary; `oal-mission` is taken from the same directory. By
   default the runner builds both with `cargo build --release -p oal-cli` into
   `CARGO_TARGET_DIR` (default `target/`).
@@ -46,6 +48,7 @@ seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run not
 | `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, trajectories and timing, `analysis.json`, `report.html` |
+| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `audit/`, `assembly-a/`, `freeze.json`, `dryrun.json`, `wall.json` |
 
 ## Experiment A (rule policies during a split)
 
@@ -227,3 +230,60 @@ affected arc's compute nodes in [cut start, cut end): `Summary.cohort` less the 
 still pending at the cut start and less jobs released exactly at the cut end
 (`crates/oal-conformance/tests/mission.rs` checks the relation). An E1 arm holds about 2.4 GiB
 at peak, so size `--workers` to free memory.
+
+## Experiment F (the frozen fork-v1/2 demonstration corpus)
+
+`run_f.sh` builds, audits, freezes and verifies the simulator-labelled demonstration corpus
+shared by the numerical ranker and the Qwen fine-tune, then runs the exact-resume dry run on its
+rows. It is the CPU go/no-go gate for the GPU rental (`jobs/README.md`, "Go/no-go checklist").
+Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
+`docs/amendments-experiment-f.md`. Code: `python/oal/program/f_corpus.py` (generation and assembly),
+`f_audit.py` (leakage checks, regeneration, statistics, freeze, rental conditions), `f_score.py`
+(baselines and answer scoring), `python/oal/ranker/demonstrations.py` (the teacher).
+
+- `dev` uses the `integration` namespace and the development profile, so its freeze is always
+  `development`. `eval` uses the `demonstrations` namespace and the production profile, from a
+  clean tree only. The production corpus is generated once, by the program owner.
+- `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
+  `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
+  `run.json` and `freeze.json`. Only `full` can pass the rental gates.
+- `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
+  regeneration sample.
+- The teacher (`fork_v1_label`, revision `fork-v1/2`) forks each focal barrier into every valid
+  action under salts 1-4 (salt 0 is the identity, kept for the identity check). It continues
+  with R* and keeps, in order: no hard violation, best share, best receipt, least reserve
+  crossing. The survivors are the optimal set O. The tie-break is then the rule's choice r if
+  r is in O, then least input bytes, then lowest index. Every row stores r, O, the deciding step
+  and the four forks' outcomes.
+- R* (`frozen/rstar.json`) drives every continuation and the focal choice of strata A1-A3 and
+  the hardware holdout. R*_age (`frozen/rstar_age.json`) is used only for the judgment
+  stratum's focal behaviour and r.
+- Regimes: return is ample:scarce:impossible:uncut = 4:3:1:4; cut start is c02/c10/c30 with
+  equal probability. Both are independent keyed draws (`oal.f.regime/2`).
+- Loss weight 3.0 on decisive training rows (at least one valid action outside O), 1.0 otherwise.
+  The ranker is unweighted.
+- `python -m oal.program.f_score baselines DIR` gives the four baselines (majority type, always
+  `run_local`, r, exact uniform expectation): strict, set, share regret and receipt regret, on
+  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME` scores a model with
+  parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best baseline.
+- The hardware holdout family is `scenarios/families/prereg-f/f-hardware.toml` on the
+  `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training). The
+  judgment stratum reads `scenarios/families/prereg-c*.toml` when Experiment C writes it, and
+  until then records a shortfall.
+
+The engineer's departures W1-W12 (deviation log entries 58-69) as they stand after the ruling:
+
+| W | Entry | Now |
+| --- | --- | --- |
+| W1 | 58 | Restated: the branch merges `engine/shared-event-loop` (families and R* included). R* is read from `frozen/rstar.json` with no default. The production corpus is refrozen on the final revision. |
+| W2 | 59 | Partly fixed: the hardware holdout is built. Judgment (needs C's family and R*_age) and check 8 stay absent, so the freeze stays at `development` (ruling 6). |
+| W3 | 60 | Kept: development uses integration seeds; `eval` uses the `demonstrations` stream. |
+| W4 | 61 | Kept: salts exactly [1,2,3,4]; salt 0 is tested separately as the identity (`test_f_g4.py`). |
+| W5 | 62 | Kept (entry 62, A†): island roles D/E/F with at least two valid actions; judgment focal only. |
+| W6 | 63 | Fixed (superseded by entry 71): the keyed 4:3:1:4 and equiprobable cut draws. |
+| W7 | 64 | Kept (A†): nominal input bytes, the job input size for an offer and zero otherwise, at tie-break step 6. |
+| W8 | 65 | Kept: share equality within 1e-9 of the maximum. |
+| W9 | 66 | Kept, made conservative: the byte screen uses the longest valid response. `oal.qwen.token_fit` is the token check on the GPU host. |
+| W10 | 67 | Kept: salt exposure is audited per stratum, and the stochastic probe proves matched histories and changed future draws. |
+| W11 | 68 | Fixed by `fork-v1/2` (entry 70). Index-decided labels are a rental gate (at most 5%). |
+| W12 | 69 | Kept: relative times to three decimals and explicit unbounded durations. The selected-barrier probe compares prompts and tensors. |

@@ -5,11 +5,22 @@ A demonstration is one JSON line:
     {"schema": 1, "parent": <id>, "episode": <id>, "decision": <id>,
      "local": <canonical local record>, "target": <menu id>,
      "teacher": "rule/<name>" | "fork-v1" | "astra", "weight": <positive number>,
-     "family": <optional string>}
+     "family": <optional string>, "stratum": <optional string>,
+     "regime": <optional string>, "fork": <object, required for fork-v1>}
 
-Menu ids must equal their index (0, 1, 2, ...), as the engine contract requires
-(crates/oal-contract: candidate id equals its index), so an id the model emits
-is the menu index the engine applies. The target is one of those indices. The
+`local` is the record exactly as the engine's `to_json` writes it (schema 1:
+`now`, `candidates[]` with `id`, `action`, `estimate`; see
+crates/oal-contract/fixtures/README.md). Candidate ids must equal their index
+(0, 1, 2, ...), as the engine contract requires, so an id the model emits is
+the menu index the engine applies.
+
+A `fork-v1` row carries the teacher's candidate-level numeric targets in
+`fork` (`oal.ranker.demonstrations.validate_fork`): one entry per menu
+candidate with its per-continuation split share, focal-job qualifying receipt,
+executor reserve crossing and hard violation, plus the salt schedule. The
+target must be the label the six-step tie-break of protocol OAL-CPU-01
+section 7 derives from them; validation recomputes it. Nothing in `fork`
+reaches a prompt. The target is one of those indices. The
 contract also lets a policy abstain (choice -1, the manifest fallback applies);
 the language-model policy cannot express that, so a row with target -1 is
 rejected with its own reason, and the LM policy always picks a menu entry.
@@ -49,6 +60,7 @@ from typing import Any
 from oal.qwen.canonical import canonical_bytes, canonical_sha256, file_sha256, lines_sha256
 from oal.qwen.render import (
     RenderError,
+    action_type,
     is_forbidden_key,
     messages_for,
     render_record,
@@ -63,7 +75,7 @@ MAX_MENU = 8  # crates/README.md: candidates [B,8], choice in 0..8
 TEACHER_RE = re.compile(r"^(rule/[a-z0-9][a-z0-9._-]{0,63}|fork-v1|astra)$")
 EVAL_ONLY_TEACHER_FORBIDDEN = {"astra"}
 ROW_KEYS = {"schema", "parent", "episode", "decision", "local", "target", "teacher", "weight"}
-OPTIONAL_ROW_KEYS = {"family"}
+OPTIONAL_ROW_KEYS = {"family", "stratum", "regime", "fork"}
 LENGTH_BUCKETS = (128, 256, 512, 1024, 2048, 4096, 8192)
 
 
@@ -195,9 +207,10 @@ def validate_row(row: Any) -> list[str]:
         or weight <= 0
     ):
         errors.append("weight must be a finite positive number")
-    family = row.get("family")
-    if family is not None and (not isinstance(family, str) or not family):
-        errors.append("family must be a non-empty string when present")
+    for key in ("family", "stratum", "regime"):
+        value = row.get(key)
+        if value is not None and (not isinstance(value, str) or not value):
+            errors.append(f"{key} must be a non-empty string when present")
     local = row.get("local")
     if not isinstance(local, dict):
         errors.append("local must be a JSON object")
@@ -226,14 +239,25 @@ def validate_row(row: Any) -> list[str]:
         errors.append("target is not a menu id")
     if not isinstance(local.get("kind"), str):
         errors.append("local.kind must be a string")
+    if teacher == "fork-v1" or "fork" in row:
+        if teacher != "fork-v1":
+            errors.append("fork targets are only valid with teacher fork-v1")
+        elif not errors:
+            from oal.ranker.demonstrations import validate_fork
+
+            errors.extend(validate_fork(row.get("fork"), list(ids), target))
     return errors
 
 
 def byte_length(row: dict) -> int:
-    """UTF-8 bytes of the rendered messages plus response. Template tokens excluded."""
+    """UTF-8 bytes of the rendered messages plus the longest valid response (any menu ID, not
+    only the target, so the length screen never depends on the label). Template tokens
+    excluded. Byte-level BPE gives at least one byte per token, so this bounds the token count
+    of prompt and response."""
     msgs = messages_for(row["local"])
-    text = "".join(m["content"] for m in msgs) + response_text(row["target"])
-    return len(text.encode("utf-8"))
+    ids = [c["id"] for c in row["local"]["candidates"]] or [row["target"]]
+    longest = max(len(response_text(i).encode("utf-8")) for i in ids)
+    return len("".join(m["content"] for m in msgs).encode("utf-8")) + longest
 
 
 def split_of(parent: str) -> str:
@@ -341,8 +365,8 @@ def build(
             rejections.append(Rejection(line, eid, f"teacher {row['teacher']} on {split} parent"))
             continue
         local = row["local"]
-        menu = {m["id"]: m for m in local["menu"]}
-        action = menu[row["target"]].get("action")
+        menu = {m["id"]: m for m in local["candidates"]}
+        action = action_type(menu[row["target"]])
         stored = dict(row)
         stored["_line"] = line
         splits[split].append(
@@ -350,7 +374,7 @@ def build(
                 example_id=eid,
                 parent=parent,
                 row=stored,
-                action_type=action if isinstance(action, str) else "unknown",
+                action_type=action,
                 kind=local["kind"],
                 menu_size=len(menu),
                 length=length,
@@ -409,6 +433,19 @@ def statistics(built: BuiltDataset) -> dict:
             "kinds": dict(sorted(Counter(e.kind for e in rows).items())),
             "target_action": dict(sorted(Counter(e.action_type for e in rows).items())),
             "menu_size": {str(k): c for k, c in sorted(Counter(e.menu_size for e in rows).items())},
+            "families": dict(sorted(Counter(str(e.row.get("family")) for e in rows).items())),
+            "strata": dict(sorted(Counter(str(e.row.get("stratum")) for e in rows).items())),
+            "examples_per_parent": {
+                str(k): c
+                for k, c in sorted(Counter(Counter(e.parent for e in rows).values()).items())
+            },
+            "teacher_decided_by": dict(
+                sorted(
+                    Counter(
+                        e.row["fork"]["label"]["decided_by"] for e in rows if "fork" in e.row
+                    ).items()
+                )
+            ),
             "length": _quantiles([e.length for e in rows]),
             "length_buckets": {
                 b: {"rows": len(v), **_quantiles(v)}

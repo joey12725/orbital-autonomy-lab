@@ -1,0 +1,29 @@
+# Synthetic engineering cases, not a description of deployed hardware.
+#
+# Experiment F's held-out hardware parent (protocol OAL-CPU-01, section 7): one compute design
+# no training parent ever samples. Its payload draw (95-112 kW against the mixed fleet's
+# 115-135 kW) makes every island worker slower than any trained one, its cooling (120 kW
+# against 160 kW) and smaller battery tighten the thermal and energy margins, and its link rate
+# is wider. The F hardware family (scenarios/families/prereg-f/f-hardware.toml) draws island
+# assets 1000-1999 and far assets 1000, 1007 and 1113 from this parent, so no held-out asset ID
+# equals a training parent's (A1/A2: 999, 42, 1; A3: 0-999; far 0, 7, 113). Only one class
+# exists because the engine maps type name `compute` to compute nodes.
+seed = 271828
+population = 2000
+
+[eclipse]
+minutes = 30.0
+initial_soc = 0.9
+battery_factors = [0.75, 1.0, 1.25]
+
+[[types]]
+name = "compute"
+weight = 1
+altitude_km = 600.0
+link_mbps = { min = 700.0, max = 1300.0 }
+solar_kw = 170.0
+battery_kwh = { mean = 85.0, sigma = 8.0, min = 60.0, max = 110.0 }
+cooling_kw = 120.0
+bus_kw = 12.0
+payload_kw = { min = 95.0, max = 112.0 }
+reserve_fraction = 0.2

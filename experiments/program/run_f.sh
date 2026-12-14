@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Experiment F of protocol OAL-CPU-01 (docs/preregistration.md, sections 4 and 7, as amended).
+#
+#   experiments/program/run_f.sh dev  [--workers N] [--parents N] [--tier T] [--sample F]
+#   experiments/program/run_f.sh eval [--workers N] [--tier full|half|quarter]   # production
+#   add --skip-dryrun to stop after the freeze, --dry-run to print the plan only
+#
+# The frozen, simulator-labelled demonstration corpus shared by the numerical ranker and the
+# Qwen fine-tuning run, and the CPU go/no-go gate for the rented-GPU run. One command: seed
+# registry check; build `oal` (unless OAL_BIN is set); generate the corpus (`f_corpus run`:
+# parents in index order, stratum, regime and split keyed on the parent before any fork,
+# fork-v1/2 labels); audit and freeze (`f_corpus audit`: ten leakage checks, regeneration of a
+# keyed sample with probes at the actual selected barriers, two assembly passes, the sealed
+# four-baseline table, the rental gates, freeze.json); `f_corpus verify`; then the weighted
+# exact-resume dry run of the LoRA pipeline on the corpus rows (`oal.qwen.dryrun --data`).
+#
+# dev:  development profile, parents from the integration namespace (1000-1999); tier smoke
+#       (128/32/32/16) unless --tier pilot|quarter|half|full; --parents N caps the parents.
+# eval: the production corpus, parents from stream `demonstrations` (index cap 100,000), tier
+#       full (3,584/768/768/512) unless --tier half|quarter; needs a clean work tree
+#       (OAL_ALLOW_DIRTY=1 records it as not frozen) and refuses to overwrite an existing
+#       corpus. Neither split touches a held-out evaluation namespace; F's own test split and
+#       hardware holdout are part of the corpus.
+#
+# Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
+# every runner: see experiments/program/common.sh. OAL_THREADS sets the dry run's threads per
+# process (default 3, two processes). R* is read from experiments/program/frozen/rstar.json
+# with no default. Output: $OAL_RUNS/program/f/<dev|eval>/.
+set -euo pipefail
+# shellcheck source=experiments/program/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+program_init f "" "$@"
+SAMPLE=0.01
+TIER=()
+DRYRUN=1
+PLAN=0
+rest=("${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}")
+i=0
+while [[ $i -lt ${#rest[@]} ]]; do
+    case ${rest[$i]} in
+    --tier) TIER=(--tier "${rest[$((i + 1))]}"); i=$((i + 2)) ;;
+    --sample) SAMPLE=${rest[$((i + 1))]}; i=$((i + 2)) ;;
+    --skip-dryrun) DRYRUN=0; i=$((i + 1)) ;;
+    --dry-run) PLAN=1; i=$((i + 1)) ;;
+    *) program_usage ;;
+    esac
+done
+case $PROGRAM_SPLIT in
+dev) PROFILE=development ;;
+eval) PROFILE=production ;;
+esac
+MAXP=()
+[[ -n $PROGRAM_PARENTS ]] && MAXP=(--max-parents "$PROGRAM_PARENTS")
+
+ROOT=$PROGRAM_ROOT
+cd "$ROOT"
+OUT=$PROGRAM_OUT
+THREADS=${OAL_THREADS:-3}
+export PYTHONPATH=$ROOT/python${PYTHONPATH:+:$PYTHONPATH}
+
+echo "== experiment F, $PROGRAM_SPLIT ($PROFILE profile${TIER[1]:+, tier ${TIER[1]}}), $PROGRAM_WORKERS workers, regeneration sample $SAMPLE" >&2
+echo "   output: $OUT; python: $PROGRAM_PY" >&2
+if [[ $PLAN == 1 ]]; then
+    echo "   (dry run: nothing executed) would run: generate, audit, freeze, verify$([[ $DRYRUN == 1 ]] && echo ', exact-resume dry run')" >&2
+    exit 0
+fi
+program_require_clean
+program_rstar >/dev/null
+
+if [[ -e $OUT/rows.jsonl ]]; then
+    if [[ $PROGRAM_SPLIT == eval ]]; then
+        echo "refusing to overwrite the production corpus $OUT; move it away first" >&2
+        exit 1
+    fi
+    rm -rf "$OUT"
+fi
+mkdir -p "$OUT"
+
+program_py -m oal.program.seeds --check >/dev/null
+program_build
+export OAL_BIN
+
+T0=$(date +%s)
+rc=0
+program_py -m oal.program.f_corpus run --profile "$PROFILE" "${TIER[@]}" --out "$OUT" \
+    --jobs "$PROGRAM_WORKERS" "${MAXP[@]}" || rc=$?
+if [[ $rc != 0 && $rc != 3 ]]; then exit "$rc"; fi
+[[ $rc == 3 ]] && echo "stop condition reached; see $OUT/run.json (audited, not frozen)" >&2
+T1=$(date +%s)
+program_py -m oal.program.f_corpus audit "$OUT" --jobs "$PROGRAM_WORKERS" --sample "$SAMPLE"
+program_py -m oal.program.f_corpus verify "$OUT"
+T2=$(date +%s)
+if [[ $DRYRUN == 1 ]]; then
+    rm -rf "$OUT/dryrun"
+    program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
+        --data "$OUT/assembly-a/qwen" >"$OUT/dryrun.json"
+    tail -n 1 "$OUT/dryrun.json" >&2
+fi
+T3=$(date +%s)
+echo "{\"corpus_s\": $((T1 - T0)), \"audit_s\": $((T2 - T1)), \"dryrun_s\": $((T3 - T2))}" \
+    >"$OUT/wall.json"
+echo "== experiment F done: $OUT/freeze.json $(cat "$OUT/wall.json")" >&2
+exit "$rc"

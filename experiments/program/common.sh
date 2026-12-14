@@ -1,5 +1,6 @@
-# Shared by run_a.sh, run_b.sh and run_e.sh: one argument convention, one environment and one
-# output layout for every experiment runner of protocol OAL-CPU-01. Sourced, not executed.
+# Shared by run_a.sh, run_b.sh, run_e.sh and run_f.sh: one argument convention, one environment
+# and one output layout for every experiment runner of protocol OAL-CPU-01. Sourced, not
+# executed.
 #
 # Arguments (every runner):
 #   dev|eval              the seed split; the parents come from experiments/program/seeds.toml
@@ -8,13 +9,15 @@
 # Runner-specific flags are left in PROGRAM_REST for the runner to parse.
 #
 # Environment (every runner):
-#   OAL_PYTHON        interpreter with numpy (default: python/.venv/bin/python of this checkout)
+#   OAL_PYTHON        interpreter with numpy (default: python/.venv/bin/python of this checkout;
+#                     in a git worktree without one, the main checkout's python/.venv. Python
+#                     always runs from this checkout's python/, so `oal` imports from here)
 #   OAL_BIN           the `oal` binary; `oal-mission` is taken from the same directory
 #                     (default: cargo build --release -p oal-cli into CARGO_TARGET_DIR)
 #   CARGO_TARGET_DIR  build directory when OAL_BIN is unset (default: target/ of this checkout)
 #   OAL_RUNS          root of all run outputs (default: runs/ of this checkout, git-ignored)
 #
-# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b or e).
+# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b, e or f).
 #
 # The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
 # the one recorded.
@@ -50,12 +53,26 @@ program_init() {
         [[ $PROGRAM_PARENTS =~ ^[1-9][0-9]*$ ]] || { echo "--parents needs a positive integer" >&2; exit 2; }
         [[ $PROGRAM_SPLIT == dev ]] || { echo "--parents is for development runs only" >&2; exit 2; }
     fi
-    PROGRAM_PY=${OAL_PYTHON:-$PROGRAM_ROOT/python/.venv/bin/python}
+    PROGRAM_PY=${OAL_PYTHON:-$(program_default_python)}
     if [[ ! -x $PROGRAM_PY ]] && ! command -v "$PROGRAM_PY" >/dev/null; then
         echo "no Python at $PROGRAM_PY: create python/.venv or set OAL_PYTHON" >&2
         exit 2
     fi
     PROGRAM_OUT=${OAL_RUNS:-$PROGRAM_ROOT/runs}/program/$letter/$PROGRAM_SPLIT
+}
+
+# This checkout's python/.venv interpreter; in a git worktree that has none, the main
+# checkout's (the worktree's common git directory's parent).
+program_default_python() {
+    local own=$PROGRAM_ROOT/python/.venv/bin/python common main
+    if [[ -x $own ]]; then echo "$own"; return; fi
+    common=$(git -C "$PROGRAM_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+    main=${common%/.git}
+    if [[ -n $common && -x $main/python/.venv/bin/python ]]; then
+        echo "$main/python/.venv/bin/python"
+    else
+        echo "$own"
+    fi
 }
 
 # Refuses a held-out run from a dirty work tree (OAL_ALLOW_DIRTY=1 overrides; the run is then

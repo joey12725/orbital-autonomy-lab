@@ -1,0 +1,443 @@
+"""Experiment F: the fork-v1/2 label, the keyed sampler and its tiers, the regime mix, the
+judgment and hardware strata, a small native corpus run, double assembly, the leakage checks,
+the sealed baselines, the rental gates and the freeze. Development seeds only."""
+
+from __future__ import annotations
+
+import json
+import tomllib
+from collections import Counter
+from pathlib import Path
+
+import pytest
+
+from oal.env import native_available
+from oal.program import f_corpus as F
+from oal.qwen.dataset import split_of
+from oal.ranker.demonstrations import (
+    FORK_V1_REVISION,
+    TIE_BREAK,
+    candidate_means,
+    fork_v1_label,
+    validate_fork,
+)
+
+DATA = Path(__file__).parent / "data" / "f_judgment"
+
+
+def cand(i, share, receipt=(0, 0, 0, 0), trouble=(0, 0, 0, 0), violation=(0, 0, 0, 0), b=0):
+    c = {
+        "id": i,
+        "input_bytes": b,
+        "share": list(share),
+        "receipt": list(receipt),
+        "trouble": list(trouble),
+        "violation": list(violation),
+    }
+    return c | {"mean": candidate_means(c)}
+
+
+S = (0.5, 0.5, 0.5, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("cands", "rule", "target", "decided_by", "optimal"),
+    [
+        ([cand(0, S), cand(1, (0.5, 0.5, 0.5, 0.75))], 0, 1, "share", [1]),
+        ([cand(0, S), cand(1, S, receipt=(1, 0, 0, 0))], 0, 1, "receipt", [1]),
+        ([cand(0, S, trouble=(1, 0, 0, 0)), cand(1, S)], 0, 1, "trouble", [1]),
+        # Rule preference inside O comes before bytes (ruling 1).
+        ([cand(0, S), cand(1, S, b=5)], 1, 1, "rule", [0, 1]),
+        ([cand(0, S, b=5), cand(1, S)], 0, 0, "rule", [0, 1]),
+        # r outside O: bytes, then the index.
+        ([cand(0, S, b=5), cand(1, S), cand(2, (0, 0, 0, 0))], 2, 1, "input_bytes", [0, 1]),
+        ([cand(0, S), cand(1, S), cand(2, (0, 0, 0, 0))], 2, 0, "index", [0, 1]),
+        ([cand(0, (1, 1, 1, 1), violation=(0, 1, 0, 0)), cand(1, S)], 0, 1, "violation", [1]),
+        ([cand(0, S), cand(1, (0.5, 0.5, 0.5, 0.5 + 1e-12))], 2, 0, "index", [0, 1]),  # tolerance
+    ],
+)
+def test_the_amended_tie_break(cands, rule, target, decided_by, optimal):
+    label = fork_v1_label(cands, rule_action=rule)
+    assert (label["target"], label["decided_by"], label["optimal"]) == (target, decided_by, optimal)
+    assert label["rule_in_optimal"] == (rule in optimal)
+
+
+def test_the_tie_break_is_one_switchable_constant_and_rule_costs_are_reported():
+    assert TIE_BREAK == ("rule", "input_bytes", "index")
+    assert FORK_V1_REVISION == "fork-v1/2"
+    cands = [cand(0, S), cand(1, S, b=7)]
+    new = fork_v1_label(cands, rule_action=1)
+    old = fork_v1_label(cands, rule_action=1, tie_break=("input_bytes", "index"))
+    assert (new["target"], new["bytes_excess"]) == (1, 7)
+    assert (old["target"], old["decided_by"], old["bytes_excess"]) == (0, "input_bytes", 0)
+
+
+def test_rows_where_every_candidate_violates_are_rejected():
+    assert (
+        fork_v1_label([cand(0, S, violation=(1, 0, 0, 0)), cand(1, S, violation=(0, 0, 0, 1))])
+        is None
+    )
+
+
+def _fork(cands, rule):
+    return {
+        "revision": FORK_V1_REVISION,
+        "salts": [1, 2, 3, 4],
+        "tie_tolerance": 1e-9,
+        "rule_action": rule,
+        "candidates": cands,
+        "label": fork_v1_label(cands, rule_action=rule),
+    }
+
+
+def test_validate_fork_recomputes_r_o_label_and_means():
+    cands = [cand(0, S), cand(1, S, receipt=(1, 1, 0, 0))]
+    fork = _fork(cands, 0)
+    assert validate_fork(fork, [0, 1], 1) == []
+    assert any("not the fork-v1 label" in e for e in validate_fork(fork, [0, 1], 0))
+    assert any("every menu id" in e for e in validate_fork(fork, [0, 1, 2], 1))
+    assert any("k_effective = 1" in e for e in validate_fork(fork | {"salts": [1]}, [0, 1], 1))
+    assert validate_fork(fork | {"salts": [2, 1, 3, 4]}, [0, 1], 1)  # order is exact
+    assert validate_fork(fork | {"rule_action": -1}, [0, 1], 1)  # abstention is no rule choice
+    bad = json.loads(json.dumps(fork))
+    bad["label"]["optimal"] = [0, 1]
+    assert any("recomputed label" in e for e in validate_fork(bad, [0, 1], 1))
+    bad = json.loads(json.dumps(fork))
+    bad["candidates"][0]["mean"]["share"] = 0.9
+    assert any("stored means" in e for e in validate_fork(bad, [0, 1], 1))
+
+
+# ----------------------------------------------------------------------------
+# Configuration, tiers, keyed assignment and the regime mix
+# ----------------------------------------------------------------------------
+
+
+def test_assignment_is_keyed_on_the_parent_only_and_ignores_the_tier():
+    cfg = F.load_config()
+    a = [F.assign(cfg, str(p)) for p in range(1000, 1200)]
+    b = [F.assign(cfg, str(p), {}) for p in range(1000, 1200)]
+    assert a == b
+    strata = {x.stratum for x in a}
+    assert {"A1", "A2", "A3", "hardware"} <= strata
+    for x in a:
+        if x.kind == "ordinary":
+            assert x.split == split_of(x.parent)
+        else:
+            assert x.split == "holdout-hardware"
+
+
+@pytest.mark.parametrize(
+    ("tier", "rows"),
+    [
+        ("full", (3584, 768, 768, 512)),
+        ("half", (1792, 384, 384, 256)),
+        ("quarter", (896, 192, 192, 128)),
+    ],
+)
+def test_the_author_fixed_tiers(tier, rows):
+    cfg = F.load_config()
+    q = F.quotas(cfg, tier)
+    for split, n in zip(("train", "dev", "test"), rows, strict=False):
+        per = [v for (s, _), v in q.items() if s == split]
+        assert sum(per) == n and len(set(per)) == 1 and len(per) == 4  # four equal strata
+    assert sum(v for (s, _), v in q.items() if s.startswith("holdout-")) == rows[3]
+    assert F.profile_tier(cfg, "production", None) == "full"
+    assert F.profile_tier(cfg, "production", tier) == tier
+    with pytest.raises(SystemExit):
+        F.profile_tier(cfg, "production", "smoke")  # below quarter is harness only
+    assert cfg["profiles"]["production"]["stop"] == 100000  # the index cap
+
+
+def test_the_regime_mix_is_4_3_1_4_with_equiprobable_cuts_in_every_split():
+    cfg = F.load_config()
+    ret, cut, by_split = Counter(), Counter(), Counter()
+    for p in range(60000):
+        a = F.assign(cfg, f"x{p}")
+        if a.stratum not in ("A1", "A2", "A3", "hardware"):
+            continue
+        c, r = a.regime.split("_")
+        ret[r] += 1
+        cut[c] += 1
+        by_split[(a.split, r)] += 1
+    n = sum(ret.values())
+    for r, w in {"ample": 4, "scarce": 3, "impossible": 1, "uncut": 4}.items():
+        assert abs(ret[r] / n - w / 12) < 0.01, (r, ret[r] / n)
+    for c in ("c02", "c10", "c30"):
+        assert abs(cut[c] / n - 1 / 3) < 0.01
+    for split in ("train", "test", "holdout-hardware"):
+        tot = sum(v for (s, _), v in by_split.items() if s == split)
+        assert abs(by_split[(split, "impossible")] / tot - 1 / 12) < 0.02
+
+
+def test_the_hardware_family_is_a3_with_only_the_declared_hardware_shift():
+    a3 = tomllib.loads((F.REPO / "scenarios/families/prereg-a/prereg-a3.toml").read_text())
+    hw = tomllib.loads((F.REPO / "scenarios/families/prereg-f/f-hardware.toml").read_text())
+    assert hw["regimes"] == a3["regimes"]
+    diff = {k for k in set(a3["base"]) | set(hw["base"]) if a3["base"].get(k) != hw["base"].get(k)}
+    assert diff == {
+        "cooling_ppm",
+        "fleet",
+        "island_asset_min",
+        "island_asset_max",
+        "far_asset_offset",
+    }
+    assert hw["base"]["island_asset_min"] >= 1000 and hw["base"]["far_asset_offset"] == 1000
+    assert hw["base"]["cooling_ppm"]["max"] <= a3["base"]["cooling_ppm"]["min"]
+    fleet = tomllib.loads((F.REPO / "experiments/fleet/holdout.toml").read_text())
+    assert fleet["population"] == 2000 and [t["name"] for t in fleet["types"]] == ["compute"]
+
+
+def _judgment_config(tmp_path: Path) -> Path:
+    text = F.CONFIG.read_text()
+    text = text.replace(
+        'families_glob = "scenarios/families/prereg-c*.toml"',
+        f'families_glob = "{DATA}/prereg-c*.toml"',
+    )
+    text = text.replace(
+        'rstar_age_file = "frozen/rstar_age.json"', f'rstar_age_file = "{DATA}/rstar_age.json"'
+    )
+    p = tmp_path / "f_corpus.toml"
+    p.write_text(text)
+    return p
+
+
+def test_the_judgment_stratum_waits_for_its_family_and_rule(tmp_path):
+    cfg = F.load_config()
+    j = F.stratum(cfg, "judgment")
+    assert not j["_available"] and "prereg-c" in j["_reason"]
+    # Family present, R*_age missing: still unavailable.
+    text = _judgment_config(tmp_path).read_text().replace(f"{DATA}/rstar_age.json", "nope.json")
+    (tmp_path / "g.toml").write_text(text)
+    j = F.stratum(F.load_config(tmp_path / "g.toml"), "judgment")
+    assert not j["_available"] and "R*_age" in j["_reason"]
+    cfg = F.load_config(_judgment_config(tmp_path))
+    j = F.stratum(cfg, "judgment")
+    assert j["_available"] and j["_rule"] == "greedy_pull"
+    assert [f["name"] for f in j["_families"]] == ["prereg_c_standin"]
+    a = next(
+        F.assign(cfg, str(p))
+        for p in range(1000, 2000)
+        if F.assign(cfg, str(p)).stratum == "judgment"
+    )
+    assert a.available and a.family == "prereg_c_standin" and a.split == split_of(a.parent)
+
+
+# ----------------------------------------------------------------------------
+# A small native corpus
+# ----------------------------------------------------------------------------
+
+
+def _need_native():
+    if not native_available():
+        pytest.skip("oal_engine is not built")
+    if not F.oal_binary().exists():
+        pytest.skip("oal binary not built (set OAL_BIN or CARGO_TARGET_DIR)")
+
+
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory):
+    _need_native()
+    out = tmp_path_factory.mktemp("f") / "run"
+    cfg = F.load_config()
+    info = F.run(cfg, "development", out, jobs=2, max_parents=12, log=lambda *a, **k: None)
+    return cfg, out, info
+
+
+def test_small_native_corpus_run(corpus):
+    cfg, out, info = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    assert rows and info["stats"]["processed"] > 0
+    assert info["source"] == "integration" and info["tier"] == "smoke"
+    per_parent = Counter()
+    for r in rows:
+        per_parent[r["parent"]] += 1
+        fork = r["fork"]
+        assert r["teacher"] == "fork-v1" and fork["salts"] == [1, 2, 3, 4]
+        assert fork["revision"] == "fork-v1/2" and fork["rule"] == cfg["_rules"]["rstar"]
+        assert r["target"] == fork["label"]["target"]
+        menu = [c["id"] for c in r["local"]["candidates"]]
+        assert validate_fork(fork, menu, r["target"]) == []
+        assert fork["rule_action"] in menu
+        assert len(menu) >= 2 and fork["audit"]["role"] in ("D", "E", "F")
+        assert fork["audit"]["prefork_all_slots_identical"]
+        assert fork["audit"]["join_errors"] == [] and fork["audit"]["candidate_applied"]
+        split = fork["audit"]["split"]
+        want = 3.0 if split == "train" and fork["decisive"] else 1.0
+        assert r["weight"] == want
+    assert max(per_parent.values()) <= 4
+    idx = [e["index"] for e in ledger if e["kind"] == "parent"]
+    assert idx == sorted(idx) and len(idx) == info["parents_considered"]
+    assert info["shortfall"]["train/judgment"]["accepted"] == 0  # an unavailable stratum
+
+
+def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
+    from oal.program import f_audit, f_score
+
+    cfg, out, _ = corpus
+    a = F.assemble(out, out / "x", cfg)
+    b = F.assemble(out, out / "y", cfg)
+    for k in ("dataset_sha256", "split_sha256", "numeric_sha256", "row_hashes_sha256"):
+        assert a[k] == b[k]
+    ok = f_audit.audit_and_freeze(out, cfg, jobs=2, sample=0.2)
+    assert ok
+    freeze = json.loads((out / "freeze.json").read_text())
+    schema = json.loads((F.PROGRAM / "f_freeze.schema.json").read_text())
+    assert set(schema["required"]) <= set(freeze)
+    for key, sub in schema["properties"].items():
+        if isinstance(sub, dict) and "required" in sub:
+            assert set(sub["required"]) <= set(freeze[key]), key
+    assert freeze["schema"] == schema["properties"]["schema"]["const"]
+    assert freeze["status"] == "development" and freeze["tier"] == "smoke"
+    assert freeze["teacher"]["revision"] == "fork-v1/2"
+    assert freeze["teacher"]["tie_break"] == ["rule", "input_bytes", "index"]
+    probe = freeze["checks"]["regeneration"]["selected_barrier_probe"]
+    assert probe["swap_identical"] and probe["salt0_identity"] and probe["scenario_name_invariant"]
+    assert freeze["checks"]["double_assembly"]["identical"]
+    # Gates: machine-checked, and a development smoke corpus can never be eligible.
+    gates = freeze["rental"]["corpus_gates"]["checks"]
+    assert set(gates) >= {"index_decided_share", "largest_action_type_share", "test_decisive"}
+    assert not gates["tier"]["pass"] and freeze["rental"]["decision"] == "no-go"
+    # The baseline table is sealed: freeze.json holds only its hash.
+    sealed = freeze["hashes"]["baselines_sealed"]
+    assert (out / sealed["path"]).is_file() and "table" not in json.dumps(freeze["rental"])
+    assert sealed["sha256"] == f_score.seal(out)["sha256"]  # deterministic
+    leak = json.loads((out / "audit" / "leakage.json").read_text())["checks"]
+    assert len(leak) == 10
+    assert {c["status"] for c in leak} <= {"pass", "not_applicable"}
+    assert f_audit.verify_freeze(out, cfg)
+
+
+def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(corpus):
+    """f_score scores an answers file later: the teacher's own targets, a missing answer and
+    an out-of-menu answer, with the paired parent bootstrap reproducible from its seed."""
+    import copy
+
+    from oal.program import f_score
+
+    cfg, out, _ = corpus
+    cfg = copy.deepcopy(cfg)
+    cfg["scoring"]["draws"] = 2000
+    rows = f_score.load_rows(out)
+    test = [r for r in rows if r.split == "test"]
+    assert test
+    oracle = {r.example_id: [r.target] for r in rows}
+    a = f_score.score_answers(out, oracle, "oracle", cfg)
+    b = f_score.score_answers(out, oracle, "oracle", cfg)
+    assert a["decisive_test_advantage"] == b["decisive_test_advantage"]
+    t = a["table"]["test"]["all"]["oracle"]
+    assert t["strict"] == 1.0 and t["set"] == 1.0 and t["missing"] == 0 and t["invalid"] == 0
+    assert t["share_regret"] <= a["table"]["test"]["all"]["rule"]["share_regret"] + 1e-12
+    assert not any("missing" in x or "regret is higher" in x for x in a["reasons"])
+    broken = dict(oracle)
+    broken[test[0].example_id] = [None]
+    broken[test[-1].example_id] = [max(test[-1].menu) + 7]
+    c = f_score.score_answers(out, broken, "broken", cfg)
+    assert not c["better_than_rule_on_decisive_offline_test_choices"]
+    assert any("missing or invalid" in x for x in c["reasons"])
+    cell = c["table"]["test"]["all"]["broken"]
+    assert cell["missing"] > 0 and cell["invalid"] > 0
+
+
+def test_leakage_checks_catch_tampered_rows(corpus):
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    bad = json.loads(json.dumps(rows))
+    au = bad[0]["fork"]["audit"]
+    au["split"] = "test" if au["split"] != "test" else "train"
+    bad[1]["target"] = 7
+    bad[2]["fork"]["audit"]["prefork_all_slots_identical"] = False
+    checks = {c["id"]: c["status"] for c in f_audit.leakage_checks(out, cfg, bad, ledger)}
+    assert checks[1] == "fail"
+    assert checks[4] == "fail"
+    assert checks[7] == "fail"
+    assert checks[9] == "fail"
+
+
+def test_check_3_is_exact_on_short_seeds_assets_and_unknown_fields(corpus):
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    assert all(len(r["parent"]) == 4 for r in rows)  # short integration seeds
+    ok = {c["id"]: c for c in f_audit.leakage_checks(out, cfg, rows, ledger)}
+    assert ok[3]["status"] == "pass"
+    assert ok[3]["detail"]["identifier_kinds_checked"]["parent_seed"] == len(rows)
+    for tamper in (
+        lambda r: r["local"]["own"].__setitem__("seed", 1),  # a forbidden key
+        lambda r: r["local"]["own"].__setitem__("extra", 1),  # a field outside schema 1
+        lambda r: r["local"].__setitem__("trigger", f"advert {r['parent']}"),  # a short seed
+        lambda r: r["local"]["own"].__setitem__("mode", r["family"]),  # a scenario name
+        lambda r: r["local"]["peers"][0].__setitem__("alias", 9),  # not a node-local alias
+    ):
+        bad = json.loads(json.dumps(rows))
+        tamper(bad[0])
+        checks = {c["id"]: c["status"] for c in f_audit.leakage_checks(out, cfg, bad, ledger)}
+        assert checks[3] == "fail"
+
+
+def test_check_2_follows_individual_continuations_and_check_9_weights(corpus):
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    dec = [e for e in ledger if e["kind"] == "decision"]
+    other = next(e for e in dec if e["split"] != dec[0]["split"])
+    bad_ledger = json.loads(json.dumps(ledger))
+    target = next(e for e in bad_ledger if e.get("example_id") == other["example_id"])
+    target["audit"]["continuation_digests"][0][0] = dec[0]["audit"]["continuation_digests"][0][1]
+    checks = {c["id"]: c["status"] for c in f_audit.leakage_checks(out, cfg, rows, bad_ledger)}
+    assert checks[2] == "fail"
+    bad = json.loads(json.dumps(rows))
+    held = next(r for r in bad if r["fork"]["audit"]["split"] != "train")
+    held["weight"] = 3.0
+    checks = {c["id"]: c["status"] for c in f_audit.leakage_checks(out, cfg, bad, ledger)}
+    assert checks[9] == "fail" and checks[4] == "fail"
+
+
+def test_the_judgment_path_with_a_stand_in_family(tmp_path):
+    """The builder takes a judgment family and R*_age the moment they exist: one focal decision
+    per parent, of the focal role, decided by R*_age in behaviour and as r, R* elsewhere."""
+    _need_native()
+    cfg = F.load_config(_judgment_config(tmp_path))
+    parents = [p for p in range(1000, 1060) if F.assign(cfg, str(p)).stratum == "judgment"][:3]
+    assert parents
+    tasks = []
+    for p in parents:
+        a = F.assign(cfg, str(p))
+        tasks.append(
+            {
+                "rule": cfg["_rules"]["rstar"],
+                "salts": [1, 2, 3, 4],
+                "decision_roles": ["D", "E", "F"],
+                "min_feasible_actions": 2,
+                "max_decisions_per_parent": 4,
+                "max_length": 3008,
+                "oal_bin": str(F.oal_binary()),
+                "fork_workers": 1,
+                "source": "integration",
+                "qwen_decisive_train": 3.0,
+                "index": p,
+                "seed": p,
+            }
+            | F.stratum_task(cfg, a)
+        )
+    rows = [r for t in tasks for r in F._process_parent(t)["rows"]]
+    assert rows
+    for t in tasks:
+        assert sum(r["row"]["parent"] == t["parent"] for r in rows) <= 1  # one focal decision
+    for r in rows:
+        fork = r["row"]["fork"]
+        assert fork["focal_rule"] == "rstar_age" and fork["focal_rule_spec"] == "greedy_pull"
+        assert (
+            fork["rule"] == cfg["_rules"]["rstar"]
+            and fork["continuation"] == f"rule/{fork['rule']}"
+        )
+        assert fork["audit"]["role"] == "E" and r["row"]["local"]["trigger"] != "advert"
+        assert r["status"] in ("ok", "oversize", "not_applied")
+    assert {r["row"]["family"] for r in rows} == {"prereg_c_standin"}

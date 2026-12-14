@@ -161,3 +161,52 @@ A watchdog armed by name before the instance exists waits for the deadline, term
 `tests/test_qwen_launch_rehearsal.py` runs `launch.sh --rehearsal`: the same sequence against the local mock API, with a directory standing in for the instance and the CPU environment. It checks that the watchdog was armed before the launch request, that the plan stays inside both limits, that artifacts were exported, that termination was confirmed and that the run was recorded in the ledger. Its failure cases: a launch request that times out or fails while the instance is created later (terminate-confirm catches it, or the watchdog stays armed and terminates it), a hangup or termination signal to the launching terminal mid-run, and a non-loopback API base in a rehearsal. `tests/test_qwen_watchdog.py` covers empty or malformed listings, a target whose name never matches, and an instance that appears late. The rehearsal never contacts a non-loopback API.
 
 Not established here: CUDA behaviour, bf16 numerics, peak GPU memory, Unsloth, the real API's responses and billing, and whether `AutoModelForCausalLM` loads the chosen Qwen3.5 checkpoint. The first minutes of the first rental measure these; the early export makes them visible before most of the budget is spent.
+
+## Go/no-go checklist
+
+This is the CPU go/no-go gate of protocol OAL-CPU-01 ([preregistration, "CPU go/no-go gate"](../docs/preregistration.md#cpu-gono-go-gate)), item by item, as amended by the Experiment F ruling (`docs/amendments-experiment-f.md`). The training corpus is Experiment F's frozen fork-v1/2 corpus, built in one command from a clean tree by `experiments/program/run_f.sh eval --workers 8` (full tier, 5,632 rows; `--tier half` or `--tier quarter` select the smaller tiers, recorded in the freeze). That command generates the corpus, audits it, freezes it, verifies the freeze and runs the exact-resume dry run on the corpus rows. Outputs go to `runs/program/f/eval/`. **Current verdict: no-go.** The open items below block a rental.
+
+The freeze machine-checks the ruling's rental conditions and writes them to `freeze.json` under `rental` (`python -m oal.program.f_audit verify` prints the decision). The corpus gates are: tier `full` with 5,632 accepted rows and 768 test rows; at most 5% of labels decided by the lowest-index tie-break; no action type above 70% of labels; at least 150 decisive and 75 rule-out test rows. The freeze also requires all ten leakage checks, the 1% regeneration, the stochastic probe and identical double assembly to pass. Any item it cannot check on the CPU (listed under `rental.unverified`) keeps the decision at no-go until the GPU host checks it. A pass permits consideration for imitation research only, never delivery evidence on this distribution (ruling 5).
+
+The four-baseline table (majority type, always `run_local`, the rule's choice r, exact uniform expectation) is computed from the frozen corpus by `python -m oal.program.f_score baselines DIR`. Its hash is sealed in the freeze. A production table is shown only with `--unseal`, which is logged. Model answers are scored later by `python -m oal.program.f_score score DIR ANSWERS --model NAME`.
+
+Status words: **verified on CPU** means checked on this desktop on the development corpus (`run_f.sh dev --tier pilot`, integration seeds 1000-1999, 1,152 ordinary rows plus the hardware holdout stratum) or by the test suite. **Open** means not yet established. **No-go** means it is known to fail now.
+
+**Dataset and model**
+
+| Item | Status |
+|---|---|
+| Required row and parent quotas met; rental corpus gates pass | **No-go.** No production corpus has been generated. Strata A1, A2, A3 and the hardware holdout fill their development quotas. The judgment stratum is config-driven: it picks up `scenarios/families/prereg-c*.toml` and `frozen/rstar_age.json` when Experiment C writes them. Neither exists yet, so `freeze.json` records a shortfall. |
+| No leakage | Verified on CPU on the development corpus. Nine of the ten checks pass (`audit/leakage.json`). Check 3 is exact and structural: a record allowlist, an identifier search and a perturbation of non-input fields. Check 8 (freshness-redacted view) is not applicable until the judgment stratum exists, which is itself a no-go. |
+| No unsupported labels | Verified on CPU. Every row's fork-v1/2 label (tie-break: rule, then input bytes, then index) is recomputed from its stored outcomes, the stored rule choice r and the stored optimal set O (`validate_fork`). Rows where every candidate violates a hard constraint go to the ledger. The index-decided share is a rental gate. |
+| No unverified continuation behaviour | Verified on CPU (`tests/test_f_g4.py`). The continuation is R* from `frozen/rstar.json`, supplied as explicit menu indices. Salt 0 is the identity; the teacher uses salts 1-4. |
+| Independent regeneration passes | Verified on CPU. A keyed 1% parent sample reproduces records, targets, weights and labels byte for byte. Selected barriers are re-observed under swap salts 0, 7, 99 and 1 and give identical prompts. |
+| Model repository and 40-character revision pinned | **No-go.** `model.id` and `model.revision` are `TODO-PIN`. |
+| Checkpoint access and licence | Open. |
+| Real tokenizer: chat template, single end-of-turn token, menu outputs | Open. This needs the pinned tokenizer, which means a download. |
+| All accepted records fit tokenizer and template | Partly verified. Every accepted row's prompt plus its longest valid response is at most 3,008 UTF-8 bytes (3,072 tokens minus a 64-token template reserve). This assumes at least one byte per token, which holds for byte-level BPE. On the GPU host, `python -m oal.qwen.token_fit --config CONFIG --data runs/program/f/eval/assembly-a/qwen --out token_fit.json` checks every prompt with every valid response against the pinned tokenizer. It must pass before training. |
+| LoRA target modules present | Verified on the tiny Qwen3-architecture model only. Open for the pinned checkpoint. |
+| Locked GPU dependencies match the source lockfile | Not re-checked in Experiment F. `freeze.py` and `check_env.py` enforce it at freeze and on the instance. |
+
+**Pipeline**
+
+| Item | Status |
+|---|---|
+| Tiny-model CPU dry run passes | Verified on CPU, on synthetic rows (`oal.qwen.dryrun`) and on corpus rows (`oal.qwen.dryrun --data runs/program/f/dev/assembly-a/qwen`). |
+| 20 updates equal 10 + fresh process + 10, with loss weights: examples, losses, adapter, optimizer, decoded actions | Verified on CPU, on the development corpus rows. Decisive training rows carry loss weight 3.0 and all others 1.0; the trainer normalises by summed response-token weight. |
+| Collator, response-only loss mask and evaluation parsing tests | Verified on CPU (`tests/test_qwen_train.py`, `tests/test_qwen_render.py`, `tests/test_qwen_dataset.py`). |
+| Production dataset paths consumed by the training and evaluation loaders | Verified on CPU for the corpus layout (`assembly-a/qwen/{train,dev,test}.jsonl` and `report.json`). The production corpus itself is open. |
+| Clean-tree production freeze and verification for each size | Open. `run_f.sh eval` refuses a dirty tree. `freeze.py write` then freezes per size. |
+
+**Rental controls**
+
+| Item | Status |
+|---|---|
+| Mock launch rehearsal, including failure recovery, watchdog armed before launch, early export and confirmed termination | Verified on CPU (`tests/test_qwen_launch_rehearsal.py`). The preflight requires 5 GiB free at the export target. |
+| Prior spend and maximum new spend reconciled | Verified against the mock (`tests/test_qwen_freeze.py`). The real ledger is open. |
+| Fresh at-launch quote inside $20 compute and $25 all-in | Open until rental time. |
+| Startup, export, evaluation and teardown in reserved minutes | Verified in the budget plan on the mock. |
+| Watchdog host stays awake and connected | Open until rental time. |
+| No persistent volume | Enforced by the kit and verified in the rehearsal. |
+
+CUDA behaviour, bf16 numerics, peak GPU memory, Unsloth and the real API stay open by construction (see "What the CPU checks establish").
