@@ -5,7 +5,8 @@ Everything here is a function of the frozen corpus (`rows.jsonl` of a run direct
 model, of an answers file. No model is needed to compute the baseline table.
 
     python -m oal.program.f_score baselines RUN_DIR [--out FILE] [--unseal]
-    python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME [--out FILE]
+    python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME --seeds S1,S2,S3
+        [--out FILE] [--unseal]
 
 Definitions (binding text in the ruling):
 
@@ -28,10 +29,13 @@ Definitions (binding text in the ruling):
 - A model is called better than the rule *on decisive offline test choices* only if that
   advantage's lower bound is strictly above zero, its all-test mean share regret is no greater
   than the rule's, it has zero hard violations and no primary prediction is missing or invalid.
+  A primary prediction is one (test row, training seed) answer: an answers file is keyed by
+  example ID and seed, the expected seeds are given (`--seeds`), and an absent answer is a
+  missing prediction.
 
 The audit seals the baseline table (`sealed/baselines.json`, hash in freeze.json) and releases
-only the rental gates' pass/fail. A production table is printed only with `--unseal`, which
-records the unsealing.
+only the rental gates' pass/fail. On a production corpus both subcommands print the table, so
+both refuse without `--unseal`, and each unsealing is appended to `sealed/unsealed.jsonl`.
 """
 
 from __future__ import annotations
@@ -338,8 +342,10 @@ def baseline_table(run_dir: Path) -> dict:
     }
 
 
-def read_answers(path: Path) -> dict[str, list[Any]]:
-    """{example_id: [answer per seed]} from JSONL lines {"example_id", "answer", "seed"?}."""
+def read_answers(path: Path) -> dict[str, dict[Any, Any]]:
+    """{example_id: {seed: answer}} from JSONL lines {"example_id", "answer", "seed"?} (a line
+    without "seed" is seed 0). Keyed by seed, never by position: an absent (row, seed) answer
+    stays absent and is scored as a missing prediction."""
     out: dict[str, dict[Any, Any]] = defaultdict(dict)
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -350,7 +356,24 @@ def read_answers(path: Path) -> dict[str, list[Any]]:
             if seed in out[d["example_id"]]:
                 raise ValueError(f"{d['example_id']}: seed {seed} answered twice")
             out[d["example_id"]][seed] = d.get("answer")
-    return {k: [v[s] for s in sorted(v, key=str)] for k, v in out.items()}
+    return dict(out)
+
+
+def parse_seeds(text: str) -> tuple[Any, ...]:
+    """`--seeds 1101,1102,1103`: integers where they parse, else the literal string, as the
+    answers file's "seed" values are compared exactly."""
+    seeds: list[Any] = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            seeds.append(int(part))
+        except ValueError:
+            seeds.append(part)
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError(f"--seeds needs distinct seed values, got {text!r}")
+    return tuple(seeds)
 
 
 def cluster_bootstrap(
@@ -412,21 +435,45 @@ def cluster_bootstrap(
     }
 
 
-def score_answers(run_dir: Path, answers: dict[str, list[Any]], model: str, cfg: dict) -> dict:
+def score_answers(
+    run_dir: Path,
+    answers: dict[str, dict[Any, Any]],
+    model: str,
+    cfg: dict,
+    seeds: tuple[Any, ...] | None = None,
+) -> dict:
     """The model's rows in the same table as the baselines, its seed summaries, the paired
-    interval on decisive test rows and the prespecified verdict."""
+    interval on decisive test rows and the prespecified verdict.
+
+    `seeds` is the model's expected training seeds (the command line requires them). Every
+    scored row is expected to have an answer from every seed: an absent (row, seed) answer is
+    a missing primary prediction (scored as a miss, regret unavailable), so it blocks the
+    verdict, as the ruling requires. Without `seeds`, every seed that appears anywhere in
+    `answers` is expected on every row. An answer under any other seed is refused."""
     rows = load_rows(run_dir)
     majority = training_majority(rows)
     base = baseline_outcomes(rows, majority)
+    if not all(isinstance(v, dict) for v in answers.values()):
+        raise TypeError("answers must be {example_id: {seed: answer}}, as read_answers returns")
+    present = {s for per_row in answers.values() for s in per_row}
+    if seeds is None:
+        seeds = tuple(sorted(present, key=lambda s: (str(type(s)), str(s)))) or (0,)
+    unexpected = present - set(seeds)
+    if unexpected:
+        raise ValueError(
+            f"answers under seeds {sorted(map(str, unexpected))} not in the expected seeds "
+            f"{[str(s) for s in seeds]}"
+        )
     outs = []
-    per_seed: dict[int, list[dict]] = defaultdict(list)
-    for r in rows:
-        ans = answers.get(r.example_id)
-        if not ans:
-            ans = [None]
-        seed_outs = [_choice_outcome(r, a) for a in ans]
-        for k, o in enumerate(seed_outs):
-            per_seed[k].append(o)
+    # seed -> {row index: outcome}; read back by row index, never by position.
+    per_seed: dict[Any, dict[int, dict]] = {s: {} for s in seeds}
+    for i, r in enumerate(rows):
+        given = answers.get(r.example_id) or {}
+        seed_outs = []
+        for s in seeds:
+            o = _choice_outcome(r, given.get(s))
+            per_seed[s][i] = o
+            seed_outs.append(o)
         outs.append(_avg_outcomes(seed_outs))
     predictors = {model: outs, **base}
     tab = table(rows, predictors)
@@ -439,34 +486,39 @@ def score_answers(run_dir: Path, answers: dict[str, list[Any]], model: str, cfg:
     )
     test_all = tab["test"]["all"]
     m, rule = test_all[model], test_all["rule"]
-    primary_bad = m.get("missing", 0) + m.get("invalid", 0)
+    # Primary predictions are (test row, seed) answers.
+    primary_bad = sum(
+        per_seed[s][i]["missing"] + per_seed[s][i]["invalid"] for s in seeds for i in test_idx
+    )
     reasons = []
     if interval["decisive_rows"] == 0:
         reasons.append("no decisive test rows: no verdict")
     elif not (interval["lower"] is not None and interval["lower"] > 0):
         reasons.append("decisive set-accuracy advantage over the best baseline: lower bound <= 0")
     if primary_bad:
-        reasons.append(f"{int(primary_bad)} test predictions missing or invalid")
+        reasons.append(
+            f"{int(primary_bad)} test predictions (row, seed) missing or invalid "
+            f"of {len(test_idx) * len(seeds)}"
+        )
     if m.get("unsafe", 0) > 0:
         reasons.append("a test choice incurs a hard violation")
     if m.get("share_regret") is None or rule.get("share_regret") is None:
         reasons.append("all-test share regret unavailable")
     elif m["share_regret"] > rule["share_regret"]:
         reasons.append("all-test mean share regret is higher than the rule's")
-    seeds = {
-        str(k): summarize(
-            [rows[i] for i in test_idx if rows[i].decisive],
-            [v[i] for i in test_idx if rows[i].decisive],
-        )
-        for k, v in per_seed.items()
+    decisive_test = [i for i in test_idx if rows[i].decisive]
+    seed_summaries = {
+        str(s): summarize([rows[i] for i in decisive_test], [v[i] for i in decisive_test])
+        for s, v in per_seed.items()
     }
     return {
         "schema": SCORE_SCHEMA,
         "evidence": "simulated",
         "model": model,
+        "seeds": [str(s) for s in seeds],
         "majority_type": majority,
         "table": tab,
-        "seed_summaries_decisive_test": seeds,
+        "seed_summaries_decisive_test": seed_summaries,
         "decisive_test_advantage": interval,
         "better_than_rule_on_decisive_offline_test_choices": not reasons,
         "reasons": reasons,
@@ -488,6 +540,10 @@ def seal(run_dir: Path) -> dict:
     text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
     (d / "baselines.json").write_text(text)
     return {"path": "sealed/baselines.json", "sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def _fmt(v: Any, pct: bool = False) -> str:
@@ -534,30 +590,48 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out", type=Path, default=None)
     b.add_argument("--markdown", action="store_true")
     b.add_argument("--unseal", action="store_true", help="required for a production corpus")
-    s = sub.add_parser("score", help="score a model's answers file")
+    s = sub.add_parser(
+        "score", help="score a model's answers file (its table includes every baseline)"
+    )
     s.add_argument("dir", type=Path)
     s.add_argument("answers", type=Path)
     s.add_argument("--model", required=True)
+    s.add_argument(
+        "--seeds",
+        required=True,
+        type=parse_seeds,
+        help="the model's training seeds as they appear in the answers file, comma-separated; "
+        "every scored row needs an answer from each, or it counts as missing",
+    )
     s.add_argument("--out", type=Path, default=None)
     s.add_argument("--config", type=Path, default=F.CONFIG)
+    s.add_argument("--unseal", action="store_true", help="required for a production corpus")
     args = ap.parse_args(argv)
     info = json.loads((args.dir / "run.json").read_text())
+    # Both subcommands print the four-baseline table: on a production corpus it is sealed until
+    # model lock, and every unsealing is logged before anything is computed.
+    if info["profile"] == "production":
+        if not args.unseal:
+            print(
+                "production baseline table is sealed until model lock (--unseal); "
+                f"`{args.cmd}` prints it",
+                file=sys.stderr,
+            )
+            return 2
+        rec = {
+            "unsealed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "command": args.cmd,
+        }
+        if args.cmd == "score":
+            rec |= {"model": args.model, "answers_sha256": _file_sha256(args.answers)}
+        (args.dir / "sealed").mkdir(exist_ok=True)
+        with open(args.dir / "sealed" / "unsealed.jsonl", "a") as fh:
+            fh.write(json.dumps(rec) + "\n")
     if args.cmd == "baselines":
-        if info["profile"] == "production":
-            if not args.unseal:
-                print(
-                    "production baseline table is sealed until model lock (--unseal)",
-                    file=sys.stderr,
-                )
-                return 2
-            rec = {"unsealed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-            (args.dir / "sealed").mkdir(exist_ok=True)
-            with open(args.dir / "sealed" / "unsealed.jsonl", "a") as fh:
-                fh.write(json.dumps(rec) + "\n")
         doc = baseline_table(args.dir)
     else:
         cfg = F.load_config(args.config)
-        doc = score_answers(args.dir, read_answers(args.answers), args.model, cfg)
+        doc = score_answers(args.dir, read_answers(args.answers), args.model, cfg, args.seeds)
     text = markdown(doc) if getattr(args, "markdown", False) else json.dumps(doc, indent=2)
     if args.out:
         args.out.write_text(text + "\n")

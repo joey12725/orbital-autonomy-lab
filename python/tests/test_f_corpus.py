@@ -321,7 +321,7 @@ def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(cor
     rows = f_score.load_rows(out)
     test = [r for r in rows if r.split == "test"]
     assert test
-    oracle = {r.example_id: [r.target] for r in rows}
+    oracle = {r.example_id: {0: r.target} for r in rows}
     a = f_score.score_answers(out, oracle, "oracle", cfg)
     b = f_score.score_answers(out, oracle, "oracle", cfg)
     assert a["decisive_test_advantage"] == b["decisive_test_advantage"]
@@ -330,8 +330,8 @@ def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(cor
     assert t["share_regret"] <= a["table"]["test"]["all"]["rule"]["share_regret"] + 1e-12
     assert not any("missing" in x or "regret is higher" in x for x in a["reasons"])
     broken = dict(oracle)
-    broken[test[0].example_id] = [None]
-    broken[test[-1].example_id] = [max(test[-1].menu) + 7]
+    broken[test[0].example_id] = {0: None}
+    broken[test[-1].example_id] = {0: max(test[-1].menu) + 7}
     c = f_score.score_answers(out, broken, "broken", cfg)
     assert not c["better_than_rule_on_decisive_offline_test_choices"]
     assert any("missing or invalid" in x for x in c["reasons"])

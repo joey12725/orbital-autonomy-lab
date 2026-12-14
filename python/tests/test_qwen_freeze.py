@@ -75,7 +75,11 @@ def test_real_freeze_refuses_unpinned_config(frozen, monkeypatch):
     cfg = json.loads((tmp / "config.json").read_text())
     cfg["model"].update(id="Org/Model", revision="a" * 40)
     (tmp / "config.json").write_text(json.dumps(cfg))
-    m = freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False)
+    rec = tmp / "freeze.json"
+    rec.write_text(json.dumps(f_freeze_record(tmp / "data")))
+    m = freeze.write(
+        tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False, f_freeze=rec
+    )
     assert m["config"]["pinned"] and not m["rehearsal"]
     assert freeze.verify(tmp / "m.json") == []
 
@@ -251,3 +255,148 @@ def test_real_preflight_refuses_a_branch_name_revision(frozen, tmp_path):
     item = items["rental config is the frozen, pinned config"]
     assert out.returncode == 1 and not item["ok"]
     assert "40-character" in item["detail"]
+
+
+# --- the training corpus must be Experiment F's frozen production corpus ---------------
+
+
+def f_freeze_record(data, **over) -> dict:
+    """A freeze.json as oal.program.f_audit writes it for a production, full-tier corpus whose
+    every rental condition holds, over this dataset."""
+    report = json.loads((data / "report.json").read_text())
+    rec = {
+        "schema": freeze.F_FREEZE_SCHEMA,
+        "profile": "production",
+        "tier": "full",
+        "status": "frozen",
+        "git": {"revision": "1" * 40, "clean": True},
+        "hashes": {
+            "dataset_sha256": report["dataset_sha256"],
+            "split_sha256": report["split_sha256"],
+            "qwen_files": report["files"],
+        },
+        "rental": {
+            "conditions": {k: True for k in freeze.F_RENTAL_CONDITIONS},
+            "corpus_gates": {"pass": True, "checks": {}},
+            "decision": "no-go",
+            "unverified": ["token fit on the GPU host"],
+        },
+    }
+    for path, value in over.items():
+        node = rec
+        *parents, leaf = path.split(".")
+        for p in parents:
+            node = node[p]
+        node[leaf] = value
+    return rec
+
+
+def pinned_real(tmp, monkeypatch):
+    monkeypatch.setattr(
+        freeze, "git_state", lambda: {"revision": "0" * 40, "dirty": False, "dirty_paths": []}
+    )
+    cfg = json.loads((tmp / "config.json").read_text())
+    cfg["model"].update(id="Org/Model", revision="a" * 40)
+    (tmp / "config.json").write_text(json.dumps(cfg))
+
+
+def test_freeze_kit_matches_the_f_freeze_record_it_reads():
+    from oal.program import f_audit
+
+    assert freeze.F_FREEZE_SCHEMA == f_audit.FREEZE_SCHEMA
+    conds = f_audit.rental_conditions(
+        "frozen", {"profile": "production"}, [], {}, {"identical": True}, {"pass": True}, {}
+    )["conditions"]
+    assert tuple(conds) == freeze.F_RENTAL_CONDITIONS
+
+
+DEFECTS = {
+    "development profile": {"profile": "development"},
+    "half tier": {"tier": "half"},
+    "pilot tier": {"tier": "pilot"},
+    "not frozen": {"status": "not_frozen"},
+    "development status": {"status": "development"},
+    "older schema": {"schema": "oal.f.freeze/1"},
+    "dirty tree": {"git.clean": False},
+    "a leakage check": {"rental.conditions.all_ten_leakage_checks_pass": False},
+    "a condition absent": {"rental.conditions": {"corpus_gates_pass": True}},
+    "corpus gates": {"rental.corpus_gates.pass": False},
+    "other dataset": {"hashes.dataset_sha256": "f" * 64},
+    "other split": {"hashes.split_sha256": "f" * 64},
+    "other files": {"hashes.qwen_files": {}},
+}
+
+
+@pytest.mark.parametrize("defect", sorted(DEFECTS))
+def test_a_real_manifest_refuses_any_f_freeze_short_of_a_rental_corpus(frozen, monkeypatch, defect):
+    """corpus-02: the path that spends money refuses a corpus whose F freeze is not production,
+    full tier, frozen from a clean tree with every rental condition true and matching hashes."""
+    tmp, _ = frozen
+    pinned_real(tmp, monkeypatch)
+    rec = tmp / "freeze.json"
+    rec.write_text(json.dumps(f_freeze_record(tmp / "data", **DEFECTS[defect])))
+    with pytest.raises(freeze.FreezeError, match="not a rental corpus"):
+        freeze.write(
+            tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False, f_freeze=rec
+        )
+    assert not (tmp / "m.json").exists()
+    # A rehearsal stays possible, records what the corpus is and stays a rehearsal.
+    m = freeze.write(
+        tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=True, f_freeze=rec
+    )
+    assert m["rehearsal"] and not m["f_freeze"]["rental_corpus"] and m["f_freeze"]["problems"]
+    assert freeze.verify(tmp / "m.json", allow_rehearsal=True) == []
+    assert any("rehearsal" in p for p in freeze.verify(tmp / "m.json"))
+
+
+def test_a_real_manifest_needs_an_f_freeze_and_rechecks_it(frozen, monkeypatch):
+    tmp, _ = frozen
+    pinned_real(tmp, monkeypatch)
+    with pytest.raises(freeze.FreezeError, match="no Experiment F freeze record"):
+        freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False)
+
+    # F's layout: RUN/assembly-a/qwen with RUN/freeze.json is found without --f-freeze.
+    run = tmp / "run"
+    data = run / "assembly-a" / "qwen"
+    shutil.copytree(tmp / "data", data)
+    (run / "freeze.json").write_text(json.dumps(f_freeze_record(data)))
+    m = freeze.write(tmp / "config.json", data, tmp / "m.json", rehearsal=False)
+    assert not m["rehearsal"] and m["f_freeze"]["rental_corpus"]
+    assert m["f_freeze"]["summary"]["rental_decision"] == "no-go"  # recorded, not required
+    assert freeze.verify(tmp / "m.json") == []
+
+    # The record is re-read at verify: changed after the manifest, the launch is refused.
+    (run / "freeze.json").write_text(json.dumps(f_freeze_record(data, status="not_frozen")))
+    problems = freeze.verify(tmp / "m.json")
+    assert any("status is 'not_frozen'" in p for p in problems)
+    assert any("differs from the one the manifest" in p for p in problems)
+    (run / "freeze.json").unlink()
+    assert any("no Experiment F freeze" in p for p in freeze.verify(tmp / "m.json"))
+
+    # On the instance the record is not shipped: the manifest's summary is checked instead.
+    doc = json.loads((tmp / "m.json").read_text())
+    doc["f_freeze"]["summary"]["profile"] = "development"
+    (tmp / "edited.json").write_text(json.dumps(doc))
+    problems = freeze.corpus_problems(doc, freeze.REPO, None, on_instance=True)
+    assert problems == ["F freeze profile is 'development', not 'production'"]
+    del doc["f_freeze"]
+    assert freeze.corpus_problems(doc, freeze.REPO, None, on_instance=True)
+
+
+def test_real_preflight_refuses_a_development_corpus(frozen, tmp_path):
+    """The development pilot corpus can only be rehearsed: preflight's corpus item fails for a
+    real launch and passes, labelled, for a rehearsal."""
+    tmp, _ = frozen
+    rec = tmp / "freeze.json"
+    rec.write_text(json.dumps(f_freeze_record(
+        tmp / "data", profile="development", tier="pilot", status="development")))  # fmt: skip
+    manifest = tmp_path / "manifest.json"
+    freeze.write(tmp / "config.json", tmp / "data", manifest, rehearsal=True, f_freeze=rec)
+    rental = preflight_rental(tmp, tmp_path, "http://127.0.0.1:9/api/v1")
+    item = "training corpus is F's frozen production corpus"
+    out, items = run_preflight(rental, manifest, tmp_path / "real")
+    assert out.returncode == 1 and not items[item]["ok"]
+    assert "profile is 'development'" in items[item]["detail"]
+    out, items = run_preflight(rental, manifest, tmp_path / "rehearsal", "--rehearsal")
+    assert items[item]["ok"] and items[item]["detail"].startswith("rehearsal")
+    assert "development/pilot/development" in items[item]["detail"]

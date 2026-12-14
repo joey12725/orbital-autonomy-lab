@@ -153,6 +153,24 @@ def main(argv: list[str] | None = None) -> int:
 
     cl.check("frozen manifest verifies", manifest_ok)
 
+    def rental_corpus():
+        # Spelled out on its own line: a real launch trains only on Experiment F's frozen
+        # production corpus (full tier, every rental condition true, hashes matching).
+        m = ctx["manifest"]
+        rec = m.get("f_freeze") if isinstance(m.get("f_freeze"), dict) else {}
+        s = rec.get("summary") or {}
+        what = (
+            f"F freeze {s.get('profile')}/{s.get('tier')}/{s.get('status')}"
+            if s
+            else "no Experiment F freeze record"
+        )
+        if args.rehearsal:
+            return True, f"rehearsal, not a rental corpus check: {what}"
+        problems = freeze.corpus_problems(m, freeze.REPO, None, on_instance=False)
+        return not problems, "; ".join(problems) or f"{what}, every rental condition true"
+
+    cl.check("training corpus is F's frozen production corpus", rental_corpus)
+
     def config_matches():
         m = ctx["manifest"]
         cfg_path = (freeze.REPO / rental["config"]).resolve()
