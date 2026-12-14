@@ -3,6 +3,8 @@
 //! The tests live in `tests/`. This library holds the helpers they share: loading the split
 //! fixture with overrides, running it with a named rule policy, and a policy made from a closure.
 
+pub mod embed;
+
 use oal_contract::{Choice, LocalRecord, Policy};
 use oal_core::{Capture, Engine, Scenario};
 use std::path::PathBuf;
