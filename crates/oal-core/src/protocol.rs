@@ -1100,7 +1100,16 @@ impl Kernel {
                 let current = self.w.nodes[n].proto.results.get(&a).is_some_and(|s| {
                     s.transfer == transfer && s.state == StagedState::Sent { to: from }
                 });
-                if !current {
+                // A ground station never gives a result back, so its receipt for any transfer
+                // of this attempt proves the result reached ground. Without this, a receipt that
+                // can only cross after the custody timer has fired (a return plan with no uplink
+                // slot after the result slot) names a stale transfer at every contact, and the
+                // node resends the result forever. The copy is released unless it is on the air.
+                let stale_ground = !current
+                    && self.w.nodes[from].kind == NodeKind::Ground
+                    && self.w.nodes[n].proto.results.contains_key(&a)
+                    && self.recall(n, a);
+                if !current && !stale_ground {
                     return;
                 }
                 let s = self.w.nodes[n].proto.results.remove(&a).expect("checked");

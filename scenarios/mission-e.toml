@@ -1,0 +1,107 @@
+# Experiment E (protocol OAL-CPU-01, section 6): the 96-node parent under scripted periodic
+# illumination. Read by `oal_scenario::mission_gen`. Synthetic engineering assumptions, not a
+# description of deployed hardware. Sunlight and contacts are scripted, not orbit-derived.
+#
+# Planning arithmetic (illustrative, not a result): 70% offered duty over a 95-minute period at
+# a representative 125 kW payload draws 10 + 0.7 x 125 = 97.5 kW on average against
+# 190 x 60/95 = 120 kW of generation, so the sunlit arc can refill the store; the 30-minute
+# burst spanning eclipse entry keeps the eclipse a storage constraint.
+
+[mission]
+version = 1
+name = "mission-e"
+label = "scripted periodic illumination"
+fleet = "../experiments/fleet/mixed.toml"
+planes = 8
+per_plane = 12
+cross_plane_wrap = false
+# Slot g = 12 p + s is a relay when g mod 10 is 1, 4 or 7: 29 relays and 67 compute nodes.
+relay_modulus = 10
+relay_residues = [1, 4, 7]
+# The affected neighbourhood: four consecutive in-plane slots of one plane.
+neighbourhood = 4
+period_s = 5700
+sunlit_s = 3600
+burst_s = 1800
+burst_lead_s = 900
+duty_ppm = 700000
+burst_job_s = 300
+offburst_slot_s = 650
+service_s = 300
+result_bytes = 10_000_000
+input_ratio = 5
+isl_delay_us = 5000
+gateway_rate = 50_000_000
+gateway_window_s = 900
+ground_delay_us = 3000
+return_window_s = 300
+return_fraction_ppm = 900000
+post_s = 600
+background_deadline_s = 11400
+# E1 warm-up. The runner can climb a ladder of rungs per parent until all six E1 arms have
+# converged at the incident (see `mission_gen`). On the development parents most tight and
+# 0.75 arms had not converged by cycle 8, so a ladder such as [8, 24] would cost 32 cycles
+# for nearly every parent: the committed ladder is the single 24-cycle rung (convergence is
+# still assessed at every boundary from cycle 8 and reported). warm_cycles is the first rung.
+warm_cycles = 24
+warm_ladder = [24]
+tick_s = 300
+incident_tick_s = 60
+decision_delay_us = 10000
+buffer_slots = 1
+terminals = 6
+storage_bytes = 100_000_000_000
+placement = "greedy_pull"
+initial_fraction = 0.9
+equal_energy_fraction = 0.675
+battery_factors = [0.75, 1.0, 1.25]
+# 110 kW / 160 kW: the tight family's compute cooling. Relay cooling is unchanged.
+tight_compute_cooling_factor = 0.6875
+
+[mission.convergence]
+min_cycles = 8
+max_cycles = 24
+consecutive = 3
+soc_tol = 0.005
+temp_tol_k = 0.5
+pending_tol = 0.01
+backlog_tol = 0.01
+
+# Per-kind constants the sampler lacks, in the [scenario.energy.kinds] format. Synthetic.
+# cooling_kw from the fleet is read as rejection at the hot limit: G = cooling / (hot - sink).
+# Compute: tau = C / G = 2000 kJ/K / (160 kW / 80 K) = 1000 s nominal, 1455 s tight.
+[energy.kinds.compute]
+radio_kw = 0.2
+discharge_cap_kw = 0.0
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.10
+bus_margin = 0.05
+dwell_s = 60.0
+heat_capacity_kj_per_k = 2000.0
+sink_k = 250.0
+hot_k = 330.0
+recover_k = 320.0
+crit_k = 345.0
+initial_k = 293.15
+external_kw = 0.0
+throttle_factor = 0.5
+
+[energy.kinds.relay]
+radio_kw = 0.2
+discharge_cap_kw = 0.0
+charge_efficiency = 1.0
+discharge_efficiency = 1.0
+payload_margin = 0.05
+bus_reserve = 0.10
+bus_margin = 0.05
+dwell_s = 60.0
+heat_capacity_kj_per_k = 600.0
+sink_k = 250.0
+hot_k = 330.0
+recover_k = 320.0
+crit_k = 345.0
+initial_k = 293.15
+external_kw = 0.0
+throttle_factor = 0.5

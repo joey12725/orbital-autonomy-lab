@@ -12,6 +12,9 @@ oal-core.workspace = true
 oal-scenario.workspace = true
 oal-policy.workspace = true
 toml.workspace = true
+# Invariant 5 helpers (src/embed.rs): projected ledger digests and split scores.
+oal-eval.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 oal-eval.workspace = true

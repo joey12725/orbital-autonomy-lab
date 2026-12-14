@@ -1,0 +1,173 @@
+# The network split embedded in a 96-satellite geometric parent (crates/oal-scenario/src/geometry.rs).
+#
+# Every contact, forecast and eclipse is generated from orbits by crates/oal-orbit: an 8 x 12 Walker
+# delta at 560 km / 30 deg with a declared "+Grid" of four inter-satellite links per satellite and
+# three synthetic ground stations. Hardware comes from geo-fleet-96.toml by asset ID.
+#
+# The six roles A..F and the relay R are chosen by the in-plane chain rule on fleet classes (shell96:
+# plane 2, start slot 5, direction -1: R=30, A=29, ..., F=24). The island D, E, F is isolated from the
+# epoch; results return through D's first true pass at or after 1200 s, over G2, which stays usable
+# for `return_window_s`. E holds 24 jobs and A six, released 600 s before D's *forecast* of that pass
+# and due 30 s after it. Forecasts come from estimated elements with synthetic along-track errors.
+#
+# The quarantine outage closes every inter-satellite link between the seven roles and the rest of the
+# parent, so the parent is coupled to the roles only through shared ground stations. Remove it for the
+# open-mesh variant (no delivery metric is reported from that variant).
+#
+#   oal run scenarios/geo-shell96-split.toml                          # the 96-satellite parent
+#   oal run scenarios/geo-shell96-split.toml --set fidelity.slice.core=roles   # the roles alone
+#
+# Every number here is synthetic.
+
+[scenario]
+version = 1
+name = "geo-shell96-split"
+horizon_s = 7200
+
+[scenario.params]
+return_window_s = 30
+g2_terminals = 8
+
+[scenario.treatments]
+power = "unconstrained"
+thermal = "unconstrained"
+
+[scenario.protocol]
+control_bytes = 64
+advert_ttl_s = 600
+advert_refresh_s = 300
+receipt_timeout_s = 60
+query_timeout_s = 60
+lease = 2
+resume = true
+retry_margin_s = 60
+
+[scenario.epoch]
+earth_angle0_deg = 0.0
+sun_longitude0_deg = 0.0
+
+[[scenario.ground.stations]]
+role = "G0"
+asset = 0xF000_0000
+lat_deg = 25.0
+lon_deg = 0.0
+min_elevation_deg = 10.0
+terminals = 8
+
+[[scenario.ground.stations]]
+role = "G1"
+asset = 0xF000_0001
+lat_deg = -20.0
+lon_deg = 120.0
+min_elevation_deg = 10.0
+terminals = 8
+
+[[scenario.ground.stations]]
+role = "G2"
+asset = 0xF000_0002
+lat_deg = 5.0
+lon_deg = -110.0
+min_elevation_deg = 10.0
+terminals = "$g2_terminals"
+
+[scenario.topology]
+isl = "plus_grid"
+cross_plane_offset = -1
+
+[scenario.link_classes.isl]
+max_range_km = 5000.0
+min_grazing_km = 80.0
+rate = 1_000_000
+control_airtime_s = 0
+min_usable_s = 1.0
+
+[scenario.link_classes.ground]
+rate = 1_000_000
+control_airtime_s = 0
+min_usable_s = 1.0
+
+# Public model parameters of the orbit estimates.
+[scenario.estimation]
+sigma0_km = 0.5
+sigma_rate_km_per_day = 10.0
+initial_age_s = 3600
+lookahead_s = 21600
+
+[scenario.background]
+seed = 11
+jobs_per_compute_asset = 2
+coincident = 8
+first_id = 100000
+
+# Hidden: the realized estimation errors.
+[scenario.private.estimation]
+seed = 7
+
+[scenario.private.incident]
+island = ["D", "E", "F"]
+holder = "E"
+return_role = "D"
+cut_s = 600
+return_window_s = "$return_window_s"
+return_not_before_s = 1200
+cohort_jobs = 24
+far_role = "A"
+far_jobs = 6
+
+[[scenario.private.outages]]
+name = "quarantine"
+boundary_of = "roles"
+classes = ["isl"]
+from_s = 0
+to_s = 7200
+
+[population]
+version = 1
+fleet = "geo-fleet-96.toml"
+
+[[population.shells]]
+planes = 8
+slots = 12
+altitude_km = 560.0
+inclination_deg = 30.0
+raan0_deg = 0.0
+raan_spread_deg = 360.0
+phasing = 1
+
+[population.chain]
+rule = "in_plane"
+pick = 0
+
+[population.defaults]
+terminals = 5
+seconds_per_job = 60
+buffer_slots = 1
+
+[[population.roles]]
+role = "E"
+seconds_per_job = 95
+
+[fidelity]
+version = 1
+contacts = "geometric"
+gravity = "j2"
+edge_tolerance_us = 1000
+round_ceiling = 4096
+cycle_check_after = 64
+
+[fidelity.slice]
+core = "all"
+halo_hops = 0
+isl = "closed"
+ground = "ghost_contenders"
+
+[policy]
+version = 1
+default = "greedy_pull"
+fallback = "defer"
+delay_s = 0
+cost_mw = 0
+
+[capture]
+version = 1
+level = "off"

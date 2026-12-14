@@ -1,11 +1,53 @@
-# Experiment program: Experiment A (rule policies during a split)
+# Experiment program (protocol OAL-CPU-01)
 
-Protocol OAL-CPU-01, `docs/preregistration.md`, section 2. Every outcome number this
-directory produces is **simulated**: engine episodes under declared synthetic scenario
-families. Cost figures read from a sweep's run manifest are **measured** on the machine and
-commit that ran it.
+Protocol OAL-CPU-01, `docs/preregistration.md`. Every outcome number this directory produces
+is **simulated**: engine episodes under declared synthetic scenario families. Cost figures read
+from a run manifest are **measured** on the machine and commit that ran it.
 
-## One command
+## The runners
+
+One runner per experiment, all with the same arguments, environment and output layout
+(`common.sh`, sourced by each):
+
+```sh
+experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
+experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
+experiments/program/run_e.sh dev|eval [--workers N] [--parents N]   # Experiment E, section 6
+```
+
+- `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
+  committed tree. `--workers` defaults to 8. `--parents N` (development only) runs the first N
+  development parents.
+- Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
+  `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
+  (`crates/oal-scenario/src/seed_registry.rs`).
+- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json` (its `rstar`
+  spec), written by `run_a.sh dev`. They refuse to start without it.
+- Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b` or `e`), git-ignored through
+  the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
+  already written.
+
+Environment variables, the same for every runner:
+
+- `OAL_PYTHON` sets the interpreter (with numpy). The default is `python/.venv/bin/python` of
+  this checkout; the runner stops if it is missing.
+- `OAL_BIN` sets a prebuilt `oal` binary; `oal-mission` is taken from the same directory. By
+  default the runner builds both with `cargo build --release -p oal-cli` into
+  `CARGO_TARGET_DIR` (default `target/`).
+- `OAL_RUNS` moves the output root (default `runs/` of this checkout).
+- `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not frozen.
+
+Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
+seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run nothing) and
+`--refreeze` (replace a different frozen R*). A partial `--parents` run of A never freezes.
+
+| Runner | Namespaces | Output files |
+| --- | --- | --- |
+| `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
+| `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
+| `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, trajectories and timing, `analysis.json`, `report.html` |
+
+## Experiment A (rule policies during a split)
 
 ```sh
 experiments/program/run_a.sh dev   --workers 8   # 30 development parents; tune; freeze R*
@@ -13,15 +55,6 @@ experiments/program/run_a.sh eval  --workers 20  # 1,024 held-out parents, clean
 experiments/program/run_a.sh smoke --workers 8   # the eval pipeline on 8 integration seeds
 experiments/program/run_a.sh eval --dry-run      # print the plan, run nothing
 ```
-
-Environment variables:
-
-- `OAL_PYTHON` sets the interpreter. The default is `python/.venv/bin/python`, then
-  `python3`.
-- `OAL_BIN` sets a prebuilt `oal` binary. By default the script builds one with
-  `cargo build --release -p oal-cli` into `CARGO_TARGET_DIR`.
-- `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not
-  frozen.
 
 Every mode runs these steps, in order:
 
@@ -50,7 +83,7 @@ Every mode runs these steps, in order:
    - start and stop times
 8. It records one success trace and one failure trace for R* and both controls.
 
-Outputs go to `runs/program/a/<mode>/`, which is git-ignored:
+Outputs go to `runs/program/a/<mode>/`:
 
 - `rows.jsonl` and `rows.jsonl.run.json`
 - `parents.jsonl`
@@ -64,9 +97,9 @@ Outputs go to `runs/program/a/<mode>/`, which is git-ignored:
 
 | File | What it fixes |
 | --- | --- |
-| `seeds.toml` | Every seed namespace of the program, plus the identity mapping onto the split generator. |
+| `seeds.toml` | Every seed namespace of the program, plus the identity mapping onto the split, incident and mission generators. |
 | `a_policies.toml` | The six policies in protocol order, the resource-aware grid and the analysis constants: 50,000 resamples, seed 20261214, alpha 0.05 over 15 comparisons, 5 pp and 2 pp margins. |
-| `frozen/rstar.json` | The tuned resource-aware point and R*, with the whole grid. Written by `dev`, read by `eval`. |
+| `frozen/rstar.json` | The tuned resource-aware point and R*, with the whole grid. Written by `dev`, read by `eval` and by Experiments B and E. |
 | `../../scenarios/families/prereg-a/*.toml` | Families A1-A3 for development. Rendered by `python/oal/program/a_families.py`. |
 | `../../scenarios/families/prereg-a/eval/*.toml` | The same families plus the test-only combined configuration. |
 
@@ -174,3 +207,23 @@ out of the inference.
     below the reserve or hot limit.
 12. **Regime probabilities.** In the family files these are generator weights. The
     analysis applies its own 1/9 weights to the ample conditions.
+
+## Experiment B (lost-receipt communication-gap endurance)
+
+`run_b.sh` runs `oal gaps run` over every development or held-out parent (4 incident rules ×
+6 gaps × 2 workloads × 2 relay regimes × 2 deadline modes) with placement held at R*, then
+`python -m oal.program.b_gaps` (Table B1, Figures B1-B3, demonstrated ranges). The generator is
+`crates/oal-scenario/src/incident_gen.rs`, the rules `crates/oal-policy/src/held.rs`, the
+scorer `crates/oal-eval/src/endurance.rs`. Its success definition scores all offered value
+(condition 1), not the split cohort.
+
+## Experiment E (battery storage and thermal limits on the 96-node parent)
+
+`run_e.sh` runs `oal-mission run` over every parent's twelve arms with placement held at R*,
+then `python -m oal.program.e_mission` (convergence matrix, confirmatory contrasts, cold-start
+sensitivities, diagnostics). The generator is `crates/oal-scenario/src/mission_gen.rs`, the
+driver `crates/oal-eval/src/mission.rs`. The study's frozen cohort is the jobs released to the
+affected arc's compute nodes in [cut start, cut end): `Summary.cohort` less the island work
+still pending at the cut start and less jobs released exactly at the cut end
+(`crates/oal-conformance/tests/mission.rs` checks the relation). An E1 arm holds about 2.4 GiB
+at peak, so size `--workers` to free memory.

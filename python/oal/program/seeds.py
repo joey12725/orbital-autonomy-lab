@@ -39,8 +39,10 @@ def load(path: Path = REGISTRY) -> dict:
         reg = tomllib.load(fh)
     if reg.get("schema") != 1:
         raise ValueError(f"{path}: schema must be 1")
-    if reg.get("mapping", {}).get("split_generator") != "identity":
-        raise ValueError(f"{path}: only the identity mapping onto the generator is supported")
+    mapping = reg.get("mapping", {})
+    for gen in ("split_generator", "incident_generator", "mission_generator"):
+        if mapping.get(gen) != "identity":
+            raise ValueError(f"{path}: only the identity mapping onto the {gen} is supported")
     names = [e["name"] for k in ("namespace", "stream", "legacy") for e in reg.get(k, [])]
     if len(names) != len(set(names)):
         raise ValueError(f"{path}: a namespace name is used twice")

@@ -1,54 +1,46 @@
 #!/usr/bin/env bash
 # Experiment A of protocol OAL-CPU-01 (docs/preregistration.md, section 2), one command.
 #
-#   experiments/program/run_a.sh dev   [--workers N]      # 30 development parents, tune, freeze
+#   experiments/program/run_a.sh dev   [--workers N] [--parents N] [--refreeze]   # 30 dev parents
 #   experiments/program/run_a.sh eval  [--workers N]      # 1,024 held-out parents, frozen commit
 #   experiments/program/run_a.sh smoke [--workers N]      # eval pipeline on 8 integration seeds
 #   add --dry-run to print the plan without running anything
 #
 # Every mode: checks the seed registry and the family manifests, writes the resolved parent
 # manifest, runs the full 36-condition matrix through `oal sweep` (resumable: rerun the same
-# command after an interruption), then the analysis. Rows go under runs/program/a/<mode>/
-# (git-ignored). `dev` also runs the nine-point resource-aware grid and writes the frozen
-# choice to experiments/program/frozen/rstar.json; it refuses to overwrite a different frozen
-# choice unless --refreeze is given. `eval` requires that frozen file and a clean work tree.
+# command after an interruption), then the analysis. Output goes to
+# $OAL_RUNS/program/a/<mode>/ (default runs/, git-ignored). `dev` also runs the nine-point
+# resource-aware grid and writes the frozen choice to experiments/program/frozen/rstar.json; it
+# refuses to overwrite a different frozen choice unless --refreeze is given, and never freezes
+# from a partial (--parents) run. `eval` requires that frozen file and a clean work tree.
 #
-# Environment: OAL_PYTHON (default python/.venv/bin/python, then python3), OAL_BIN (default:
-# build with cargo into CARGO_TARGET_DIR), OAL_ALLOW_DIRTY=1 to run eval on a dirty tree
+# Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
+# every runner: see experiments/program/common.sh. OAL_ALLOW_DIRTY=1 runs eval on a dirty tree
 # (the run is then recorded as not frozen).
 set -euo pipefail
+# shellcheck source=experiments/program/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-usage() {
-    sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
-    exit 2
-}
-
-[[ $# -ge 1 ]] || usage
-MODE=$1
-shift
-WORKERS=8
+program_init a smoke "$@"
+MODE=$PROGRAM_SPLIT
+WORKERS=$PROGRAM_WORKERS
 DRY=0
 REFREEZE=0
-while [[ $# -gt 0 ]]; do
-    case $1 in
-    --workers) WORKERS=$2; shift 2 ;;
-    --dry-run) DRY=1; shift ;;
-    --refreeze) REFREEZE=1; shift ;;
-    *) usage ;;
+for a in "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"; do
+    case $a in
+    --dry-run) DRY=1 ;;
+    --refreeze) REFREEZE=1 ;;
+    *) program_usage ;;
     esac
 done
-case $MODE in dev | eval | smoke) ;; *) usage ;; esac
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ROOT=$PROGRAM_ROOT
 cd "$ROOT"
-PY=${OAL_PYTHON:-}
-if [[ -z $PY ]]; then
-    if [[ -x python/.venv/bin/python ]]; then PY=$ROOT/python/.venv/bin/python; else PY=python3; fi
-fi
-pyrun() { (cd "$ROOT/python" && "$PY" "$@"); }
+PY=$PROGRAM_PY
+pyrun() { program_py "$@"; }
 
-FROZEN=$ROOT/experiments/program/frozen/rstar.json
-OUT=$ROOT/runs/program/a/$MODE
+FROZEN=$PROGRAM_FROZEN
+OUT=$PROGRAM_OUT
 case $MODE in
 dev) NS=split_dev; FAMS=$ROOT/scenarios/families/prereg-a ;;
 eval) NS=split_eval; FAMS=$ROOT/scenarios/families/prereg-a/eval ;;
@@ -58,7 +50,7 @@ esac
 echo "== experiment A, mode $MODE, $WORKERS workers" >&2
 pyrun -m oal.program.seeds --check >/dev/null
 pyrun -m oal.program.a_families --check
-SEEDS=$(pyrun -m oal.program.seeds --list "$NS")
+SEEDS=$(program_seeds "$NS")
 if [[ $MODE == smoke ]]; then SEEDS=$(echo "$SEEDS" | cut -d, -f1-8); fi
 NSEEDS=$(echo "$SEEDS" | tr ',' '\n' | wc -l)
 
@@ -73,11 +65,6 @@ else
 fi
 NPOL=$(echo "$POLICIES" | sed 's/\[[^]]*\]//g' | tr ',' '\n' | wc -l)
 
-DIRTY=$(git status --porcelain | wc -l)
-if [[ $MODE == eval && $DIRTY -ne 0 && ${OAL_ALLOW_DIRTY:-0} != 1 ]]; then
-    echo "run_a.sh: eval runs on a frozen commit; the work tree has uncommitted changes" >&2
-    exit 2
-fi
 
 echo "   parents: $NSEEDS from namespace $NS; policies: $NPOL; families: $FAMS" >&2
 echo "   units: $((NSEEDS * 36)); scored rows: $((NSEEDS * 36 * NPOL)); output: $OUT" >&2
@@ -86,12 +73,10 @@ if [[ $DRY == 1 ]]; then
     echo "   policies: $POLICIES" >&2
     exit 0
 fi
+program_require_clean
+DIRTY=$PROGRAM_DIRTY
 
-if [[ -z ${OAL_BIN:-} ]]; then
-    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
-    cargo build --release -q -p oal-cli
-    OAL_BIN=$CARGO_TARGET_DIR/release/oal
-fi
+program_build
 mkdir -p "$OUT/sweeps"
 START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
@@ -103,7 +88,9 @@ cp "$OUT/sweeps/run-$STAMP.json" "$OUT/rows.jsonl.run.json"
 
 if [[ $MODE == dev ]]; then
     pyrun -m oal.program.a_rules tune --rows "$OUT/rows.jsonl" --out "$OUT/rstar.json"
-    if [[ -f $FROZEN && $REFREEZE != 1 ]]; then
+    if [[ -n $PROGRAM_PARENTS ]]; then
+        echo "   partial development run ($PROGRAM_PARENTS parents): $FROZEN left unchanged" >&2
+    elif [[ -f $FROZEN && $REFREEZE != 1 ]]; then
         if ! "$PY" - "$OUT/rstar.json" "$FROZEN" <<'EOF'; then
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:3])

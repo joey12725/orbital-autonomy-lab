@@ -32,7 +32,12 @@ use toml::Value;
 pub mod cases;
 pub mod energy;
 pub mod families;
+pub mod geometry;
+pub mod incident_gen;
+pub mod knowledge;
+pub mod mission_gen;
 mod ops;
+pub mod seed_registry;
 pub mod split_gen;
 
 /// The five block names, in order.
@@ -83,6 +88,8 @@ pub struct Loaded {
     pub digests: Digests,
     /// Scenario parameters after overrides.
     pub params: BTreeMap<String, i64>,
+    /// What the geometric compiler resolved, for `[fidelity] contacts = "geometric"`.
+    pub geometry: Option<geometry::GeoReport>,
 }
 
 fn digest_of(v: &Value) -> Digest {
@@ -214,6 +221,9 @@ impl Manifest {
     /// Resolves the manifest into a scenario the engine can run.
     pub fn resolve(&self) -> Result<Loaded, String> {
         let digests = self.digests();
+        if geometry::is_geometric(&self.blocks["fidelity"]) {
+            return geometry::resolve(self, digests);
+        }
         let scenario_block = cases::apply(&self.blocks["scenario"])?;
         let params = params_of(&scenario_block)?;
         let sub = |b: &str| {
@@ -258,6 +268,7 @@ impl Manifest {
             capture,
             digests,
             params,
+            geometry: None,
         })
     }
 }
