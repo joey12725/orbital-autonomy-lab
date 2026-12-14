@@ -246,6 +246,7 @@ dependencies = [
 name = "oal-conformance"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fleet-sample",
  "oal-contract",
  "oal-core",
@@ -322,8 +323,10 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fleet-sample",
+ "libm",
  "oal-contract",
  "oal-core",
+ "oal-orbit",
  "serde",
  "serde_json",
  "toml",

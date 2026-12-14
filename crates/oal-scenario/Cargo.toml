@@ -10,6 +10,9 @@ publish.workspace = true
 oal-contract.workspace = true
 oal-core.workspace = true
 fleet-sample.workspace = true
+# Geometric contacts (geometry.rs). A path dependency: the root manifest no longer lists it.
+oal-orbit = { path = "../oal-orbit" }
+libm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

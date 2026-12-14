@@ -1,0 +1,33 @@
+# Synthetic engineering cases, not a description of deployed hardware.
+# experiments/fleet/mixed.toml with only the population changed, for the geometric 96-satellite parent.
+seed = 314159
+population = 96
+
+[eclipse]
+minutes = 30.0
+initial_soc = 0.9
+battery_factors = [0.75, 1.0, 1.25]
+
+[[types]]
+name = "compute"
+weight = 7
+altitude_km = 560.0
+link_mbps = { min = 850.0, max = 1150.0 }
+solar_kw = 190.0
+battery_kwh = { mean = 99.0, sigma = 10.0, min = 65.0, max = 135.0 }
+cooling_kw = 160.0
+bus_kw = 10.0
+payload_kw = { min = 115.0, max = 135.0 }
+reserve_fraction = 0.2
+
+[[types]]
+name = "relay"
+weight = 3
+altitude_km = 560.0
+link_mbps = 5000.0
+solar_kw = { min = 45.0, max = 55.0 }
+battery_kwh = { min = 22.0, max = 38.0 }
+cooling_kw = 48.0
+bus_kw = 6.0
+payload_kw = { mean = 30.0, sigma = 2.0, min = 24.0, max = 36.0 }
+reserve_fraction = 0.25
