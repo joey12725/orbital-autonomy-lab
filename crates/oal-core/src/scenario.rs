@@ -397,6 +397,10 @@ pub struct Scenario {
     pub private: Private,
     pub scoring: Scoring,
     pub limits: Limits,
+    /// Illumination and per-node power and thermal parameters, read only under modelled
+    /// treatments.
+    #[serde(default)]
+    pub energy: crate::energy::EnergySpec,
 }
 
 impl Scenario {
@@ -416,6 +420,7 @@ impl Scenario {
             private: Private::default(),
             scoring: Scoring::default(),
             limits: Limits::default(),
+            energy: crate::energy::EnergySpec::default(),
         }
     }
 
@@ -501,6 +506,7 @@ impl Scenario {
         if self.limits.round_ceiling == 0 {
             return Err("round ceiling must be positive".into());
         }
+        self.energy.validate(self)?;
         Ok(())
     }
 }

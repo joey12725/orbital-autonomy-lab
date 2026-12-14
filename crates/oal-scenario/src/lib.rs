@@ -29,6 +29,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
+pub mod energy;
+
 /// The five block names, in order.
 pub const BLOCKS: [&str; 5] = ["scenario", "population", "fidelity", "policy", "capture"];
 
@@ -454,6 +456,9 @@ struct ScenarioBlock {
     private: PrivateBlock,
     #[serde(default)]
     scoring: Option<ScoringBlock>,
+    /// Power and thermal binding and illumination; see [`energy`].
+    #[serde(default)]
+    energy: Option<energy::EnergyBlock>,
 }
 
 #[derive(Default, Deserialize)]
@@ -956,6 +961,12 @@ fn build(
         fallback: Fallback::parse(&pol.fallback)
             .ok_or_else(|| format!("fallback `{}` is not defer or run_local", pol.fallback))?,
     };
+    energy::bind(
+        &mut sc,
+        sb.energy.as_ref(),
+        fleet.as_ref().map(|f| f.eclipse().initial_soc),
+        &role,
+    )?;
     let dl = Limits::default();
     sc.limits = Limits {
         round_ceiling: fid.round_ceiling.unwrap_or(dl.round_ceiling),

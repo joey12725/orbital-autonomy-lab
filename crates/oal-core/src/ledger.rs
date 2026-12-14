@@ -140,6 +140,27 @@ pub enum RecordKind {
     LinkEnableChanged,
     ModeChanged,
     StorageOverflow,
+    /// A node's illumination changed; `bytes` is the sunlit ppm.
+    IlluminationChanged,
+    /// The payload-reserve latch engaged; `bytes` is the stored energy in microjoules.
+    PayloadShed,
+    PayloadRestored,
+    /// Bulk transmit paused: payload shed and still net-negative.
+    BulkPaused,
+    /// The bus-reserve latch engaged.
+    BusSafeEntered,
+    BusSafeCleared,
+    /// The discharge-cap shedding level changed; `bytes` is the new level.
+    DischargeCapped,
+    BatteryEmpty,
+    /// The radio was restricted to the command path, or released from it.
+    RadioRestricted,
+    RadioRestored,
+    /// The thermal throttle engaged; `bytes` is the temperature in millikelvin.
+    ThermalThrottled,
+    ThermalRecovered,
+    ThermalTripped,
+    ThermalTripCleared,
 }
 
 /// Why the fallback replaced a response.

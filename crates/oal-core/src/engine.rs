@@ -217,6 +217,7 @@ impl Engine {
                 );
             }
         }
+        k.start_energy();
         k.change_dirty = true;
         k.stabilize()
     }
@@ -418,6 +419,27 @@ impl Engine {
     /// Energy a node has used, microjoules, as of its last load change.
     pub fn energy_used_uj(&self, asset: AssetId) -> Option<u64> {
         Some(self.k.w.nodes[self.k.ix_of(asset)?].loads.used_uj())
+    }
+
+    /// A node's energy store and power latches, exact as of its last settle (the end of the
+    /// episode once terminal).
+    pub fn power(&self, asset: AssetId) -> Option<&crate::power::Power> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].power)
+    }
+
+    /// A node's heat store and thermal latches, exact as of its last settle.
+    pub fn thermal(&self, asset: AssetId) -> Option<&crate::thermal::Thermal> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].thermal)
+    }
+
+    /// A node's load registry and illumination.
+    pub fn loads(&self, asset: AssetId) -> Option<&crate::loads::Loads> {
+        Some(&self.k.w.nodes[self.k.ix_of(asset)?].loads)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kernel_mut(&mut self) -> &mut Kernel {
+        &mut self.k
     }
 
     /// Checks the conservation and exclusivity invariants on the current state.

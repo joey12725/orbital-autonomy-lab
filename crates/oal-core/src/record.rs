@@ -119,9 +119,9 @@ impl LocalSensors {
             backlog: node.compute.backlog(now),
             service: node.compute.service_for(held.job.work),
             throttle_ppm: node.compute.scale_ppm,
-            soc_ppm: node.power.soc_ppm(),
+            soc_ppm: node.power.soc_ppm_at(now),
             reserve_ppm: node.hardware.reserve_ppm,
-            temp_mk: node.thermal.temp_mk(),
+            temp_mk: node.thermal.temp_mk_at(now),
             hot_limit_mk: node.hardware.hot_limit_mk,
             storage_free: k.storage_free(n),
             terminals_free: node

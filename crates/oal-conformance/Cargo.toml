@@ -16,3 +16,4 @@ toml.workspace = true
 [dev-dependencies]
 oal-eval.workspace = true
 serde_json.workspace = true
+fleet-sample.workspace = true

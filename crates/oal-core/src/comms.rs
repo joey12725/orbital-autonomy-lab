@@ -188,7 +188,7 @@ impl Kernel {
 
     pub(crate) fn link_usable(&self, l: LinkIx, d: Dir, class: Class) -> bool {
         let k = &self.w.links[l];
-        k.up && k.slot_permits(d, class, self.now())
+        k.up && k.slot_permits(d, class, self.now()) && self.radio_allows(k.from_node(d), l, class)
     }
 
     /// The link between two nodes, if any.
@@ -384,7 +384,7 @@ impl Kernel {
     }
 
     /// Stops the transfer on the air because the direction became unusable.
-    fn interrupt(&mut self, l: LinkIx, d: Dir) {
+    pub(crate) fn interrupt(&mut self, l: LinkIx, d: Dir) {
         let now = self.now();
         let rate = self.w.links[l].dirs[d.index()].rate;
         let resume = self.sc.protocol.resume;
@@ -646,13 +646,18 @@ impl Kernel {
     }
 
     /// Allocates a terminal at both ends if the window is open and both have one free.
-    fn try_allocate(&mut self, l: LinkIx) {
+    pub(crate) fn try_allocate(&mut self, l: LinkIx) {
         let now = self.now();
         let link = &self.w.links[l];
         if link.open.is_none() || link.allocated {
             return;
         }
         let (a, b, aa, ba) = (link.a, link.b, link.a_asset, link.b_asset);
+        // A radio restricted by a power latch takes no terminal off its command path.
+        if !self.radio_allows_link(a, l) || !self.radio_allows_link(b, l) {
+            self.w.links[l].wanting = true;
+            return;
+        }
         let free = |n: &crate::world::Node| (n.terminals_used.len() as u32) < n.terminals as u32;
         if !(free(&self.w.nodes[a]) && free(&self.w.nodes[b])) {
             if !self.w.links[l].wanting {

@@ -242,6 +242,7 @@ dependencies = [
 name = "oal-conformance"
 version = "0.1.0"
 dependencies = [
+ "fleet-sample",
  "oal-contract",
  "oal-core",
  "oal-eval",
