@@ -217,6 +217,17 @@ pub struct ForecastSpec {
     pub rate: u64,
 }
 
+/// An advertisement a node already holds at the epoch: the sender's own state sampled at
+/// `sampled` (at or before the epoch) and received at the epoch. Before the epoch the world is
+/// its provisioned initial state, so the sample is the sender's genuine advert at that instant,
+/// never an invented payload. The kernel delivers them before the first event (`epoch_advert.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochAdvert {
+    pub sender: AssetId,
+    pub to: AssetId,
+    pub sampled: Time,
+}
+
 /// Decision delay and cost assigned by the engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionProfile {
@@ -421,6 +432,10 @@ pub struct Scenario {
     /// treatments.
     #[serde(default)]
     pub energy: crate::energy::EnergySpec,
+    /// Adverts held at the epoch, sampled before it. Omitted from the serialized scenario when
+    /// empty, so a scenario without them serializes as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_adverts: Vec<EpochAdvert>,
 }
 
 impl Scenario {
@@ -442,6 +457,7 @@ impl Scenario {
             limits: Limits::default(),
             ops: crate::ops::OpsSpec::default(),
             energy: crate::energy::EnergySpec::default(),
+            epoch_adverts: Vec::new(),
         }
     }
 
@@ -541,6 +557,38 @@ impl Scenario {
                     "an injection from {} names a custody kind, so it must be a receipt \
                      injection with no attempt and no occurrence: it covers them all",
                     i.sender
+                ));
+            }
+        }
+        let mut held = BTreeSet::new();
+        for a in &self.epoch_adverts {
+            let linked = self
+                .links
+                .iter()
+                .any(|l| (l.a == a.sender && l.b == a.to) || (l.a == a.to && l.b == a.sender));
+            let satellite = |x: AssetId| self.node(x).is_some_and(|n| n.kind != NodeKind::Ground);
+            if !linked || !satellite(a.sender) || !satellite(a.to) {
+                return Err(format!(
+                    "epoch advert from {} to {} needs two linked satellites",
+                    a.sender, a.to
+                ));
+            }
+            if a.sampled > Time::ZERO {
+                return Err(format!(
+                    "epoch advert from {} to {} is sampled after the epoch",
+                    a.sender, a.to
+                ));
+            }
+            if a.sampled.saturating_add(self.protocol.advert_ttl) < Time::ZERO {
+                return Err(format!(
+                    "epoch advert from {} to {} has expired by the epoch",
+                    a.sender, a.to
+                ));
+            }
+            if !held.insert((a.sender, a.to)) {
+                return Err(format!(
+                    "duplicate epoch advert from {} to {}",
+                    a.sender, a.to
                 ));
             }
         }

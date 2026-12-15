@@ -60,9 +60,36 @@ pub fn held_out(name: &str) -> bool {
         .unwrap_or_else(|| panic!("experiments/program/seeds.toml: no held_out for `{name}`"))
 }
 
+/// The held-out namespace a parent seed belongs to, if any.
+pub fn held_out_namespace_of(seed: u64) -> Option<String> {
+    let reg: Value = toml::from_str(REGISTRY_TOML).expect("the registry parses");
+    reg.get("namespace")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.get("name").and_then(Value::as_str))
+        .find(|n| held_out(n) && try_namespace(n).is_ok_and(|r| r.contains(&seed)))
+        .map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_out_seeds_name_their_namespace() {
+        assert_eq!(
+            held_out_namespace_of(100_000).as_deref(),
+            Some("split_eval")
+        );
+        assert_eq!(
+            held_out_namespace_of(101_023).as_deref(),
+            Some("split_eval")
+        );
+        assert_eq!(held_out_namespace_of(101_024), None);
+        assert_eq!(held_out_namespace_of(10_000), None);
+        assert_eq!(held_out_namespace_of(1_000), None);
+    }
 
     #[test]
     fn the_generators_namespaces_are_in_the_registry() {

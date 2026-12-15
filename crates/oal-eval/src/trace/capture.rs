@@ -47,6 +47,8 @@ struct Buffer {
     events: Vec<Record>,
     decisions: Vec<DecisionLine>,
     observations: Vec<ObservationLine>,
+    /// Knowledge provisioned at the epoch (epoch adverts), folded into `provision.json`.
+    provisioned: Vec<ObservationLine>,
     /// `(node, decision seq)` to `(decision_raised record, job)`.
     raised: BTreeMap<(AssetId, u32), (u64, u64)>,
 }
@@ -111,6 +113,15 @@ impl Sink for RecorderSink {
 
     fn observation(&mut self, o: &ObservationTrace<'_>) {
         lock(&self.0).observations.push(ObservationLine {
+            node: o.node,
+            at: o.at,
+            after: o.after,
+            obs: o.obs.clone(),
+        });
+    }
+
+    fn provisioned(&mut self, o: &ObservationTrace<'_>) {
+        lock(&self.0).provisioned.push(ObservationLine {
             node: o.node,
             at: o.at,
             after: o.after,
@@ -184,8 +195,18 @@ impl Recorder {
     }
 
     /// Assembles the trace once the episode has ended (or at any later point of interest).
-    pub fn finish(self, engine: &Engine, meta: &TraceMeta) -> Result<Trace, String> {
+    pub fn finish(mut self, engine: &Engine, meta: &TraceMeta) -> Result<Trace, String> {
         let b = std::mem::take(&mut *lock(&self.buf));
+        // Knowledge provisioned at the epoch (epoch adverts) is part of each node's starting
+        // store: fold it in, in the order the engine did, so the store is the one it began with.
+        for o in &b.provisioned {
+            let p = self
+                .provision
+                .iter_mut()
+                .find(|p| p.node == o.node)
+                .ok_or_else(|| format!("provisioned knowledge for unknown node {}", o.node))?;
+            p.knowledge.observe(o.at, o.obs.clone());
+        }
         if self.capture != Capture::Off && b.events.len() != engine.ledger().len() {
             return Err(format!(
                 "the sink saw {} records of {}",

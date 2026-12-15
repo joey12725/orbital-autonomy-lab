@@ -5,7 +5,11 @@
 //! nothing. It relaxes the problem until it is a few sums and one small maximum flow, so no run
 //! of any policy can score above it. A score above it is a scoring or engine bug.
 //!
-//! Split bound, on the cohort J (island holders, released by the cut end):
+//! Split bound, on the cohort J (island holders, released before the cut end). The bound reads
+//! the scenario only, so it takes the scorer's cohort ([`crate::frozen_cohort`]) only when the
+//! cut starts at the epoch and no job is released before it: then nothing has moved or
+//! finished at the cut start, and J is every island-held job released before the cut end. It
+//! refuses any other scenario rather than bound a different cohort.
 //!
 //! 1. **Compute.** Each island worker can finish at most `floor(units / work)` jobs between the
 //!    earliest instant an input could be in its hands and the cut end, where `units` integrates
@@ -208,14 +212,29 @@ fn top_values(values: &[u32], k: u64) -> u64 {
     v.iter().take(k as usize).sum()
 }
 
-/// The offline feasibility bound of a scripted-contact scenario.
-pub fn feasibility_bound(sc: &Scenario) -> Bound {
+/// The offline feasibility bound of a scripted-contact scenario. Refuses a cut that does not
+/// start at the epoch, or a job released before it, where the scorer's cohort depends on what
+/// happened before the cut.
+pub fn feasibility_bound(sc: &Scenario) -> Result<Bound, String> {
     let s = &sc.scoring;
+    if s.cut_start != Time::ZERO {
+        return Err(format!(
+            "the feasibility bound needs a cut starting at the epoch; this one starts at {:?}",
+            s.cut_start
+        ));
+    }
+    if let Some(j) = sc.jobs.iter().find(|j| j.release < Time::ZERO) {
+        return Err(format!(
+            "the feasibility bound needs every release at or after the epoch; job {:?} is \
+             released at {:?}",
+            j.id, j.release
+        ));
+    }
     let island: BTreeSet<AssetId> = s.island.iter().copied().collect();
     let cohort: Vec<_> = sc
         .jobs
         .iter()
-        .filter(|j| island.contains(&j.holder) && j.release <= s.cut_end)
+        .filter(|j| island.contains(&j.holder) && j.release < s.cut_end)
         .collect();
     let mut b = Bound {
         cohort_jobs: cohort.len(),
@@ -223,7 +242,7 @@ pub fn feasibility_bound(sc: &Scenario) -> Bound {
         ..Bound::default()
     };
     if cohort.is_empty() {
-        return b;
+        return Ok(b);
     }
     let values: Vec<u32> = cohort.iter().map(|j| j.value).collect();
     let work = cohort.iter().map(|j| j.work).min().unwrap_or(1).max(1) as u128;
@@ -331,7 +350,7 @@ pub fn feasibility_bound(sc: &Scenario) -> Bound {
         let ontime = (ingress / result).min(egress / per_job_out);
         b.on_time_value = top_values(&values, (cohort.len() as u128).min(ontime) as u64);
     }
-    b
+    Ok(b)
 }
 
 #[cfg(test)]

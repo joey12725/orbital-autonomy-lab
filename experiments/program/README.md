@@ -29,11 +29,17 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
   (`crates/oal-scenario/src/seed_registry.rs`).
-- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json` (its `rstar`
-  spec), written by `run_a.sh dev`. They refuse to start without it.
+- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json`, written by
+  `run_a.sh dev`. Its `rstar` key is the full spec, the rule and every parameter as the
+  engine ran it (`rstar_as_run` is the same rule as spelled in `a_policies.toml`). They refuse
+  to start without it.
 - Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b`, `e` or `f`), git-ignored through
   the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
-  already written.
+  already written. A resume refuses any existing row whose run fingerprint differs from the
+  one this build would write (another binary, family version, policy spelling, rules
+  revision or row schema), and each run manifest keeps one
+  entry per invocation with its start and stop times (see `crates/README.md`, "Runner
+  provenance").
 
 Environment variables, the same for every runner:
 
@@ -47,8 +53,9 @@ Environment variables, the same for every runner:
 - `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not frozen.
 
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
-seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run nothing) and
-`--refreeze` (replace a different frozen R*). A partial `--parents` run of A never freezes.
+seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
+(print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
+`--parents` run of A never freezes.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
@@ -77,20 +84,34 @@ Every mode runs these steps, in order:
    every drawn value, the exogenous digests and the physics digest. It runs no engine.
 4. `oal sweep` runs every policy on all 36 conditions of every parent, plus the uncut twin
    and the controls. The sweep is resumable: rerun the same command after an interruption
-   and the rows already written are skipped.
+   and the rows already written are skipped. Every row carries `binary_sha256`, the SHA-256
+   of the `oal` binary that wrote it: the build's identity, the same digest the program
+   freeze record holds (`binaries_sha256.oal`). With `--freeze` (the runner passes the
+   program freeze record) the sweep refuses to write unless the record holds its digest;
+   held-out parents need an evaluation record. `eval` builds `oal` from the clean tree and
+   accepts a prebuilt `OAL_BIN` only when it is byte-identical to that build.
 5. In `dev` mode only, `python -m oal.program.a_rules tune` evaluates the nine-point
    resource-aware grid and selects R*. It writes `frozen/rstar.json` with the whole grid.
    If a different frozen choice already exists, it refuses (exit 3) unless `--refreeze` is
    given.
+   The frozen file also carries the development sizing (`sample_size`, section 2, "Held-out
+   sample size") with each decision's underpowered flag, declared before any held-out parent
+   is opened.
 6. `python -m oal.program.a_rules analyse` produces Table A1, Figures A1-A3, the four-part
-   rule, the role frequencies, the cost and the sample-size check.
-7. The script writes `freeze.json`, which records:
-   - the git revision and whether the tree was clean
-   - lock-file hashes
-   - the binary hash
-   - family, policy, registry, R*, parents and rows hashes
-   - the machine and worker count
-   - start and stop times
+   rule, the role frequencies, the cost and the sample-size check. It evaluates every gate of
+   A's verdict boundary (`docs/amendments.md`, "Conditions for not-available verdicts") and
+   writes each result to `analysis/summary.json` (`gates`): the complete matrix, the complete
+   development matrix behind the frozen choice, G1 matched draws (one exogenous digest per
+   unit across the six policies) and distinct parents, the impossible floor (split share
+   exactly 0), the frozen choice against the rows' rules revision and canonical specs, one
+   build held by the freeze record (and, for eval, a clean evaluation freeze bound to the run
+   directory), the frozen family files of the split, and the underpowered declaration. A
+   held-out run with a failed gate is `invalid` and one with a gate it could not evaluate is
+   `not confirmatory`; neither prints a verdict. A confirmatory verdict states the
+   underpowered declaration.
+7. The run is bound to the program's one freeze record (`program_freeze`,
+   `runs/program/freeze.json` or `freeze-dev.json`, and `freeze-binding.json` in the run
+   directory): git revision, clean tree, lock-file and binary hashes, frozen files, machine.
 8. It records one success trace and one failure trace for R* and both controls.
 
 Outputs go to `runs/program/a/<mode>/`:
@@ -102,6 +123,32 @@ Outputs go to `runs/program/a/<mode>/`:
 - `traces/`
 - `analysis/`, which contains `table_a1.{md,csv}`, `table_a1_aggregate.md`, `fig_a*.svg`,
   `summary.json` and `a_report.html`
+
+Figure A2 is the funnel of protocol amendment 5, one figure per stage: finished inside the
+cut, staged by the cut end, staged by the deadline and accepted (the split value), each a
+share of the cohort's full value and linked by attempt, plus all on-time value as a separate
+figure that is not a funnel stage. `summary.json` holds `funnel_check`: whether accepted lies
+within staged within finished for every rule, family, regime and parent, and every row where
+an accepted result was first staged only after the cut end. Table A1 carries the stage shares.
+
+### Exploratory forecast sensitivity
+
+```sh
+experiments/program/run_a.sh explore-forecast --workers 8
+```
+
+Protocol amendment 3 (deviation entry 12), exploratory only. The frozen six policies run on
+the 30 development parents and the nine ample conditions of
+`scenarios/families/explore-forecast/`: the A families with the return forecast (the direct
+contact, or the relay's gateway in A3) shifted, opening and closing together, by -20%, 0 or
++20% of the cut length in one equiprobable draw per parent, and the same families with that
+forecast omitted. Realized links, deadlines and other forecasts are unchanged; the sweep's
+uncut twin, whose return is open from the epoch, keeps the exact forecast. Without its
+forecast a live return contact is not used (a node routes to ground only along a forecast or an
+advertised ETA), so the omit variant measures that routing limitation. Output goes to
+`runs/program/a-explore/`: the sweep rows, `parents.jsonl`, and `analysis/rows_exploratory.jsonl`
+(every row labelled `study_status = "exploratory"`) with `analysis/explore_summary.json`
+(descriptive means per variant, policy and drawn shift). Nothing is tuned or frozen.
 
 ## Inputs
 
@@ -116,7 +163,7 @@ Outputs go to `runs/program/a/<mode>/`:
 The family files are kept in a subdirectory so that the top-level conformance tests and the
 default `oal sweep` family set are unchanged.
 
-### Policy mapping (rule registry revision `rules/1`)
+### Policy mapping (rule registry revision `rules/2`)
 
 | Protocol | Spec |
 | --- | --- |

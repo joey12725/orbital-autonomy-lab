@@ -199,6 +199,7 @@ impl Engine {
         for n in 0..k.w.nodes.len() {
             k.loads_changed(n);
         }
+        k.provision_epoch_adverts();
         for l in 0..k.w.links.len() {
             if let Some(w) = k.w.links[l].windows.first() {
                 let at = w.start.max(Time::ZERO);

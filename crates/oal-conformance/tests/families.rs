@@ -196,7 +196,7 @@ fn the_impossible_control_scores_zero_for_every_rule() {
     let out = par_map(&units, |&seed| {
         let ep = f.episode("impossible", seed).unwrap();
         let sc = &ep.loaded.scenario;
-        let b = feasibility_bound(sc);
+        let b = feasibility_bound(sc).expect("the cut starts at the epoch");
         let mut v = vec![("bound".to_string(), b.on_time_value, b.split_value)];
         for p in RULES {
             let (d, _, inv) = run(sc, p, seed);
@@ -355,7 +355,7 @@ fn no_rule_exceeds_the_feasibility_bound_on_fifty_seeds_per_family() {
     let out = par_map(&units, |(f, regime, seed)| {
         let ep = f.episode(regime, *seed).unwrap();
         let sc = &ep.loaded.scenario;
-        let b = feasibility_bound(sc);
+        let b = feasibility_bound(sc).expect("the cut starts at the epoch");
         let mut bad = Vec::new();
         for p in &policies {
             let (d, _, inv) = run(sc, p, *seed);
@@ -408,7 +408,7 @@ fn a_generated_fixture_reproduces_the_split24_ordering() {
         local < stat && stat <= greedy,
         "local {local}, static {stat}, greedy {greedy}"
     );
-    assert!(greedy <= feasibility_bound(sc).on_time_value);
+    assert!(greedy <= feasibility_bound(sc).unwrap().on_time_value);
 }
 
 #[test]
@@ -424,4 +424,151 @@ fn reruns_of_a_family_episode_reproduce_the_event_digest() {
     )
     .1;
     assert_eq!(a, b);
+}
+
+/// The stale-advert treatment varies the age of the stale peer's advert, never whether the
+/// peer can be used: at the epoch the holder already holds the stale peer's genuine advert,
+/// sampled at minus the age, and the peer is on its first menu in every age regime with the
+/// same payload. Before the fix the first advert was itself delayed by the age, so at 180 s
+/// the peer was missing from every menu for the first three minutes.
+#[test]
+fn the_stale_peer_is_on_the_holders_menu_from_the_epoch_at_every_age() {
+    let f = family("stale_adverts");
+    for seed in seeds(Split::Dev, 10) {
+        let mut payloads = Vec::new();
+        for (r, age) in [
+            ("age_2s", 2),
+            ("age_30s", 30),
+            ("age_90s", 90),
+            ("age_180s", 180),
+        ] {
+            let ep = f.episode(r, seed).unwrap();
+            let sc = &ep.loaded.scenario;
+            let holder = ep.roles.assets[&ep.roles.holders[0]];
+            let stale = oal_contract::AssetId(ep.roles.assets[ep.roles.stale.as_ref().unwrap()]);
+            assert!(
+                sc.epoch_adverts
+                    .iter()
+                    .any(|a| a.sender == stale && a.to.0 == holder),
+                "{r} {seed}: the holder holds no epoch advert from the stale peer"
+            );
+            let mut e = Engine::new(sc, seed, Capture::Off).unwrap();
+            let oal_core::Boundary::Decisions(reqs) = e.advance().unwrap() else {
+                panic!("{r} {seed}: no decision at the epoch");
+            };
+            let q = reqs
+                .iter()
+                .find(|q| q.key.node.0 == holder)
+                .unwrap_or_else(|| panic!("{r} {seed}: the holder decides at the epoch"));
+            let dated: Vec<_> = q
+                .record
+                .peers
+                .iter()
+                .filter_map(|p| p.advert.as_ref().map(|a| (p.alias, a)))
+                .filter(|(_, a)| a.sampled == oal_contract::Time::secs(-age))
+                .collect();
+            assert_eq!(dated.len(), 1, "{r} {seed}: one advert sampled at -{age} s");
+            let (alias, adv) = dated[0];
+            assert_eq!(adv.received, oal_contract::Time::ZERO, "{r} {seed}");
+            assert!(
+                q.record.candidates.iter().any(|c| c.action
+                    == oal_contract::Action::Offer {
+                        peer: alias,
+                        duplicate: false
+                    }),
+                "{r} {seed}: the stale peer is not offered"
+            );
+            let mut a = adv.clone();
+            a.sampled = oal_contract::Time::ZERO;
+            payloads.push(format!("{a:?}"));
+        }
+        assert!(
+            payloads.windows(2).all(|w| w[0] == w[1]),
+            "{seed}: the advert payload depends on the age: {payloads:#?}"
+        );
+    }
+}
+
+/// Figure A2's funnel (protocol amendment 5) is linked by attempt and nests: each job of J is
+/// counted once per stage; accepted (qualifying on-time credit, the split value) lies within
+/// staged by the deadline, which lies within finished inside the cut; staged by the cut end
+/// lies within finished. Under relay return a result handed to the relay, or held at the
+/// returner, is staged. Before the fix staged counted only results queued straight to ground
+/// (0 under relay return) and accepted counted every on-time credit, so it exceeded finished.
+#[test]
+fn the_funnel_is_linked_by_attempt_and_nests_in_every_family() {
+    let mut fams = families();
+    fams.extend(Family::load_dir(&families_dir().join("prereg-a")).expect("A families load"));
+    let mut units = Vec::new();
+    for f in &fams {
+        let seeds_here = if f.name.starts_with("prereg_") {
+            vec![10_000, 10_001]
+        } else {
+            seeds(Split::Dev, 2)
+        };
+        for r in &f.regimes {
+            for s in &seeds_here {
+                units.push((f, r.label.clone(), *s));
+            }
+        }
+    }
+    let out = par_map(&units, |(f, regime, seed)| {
+        let Ok(ep) = f.episode(regime, *seed) else {
+            return (Vec::new(), (f.name.clone(), 0u64, 0u64));
+        };
+        let sc = &ep.loaded.scenario;
+        let mut bad = Vec::new();
+        let (mut staged, mut late) = (0u64, 0u64);
+        for p in ["local_only", "greedy_pull", "edf_pull", "earliest_delivery"] {
+            let at = format!("{}/{regime}/{seed} {p}", f.name);
+            let spec = Spec::parse(p).unwrap();
+            let mut e = Engine::new(sc, *seed, Capture::Off).unwrap();
+            run_observed(&mut e, |_| spec.build()).unwrap();
+            let s = oal_eval::summarize(&e);
+            let fu = oal_eval::funnel(&e, &s.cohort);
+            let sub = |a: &std::collections::BTreeSet<_>, b: &std::collections::BTreeSet<_>| {
+                a.is_subset(b)
+            };
+            if !(sub(&fu.staged, &fu.finished)
+                && sub(&fu.staged, &fu.staged_by_deadline)
+                && sub(&fu.staged_by_deadline, &fu.finished)
+                && sub(&fu.accepted, &fu.staged_by_deadline))
+            {
+                bad.push(format!("{at}: the funnel does not nest: {fu:?}"));
+            }
+            if s.value_accepted != s.split_value || s.value_on_time < s.value_accepted {
+                bad.push(format!(
+                    "{at}: accepted {} split {} on time {}",
+                    s.value_accepted, s.split_value, s.value_on_time
+                ));
+            }
+            let late_here = fu.accepted.difference(&fu.staged).count() as u64;
+            if s.value_accepted_staged_after_cut != late_here {
+                bad.push(format!("{at}: late staging {late_here} miscounted"));
+            }
+            if (s.value_finished, s.value_staged, s.value_staged_by_deadline)
+                != (
+                    fu.finished.len() as u64,
+                    fu.staged.len() as u64,
+                    fu.staged_by_deadline.len() as u64,
+                )
+            {
+                bad.push(format!("{at}: funnel values disagree with its sets"));
+            }
+            staged += s.value_staged;
+            late += late_here;
+        }
+        (bad, (f.name.clone(), staged, late))
+    });
+    let bad: Vec<String> = out.iter().flat_map(|(b, _)| b.clone()).collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+    // Relay return: results reach the relay or wait at the returner inside the cut.
+    for relay in ["competing_relay", "prereg_a3"] {
+        let staged: u64 = out
+            .iter()
+            .filter(|(_, (n, _, _))| n == relay)
+            .map(|(_, (_, s, _))| s)
+            .sum();
+        assert!(staged > 0, "{relay}: nothing staged under relay return");
+    }
 }

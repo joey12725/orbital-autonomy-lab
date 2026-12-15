@@ -32,6 +32,7 @@ mod cycle;
 pub mod decision;
 pub mod energy;
 pub mod engine;
+mod epoch_advert;
 pub mod event;
 #[doc(hidden)]
 pub mod fixture;
@@ -67,9 +68,9 @@ pub use ledger::{
     Records, Retention, Sink, Subject, KERNEL_KINDS,
 };
 pub use scenario::{
-    Constraint, ContactSource, ContactWindow, DecisionProfile, DirSpec, FaultEffect, FaultSpec,
-    ForecastSpec, Hardware, Injection, InjectionEffect, JobSpec, Limits, LinkSpec, MsgIdent,
-    NodeKind, NodeSpec, Private, ProtocolParams, Scenario, Scoring, ScriptedContacts, ServiceRate,
-    Slot, SlotDir, Treatments,
+    Constraint, ContactSource, ContactWindow, DecisionProfile, DirSpec, EpochAdvert, FaultEffect,
+    FaultSpec, ForecastSpec, Hardware, Injection, InjectionEffect, JobSpec, Limits, LinkSpec,
+    MsgIdent, NodeKind, NodeSpec, Private, ProtocolParams, Scenario, Scoring, ScriptedContacts,
+    ServiceRate, Slot, SlotDir, Treatments,
 };
 pub use world::Credit;

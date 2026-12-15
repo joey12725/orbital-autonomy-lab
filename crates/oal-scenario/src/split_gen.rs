@@ -79,7 +79,8 @@ pub const PARAMS: &[(&str, &str)] = &[
     ("derate_role", "{ choice = [\"D\", \"E\", \"F\"] }"),
     ("derate_at_ppm", "{ min = 50000, max = 500000 }"),
     ("derate_ppm", "{ min = 300000, max = 700000 }"),
-    // Stale advertisements.
+    // Stale advertisements: every advert of the stale role is delayed by the age, and each
+    // island neighbour holds its advert sampled at minus the age at the epoch.
     ("stale_age_s", "0"),
     ("stale_role", "{ choice = [\"D\", \"E\", \"F\"] }"),
     ("stale_load_jobs", "{ min = 0, max = 4 }"),
@@ -135,6 +136,14 @@ pub const PARAMS: &[(&str, &str)] = &[
     ("eclipse_end_ppm", "1000000"),
     // Simulated decision latency charged to every choice, ms (the manifest's policy delay).
     ("decision_delay_ms", "0"),
+    // Forecast sensitivity (exploratory). The relevant forecast is the direct returner's
+    // ground contact, or with relay staging the relay's gateway. `forecast_shift_ppm` moves its
+    // opening and closing together by that share of the cut length, keeping its duration and
+    // rate (not under `cut = "uncut"`, whose return is open from the epoch); `forecast_omit`
+    // leaves it out, and with it every ground ETA derived from it.
+    // Realized links, deadlines and the other forecasts are unchanged. Both default off.
+    ("forecast_shift_ppm", "0"),
+    ("forecast_omit", "false"),
     // ----- Experiment F of protocol OAL-CPU-01: the held-out hardware family -----
     // Every default below leaves an existing family's manifest and draws unchanged.
     // The parent fleet file `experiments/fleet/<fleet>.toml` the fleet hardware is drawn from.
@@ -598,6 +607,14 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         return Err(reject("the gateway rate must be positive".into()));
     }
     let relay_storage = d.int("relay_queue_results").max(1) as u64 * result_bytes as u64;
+    // A provisioned forecast states the nominal rate of the planned contact. Under the
+    // impossible control only the realized link is starved: the forecast keeps the ample rate,
+    // so it reveals nothing about the return that the cut itself does not.
+    let forecast_rate = if cut == "impossible" {
+        gross_rate
+    } else {
+        return_rate
+    };
     if relay == "direct" {
         links.push(LinkOut {
             a: returner.clone(),
@@ -606,7 +623,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             rate_ba: return_rate as u64,
             windows: vec![(open, cut_end + window_s)],
         });
-        forecasts.push((returner.clone(), open, cut_end + window_s, return_rate));
+        forecasts.push((returner.clone(), open, cut_end + window_s, forecast_rate));
     } else {
         // The returner reaches ground only through the relay, and learns the route when the
         // relay's advert arrives after the link comes up.
@@ -636,7 +653,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             rate_ba: return_rate as u64,
             windows: vec![(s, cut_end + lag + window_s)],
         });
-        forecasts.push((r2.clone(), s, cut_end + lag + window_s, return_rate));
+        forecasts.push((r2.clone(), s, cut_end + lag + window_s, forecast_rate));
         Some(r2)
     } else {
         None
@@ -678,12 +695,46 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             windows: vec![(from, horizon)],
         });
     }
+    // With competing traffic the gateway carries the gross return capacity; its forecast
+    // states the ample rate under the impossible control too.
+    let gateway_forecast_rate = if competing > 0 {
+        forecast_rate
+    } else {
+        gateway_rate
+    };
     forecasts.push((
         "R".into(),
         if staging { open } else { 0 },
         horizon,
-        gateway_rate,
+        gateway_forecast_rate,
     ));
+    let shift_ppm = d.int("forecast_shift_ppm");
+    if shift_ppm != 0 || d.flag("forecast_omit") {
+        let target = if relay == "direct" {
+            returner.clone()
+        } else if staging {
+            "R".to_string()
+        } else {
+            return Err(reject(
+                "a forecast shift or omission needs a direct return or relay staging: the \
+                 relay's gateway forecast is otherwise not the return plan"
+                    .into(),
+            ));
+        };
+        let i = forecasts
+            .iter()
+            .position(|f| f.0 == target)
+            .expect("the return forecast exists");
+        if d.flag("forecast_omit") {
+            forecasts.remove(i);
+        } else if cut != "uncut" {
+            // An uncut return is open from the epoch: there is no reconnection to mistime,
+            // and an earlier opening would precede the forecast's issue.
+            let dt = ppm_of(outage_s, shift_ppm);
+            forecasts[i].1 += dt;
+            forecasts[i].2 += dt;
+        }
+    }
 
     // ----- jobs --------------------------------------------------------------------------
     struct JobOut {
@@ -829,8 +880,22 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         Some(s) => vec![s.clone()],
         None => Vec::new(),
     };
+    // Every neighbour of a stale sender already holds that sender's advert at the epoch,
+    // sampled `stale_age` before it, over a link up at the epoch. The peer is on every menu
+    // from the start and only the advert's age differs between ages; every later advert from
+    // the sender is still delayed by the age.
+    let up_at_epoch = |x: &str, y: &str| {
+        links.iter().any(|l| {
+            ((l.a == x && l.b == y) || (l.a == y && l.b == x))
+                && l.windows.first().is_some_and(|(s, e)| *s <= 0 && *e > 0)
+        })
+    };
+    let mut epoch_adverts: Vec<(String, String)> = Vec::new();
     for s in &stale_senders {
         for nb in neighbours(s) {
+            if up_at_epoch(s, &nb) {
+                epoch_adverts.push((s.clone(), nb.clone()));
+            }
             for nth in 0..ADVERT_INJECTIONS {
                 writeln!(
                     inj,
@@ -966,6 +1031,13 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         writeln!(
             w,
             "[[scenario.forecasts]]\nnode = \"{node}\"\nstation = \"G\"\nopens_s = {o}\ncloses_s = {c}\nrate = {rate}\n"
+        )
+        .expect("write");
+    }
+    for (from, to) in &epoch_adverts {
+        writeln!(
+            w,
+            "[[scenario.epoch_adverts]]\nsender = \"{from}\"\nto = \"{to}\"\nsampled_s = -{stale_age}\n"
         )
         .expect("write");
     }

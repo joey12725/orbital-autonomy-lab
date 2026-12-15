@@ -159,3 +159,64 @@ def test_the_freeze_binding_refuses_another_build_for_eval_and_rebinds_dev(tmp_p
     fz.bind_run(runs, rec("dev", "f1"), "b", dev_dir)
     assert fz.bind_run(runs, rec("dev", "f2"), "b", dev_dir)[1] == "rebound"
     assert fz.binding(dev_dir)["fingerprint"] == "f2"
+
+
+def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.CompletedProcess:
+    """``program_build`` with a stand-in ``cargo`` that writes fixed ``oal`` and
+    ``oal-mission`` files into ``CARGO_TARGET_DIR/release`` (nothing is compiled)."""
+    fake = tmp_path / "fakebin"
+    fake.mkdir(exist_ok=True)
+    cargo = fake / "cargo"
+    cargo.write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission; do printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
+        "done\n"
+    )
+    cargo.chmod(0o755)
+    script = (
+        f'source "{PROGRAM / "common.sh"}"; PROGRAM_SPLIT="$1"; PROGRAM_PY="$2"; '
+        'program_build; echo "$OAL_BIN"'
+    )
+    env = {
+        **_HOST_ENV,
+        "HOME": str(tmp_path),  # no ~/.cargo/bin: the stand-in cargo is the one on PATH
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+    }
+    env.pop("OAL_BIN", None)
+    if given is not None:
+        env["OAL_BIN"] = str(given / "oal")
+    return subprocess.run(
+        ["bash", "-c", script, "runner", split, sys.executable],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def test_a_held_out_run_accepts_a_prebuilt_binary_only_if_it_is_this_trees_build(tmp_path):
+    """The build is identified by its binary's SHA-256: for eval, a prebuilt OAL_BIN (built,
+    say, from uncommitted code) must be byte-identical to what this tree builds."""
+    built = tmp_path / "target" / "release"
+    other = tmp_path / "other"
+    other.mkdir()
+    for b in ("oal", "oal-mission"):
+        (other / b).write_text(f"built {b}")
+    # Byte-identical prebuilt binaries are accepted (the run uses this tree's identical build).
+    r = _build(tmp_path, "eval", other)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(built / "oal")
+    # A prebuilt oal (or oal-mission) that differs from this tree's build is refused.
+    for b in ("oal", "oal-mission"):
+        (other / b).write_text("built from another tree")
+        r = _build(tmp_path, "eval", other)
+        assert r.returncode == 2, r.stderr
+        assert "is not the build of this tree" in r.stderr and b in r.stderr
+        (other / b).write_text(f"built {b}")
+    # Development runs take OAL_BIN as given; without it every split builds.
+    (other / "oal").write_text("built from another tree")
+    r = _build(tmp_path, "dev", other)
+    assert r.returncode == 0 and r.stdout.strip() == str(other / "oal"), r.stderr
+    r = _build(tmp_path, "eval", None)
+    assert r.returncode == 0 and r.stdout.strip() == str(built / "oal"), r.stderr

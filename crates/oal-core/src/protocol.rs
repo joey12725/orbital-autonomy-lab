@@ -985,7 +985,7 @@ impl Kernel {
 
     /// Moves the advert-expiry timer for `alias` to `at`, the first instant the advert no
     /// longer counts.
-    fn arm_advert_expiry(&mut self, n: NodeIx, al: u8, at: Time) {
+    pub(crate) fn arm_advert_expiry(&mut self, n: NodeIx, al: u8, at: Time) {
         let armed = self.w.nodes[n]
             .proto
             .advert_timers

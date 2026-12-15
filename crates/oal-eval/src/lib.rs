@@ -13,6 +13,15 @@
 //! - A result **qualifies** when its attempt started and finished on an island node inside the
 //!   cut, is valid, and was credited at ground by the deadline.
 //! - **Split delivery share** is the value of qualifying distinct job IDs over the value of J.
+//! - The diagnostic **funnel** (Figure A2 of the protocol) counts each job of J once per stage,
+//!   linked by attempt: *finished* when an attempt started and finished on one island node
+//!   inside the cut (inclusive bounds); *staged* when such a result was, by the cut end, held
+//!   at an egress node (an island node with a contact off the island), queued or forwarded to
+//!   one, or sent on off the island; *accepted* when its on-time ground credit is from such an
+//!   attempt (the split value). Accepted lies within finished by construction. A result first
+//!   staged after the cut end can still be accepted, so staging through the job's deadline is a
+//!   separate column, and so is the value accepted but staged only after the cut. The value
+//!   of J credited on time wherever and whenever computed is its own column, `value_on_time`.
 //! - Recovery and cost diagnostics count only J's on-time credits: the time to first receipt is
 //!   that of the first one at or after the cut end, and control bytes are divided by their
 //!   number. Both report their populations.
@@ -54,12 +63,19 @@ pub struct Summary {
     /// On-time credits for every job in the scenario.
     pub on_time_all: usize,
     pub late_all: usize,
-    /// Value of J finished on the island during the cut.
+    /// Funnel, value of J: finished on one island node inside the cut.
     pub value_finished: u64,
-    /// Value of J staged for return (at a node holding the ground contact) by the cut end.
+    /// Funnel: finished inside the cut and staged for return by the cut end (held at, queued
+    /// or forwarded to an egress node, or sent on off the island).
     pub value_staged: u64,
-    /// Value of J accepted at ground on time.
+    /// Finished inside the cut and staged for return by the job's deadline.
+    pub value_staged_by_deadline: u64,
+    /// Funnel: qualifying on-time ground credit by attempt, the split value.
     pub value_accepted: u64,
+    /// Accepted value whose result was staged only after the cut end.
+    pub value_accepted_staged_after_cut: u64,
+    /// Value of J credited on time at ground, wherever and whenever computed.
+    pub value_on_time: u64,
     /// Island nodes' completed jobs from J during the cut, by role.
     pub finished_by_role: BTreeMap<String, usize>,
     /// Second and later completions of a job, in compute-seconds.
@@ -94,7 +110,9 @@ fn secs(t: oal_contract::Dur) -> f64 {
 /// committed, recoverable copy of each job's input: its release at the holder, or an input
 /// committed by a worker, until that node records `CustodyReleased` for the job. A job with a
 /// `WorkFinished` by then has a finished result and is out. Jobs released after the cut start
-/// are added by their scheduled release on the isolated side during the cut.
+/// are added by their scheduled release on the isolated side during the cut, the half-open
+/// interval `(cut_start, cut_end)`: a job released at the instant the cut ends is released
+/// after isolation, when no attempt of positive length can both start and finish inside it.
 pub fn frozen_cohort(e: &Engine) -> Vec<JobId> {
     let sc = e.scenario();
     let s = &sc.scoring;
@@ -134,23 +152,45 @@ pub fn frozen_cohort(e: &Engine) -> Vec<JobId> {
     cohort.extend(
         sc.jobs
             .iter()
-            .filter(|j| j.release > s.cut_start && j.release <= s.cut_end)
+            .filter(|j| j.release > s.cut_start && j.release < s.cut_end)
             .filter(|j| island.contains(&j.holder))
             .map(|j| j.id),
     );
     cohort.into_iter().collect()
 }
 
-/// When and where every attempt started and finished, and when each job was first staged for
-/// return, read from the ledger.
+/// Island nodes that can pass a result off the island: those with a link that has a contact
+/// window to a node outside it.
+fn egress_nodes(sc: &oal_core::Scenario) -> BTreeSet<oal_contract::AssetId> {
+    use oal_core::ContactSource;
+    let island: BTreeSet<_> = sc.scoring.island.iter().copied().collect();
+    let mut out = BTreeSet::new();
+    for l in &sc.links {
+        for (x, y) in [(l.a, l.b), (l.b, l.a)] {
+            if island.contains(&x) && !island.contains(&y) && !sc.contacts.windows(x, y).is_empty()
+            {
+                out.insert(x);
+            }
+        }
+    }
+    out
+}
+
+/// When and where every attempt started and finished, and when each attempt's result was first
+/// staged for return, read from the ledger.
 struct Work {
     started: BTreeMap<AttemptId, (Time, oal_contract::AssetId)>,
     finished: Vec<(AttemptId, Time, oal_contract::AssetId)>,
-    staged: BTreeMap<JobId, Time>,
+    /// First evidence that the attempt's result was held at an egress node, queued or
+    /// forwarded to one, or sent on off the island.
+    staged: BTreeMap<AttemptId, Time>,
 }
 
 impl Work {
     fn of(e: &Engine) -> Work {
+        let sc = e.scenario();
+        let island: BTreeSet<_> = sc.scoring.island.iter().copied().collect();
+        let egress = egress_nodes(sc);
         let mut w = Work {
             started: BTreeMap::new(),
             finished: Vec::new(),
@@ -160,21 +200,29 @@ impl Work {
             let Subject::Attempt(a) = r.subject else {
                 continue;
             };
-            match r.kind {
+            let staged_here = match r.kind {
                 RecordKind::WorkStarted => {
                     if let Some(actor) = r.actor {
                         w.started.insert(a, (r.time, actor));
                     }
+                    false
                 }
                 RecordKind::WorkFinished => {
                     if let Some(actor) = r.actor {
                         w.finished.push((a, r.time, actor));
                     }
+                    r.actor.is_some_and(|x| egress.contains(&x))
                 }
-                RecordKind::ResultStaged => {
-                    w.staged.entry(a.job).or_insert(r.time);
-                }
-                _ => {}
+                RecordKind::ResultStaged
+                | RecordKind::ResultForwarded
+                | RecordKind::ResultRetransmitted => r
+                    .peer
+                    .is_some_and(|y| egress.contains(&y) || !island.contains(&y)),
+                RecordKind::ResultReceived => r.actor.is_some_and(|x| egress.contains(&x)),
+                _ => false,
+            };
+            if staged_here {
+                w.staged.entry(a).or_insert(r.time);
             }
         }
         w
@@ -227,6 +275,61 @@ pub fn qualifying_jobs(e: &Engine, cohort: &[JobId]) -> BTreeSet<JobId> {
         .collect()
 }
 
+/// The diagnostic funnel over a cohort, as job sets linked by attempt (see the module doc).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Funnel {
+    /// Jobs with an attempt that started and finished on one island node inside the cut.
+    pub finished: BTreeSet<JobId>,
+    /// Of those, jobs with such an attempt's result staged for return by the cut end.
+    pub staged: BTreeSet<JobId>,
+    /// Of `finished`, jobs with such a result staged by the job's deadline.
+    pub staged_by_deadline: BTreeSet<JobId>,
+    /// Jobs whose on-time ground credit is from such an attempt: the qualifying jobs.
+    pub accepted: BTreeSet<JobId>,
+}
+
+/// The funnel of `cohort` (normally [`Summary::cohort`]). Accepted lies within staged by the
+/// deadline, which lies within finished, for every run; staged by the cut end lies within
+/// finished, and accepted lies within it unless a result first reached its return path after
+/// the cut end.
+pub fn funnel(e: &Engine, cohort: &[JobId]) -> Funnel {
+    funnel_of(e, &Work::of(e), cohort)
+}
+
+fn funnel_of(e: &Engine, work: &Work, cohort: &[JobId]) -> Funnel {
+    let sc = e.scenario();
+    let s = &sc.scoring;
+    let island: BTreeSet<_> = s.island.iter().copied().collect();
+    let cohort: BTreeSet<JobId> = cohort.iter().copied().collect();
+    let mut f = Funnel::default();
+    // The first staging of any in-cut attempt's result, per job.
+    let mut first: BTreeMap<JobId, Time> = BTreeMap::new();
+    for (a, t, actor) in &work.finished {
+        if !cohort.contains(&a.job) || !work.in_cut(s, &island, a, *t, *actor) {
+            continue;
+        }
+        f.finished.insert(a.job);
+        if let Some(x) = work.staged.get(a) {
+            let e = first.entry(a.job).or_insert(*x);
+            *e = (*e).min(*x);
+        }
+    }
+    for (job, t) in &first {
+        if *t <= s.cut_end {
+            f.staged.insert(*job);
+        }
+        if sc.job(*job).is_some_and(|spec| *t <= spec.deadline) {
+            f.staged_by_deadline.insert(*job);
+        }
+    }
+    f.accepted = e
+        .credits()
+        .filter(|c| cohort.contains(&c.job) && work.qualifies(s, &island, c))
+        .map(|c| c.job)
+        .collect();
+    f
+}
+
 /// Scores a finished episode.
 pub fn summarize(e: &Engine) -> Summary {
     let sc = e.scenario();
@@ -236,7 +339,7 @@ pub fn summarize(e: &Engine) -> Summary {
 
     // Attempt start and finish times, and who ran them.
     let work = Work::of(e);
-    let (started, finished, staged) = (&work.started, &work.finished, &work.staged);
+    let (started, finished) = (&work.started, &work.finished);
     let in_cut = |a: &AttemptId, done: Time, actor: oal_contract::AssetId| {
         work.in_cut(s, &island, a, done, actor)
     };
@@ -247,38 +350,35 @@ pub fn summarize(e: &Engine) -> Summary {
     let cohort_value: u64 = cohort.values().map(|v| *v as u64).sum();
 
     let credits: BTreeMap<JobId, &oal_core::Credit> = e.credits().map(|c| (c.job, c)).collect();
-    let mut split_delivered = 0;
-    let mut split_value = 0u64;
-    let mut on_time_cohort = 0;
-    let mut value_accepted = 0u64;
-    for (job, value) in &cohort {
-        let Some(c) = credits.get(job).filter(|c| c.on_time) else {
-            continue;
-        };
-        on_time_cohort += 1;
-        value_accepted += *value as u64;
-        if work.qualifies(s, &island, c) {
-            split_delivered += 1;
-            split_value += *value as u64;
-        }
-    }
-
-    let mut value_finished = 0u64;
     let mut finished_by_role: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for (a, t, actor) in finished {
         if cohort.contains_key(&a.job) && in_cut(a, *t, *actor) && seen.insert(a.job) {
-            value_finished += cohort[&a.job] as u64;
             *finished_by_role
                 .entry(role_of.get(actor).cloned().unwrap_or_default())
                 .or_default() += 1;
         }
     }
-    let value_staged: u64 = cohort
-        .iter()
-        .filter(|(j, _)| staged.get(*j).is_some_and(|t| *t <= s.cut_end))
-        .map(|(_, v)| *v as u64)
-        .sum();
+    let jobs: Vec<JobId> = cohort.keys().copied().collect();
+    let f = funnel_of(e, &work, &jobs);
+    let value_of = |set: &BTreeSet<JobId>| -> u64 { set.iter().map(|j| cohort[j] as u64).sum() };
+
+    let mut split_delivered = 0;
+    let mut split_value = 0u64;
+    let mut on_time_cohort = 0;
+    let mut value_on_time = 0u64;
+    for (job, value) in &cohort {
+        let Some(c) = credits.get(job).filter(|c| c.on_time) else {
+            continue;
+        };
+        on_time_cohort += 1;
+        value_on_time += *value as u64;
+        if work.qualifies(s, &island, c) {
+            split_delivered += 1;
+            split_value += *value as u64;
+        }
+    }
+    debug_assert_eq!(value_of(&f.accepted), split_value);
 
     // Waste: second and later completions per job, and completions never credited on time.
     let mut per_job: BTreeMap<JobId, usize> = BTreeMap::new();
@@ -325,9 +425,14 @@ pub fn summarize(e: &Engine) -> Summary {
         on_time_cohort,
         on_time_all,
         late_all,
-        value_finished,
-        value_staged,
-        value_accepted,
+        value_finished: value_of(&f.finished),
+        value_staged: value_of(&f.staged),
+        value_staged_by_deadline: value_of(&f.staged_by_deadline),
+        value_accepted: split_value,
+        value_accepted_staged_after_cut: value_of(
+            &f.accepted.difference(&f.staged).copied().collect(),
+        ),
+        value_on_time,
         finished_by_role,
         duplicate_compute_s: duplicate,
         wasted_compute_s: wasted,

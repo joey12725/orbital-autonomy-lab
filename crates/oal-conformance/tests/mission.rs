@@ -229,9 +229,8 @@ fn an_e2_arm_of_the_full_parent_runs_and_closes_its_energy_accounts() {
     assert_eq!(r.mission.thermal_trips, 0);
     // The study's frozen cohort (jobs released to the arc's compute nodes in [cut start, cut
     // end)) is the split scorer's `Summary.cohort`, frozen from the ledger at the cut start,
-    // less two kinds of job: island work still pending at the cut start (released before it),
-    // and jobs released exactly at the cut end, which `Summary.cohort` admits (its release
-    // bound is inclusive) although no attempt on them can start and finish inside the cut.
+    // less island work still pending at the cut start (released before it). Both exclude a
+    // job released exactly at the cut end: no attempt on it can start and finish inside the cut.
     let ours: BTreeSet<_> = ep.layout.cohort.iter().copied().collect();
     let theirs: BTreeSet<_> = r.split_scorer.cohort.iter().copied().collect();
     assert!(ours.is_subset(&theirs), "{:?}", ours.difference(&theirs));
@@ -245,7 +244,7 @@ fn an_e2_arm_of_the_full_parent_runs_and_closes_its_energy_accounts() {
             at_end += 1;
         }
     }
-    assert!(pending > 0 && at_end > 0, "{pending} {at_end}");
+    assert!(pending > 0 && at_end == 0, "{pending} {at_end}");
     // Same qualification rule over a larger cohort: the scorer counts at least the study's
     // qualifying deliveries.
     assert!(r.split_scorer.split_delivered >= r.score.split_delivered);

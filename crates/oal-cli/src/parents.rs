@@ -12,7 +12,12 @@
 //! archives it beside the result rows (protocol OAL-CPU-01, section 1.3: parent ID mappings,
 //! resolved hardware and exogenous intervention hashes) and counts role frequencies from it.
 //! `A..B` is the half-open integer range of parent seeds.
+//!
+//! Each line carries a run fingerprint over the build, the line schema and the family digest
+//! (see [`crate::provenance`]). With `--out FILE` the file is rewritten whole, and
+//! `FILE.run.json` records the build and appends one entry per invocation.
 
+use crate::provenance::{self, Build};
 use crate::sweep::{load_families, parse_seeds, units, Opts};
 use serde_json::json;
 use std::io::Write;
@@ -39,13 +44,20 @@ pub fn seeds_arg(s: &str) -> Result<Vec<u64>, String> {
     parse_seeds(s)
 }
 
-/// The parent lines for the selected families, regimes and seeds, in sweep unit order.
-pub fn parents(o: &Opts) -> Result<Vec<serde_json::Value>, String> {
+/// The line schema tag.
+pub const LINE_SCHEMA: &str = "oal.parents.line/1";
+
+/// The parent lines for the selected families, regimes and seeds, in sweep unit order, each
+/// bound to `build`.
+pub fn parents(o: &Opts, build: &Build) -> Result<Vec<serde_json::Value>, String> {
     let fams = load_families(o)?;
+    let schema = provenance::schema_digest(LINE_SCHEMA, &());
     let mut out = Vec::new();
     for u in units(&fams, &o.regimes, &o.seeds) {
         let f = &fams[u.family];
-        let line = match f.episode(&u.regime, u.seed) {
+        let digest = f.digest.to_string();
+        let fp = provenance::fingerprint(build, &schema, &[("family_digest", &digest)]);
+        let mut line = match f.episode(&u.regime, u.seed) {
             Ok(ep) => {
                 let d = ep.manifest.digests();
                 json!({
@@ -72,6 +84,7 @@ pub fn parents(o: &Opts) -> Result<Vec<serde_json::Value>, String> {
                 "rejected": r.reason,
             }),
         };
+        line["run_fingerprint"] = fp.into();
         out.push(line);
     }
     Ok(out)
@@ -93,7 +106,9 @@ pub fn cli(args: impl Iterator<Item = String>) -> Result<String, String> {
             s => return Err(format!("unknown option `{s}`\n{USAGE}")),
         }
     }
-    let lines = parents(&o)?;
+    let start = provenance::utc_now();
+    let build = Build::current();
+    let lines = parents(&o, &build)?;
     let mut buf = Vec::new();
     for l in &lines {
         serde_json::to_writer(&mut buf, l).map_err(|e| e.to_string())?;
@@ -104,6 +119,21 @@ pub fn cli(args: impl Iterator<Item = String>) -> Result<String, String> {
             let mut f = std::fs::File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
             f.write_all(&buf)
                 .map_err(|e| format!("{}: {e}", p.display()))?;
+            let mpath = PathBuf::from(format!("{}.run.json", p.display()));
+            let manifest = json!({
+                "schema": "oal.parents/1",
+                "evidence": "simulated",
+                "provenance": { "build": build.json(), "line_schema": LINE_SCHEMA },
+                "seeds": o.seeds,
+                "lines": lines.len(),
+            });
+            let this = json!({
+                "start_utc": start,
+                "stop_utc": provenance::utc_now(),
+                "lines": lines.len(),
+                "build": build.json(),
+            });
+            provenance::write_manifest(&mpath, manifest, this)?;
             Ok(format!(
                 "wrote {} parent lines to {}",
                 lines.len(),
@@ -137,9 +167,10 @@ mod tests {
             seeds: vec![1000, 1001],
             ..Opts::default()
         };
-        let lines = parents(&o).unwrap();
+        let lines = parents(&o, &Build::current()).unwrap();
         assert_eq!(lines.len(), 2);
         for l in &lines {
+            assert_eq!(l["run_fingerprint"].as_str().unwrap().len(), 64);
             assert!(l["roles"]["derated"].is_string(), "{l}");
             assert_eq!(l["cohort_jobs"], 6);
             assert!(l["exogenous"]["all"].is_string());
