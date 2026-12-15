@@ -23,6 +23,10 @@
 //! close exactly, and integrating one constant segment in pieces gives the same integers as
 //! integrating it whole. `spilled` is surplus a full store could not take; `unserved` is
 //! deficit an empty store could not supply, counted at its terminals. Values use `i128`.
+//! `spilled` and `unserved` are store-side quantities, so with efficiencies below one the
+//! conversion losses booked on them are part of this convention: unserved energy can exceed
+//! demanded energy and a full store's spill carries a charge loss, and the identity still
+//! closes.
 //!
 //! ## Crossings and latches
 //!
@@ -33,14 +37,27 @@
 //!
 //! | Latch | Enters | Effect | Leaves |
 //! |---|---|---|---|
-//! | Payload shed | at `payload_reserve` | compute cell to 0; bulk transmit paused if the node is still net-negative with its payload off | at `payload_reserve + payload_margin` held for `dwell` |
+//! | Payload shed | at `payload_reserve` | compute cell to 0 | at `payload_reserve + payload_margin` held for `dwell` |
+//! | Bulk pause | payload shed and supply below the load with the payload off | bulk sends from the node wait; links, terminals and control traffic stay | as soon as supply covers that load, or the payload shed clears |
 //! | Bus safe | at `bus_reserve` | payload off, radio restricted to the command path | at `bus_reserve + bus_margin` held for `dwell` |
 //! | Discharge cap | the store would exceed `discharge_cap` | level 1 sheds the payload; level 2 also restricts the radio | when the full demand fits again |
 //!
-//! A restricted radio sends no bulk, keeps terminals only on links to ground stations (the
-//! command path, control traffic only) and releases every other terminal; a transfer on the air
-//! is interrupted under the declared resume rule. A latch never leaves its protective state in
-//! the instant it entered it; such an exit waits one microsecond.
+//! The bulk pause is re-evaluated at every settle of the node. While it holds, the radio counts
+//! one transmission for every direction out of the node with a transfer on the air or bulk
+//! waiting, which is at least what a resume would put on the air, so stopping bulk
+//! transmission cannot by itself lift the pause and a resume cannot pause again in the same
+//! instant. A transfer on the air when it begins is interrupted under the declared resume rule
+//! and waits in its queue; nothing else on the link changes.
+//!
+//! A restricted radio (bus safe, cap level 2) sends no bulk, keeps terminals only on links to
+//! ground stations (the command path, control traffic only) and releases every other terminal;
+//! a transfer on the air is interrupted under the declared resume rule.
+//!
+//! A latch never leaves its protective state in the instant it entered it; such an exit waits
+//! one microsecond. Nor does a latch leave where it would enter again at once: the payload
+//! latch's exit level is at least one microsecond of drain above its reserve at the load the
+//! node would draw with its payload restored ([`Power::restore_mw`]), so a latch never leaves
+//! and re-enters in one instant. Validation refuses a reserve with neither margin nor dwell.
 
 use crate::comms::{self};
 use crate::energy::PowerParams;
@@ -124,8 +141,16 @@ pub struct Power {
     pub acc: EnergyAccounts,
     pub payload: Latch,
     pub bus: Latch,
-    /// Bulk transmit paused while payload-shed and still net-negative.
+    /// Bulk sends paused: payload shed and supply below the load with the payload off.
     pub bulk: bool,
+    /// The `BulkPaused` record of the running pause; the cause of the `BulkResumed` that ends it.
+    #[serde(default)]
+    pub bulk_record: Option<u64>,
+    /// Load the node would add, milliwatts, if its payload ran at the scale operations and heat
+    /// allow: the busy workers' full payload draw less the draw the compute cell lets through.
+    /// Exits are tested against it so a latch never leaves where it would re-enter at once.
+    #[serde(default)]
+    pub restore_mw: u64,
     /// Discharge-cap shedding level: 0 none, 1 payload, 2 payload and radio.
     pub cap_level: u8,
     pub cap_changed: Option<Time>,
@@ -161,6 +186,8 @@ impl Power {
             payload: Latch::default(),
             bus: Latch::default(),
             bulk: false,
+            bulk_record: None,
+            restore_mw: 0,
             cap_level: 0,
             cap_changed: None,
             cap_radio_mw: 0,
@@ -220,7 +247,12 @@ impl Power {
 
     /// Store change per microsecond before saturation, store units.
     pub fn rate(&self) -> i128 {
-        let net = self.net_mw();
+        self.rate_with(0)
+    }
+
+    /// Store change per microsecond with `extra_mw` more load, store units.
+    fn rate_with(&self, extra_mw: u64) -> i128 {
+        let net = self.net_mw() - extra_mw as i128;
         if net >= 0 {
             net * self.eta_c() * self.eta_d()
         } else {
@@ -277,12 +309,42 @@ impl Power {
         (self.cap * ppm as i128 + MEGA - 1) / MEGA
     }
 
-    fn payload_exit(&self) -> i128 {
-        self.threshold(self.params.payload_reserve_ppm + self.params.payload_margin_ppm)
+    /// The level a latch over `reserve_ppm` must reach to leave: `reserve + margin`, and above
+    /// that at least one microsecond of drain above the reserve at the load leaving would add
+    /// (`extra_mw`), so that leaving never finds the reserve reached again in the same instant.
+    fn exit_level(&self, reserve_ppm: u32, margin_ppm: u32, extra_mw: u64) -> i128 {
+        let t = self.threshold(reserve_ppm);
+        let level = self.threshold(reserve_ppm + margin_ppm).max(t + 1);
+        let r = self.rate_with(extra_mw);
+        if r < 0 {
+            level.max(t - r)
+        } else {
+            level
+        }
     }
 
+    /// The payload latch's exit level. Leaving restores the payload unless bus safe or the
+    /// discharge cap still holds it off.
+    fn payload_exit(&self) -> i128 {
+        let extra = if self.bus.on || self.cap_level >= 1 {
+            0
+        } else {
+            self.restore_mw
+        };
+        let p = &self.params;
+        self.exit_level(p.payload_reserve_ppm, p.payload_margin_ppm, extra)
+    }
+
+    /// The bus latch's exit level. Leaving restores the payload too when neither the payload
+    /// latch nor the discharge cap holds it off.
     fn bus_exit(&self) -> i128 {
-        self.threshold(self.params.bus_reserve_ppm + self.params.bus_margin_ppm)
+        let extra = if self.payload.on || self.cap_level >= 1 {
+            0
+        } else {
+            self.restore_mw
+        };
+        let p = &self.params;
+        self.exit_level(p.bus_reserve_ppm, p.bus_margin_ppm, extra)
     }
 
     /// The store is at or below `t`, or falls below it within the next microsecond.
@@ -389,9 +451,10 @@ impl Power {
         (self.active && (self.payload.on || self.bus.on || self.cap_level >= 1)).then_some(0)
     }
 
-    /// Whether the latches call for a restricted radio.
+    /// Whether the latches call for a restricted radio. The bulk pause does not: it holds bulk
+    /// sends only.
     pub fn wants_radio_restricted(&self) -> bool {
-        self.active && (self.bulk || self.bus.on || self.cap_level >= 2)
+        self.active && (self.bus.on || self.cap_level >= 2)
     }
 }
 
@@ -489,12 +552,7 @@ impl Kernel {
             }
             let pw = &mut self.w.nodes[n].power;
             match which {
-                DWELL_PAYLOAD => {
-                    pw.payload = next;
-                    if leave {
-                        pw.bulk = false;
-                    }
-                }
+                DWELL_PAYLOAD => pw.payload = next,
                 _ => pw.bus = next,
             }
             if leave {
@@ -508,18 +566,18 @@ impl Kernel {
             }
         }
         // Bulk pause: payload shed and still net-negative with the payload off.
+        let radio = if self.w.nodes[n].power.bulk {
+            self.bulk_radio_mw(n)
+        } else {
+            self.w.nodes[n].loads.parts.radio
+        };
         let node = &self.w.nodes[n];
         let p = &node.power;
-        if p.payload.on && !p.bulk {
-            let without = node.loads.parts.total() - node.loads.parts.payload;
-            if (p.supply_mw as i128) < without as i128 {
-                self.w.nodes[n].power.bulk = true;
-                note(
-                    &mut first,
-                    &mut last,
-                    self.power_record(n, RecordKind::BulkPaused),
-                );
-            }
+        let parts = node.loads.parts;
+        let without = parts.bus as u128 + parts.inference as u128 + radio as u128;
+        let pause = p.payload.on && (p.supply_mw as u128) < without;
+        if pause != p.bulk {
+            note(&mut first, &mut last, self.set_bulk_paused(n, pause));
         }
         // Discharge cap.
         let level = self.cap_level(n);
@@ -583,14 +641,7 @@ impl Kernel {
         if cap == 0 {
             return 0;
         }
-        let scale = node
-            .ops
-            .scale_request()
-            .min(PPM)
-            .min(node.thermal.scale_request(0).unwrap_or(PPM));
-        let payload =
-            (node.compute.busy() as u128 * node.hardware.payload_mw as u128 * scale as u128)
-                .div_ceil(PPM as u128) as i128;
+        let payload = self.full_payload_mw(n) as i128;
         let parts = node.loads.parts;
         let radio = if p.cap_level >= 2 {
             parts.radio.max(p.cap_radio_mw)
@@ -608,10 +659,70 @@ impl Kernel {
         }
     }
 
+    /// Radio draw node `n` counts while its bulk sends are paused: one transmission for every
+    /// direction out of the node with a transfer on the air or bulk waiting. That covers the
+    /// radio on the air and everything a resume could start, so a resume never pushes the
+    /// node back under its load in the same instant.
+    fn bulk_radio_mw(&self, n: NodeIx) -> u64 {
+        let node = &self.w.nodes[n];
+        let dirs = node
+            .links
+            .iter()
+            .filter(|(l, _)| {
+                let link = &self.w.links[*l];
+                let ch = &link.ch[link.dir_from(n).index()];
+                ch.active.is_some() || !ch.bulk.is_empty()
+            })
+            .count() as u64;
+        dirs * node.hardware.radio_mw as u64
+    }
+
     /// Node `n` may send `class` on link `l`.
     pub(crate) fn radio_allows(&self, n: NodeIx, l: LinkIx, class: Class) -> bool {
-        !self.w.nodes[n].power.radio_restricted
-            || (class == Class::Control && self.radio_allows_link(n, l))
+        let p = &self.w.nodes[n].power;
+        if class == Class::Bulk && p.bulk {
+            return false;
+        }
+        !p.radio_restricted || (class == Class::Control && self.radio_allows_link(n, l))
+    }
+
+    /// Pauses or resumes node `n`'s bulk sends. A pause interrupts each bulk transfer the node
+    /// has on the air under the resume rule and leaves the link, its terminals and its control
+    /// traffic alone; a resume restarts every queue of the node. Returns the record logged.
+    fn set_bulk_paused(&mut self, n: NodeIx, on: bool) -> u64 {
+        let seq = if on {
+            let pw = &mut self.w.nodes[n].power;
+            pw.bulk = true;
+            let seq = self.power_record(n, RecordKind::BulkPaused);
+            self.w.nodes[n].power.bulk_record = Some(seq);
+            seq
+        } else {
+            let pw = &mut self.w.nodes[n].power;
+            pw.bulk = false;
+            let paused = pw.bulk_record.take();
+            let prev = std::mem::replace(&mut self.cause, paused);
+            let seq = self.power_record(n, RecordKind::BulkResumed);
+            self.cause = prev;
+            seq
+        };
+        let prev = self.cause.replace(seq);
+        let incident = self.w.nodes[n].links.clone();
+        for &(l, _) in &incident {
+            let d = self.w.links[l].dir_from(n);
+            if on {
+                let bulk = self.w.links[l].ch[d.index()]
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.msg.class() == Class::Bulk);
+                if !bulk {
+                    continue;
+                }
+                self.interrupt(l, d);
+            }
+            self.pump(l, d);
+        }
+        self.cause = prev;
+        seq
     }
 
     /// Node `n` may hold a terminal for link `l`.
@@ -696,6 +807,7 @@ impl Kernel {
         }
         self.w.nodes[n].power.edge.at = None;
         self.settle_energy(n);
+        self.w.nodes[n].loads.settle_due = true;
         self.change_dirty = true;
     }
 
@@ -711,6 +823,7 @@ impl Kernel {
             return self.stale();
         }
         self.settle_energy(n);
+        self.w.nodes[n].loads.settle_due = true;
         self.change_dirty = true;
     }
 }

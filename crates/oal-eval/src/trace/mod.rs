@@ -6,31 +6,34 @@
 //! | `events.jsonl` | Every ledger record in sequence order. A field equal to its default (`null`, `0`, `"ok"`, `[]`, zero deltas) is omitted. |
 //! | `decisions.jsonl` | Per decision: key, engine job ID, the ledger records that raised and applied it, the canonical local record (its menu is `record.candidates`), its BLAKE3 hash, the response, the action applied, and applied, fallback or stale with the reason |
 //! | `observations.jsonl` | Every observation folded into a node's knowledge, with the node, the time and its position between ledger records |
-//! | `provision.json` | Each node's knowledge store before the first event |
+//! | `provision.json` | Each node's knowledge store before the first event, and for a ground station with an operator the satellite reports it holds then |
 //! | `jobs.json` | The scenario's job plan as ground issued it: ID, holder, release, deadline, value, sizes, work |
 //! | `kinds.json` | Record kinds with their canonical code and what `bytes` and `delta` mean for each |
 //! | `topology.json` | Scripted-contact runs: nodes, links, rates, delays and windows, and provisioned forecasts |
 //!
 //! The capture side is [`Recorder`], a passive [`oal_core::Sink`]. [`verify()`] recomputes the
-//! ledger chain from the exported records and compares it with the header. [`fold_node`]
-//! rebuilds one node's local decision records from that node's observation stream alone.
-//! [`window()`] cuts a time window into the `window.json` format of
-//! `experiments/replay/render.py`.
+//! ledger chain from the exported records, compares it with the header and ties every other file
+//! to it (see `verify.rs`). [`fold_node`] rebuilds one node's local decision records from that
+//! node's observation stream alone. [`window()`] cuts a time window into the `window.json` format
+//! of `experiments/replay/render.py`. [`replay()`] re-runs an episode from a recorded list of
+//! choices with capture on, so a batch episode driven by a learned policy can be exported.
 
 mod capture;
 mod fold;
 pub mod gzip;
 mod kinds;
+mod replay;
 mod verify;
 mod window;
 
 pub use capture::{Recorder, TraceMeta};
 pub use fold::{fold_node, sensors_of, FoldCheck};
-pub use kinds::{kind_info, KindInfo};
+pub use kinds::{kind_info, KindInfo, STORAGE_DELTA_NOTE};
+pub use replay::{replay, ChoiceLine, ChoicePlan, CHOICES_SCHEMA};
 pub use verify::{verify, verify_dir, Verified};
 pub use window::{window, LinkNote, TimeMapping, Window, WindowRequest};
 
-use oal_contract::{Action, AssetId, Choice, DecisionKey, Dur, LocalRecord, Time};
+use oal_contract::{Action, AssetId, Choice, DecisionKey, Dur, LocalRecord, Mode, Time};
 use oal_core::knowledge::{Knowledge, Obs};
 use oal_core::{Capture, FallbackReason, NodeKind, Outcome, Record, RecordKind, Subject};
 use serde::{Deserialize, Serialize};
@@ -66,8 +69,16 @@ pub struct RunInfo {
     pub episode: u32,
     /// Policy assignment as the manifest or command line resolved it.
     pub policy: serde_json::Value,
-    /// Scenario parameters after overrides.
-    pub params: BTreeMap<String, i64>,
+    /// Every scenario parameter after overrides: integers, and the strings that select cases
+    /// (for example `hidden = "late"`).
+    pub params: BTreeMap<String, serde_json::Value>,
+    /// The `key=value` manifest overrides of the run, in the order given.
+    #[serde(default)]
+    pub overrides: Vec<String>,
+    /// The policy named on the command line for every node, applied to the manifest's policy
+    /// block before its digest was taken; `None` when the manifest's own assignment ran.
+    #[serde(default)]
+    pub policy_override: Option<String>,
     /// `oal-eval` crate version that wrote the trace.
     pub exporter: String,
 }
@@ -124,6 +135,13 @@ pub struct Header {
     pub population: Population,
     pub files: Vec<String>,
     pub notes: Vec<String>,
+    /// The export was taken before the episode ended, so the last record is not `episode_end`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// How a decision ended.
@@ -180,6 +198,30 @@ pub struct ObservationLine {
 pub struct Provisioned {
     pub node: AssetId,
     pub knowledge: Knowledge,
+    /// A ground station's operator records at episode start, for scenarios with operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator: Option<OperatorProvision>,
+}
+
+/// What a ground station's operator holds before the first event.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorProvision {
+    /// A report older than this leaves a satellite's health unknown.
+    pub stale_after: Dur,
+    /// The last report held per satellite, in asset order.
+    pub reports: Vec<ReportLine>,
+}
+
+/// One satellite report an operator holds at episode start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportLine {
+    pub node: AssetId,
+    /// When the satellite took the measurement.
+    pub sampled: Time,
+    /// When ground received it: at or before episode start.
+    pub received: Time,
+    pub mode: Mode,
+    pub config_gen: u32,
 }
 
 /// One job of `jobs.json`.

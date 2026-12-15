@@ -1,5 +1,6 @@
 """Experiment E analysis on constructed rows. These are harness checks of the arithmetic and
-the refusal logic, not results: every share below is invented for the test."""
+the refusal logic of the amended periodic-state rule, not results: every share below is
+invented for the test."""
 
 from __future__ import annotations
 
@@ -11,19 +12,41 @@ import pytest
 from oal.program import e_mission as em
 from oal.stats.paired import bootstrap_means, percentile_interval
 
+FP = {"schema": "oal.program.e.row/2", "revision": "abc", "tree_dirty": False, "binary": "b"}
 
-def _row(seed: int, arm: str, share: float, converged: bool = True, status: str = "development"):
+
+def _fp(split: str) -> dict:
+    return {**FP, "split": split, "scored": split == "eval"}
+
+
+def _row(seed: int, arm: str, share: float, converged: bool = True, split: str = "dev"):
+    status = "scored" if split == "eval" else "development"
     return {
         "seed": seed,
         "arm": arm,
         "split_share": share,
         "study_status": status,
         "evidence": "simulated",
+        "fingerprint": _fp(split),
         "layout": {"warm_cycles": 24 if arm.startswith("E1") else 0, "island": [1, 2]},
         "convergence": {
             "first_converged": 8 if converged else None,
+            "judged_cycles": [22, 23, 24],
             "at_incident": converged,
+            "failing": [] if converged else ["charge"],
             "reason": None if converged else "outside tolerance in the last 3 cycles: charge",
+            "checks": [
+                {
+                    "cycle": k,
+                    "max_soc_change_ppm": 100 if converged else 9000,
+                    "max_temp_change_mk": 10,
+                    "pending_change": 0.0,
+                    "unresolved_change": 0,
+                    "bus_violations": 0,
+                    "failed": [] if converged else ["charge"],
+                }
+                for k in range(1, 25)
+            ],
         },
         "score": {
             "cohort_jobs": 10,
@@ -41,22 +64,46 @@ def _row(seed: int, arm: str, share: float, converged: bool = True, status: str 
     }
 
 
-def _parents(n: int, effect: dict[str, float], bad: set[tuple[int, str]] = frozenset(), **kw):
+def _parents(
+    seeds: list[int],
+    effect: dict[str, float],
+    bad: set[tuple[int, str]] = frozenset(),
+    split: str = "dev",
+    arms: tuple[str, ...] = em.ALL_ARMS,
+):
     rows = []
     rng = np.random.default_rng(1)
-    for s in range(n):
+    for s in seeds:
         base = 0.5 + 0.1 * rng.standard_normal()
-        for arm in em.ALL_ARMS:
-            rows.append(_row(s, arm, base + effect.get(arm, 0.0), (s, arm) not in bad, **kw))
+        for arm in arms:
+            rows.append(_row(s, arm, base + effect.get(arm, 0.0), (s, arm) not in bad, split))
     return rows
 
 
+def _run(split: str, seeds: list[int], arms: tuple[str, ...] = em.ALL_ARMS, **kw) -> dict:
+    return {
+        "split": split,
+        "scored": split == "eval",
+        "tree_dirty": False,
+        "fingerprint": _fp(split),
+        "seeds": seeds,
+        "arms": list(arms),
+        **kw,
+    }
+
+
+DEV = list(em.DEV_SEEDS)
+EVAL = list(em.EVAL_SEEDS)
+
+
 def _write(tmp_path, rows, run):
+    tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     (tmp_path / "run.json").write_text(json.dumps(run))
+    s0 = min(int(r["seed"]) for r in rows)
     traj = [
         {
-            "seed": 0,
+            "seed": s0,
             "arm": a,
             "evidence": "simulated",
             "ticks": [
@@ -69,15 +116,25 @@ def _write(tmp_path, rows, run):
     (tmp_path / "trajectories.jsonl").write_text("".join(json.dumps(t) + "\n" for t in traj))
     timing = [
         {
-            "seed": 0,
+            "seed": s0,
             "arm": a,
             "thread_cpu_s": 30.0 if a.startswith("E1") else 2.0,
             "events_per_s": 1e5,
+            "solo_peak_rss_mib": 2400.0 if a == "E1-tight-0.75" else None,
         }
         for a in em.ALL_ARMS
     ]
     (tmp_path / "timing.jsonl").write_text("".join(json.dumps(t) + "\n" for t in timing))
-    (tmp_path / "batches.jsonl").write_text(json.dumps({"peak_rss_mib": 900.0}) + "\n")
+    (tmp_path / "batches.jsonl").write_text(
+        json.dumps({"peak_rss_mib": 900.0, "workers_requested": 2, "workers_admitted": 2}) + "\n"
+    )
+
+
+def _outcomes(rows, run, dev_rows, resamples=500):
+    return {
+        c.name: em.periodic(rows, run, c, em.eligibility(dev_rows, c), resamples=resamples, seed=1)
+        for c in em.CONFIRMATORY
+    }
 
 
 def test_protocol_constants():
@@ -85,87 +142,201 @@ def test_protocol_constants():
     assert em.SEED == 20261214
     assert em.ADJUSTED == pytest.approx(0.98333, abs=1e-5)
     assert len(em.ALL_ARMS) == 12
+    assert (em.DEV_PARENTS, em.EVAL_PARENTS) == (8, 64)
+    assert em.WARM_CYCLES == 24
 
 
-def test_contrasts_recover_constructed_effects_with_the_shared_bootstrap():
-    effect = {
-        "E1-nominal-1.25": 0.06,
-        "E1-nominal-0.75": -0.03,
-        "E1-tight-1.25": 0.02,
-    }
-    rows = _parents(12, effect)
-    shares = em.share_table(rows)
-    matrix = em.convergence_matrix(rows)
-    got = {
-        c.name: em.estimate(shares, matrix, c, require_convergence=True, resamples=2000, seed=7)
-        for c in em.CONFIRMATORY
-    }
+def test_an_estimate_is_the_shared_paired_bootstrap():
+    effect = {"E1-nominal-1.25": 0.06, "E1-nominal-0.75": -0.03, "E1-tight-1.25": 0.02}
+    rows = _parents(EVAL, effect, split="eval")
+    run = _run("eval", EVAL)
+    got = _outcomes(rows, run, _parents(DEV, {}), resamples=2000)
     # Differences are exact per parent, so every interval collapses onto the estimate.
-    assert got["storage_125_vs_100"].estimate == pytest.approx(6.0)
-    assert got["storage_100_vs_075"].estimate == pytest.approx(3.0)
-    assert got["interaction"].estimate == pytest.approx(2.0 - 6.0)
-    assert got["storage_125_vs_100"].clears and got["storage_125_vs_100"].relevant
-    assert got["interaction"].clears
+    e = got["storage_125_vs_100"].estimate
+    assert got["storage_125_vs_100"].status == "verdict"
+    assert e.estimate == pytest.approx(6.0) and e.parents == 64
+    assert got["storage_100_vs_075"].estimate.estimate == pytest.approx(3.0)
+    assert got["interaction"].estimate.estimate == pytest.approx(2.0 - 6.0)
+    assert e.clears and e.relevant and got["interaction"].estimate.clears
     # The interval is the percentile bootstrap of the per-parent differences.
-    d = em.contrast_values(shares, em.CONFIRMATORY[0], sorted(shares))
-    lo, hi = percentile_interval(bootstrap_means(d, 2000, 7), em.ADJUSTED)
-    assert got["storage_125_vs_100"].adjusted == (pytest.approx(lo), pytest.approx(hi))
+    shares = em.share_table(rows)
+    noisy = em.contrast_values(shares, em.CONFIRMATORY[0], EVAL) + np.linspace(-1, 1, 64)
+    est = em.interval_estimate(noisy, em.CONFIRMATORY[0], adjusted=True, resamples=2000, seed=7)
+    boot = bootstrap_means(noisy, 2000, 7)
+    lo, hi = percentile_interval(boot, em.ADJUSTED)
+    assert est.adjusted == (pytest.approx(lo), pytest.approx(hi))
+    lo, hi = percentile_interval(boot, 0.95)
+    assert est.nominal == (pytest.approx(lo), pytest.approx(hi))
 
 
-def test_unconverged_parents_leave_only_the_contrasts_they_touch():
-    rows = _parents(6, {}, bad={(2, "E1-tight-1.25"), (4, "E1-nominal-0.75")})
-    shares, matrix = em.share_table(rows), em.convergence_matrix(rows)
-    by = {
-        c.name: em.estimate(shares, matrix, c, require_convergence=True, resamples=500, seed=1)
-        for c in em.CONFIRMATORY
-    }
-    assert by["storage_125_vs_100"].parents == 6
-    assert by["storage_100_vs_075"].excluded == [4]
-    assert by["interaction"].excluded == [2]
-    loose = em.estimate(
-        shares, matrix, em.CONFIRMATORY[2], require_convergence=False, resamples=500, seed=1
-    )
-    assert loose.parents == 6 and loose.excluded == []
+def test_one_failed_pair_makes_that_contrast_unavailable_and_drops_no_parent():
+    rows = _parents(EVAL, {}, bad={(EVAL[5], "E1-nominal-0.75")}, split="eval")
+    got = _outcomes(rows, _run("eval", EVAL), _parents(DEV, {}))
+    assert got["storage_100_vs_075"].status == "unavailable"
+    assert got["storage_100_vs_075"].estimate is None
+    assert "no parent is dropped" in got["storage_100_vs_075"].reason
+    # The contrasts that do not touch that arm keep every parent.
+    assert got["storage_125_vs_100"].status == "verdict"
+    assert got["storage_125_vs_100"].estimate.parents == 64
+    assert got["interaction"].estimate.parents == 64
+
+
+def test_the_verdict_tests_convergence_on_every_parent_not_a_count_of_seeds():
+    # All 64 parents present (the old check passed on distinct seeds), but 10 primary pairs
+    # failed: the old code estimated the remaining 54. Now the contrast is unavailable.
+    bad = {(s, "E1-nominal-1.00") for s in EVAL[:10]}
+    rows = _parents(EVAL, {"E1-nominal-1.25": 0.06}, bad=bad, split="eval")
+    run = _run("eval", EVAL)
+    got = _outcomes(rows, run, _parents(DEV, {}))
+    assert got["storage_125_vs_100"].status == "unavailable"
+    assert "10 of 128 arms did not converge" in got["storage_125_vs_100"].reason
+    v = em.verdict(run, rows, got)
+    assert v.confirmatory
+    assert v.claims["storage_125_vs_100"].startswith("unavailable")
+    # The same pairs after exactly 24 cycles, over every parent, are still reported.
+    u = em.unconditional(rows, run, em.CONFIRMATORY, resamples=500, seed=1)
+    assert u["storage_125_vs_100"]["parents"] == 64
+    assert u["storage_125_vs_100"]["estimate"] == pytest.approx(6.0)
+    assert u["storage_125_vs_100"]["adjusted"] is None, "95% descriptive only"
+    assert "possibly non-stationary" in u["storage_125_vs_100"]["note"]
+
+
+def test_eligibility_needs_every_arm_converged_on_all_eight_development_parents():
+    rows = _parents(EVAL, {}, split="eval")
+    run = _run("eval", EVAL)
+    dev_bad = _parents(DEV, {}, bad={(DEV[3], "E1-tight-1.25")})
+    got = _outcomes(rows, run, dev_bad)
+    assert not got["interaction"].eligible
+    assert got["interaction"].status == "unavailable"
+    assert "not demonstrated in development" in got["interaction"].reason
+    assert got["storage_125_vs_100"].eligible and got["storage_125_vs_100"].status == "verdict"
+    # Seven development parents are not eight.
+    short = [r for r in _parents(DEV, {}) if r["seed"] != DEV[-1]]
+    assert not em.eligibility(short, em.CONFIRMATORY[0])[0]
+    assert not em.eligibility(None, em.CONFIRMATORY[0])[0]
+
+
+def test_a_reduced_tier_keeps_the_three_contrast_correction():
+    arms = ("E1-nominal-1.00", "E1-nominal-1.25")
+    rows = _parents(EVAL, {"E1-nominal-1.25": 0.06}, split="eval", arms=arms)
+    run = _run("eval", EVAL, arms=arms)
+    got = _outcomes(rows, run, _parents(DEV, {}))
+    p = got["storage_125_vs_100"]
+    assert p.status == "verdict" and p.estimate.adjusted is not None
+    assert got["storage_100_vs_075"].status == "not run"
+    assert got["interaction"].status == "not run"
+    v = em.verdict(run, rows, got)
+    assert v.claims["interaction"].startswith("not run")
+    assert em.ADJUSTED == pytest.approx(1 - 0.05 / 3)
+
+
+def test_missing_assigned_rows_make_a_contrast_incomplete():
+    rows = _parents(EVAL, {}, split="eval")
+    rows = [r for r in rows if not (r["seed"] == EVAL[-1] and r["arm"] == "E1-tight-1.00")]
+    got = _outcomes(rows, _run("eval", EVAL), _parents(DEV, {}))
+    assert got["interaction"].status == "incomplete"
+    assert got["storage_125_vs_100"].status == "verdict"
+
+
+def test_rows_of_another_build_are_refused():
+    rows = _parents(EVAL, {}, split="eval")
+    rows[7] = {**rows[7], "fingerprint": {**rows[7]["fingerprint"], "revision": "other"}}
+    run = _run("eval", EVAL)
+    assert any("mixed provenance" in p for p in em.provenance_problems(run, rows))
+    v = em.verdict(run, rows, _outcomes(rows, run, _parents(DEV, {})))
+    assert not v.confirmatory and "mixed provenance" in v.reason
 
 
 def test_duplicate_rows_are_rejected():
-    rows = _parents(1, {})
+    rows = _parents(DEV[:1], {})
     with pytest.raises(ValueError):
         em.share_table(rows + rows[:1])
 
 
 def test_development_seeds_never_get_a_confirmatory_verdict(tmp_path):
-    rows = _parents(8, {"E1-nominal-1.25": 0.2})
-    _write(tmp_path, rows, {"split": "dev", "scored": False, "tree_dirty": False})
+    rows = _parents(DEV, {"E1-nominal-1.25": 0.2})
+    _write(tmp_path, rows, _run("dev", DEV))
     a = em.analyse(tmp_path, resamples=500)
     assert a["verdict"]["confirmatory"] is False
     assert "refused" in a["verdict"]["reason"]
     assert a["verdict"]["claims"] == {}
     assert a["status"].startswith("development")
+    assert a["periodic"]["storage_125_vs_100"]["status"] == "development"
+    assert a["periodic"]["storage_125_vs_100"]["eligible"]
+    assert a["unconditional"]["storage_125_vs_100"]["parents"] == 8
+    assert a["convergence_criteria"]["E1-nominal-1.00"]["converged"] == 8
     assert a["evidence"] == "simulated"
     assert a["cost"]["evidence"] == "measured"
     html = (tmp_path / "report.html").read_text()
-    assert "not confirmatory" in html and "<svg" in html
+    assert "not confirmatory" in html and "<svg" in html and "non-stationary" in html
     assert "refused" in em.summary(a)
 
 
-def test_a_complete_scored_run_gets_a_verdict_and_a_partial_one_does_not(tmp_path):
-    rows = _parents(64, {"E1-nominal-1.25": 0.06}, status="scored")
-    run = {"split": "eval", "scored": True, "tree_dirty": False}
-    v = em.verdict(run, rows, {})
-    assert v.confirmatory
-    assert all("unavailable" in x for x in v.claims.values())
-    assert not em.verdict({**run, "tree_dirty": True}, rows, {}).confirmatory
-    assert not em.verdict(run, rows[:-12], {}).confirmatory
-    assert not em.verdict({**run, "scored": False}, rows, {}).confirmatory
-    dev_rows = [{**r, "study_status": "development"} for r in rows]
-    assert not em.verdict(run, dev_rows, {}).confirmatory
+def test_an_evaluation_analysis_reads_the_development_run_of_its_own_build(tmp_path):
+    dev_dir, eval_dir = tmp_path / "dev", tmp_path / "eval"
+    _write(dev_dir, _parents(DEV, {}), _run("dev", DEV))
+    _write(eval_dir, _parents(EVAL, {"E1-nominal-1.25": 0.06}, split="eval"), _run("eval", EVAL))
+    a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+    assert a["verdict"]["confirmatory"]
+    assert a["periodic"]["storage_125_vs_100"]["status"] == "verdict"
+    assert a["verdict"]["claims"]["storage_125_vs_100"].startswith("positive storage effect")
+    # Without the development run nothing is eligible.
+    a = em.analyse(eval_dir, resamples=500)
+    assert all(p["status"] == "unavailable" for p in a["periodic"].values())
+    # A development run of another build does not establish eligibility.
+    other = _run("dev", DEV)
+    other["fingerprint"] = {**other["fingerprint"], "binary": "other"}
+    dev_rows = [{**r, "fingerprint": other["fingerprint"]} for r in _parents(DEV, {})]
+    _write(dev_dir, dev_rows, other)
+    a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+    assert all(not p["eligible"] for p in a["periodic"].values())
+    assert "not of this build" in a["periodic"]["interaction"]["eligibility"]
 
 
-def test_cost_projection_uses_measured_cpu_per_arm():
-    timing = [{"arm": "E1-nominal-1.00", "thread_cpu_s": 30.0, "events_per_s": 1.0}] * 6 + [
-        {"arm": "E2-nominal-1.00", "thread_cpu_s": 2.0, "events_per_s": 1.0}
-    ] * 6
-    c = em.cost(timing, [{"peak_rss_mib": 10.0}])
-    assert c["projection"]["cpu_s_per_parent"] == pytest.approx(192.0)
-    assert c["projection"]["wall_minutes_ideal"][20] == pytest.approx(64 * 192 / 20 / 60)
+def test_cost_projection_uses_measured_cpu_per_arm_of_the_selection():
+    timing = [{"arm": "E1-nominal-1.00", "thread_cpu_s": 30.0, "solo_peak_rss_mib": 2400.0}] + [
+        {"arm": "E1-nominal-1.25", "thread_cpu_s": 28.0}
+    ]
+    c = em.cost(timing, [{"peak_rss_mib": 10.0}], ["E1-nominal-1.00", "E1-nominal-1.25"])
+    assert c["projection"]["cpu_s_per_parent"] == pytest.approx(58.0)
+    assert c["projection"]["wall_minutes_ideal"][2] == pytest.approx(64 * 58 / 2 / 60)
+    assert c["per_arm"]["E1-nominal-1.00"]["solo_peak_rss_mib_max"] == 2400.0
+    assert c["per_arm"]["E1-nominal-1.25"]["solo_peak_rss_mib_max"] is None
+    assert "projection" not in em.cost(timing, [], list(em.ALL_ARMS))
+
+
+def test_reserve_and_thermal_time_are_separate_columns_with_derating_and_bus_safe():
+    """The split diagnostics reach the E tables: time at reserve (any power latch), time
+    thermally throttled and other derating stay separate columns, and bus-safe entries are
+    counted apart from payload sheds."""
+    rows = []
+    for seed, (res, hot, der, bus) in enumerate([(100.0, 10.0, 1.0, 1), (300.0, 30.0, 3.0, 0)]):
+        r = _row(500000 + seed, "E1-nominal-1.00", 0.5)
+        r["mission"]["reserve_time"]["island_cut_s"] = res / 2
+        r["mission"]["throttle_time"]["island_cut_s"] = hot / 2
+        r["diagnostics"] = {
+            "reserve_s": res,
+            "thermal_throttle_s": hot,
+            "derate_s": der,
+            "reserve_crossings": 2,
+            "bus_safe_entries": bus,
+        }
+        rows.append(r)
+    d = em.diagnostics(rows)
+    arm = "E1-nominal-1.00"
+    assert d["reserve_s_island_run"][arm] == 200.0
+    assert d["thermal_throttle_s_island_run"][arm] == 20.0
+    assert d["derate_s_island_run"][arm] == 2.0
+    assert d["bus_safe_entries_island"][arm] == 0.5
+    assert d["reserve_crossings_island"][arm] == 2.0
+    assert d["reserve_time_island_cut_s"][arm] == 100.0
+    assert d["throttle_time_island_cut_s"][arm] == 10.0
+    html = em.diagnostics_table(d)
+    for title in (
+        "island at reserve, run, s",
+        "island thermally throttled, run, s",
+        "island other derating, run, s",
+        "bus-safe entries",
+    ):
+        assert title in html
+    assert "200.0" in html and "20.0" in html

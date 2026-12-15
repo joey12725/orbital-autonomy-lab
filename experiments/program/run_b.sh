@@ -41,6 +41,7 @@ commit=$(git -C "$PROGRAM_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)
 echo "== experiment B, $split parents, $PROGRAM_WORKERS workers, placement $placement ($source), commit $commit" >&2
 
 program_build
+program_freeze
 "$OAL_BIN" gaps run \
     --seeds "$seeds" \
     --placement "$placement" \

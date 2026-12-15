@@ -10,8 +10,12 @@
 //! ```
 //!
 //! `run` resolves the manifest, runs one episode with the manifest's rule policies (or `NAME`
-//! for every node), and prints a JSON summary. `--trace DIR` writes an `oal.trace/1` directory
-//! (see `oal_eval::trace`). `oal trace` is in `trace_cmd.rs`.
+//! for every node), and prints a JSON summary. `--policy NAME` is applied to the manifest's
+//! policy block (`default = NAME`, no per-role assignment) before it is resolved, so the policy
+//! and physics digests printed and written to a trace are those of the policy that ran.
+//! `--trace DIR` writes an `oal.trace/1` directory (see `oal_eval::trace`) whose header records
+//! every resolved parameter, the overrides and the policy override. `oal trace` is in
+//! `trace_cmd.rs`.
 //!
 //! `sweep`, `tune` and `episode` run randomized scenario families in parallel; see [`sweep`].
 //! `gaps` runs the Experiment B communication-gap sweep; see [`gaps`].
@@ -83,8 +87,11 @@ struct Output<'a> {
     incident: Option<oal_eval::incident::IncidentSummary>,
 }
 
-fn run(a: Args) -> Result<String, String> {
-    let mut loaded = oal_scenario::load(&a.manifest, &a.sets)?;
+/// Reads the manifest, applies the `--set` overrides, then `--policy` as the manifest's own
+/// policy assignment, and resolves it: every digest covers the policy that runs.
+fn load(a: &Args) -> Result<oal_scenario::Loaded, String> {
+    let mut m = oal_scenario::Manifest::from_path(&a.manifest)?;
+    m.apply_sets(&a.sets)?;
     if let Some(p) = &a.policy {
         oal_policy::by_name(p).ok_or_else(|| {
             format!(
@@ -97,11 +104,13 @@ fn run(a: Args) -> Result<String, String> {
                     .join(", ")
             )
         })?;
-        loaded.policy = oal_scenario::PolicySpec {
-            default: p.clone(),
-            roles: Default::default(),
-        };
+        trace_cmd::override_policy(&mut m, p)?;
     }
+    m.resolve()
+}
+
+fn run(a: Args) -> Result<String, String> {
+    let loaded = load(&a)?;
     let mut engine =
         Engine::new(&loaded.scenario, a.seed, loaded.capture).map_err(|e| e.to_string())?;
     let recorder = match &a.trace {
@@ -126,7 +135,7 @@ fn run(a: Args) -> Result<String, String> {
         return Err(format!("unknown policy `{name}` in the manifest"));
     }
     if let (Some(dir), Some(r)) = (&a.trace, recorder) {
-        let meta = trace_cmd::meta(&a.manifest, &loaded, &loaded.policy);
+        let meta = trace_cmd::meta(&a.manifest, &loaded, &a.sets, a.policy.as_deref());
         r.finish(&engine, &meta)?.write_dir(dir)?;
     }
     let out = Output {

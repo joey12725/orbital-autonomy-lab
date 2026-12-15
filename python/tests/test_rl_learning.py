@@ -7,8 +7,9 @@ a uniformly random valid policy and with the engine rule.
 An untrained network can already beat random by chance (seed 0 does), so a
 "beats random" check alone passes with no learning at all. The trainer seeds
 used here are ones whose untrained policy is clearly worse than random, which
-the test asserts first; passing then requires a large paired gain over the
-initial weights, so a learner that never updates (lr = 0, detached gradients,
+the test asserts first (re-chosen when the mock moved to the oal.obs/2 layout:
+seeds 2 and 5 no longer start clearly worse than random for every learner);
+passing then requires a large paired gain over the initial weights, so a learner that never updates (lr = 0, detached gradients,
 a replay that never samples) fails. The algorithm details are pinned down
 separately in test_rl_losses.py. The mock is a test double: these numbers are
 not results.
@@ -32,7 +33,7 @@ from oal.train.evaluate import evaluate, paired_differences
 
 torch.set_num_threads(2)
 EVAL_SEEDS = list(range(1000, 1128))
-TRAINER_SEEDS = (2, 5)
+TRAINER_SEEDS = (4, 15)
 
 
 @pytest.fixture(scope="module")

@@ -1,9 +1,11 @@
 """CPU gate for the LoRA pipeline: interrupted training must equal uninterrupted training.
 
-    python -m oal.qwen.dryrun [--work DIR] [--threads 2]
+    python -m oal.qwen.dryrun [--work DIR] [--threads 2] [--data CORPUS_QWEN_DIR]
 
 Builds a tiny character tokenizer and a tiny randomly initialized Qwen3-style
-model locally (no downloads), synthetic demonstrations, and a training config
+model locally (no downloads), synthetic demonstrations (or, with `--data`, the
+real rows of a written corpus split directory such as Experiment F's
+`assembly-a/qwen`, used unchanged and hash-checked), and a training config
 derived from the frozen `jobs/lambda/configs/qwen3.5-0.8b.json` with only the
 model source, update count and checkpoint cadence replaced. It then runs, each
 in a fresh process through `python -m oal.qwen.train_lora`:
@@ -56,11 +58,29 @@ def child_env(threads: int) -> dict[str, str]:
     return env
 
 
-def prepare_inputs(work: Path, *, total_updates: int = TOTAL_UPDATES) -> dict[str, Path]:
-    """Synthetic data, tiny base model and a dry-run config. Returns their paths."""
+def corpus_rows(data: Path) -> list[dict]:
+    """The train and dev rows of a written split directory, hash-checked."""
+    rows = []
+    for split in ("train", "dev"):
+        for row in dataset.load_split(data, split):
+            row.pop("_example_id", None)
+            rows.append(row)
+    return rows
+
+
+def prepare_inputs(
+    work: Path, *, total_updates: int = TOTAL_UPDATES, data: Path | None = None
+) -> dict[str, Path]:
+    """Data, tiny base model and a dry-run config. Returns their paths. With `data`, the
+    written corpus directory is used as is; otherwise synthetic rows are built."""
     work.mkdir(parents=True, exist_ok=True)
     cfg = qconfig.load(qconfig.CONFIG_DIR / f"{BASE_CONFIG}.json")
-    rows = tiny.synthetic_rows(60, 4, seed=11, max_peers=2, max_history=2)
+    if data is not None:
+        rows = corpus_rows(data)
+        if not dataset.load_split(data, "dev"):
+            raise ValueError(f"{data} has no dev rows to decode")
+    else:
+        rows = tiny.synthetic_rows(60, 4, seed=11, max_peers=2, max_history=2)
     base = tiny.build_base(work / "base", seed=0, rows=rows)
     cfg["name"] = "dryrun-tiny"
     cfg["model"].update(
@@ -71,6 +91,8 @@ def prepare_inputs(work: Path, *, total_updates: int = TOTAL_UPDATES) -> dict[st
     qconfig.require_valid(cfg, for_launch=False)
     config_path = work / "config.json"
     config_path.write_text(json.dumps(cfg, indent=2) + "\n")
+    if data is not None:
+        return {"config": config_path, "data": Path(data), "base": base}
 
     raw = tiny.write_jsonl(rows, work / "raw.jsonl")
     built = dataset.build(
@@ -140,9 +162,9 @@ def _optimizer_equal(a: Path, b: Path) -> bool:
     return True
 
 
-def run_gate(work: Path, threads: int = 2) -> dict:
+def run_gate(work: Path, threads: int = 2, data: Path | None = None) -> dict:
     t0 = time.monotonic()
-    paths = prepare_inputs(work)
+    paths = prepare_inputs(work, data=data)
     env = child_env(threads)
     run_a, run_b = work / "run-a", work / "run-b"
     timings = {"prepare_s": round(time.monotonic() - t0, 2)}
@@ -219,6 +241,7 @@ def run_gate(work: Path, threads: int = 2) -> dict:
         "checks": checks,
         "scope": "pipeline correctness only; a tiny random model says nothing about decision quality",
         "dataset": {
+            "source": "corpus" if data is not None else "synthetic",
             "rows": {k: v["rows"] for k, v in report["statistics"]["splits"].items()},
             "dataset_sha256": report["dataset_sha256"],
             "split_sha256": report["split_sha256"],
@@ -234,12 +257,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="CPU gate: exact resume of the LoRA pipeline.")
     ap.add_argument("--work", default=None, help="work directory (default: a temporary one)")
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--data", type=Path, default=None, help="written split directory to use")
     args = ap.parse_args(argv)
     if args.work:
-        result = run_gate(Path(args.work), args.threads)
+        result = run_gate(Path(args.work), args.threads, args.data)
     else:
         with tempfile.TemporaryDirectory(prefix="oal-dryrun-") as tmp:
-            result = run_gate(Path(tmp), args.threads)
+            result = run_gate(Path(tmp), args.threads, args.data)
     print(json.dumps(result, indent=2, sort_keys=True))
     print("PASS" if result["passed"] else "FAIL", "- pipeline correctness only")
     return 0 if result["passed"] else 1

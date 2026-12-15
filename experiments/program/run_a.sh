@@ -88,11 +88,10 @@ if [[ $DRY == 1 ]]; then
     exit 0
 fi
 program_require_clean
-DIRTY=$PROGRAM_DIRTY
 
 program_build
+program_freeze
 mkdir -p "$OUT/sweeps"
-START=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 "$OAL_BIN" parents --families "$FAMS" --seeds "$SEEDS" --out "$OUT/parents.jsonl" >&2
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
@@ -136,42 +135,9 @@ pyrun -m oal.program.a_rules analyse --rows "$OUT/rows.jsonl" --rstar "$FROZEN" 
     --parents "$OUT/parents.jsonl" --run-manifest "$OUT/rows.jsonl.run.json" \
     "${EXPECT[@]}" --out "$OUT/analysis"
 
-# Freeze record (protocol section 1.3).
-STOP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-"$PY" - "$OUT" "$MODE" "$WORKERS" "$START" "$STOP" "$OAL_BIN" "$FAMS" "$DIRTY" <<'EOF'
-import hashlib, json, os, platform, subprocess, sys
-out, mode, workers, start, stop, binary, fams, dirty = sys.argv[1:9]
-def sha(p):
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for c in iter(lambda: f.read(1 << 16), b""):
-            h.update(c)
-    return h.hexdigest()
-root = os.getcwd()
-rev = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-files = [os.path.join(fams, f) for f in sorted(os.listdir(fams)) if f.endswith(".toml")]
-rec = {
-    "schema": "oal.program.a.freeze/1",
-    "mode": mode,
-    "git_revision": rev,
-    "work_tree_clean": dirty == "0",
-    "cargo_lock_sha256": sha(os.path.join(root, "Cargo.lock")),
-    "uv_lock_sha256": sha(os.path.join(root, "python", "uv.lock")),
-    "oal_binary_sha256": sha(binary),
-    "build_profile": "release",
-    "family_manifests": {os.path.relpath(f, root): sha(f) for f in files},
-    "policy_manifest_sha256": sha(os.path.join(root, "experiments/program/a_policies.toml")),
-    "seed_registry_sha256": sha(os.path.join(root, "experiments/program/seeds.toml")),
-    "rstar_sha256": sha(os.path.join(root, "experiments/program/frozen/rstar.json")),
-    "parents_sha256": sha(os.path.join(out, "parents.jsonl")),
-    "rows_sha256": sha(os.path.join(out, "rows.jsonl")),
-    "machine": {"platform": platform.platform(), "cpus": os.cpu_count(), "python": platform.python_version()},
-    "workers": int(workers),
-    "start_utc": start,
-    "stop_utc": stop,
-}
-open(os.path.join(out, "freeze.json"), "w").write(json.dumps(rec, indent=2) + "\n")
-EOF
+# The run is bound to the program's one freeze record (program_freeze above,
+# runs/program/freeze[-dev].json and $OUT/freeze-binding.json); the rows and parents are
+# hashed by the analysis (analysis/summary.json).
 
 # One success and one failure trace for R* and its controls, first parent in seed order.
 "$PY" - "$OUT" "$OAL_BIN" "$FAMS" "$FROZEN" <<'EOF'

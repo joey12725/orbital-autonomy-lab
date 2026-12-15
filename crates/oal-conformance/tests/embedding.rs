@@ -188,6 +188,144 @@ fn g11_scripted_fixture_is_unchanged_by_a_disjoint_background() {
     }
 }
 
+/// Gives every satellite of `sc` a modelled energy and heat store, and eclipses the satellites
+/// whose asset is in `eclipsed` from `from_s` to `to_s`. Synthetic values: a 200 kJ store at
+/// 60 % with a 20 % reserve, a 1 kW array, a 50 W bus, 800 W per busy worker and 20 W per
+/// radio; 700 W of cooling at the 330 K hot limit against 2 kJ/K, starting at 325 K, so a busy
+/// node heats past its hot limit within a minute and recovers when idle.
+fn energize(sc: &mut Scenario, eclipsed: &BTreeSet<AssetId>, from_s: i64, to_s: i64) {
+    use oal_core::{
+        Constraint, NodeEnergy, PowerParams, ScriptedEclipses, ThermalParams, Treatments,
+    };
+    sc.treatments = Treatments {
+        power: Constraint::Modelled,
+        thermal: Constraint::Modelled,
+    };
+    let mut ecl = ScriptedEclipses::default();
+    let mut sats = Vec::new();
+    for n in sc
+        .nodes
+        .iter_mut()
+        .filter(|n| n.kind != NodeKind::Ground && !n.asset.is_external())
+    {
+        let hw = &mut n.hardware;
+        hw.solar_mw = 1_000_000;
+        hw.battery_uj = 200_000_000_000;
+        hw.bus_mw = 50_000;
+        hw.payload_mw = 800_000;
+        hw.radio_mw = 20_000;
+        hw.reserve_ppm = 200_000;
+        hw.cooling_mw = 700_000;
+        hw.hot_limit_mk = 330_000;
+        let mut p = PowerParams::from_hardware(hw);
+        p.initial_uj = 120_000_000_000;
+        p.dwell = Dur::secs(5);
+        sc.energy.nodes.retain(|e| e.asset != n.asset);
+        sc.energy.nodes.push(NodeEnergy {
+            asset: n.asset,
+            power: Some(p),
+            thermal: Some(ThermalParams {
+                heat_capacity_j_per_k: 2_000,
+                sink_mk: 250_000,
+                hot_mk: 330_000,
+                recover_mk: 320_000,
+                crit_mk: 345_000,
+                initial_mk: 325_000,
+                external_mw: 0,
+                throttle_ppm: 500_000,
+            }),
+        });
+        if eclipsed.contains(&n.asset) {
+            ecl.add(&[n.asset], Time::secs(from_s), Time::secs(to_s));
+        }
+        sats.push(n.asset);
+    }
+    let mut steps = oal_core::energy::schedule(&ecl, &sats, sc.horizon);
+    steps.extend(
+        sc.energy
+            .illumination
+            .iter()
+            .filter(|s| !sats.contains(&s.node)),
+    );
+    steps.sort_by_key(|s| (s.at, s.node));
+    sc.energy.illumination = steps;
+}
+
+/// G11 with modelled power and heat on every satellite: the background's own eclipses, sheds
+/// and throttles fall at other instants than the fixture's, and none of it may reach the
+/// fixture. A node's stores are settled only at its own events, so its `f64` heat store takes
+/// the same closed-form steps alone and in the parent, bit for bit.
+#[test]
+fn g11e_modelled_energy_and_heat_are_unchanged_by_a_disjoint_background() {
+    let w = 30;
+    for p in POLICIES {
+        let mut plain = oal_conformance::split24_with(w, 95, 600);
+        let set = fixture_set(&plain);
+        energize(&mut plain, &set, 100, 400);
+        let mut parent = embedded(w, 16);
+        let background: BTreeSet<AssetId> = parent
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Compute && !set.contains(&n.asset))
+            .map(|n| n.asset)
+            .collect();
+        energize(&mut parent, &set, 100, 400);
+        let mut ecl = oal_core::ScriptedEclipses::default();
+        ecl.add(
+            &background.iter().copied().collect::<Vec<_>>(),
+            Time::secs(37),
+            Time::secs(251),
+        );
+        parent
+            .energy
+            .illumination
+            .extend(oal_core::energy::schedule(
+                &ecl,
+                &background.iter().copied().collect::<Vec<_>>(),
+                parent.horizon,
+            ));
+        parent.energy.illumination.sort_by_key(|s| (s.at, s.node));
+        let alone = run_spied(&plain, None, p, 7).unwrap();
+        let embedded = run_spied(&parent, None, p, 7).unwrap();
+        embedded.engine.check_invariants().unwrap();
+        let what = format!("energy W={w} {p}");
+        assert!(
+            disjointness_violations(&embedded.engine, &set).is_empty(),
+            "{what}"
+        );
+        assert_projected_equal(&alone, &embedded, &set, &what);
+        // Not vacuous: fixture nodes throttle, and the background throttles or sheds too.
+        let latched = |e: &Engine, s: &BTreeSet<AssetId>| {
+            e.ledger()
+                .records()
+                .iter()
+                .filter(|r| r.actor.is_some_and(|a| s.contains(&a)))
+                .filter(|r| {
+                    matches!(
+                        r.kind,
+                        oal_core::RecordKind::ThermalThrottled | oal_core::RecordKind::PayloadShed
+                    )
+                })
+                .count()
+        };
+        assert!(latched(&alone.engine, &set) > 0, "{what}");
+        assert!(latched(&embedded.engine, &background) > 0, "{what}");
+        for a in &set {
+            let (x, y) = (alone.engine.thermal(*a), embedded.engine.thermal(*a));
+            let bits = |t: Option<&oal_core::thermal::Thermal>| {
+                t.map(|t| (t.temp_k.0.to_bits(), t.heat_in_j.0.to_bits(), t.since))
+            };
+            assert_eq!(bits(x), bits(y), "{what}: node {a}");
+            let (x, y) = (alone.engine.power(*a), embedded.engine.power(*a));
+            assert_eq!(
+                x.map(|p| (p.stored, p.acc)),
+                y.map(|p| (p.stored, p.acc)),
+                "{what}: node {a}"
+            );
+        }
+    }
+}
+
 fn geo_path(name: &str) -> PathBuf {
     oal_scenario::scenarios_dir().join(name)
 }

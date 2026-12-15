@@ -368,6 +368,7 @@ impl Kernel {
         }
         self.w.nodes[n].thermal.edge.at = None;
         self.settle_energy(n);
+        self.w.nodes[n].loads.settle_due = true;
         self.change_dirty = true;
     }
 
@@ -391,6 +392,7 @@ impl Kernel {
             changed: Some(self.now()),
             record: None,
         };
+        self.w.nodes[n].loads.settle_due = true;
         self.repredict(n);
         true
     }

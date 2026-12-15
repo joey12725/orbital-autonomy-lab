@@ -39,14 +39,13 @@ return_fraction_ppm = 900000
 post_s = 600
 background_deadline_s = 11400
 warm_cycles = 4
-warm_ladder = [4, 6]
+warm_ladder = [4]
 tick_s = 300
 incident_tick_s = 60
 decision_delay_us = 10000
 buffer_slots = 1
 terminals = 6
 storage_bytes = 100_000_000_000
-placement = "local_only"
 initial_fraction = 0.9
 equal_energy_fraction = 0.675
 battery_factors = [0.75, 1.0, 1.25]
@@ -54,12 +53,12 @@ tight_compute_cooling_factor = 0.6875
 
 [mission.convergence]
 min_cycles = 4
-max_cycles = 6
+max_cycles = 4
 consecutive = 3
 soc_tol = 0.005
 temp_tol_k = 0.5
 pending_tol = 0.01
-backlog_tol = 0.01
+backlog_tol = 0.0
 
 [energy.kinds.compute]
 radio_kw = 0.0

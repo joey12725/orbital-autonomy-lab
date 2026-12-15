@@ -161,6 +161,31 @@ def test_bootstrap_matrix_reproduces_bootstrap_means():
     np.testing.assert_allclose(a, b, rtol=0, atol=1e-12)
 
 
+def test_pairwise_levels_equal_lone_pairwise_calls_exactly():
+    # The analysis draws one bootstrap for the adjusted and the marginal pairwise tables; each
+    # must equal what a lone call at that level gives, to the last bit.
+    rng = np.random.default_rng(4)
+    scores = {p: rng.random(23) for p in "abcd"}
+    adjusted = 1 - 0.05 / 6
+    both = a_rules.pairwise_levels(scores, list("abcd"), 3001, 20261214, (adjusted, 0.95))
+    for table, conf in zip(both, (adjusted, 0.95), strict=True):
+        assert table == a_rules.pairwise(scores, list("abcd"), 3001, 20261214, conf)
+
+
+def test_matrix_values_are_cached_copies():
+    rows = synthetic_rows(DEV[:3], {"local_only": 0.0})
+    m = a_rules.build_matrix(rows, ["local_only"], DEV[:3])
+    cond = a_rules.CONDITIONS[0]
+    first = m.value("local_only", cond, "split_share", DEV[:3])
+    expected = [r["split_share"] for r in rows if (r["scenario_family"], r["regime"]) == cond]
+    assert first.tolist() == expected
+    first[:] = -1.0  # a caller writing into its array changes nothing for the next caller
+    assert m.value("local_only", cond, "split_share", DEV[:3]).tolist() == expected
+    assert m.value("local_only", cond, "absent_column", DEV[:3]).tolist() == [0.0, 0.0, 0.0]
+    with pytest.raises(KeyError):
+        m.value("local_only", cond, "split_share", [DEV[3]])
+
+
 def test_tuning_breaks_ties_by_lower_penalty_and_rstar_by_protocol_order():
     grid = a_rules.grid_specs(POLICIES)
     effects = {p: 0.1 for p in a_rules.fixed_specs(POLICIES)}

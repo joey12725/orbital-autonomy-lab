@@ -6,48 +6,150 @@
 #
 # The native module is built into python/.venv, which is shared by every checkout of this
 # repository on the machine: run the full gate from the checkout whose module you mean to test.
+# OAL_PYTHON=<interpreter> runs the Python steps with another environment (for example the main
+# checkout's venv from a git worktree, which has none). The module is then never installed
+# there: it is built as a wheel into the target directory, unpacked into pyext/ beside it and
+# put first on PYTHONPATH for the tests.
+#
+# One build per profile. Every cargo step runs with the same environment (PYO3_PYTHON is set
+# once, for the whole script), and clippy runs once over the whole workspace with oal-py
+# included. Two clippy runs, one without oal-py and one of oal-py alone, resolve dependency
+# features differently (pyo3's macros need more of syn than serde's do), so the second run
+# re-checked serde and every oal crate. No crate has features of its own, so one run lints
+# exactly the same code. The release conformance run and the native module still build
+# separately: they are the release profile, the tests are the test profile.
+#
+# Temporary files of the Rust and Python tests go to $OAL_TEST_TMPDIR (default: tmp/ in the
+# cargo target directory), not /tmp, which can be a small RAM disk.
+#
+# A summary of every step's wall time and CPU time (user + system of the step's processes)
+# prints at the end, also when a step fails.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 fast=0
 [[ ${1:-} == --fast ]] && fast=1
 
-step() { printf '\n== %s\n' "$*"; }
-
-py="$PWD/python/.venv/bin/python"
+own_py="$PWD/python/.venv/bin/python"
+py="${OAL_PYTHON:-$own_py}"
 if [[ ! -x $py ]]; then
-    echo 'python/.venv missing: run `uv sync --all-extras` in python/ to enable the Python checks' >&2
+    echo "no Python at $py: run \`uv sync --all-extras\` in python/, or set OAL_PYTHON" >&2
     exit 1
+fi
+bin="$(dirname "$py")"  # maturin and ruff come from the same environment
+export PYO3_PYTHON="$py"
+target="$(realpath -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+TMPDIR="${OAL_TEST_TMPDIR:-$target/tmp}"
+mkdir -p "$TMPDIR"
+export TMPDIR
+
+# ---- step timing ------------------------------------------------------------------------
+names=()
+walls=()
+cpus=()
+current=""
+t_wall=0
+t_cpu=0
+cpu_now=0
+times_file="$TMPDIR/check-times.$$"
+
+# Sets cpu_now to the user + system seconds of every waited-for child so far. Call it
+# directly, never inside $(...): `times` in a subshell sees only the subshell's children.
+children_cpu() {
+    times >"$times_file"
+    cpu_now=$(awk 'NR == 2 {
+        n = split($0, f, " "); s = 0
+        for (i = 1; i <= n; i++) { split(f[i], p, "m"); s += p[1] * 60 + p[2] }
+        printf "%.2f", s
+    }' "$times_file")
+}
+
+finish_step() {
+    [[ -n $current ]] || return 0
+    names+=("$current")
+    walls+=("$(awk -v a="$t_wall" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')")
+    children_cpu
+    cpus+=("$(awk -v a="$t_cpu" -v b="$cpu_now" 'BEGIN { printf "%.1f", b - a }')")
+    current=""
+}
+
+step() {
+    finish_step
+    current="$*"
+    t_wall=$EPOCHREALTIME
+    children_cpu
+    t_cpu=$cpu_now
+    printf '\n== %s\n' "$*"
+}
+
+summary() {
+    local rc=$?
+    local failed=$current
+    finish_step
+    rm -f "$times_file"
+    printf '\n== step timing (wall s, CPU s; load average now %s)\n' "$(cut -d' ' -f1-3 /proc/loadavg)"
+    local i
+    for i in "${!names[@]}"; do
+        printf '%8s %8s  %s\n' "${walls[$i]}" "${cpus[$i]}" "${names[$i]}"
+    done
+    if ((rc != 0)); then
+        printf '\nFAILED in step: %s\n' "${failed:-setup}"
+    fi
+}
+trap summary EXIT
+
+# experiments/fleet is a standalone package (own lockfile) that the workspace uses as a path
+# dependency. Inside a checkout nested in another one (a git worktree under .claude/), cargo
+# resolves its manifest to the outer workspace and refuses it. Its format and test steps then
+# run on a copy outside the tree: the same sources, lockfile and commands.
+fleet="$PWD/experiments/fleet"
+if ! cargo metadata --manifest-path "$fleet/Cargo.toml" --format-version 1 --no-deps \
+    >/dev/null 2>&1; then
+    copy="$TMPDIR/fleet-standalone"
+    mkdir -p "$copy"
+    # rsync keeps modification times, so cargo reuses the copy's build on the next run.
+    rsync -a --delete --exclude /target "$fleet/" "$copy/"
+    fleet="$copy"
+    echo "note: experiments/fleet resolves to an enclosing workspace; using a copy at $fleet"
 fi
 
 step 'rust: format'
-cargo fmt --all -- --check
+cargo fmt -- --check
+cargo fmt --manifest-path "$fleet/Cargo.toml" -- --check
 
-step 'rust: lint'
-cargo clippy --workspace --exclude oal-py --all-targets -- -D warnings
-
-step 'rust: lint the Python binding (oal-py, against python/.venv)'
-PYO3_PYTHON="$py" cargo clippy -p oal-py --all-targets -- -D warnings
+step "rust: lint (the whole workspace, oal-py against $PYO3_PYTHON)"
+cargo clippy --workspace --all-targets -- -D warnings
 
 step 'rust: tests'
 cargo test --workspace --exclude oal-py
 
 step 'fleet sampler: tests (standalone package, own lockfile)'
-cargo test --locked --manifest-path experiments/fleet/Cargo.toml
+cargo test --locked --manifest-path "$fleet/Cargo.toml"
 
-if (( ! fast )); then
+if ((!fast)); then
     step 'rust: release tests (fixtures and digests must not depend on the profile)'
     cargo test --release -p oal-conformance
 fi
 
-step 'python: native module (oal_engine, installed into python/.venv)'
-(cd python && PYO3_PYTHON="$py" .venv/bin/maturin develop --release --quiet \
-    --manifest-path ../crates/oal-py/Cargo.toml)
+if [[ $py == "$own_py" ]]; then
+    step 'python: native module (oal_engine, installed into python/.venv)'
+    (cd python && "$bin/maturin" develop --release --quiet \
+        --manifest-path ../crates/oal-py/Cargo.toml)
+else
+    step "python: native module (oal_engine, a private wheel on PYTHONPATH; $py untouched)"
+    rm -rf "$target/wheels" "$target/pyext"
+    "$bin/maturin" build --release --quiet --manifest-path crates/oal-py/Cargo.toml \
+        -o "$target/wheels"
+    wheels=("$target"/wheels/*.whl)
+    "$py" -m zipfile -e "${wheels[0]}" "$target/pyext"
+    export PYTHONPATH="$target/pyext${PYTHONPATH:+:$PYTHONPATH}"
+fi
 
 step 'python: lint'
-(cd python && .venv/bin/ruff check . ../jobs/lambda && .venv/bin/ruff format --check . ../jobs/lambda)
+(cd python && "$bin/ruff" check . ../jobs/lambda && "$bin/ruff" format --check . ../jobs/lambda)
 
 step 'python: tests (the whole suite in one process)'
-(cd python && .venv/bin/python -m pytest -q)
+(cd python && "$py" -m pytest -q)
 
+finish_step
 printf '\nall checks passed\n'

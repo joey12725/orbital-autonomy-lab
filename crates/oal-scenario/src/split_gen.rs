@@ -144,6 +144,15 @@ pub const PARAMS: &[(&str, &str)] = &[
     // Realized links, deadlines and the other forecasts are unchanged. Both default off.
     ("forecast_shift_ppm", "0"),
     ("forecast_omit", "false"),
+    // ----- Experiment F of protocol OAL-CPU-01: the held-out hardware family -----
+    // Every default below leaves an existing family's manifest and draws unchanged.
+    // The parent fleet file `experiments/fleet/<fleet>.toml` the fleet hardware is drawn from.
+    ("fleet", "\"mixed\""),
+    // Inclusive range of the island asset draw (`hardware = "fleet"` or `"fleet_stretched"`).
+    ("island_asset_min", "0"),
+    ("island_asset_max", "999"),
+    // Added to the far-side asset IDs 0, 7 and 113.
+    ("far_asset_offset", "0"),
 ];
 
 /// The mixed fleet's compute reserve fraction, nominal full-load draw (bus plus reference
@@ -240,13 +249,24 @@ impl Episode {
     }
 }
 
-fn fleet() -> &'static fleet_sample::Fleet {
-    static F: OnceLock<fleet_sample::Fleet> = OnceLock::new();
-    F.get_or_init(|| {
-        let path = crate::scenarios_dir().join("../experiments/fleet/mixed.toml");
-        let text = std::fs::read_to_string(&path).expect("the mixed fleet file is readable");
-        fleet_sample::Fleet::parse(&text).expect("the mixed fleet parses")
-    })
+fn fleet(name: &str) -> Result<&'static fleet_sample::Fleet, String> {
+    static F: OnceLock<std::sync::Mutex<BTreeMap<String, &'static fleet_sample::Fleet>>> =
+        OnceLock::new();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("fleet `{name}` is not a plain file stem"));
+    }
+    let mut cache = F
+        .get_or_init(Default::default)
+        .lock()
+        .expect("fleet cache lock");
+    if let Some(f) = cache.get(name) {
+        return Ok(f);
+    }
+    let path = crate::scenarios_dir().join(format!("../experiments/fleet/{name}.toml"));
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let f: &'static fleet_sample::Fleet = Box::leak(Box::new(fleet_sample::Fleet::parse(&text)?));
+    cache.insert(name.to_string(), f);
+    Ok(f)
 }
 
 fn other_role(avoid: &[&str]) -> String {
@@ -330,6 +350,13 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     }
     let mut assets: BTreeMap<String, u32> = BTreeMap::new();
     let mut svc: BTreeMap<String, i64> = BTreeMap::new();
+    let fleet_name = d.str("fleet");
+    let far_offset = d.int("far_asset_offset");
+    let far: Vec<(&str, u32)> = FAR
+        .iter()
+        .map(|(r, a)| u32::try_from(i64::from(*a) + far_offset).map(|a| (*r, a)))
+        .collect::<Result<_, _>>()
+        .map_err(|_| reject("far_asset_offset moves a far asset out of range".into()))?;
     match hardware.as_str() {
         "fixed" => {
             for (r, a) in ISLAND.iter().zip(FIXED_ISLAND) {
@@ -338,8 +365,15 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             }
         }
         "fleet" | "fleet_stretched" => {
-            let f = fleet();
-            let taken: Vec<u32> = FAR.iter().map(|(_, a)| *a).collect();
+            let f = fleet(&fleet_name).map_err(reject)?;
+            let (lo, hi) = (d.int("island_asset_min"), d.int("island_asset_max"));
+            if lo < 0 || hi < lo || hi >= i64::from(f.count()) {
+                return Err(reject(format!(
+                    "island assets {lo}-{hi} are not inside the fleet's 0-{}",
+                    f.count() - 1
+                )));
+            }
+            let taken: Vec<u32> = far.iter().map(|(_, a)| *a).collect();
             for (k, r) in ISLAND.iter().enumerate() {
                 let mut tries = 0u64;
                 let (id, payload) = loop {
@@ -347,8 +381,8 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
                         seed,
                         "island_asset",
                         k as u64 + 3 * tries,
-                        0,
-                        999,
+                        lo,
+                        hi,
                     ) as u32;
                     tries += 1;
                     if tries > 10_000 {
@@ -1011,10 +1045,10 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     .expect("write");
     writeln!(
         w,
-        "[population]\nversion = 1\nfleet = \"../experiments/fleet/mixed.toml\"\n"
+        "[population]\nversion = 1\nfleet = \"../experiments/fleet/{fleet_name}.toml\"\n"
     )
     .expect("write");
-    for (r, a) in FAR {
+    for (r, a) in &far {
         writeln!(
             w,
             "[[population.roles]]\nrole = \"{r}\"\nasset = {a}\nkind = \"compute\"\nseconds_per_job = {}\nbuffer_slots = 1\nhot_limit_mk = {hot_limit}\n",
@@ -1155,5 +1189,40 @@ mod tests {
         assert_eq!(a.exo.faults, b.exo.faults);
         assert_ne!(a.exo.schedule, b.exo.schedule);
         assert_eq!(b.cut, "uncut");
+    }
+
+    #[test]
+    fn the_held_out_fleet_draws_disjoint_assets_and_the_defaults_change_nothing() {
+        let base = "hardware = \"fleet\"\n";
+        let explicit = "hardware = \"fleet\"\nfleet = \"mixed\"\nisland_asset_min = 0\nisland_asset_max = 999\nfar_asset_offset = 0\n";
+        let held = "hardware = \"fleet\"\nfleet = \"holdout\"\nisland_asset_min = 1000\nisland_asset_max = 1999\nfar_asset_offset = 1000\n";
+        for s in crate::families::seeds(Split::Dev, 12) {
+            // Spelling out the defaults reproduces the manifest exactly.
+            let a = fam(base).episode("r", s).unwrap();
+            let b = fam(explicit).episode("r", s).unwrap();
+            assert_eq!(a.manifest, b.manifest);
+            assert!(a.roles.assets.values().all(|id| *id <= 999));
+            // The held-out family: every island and far asset in 1000-1999, the held-out
+            // fleet file, and none of a training parent's IDs.
+            let h = fam(held).episode("r", s).unwrap();
+            assert!(h.roles.assets.values().all(|id| (1000..=1999).contains(id)));
+            let pop = h.manifest.blocks["population"].as_table().unwrap();
+            assert!(pop["fleet"]
+                .as_str()
+                .unwrap()
+                .ends_with("fleet/holdout.toml"));
+            let ids: Vec<i64> = pop["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["asset"].as_integer().unwrap())
+                .filter(|id| *id < 0xF000_0000)
+                .collect();
+            assert_eq!(ids.len(), 6);
+            assert!(ids.iter().all(|id| (1000..=1999).contains(id)), "{ids:?}");
+        }
+        // A range outside the fleet is a rejection, not a panic.
+        let bad = "hardware = \"fleet\"\nisland_asset_min = 900\nisland_asset_max = 1500\n";
+        assert!(fam(bad).episode("r", 1_000_001).is_err());
     }
 }

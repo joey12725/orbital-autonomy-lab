@@ -34,7 +34,7 @@ import sys
 import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 
@@ -135,11 +135,25 @@ class Matrix:
     missing: tuple[tuple[str, str, str, int], ...]
     complete_seeds: tuple[int, ...]
     duplicates: int
+    # value() memo: the analysis asks for the same column of the same cell many times (about
+    # half of 5,076 calls at 1,024 parents repeat). Rows are never changed after
+    # build_matrix, and callers get a copy, so a cached column is always the computed one.
+    _values: dict = field(default_factory=dict, repr=False, compare=False)
+    _cells: dict = field(default_factory=dict, repr=False, compare=False)
 
     def value(self, policy: str, cond: tuple[str, str], column: str, seeds: Sequence[int]):
-        return np.array(
-            [float(self.rows[(policy, cond[0], cond[1], s)].get(column) or 0.0) for s in seeds]
-        )
+        seeds = tuple(seeds)
+        key = (policy, cond, column, seeds)
+        col = self._values.get(key)
+        if col is None:
+            cell = self._cells.get((policy, cond, seeds))
+            if cell is None:
+                f, reg = cond
+                cell = [self.rows[(policy, f, reg, s)] for s in seeds]
+                self._cells[(policy, cond, seeds)] = cell
+            col = np.array([float(r.get(column) or 0.0) for r in cell])
+            self._values[key] = col
+        return col.copy()
 
 
 def build_matrix(
@@ -355,24 +369,42 @@ def pairwise(
 ) -> dict[tuple[str, str], Diff]:
     """All pairs ``(A, B)`` with A before B in ``order``: ``D_i = 100 (S_A - S_B)``, one
     shared resample of whole parents, percentile intervals at ``conf``."""
+    return pairwise_levels(scores, order, n_resamples, seed, (conf,))[0]
+
+
+def pairwise_levels(
+    scores: Mapping[str, np.ndarray],
+    order: Sequence[str],
+    n_resamples: int,
+    seed: int,
+    confs: Sequence[float],
+) -> list[dict[tuple[str, str], Diff]]:
+    """:func:`pairwise` at each level in ``confs``, from one bootstrap. The resample depends
+    only on ``(n_resamples, seed)`` and the data, so each table equals a lone ``pairwise``
+    call at that level; drawing it once halves the cost of the adjusted and marginal pair."""
     pairs = [(a, b) for i, a in enumerate(order) for b in order[i + 1 :]]
     d = np.stack([100.0 * (scores[a] - scores[b]) for a, b in pairs], axis=1)
     boot = bootstrap_means(d, n_resamples, seed)
-    lo, hi = percentile_interval(boot, conf)
     n = d.shape[0]
-    return {
-        (a, b): Diff(
-            a,
-            b,
-            float(d[:, j].mean()),
-            float(lo[j]),
-            float(hi[j]),
-            conf,
-            n,
-            float(d[:, j].std(ddof=1)) if n > 1 else 0.0,
+    out = []
+    for conf in confs:
+        lo, hi = percentile_interval(boot, conf)
+        out.append(
+            {
+                (a, b): Diff(
+                    a,
+                    b,
+                    float(d[:, j].mean()),
+                    float(lo[j]),
+                    float(hi[j]),
+                    conf,
+                    n,
+                    float(d[:, j].std(ddof=1)) if n > 1 else 0.0,
+                )
+                for j, (a, b) in enumerate(pairs)
+            }
         )
-        for j, (a, b) in enumerate(pairs)
-    }
+    return out
 
 
 def oriented(diffs: Mapping[tuple[str, str], Diff], a: str, b: str) -> Diff:
@@ -1167,8 +1199,7 @@ def analyse(
     scores = {p: primary_scores(m, p, seeds) for p in order}
     means = {p: float(scores[p].mean()) for p in order}
     viols = {p: violations(m, p, seeds) for p in order}
-    agg = pairwise(scores, order, R, seed, conf)
-    agg95 = pairwise(scores, order, R, seed, 0.95)
+    agg, agg95 = pairwise_levels(scores, order, R, seed, (conf, 0.95))
     rule = qualification(
         agg,
         means,

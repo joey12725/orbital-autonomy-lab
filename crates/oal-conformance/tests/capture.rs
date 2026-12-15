@@ -352,14 +352,15 @@ fn core_has_no_view_or_rendering_dependency() {
 }
 
 /// The header metadata the `oal` command writes for `oal run scenarios/split24.toml
-/// --policy greedy_pull --trace DIR`.
+/// --policy greedy_pull --trace DIR`: the policy override is applied to the manifest before it
+/// is resolved, so the digests are those of the policy that ran.
 fn cli_meta() -> (oal_scenario::Loaded, TraceMeta) {
     let path = split24_path();
-    let mut loaded = oal_scenario::load(&path, &[] as &[String]).unwrap();
-    loaded.policy = oal_scenario::PolicySpec {
-        default: "greedy_pull".into(),
-        roles: Default::default(),
-    };
+    let mut m = oal_scenario::Manifest::from_path(&path).unwrap();
+    let policy = m.blocks.get_mut("policy").unwrap().as_table_mut().unwrap();
+    policy.insert("default".into(), toml::Value::String("greedy_pull".into()));
+    policy.remove("roles");
+    let loaded = m.resolve().unwrap();
     let d = &loaded.digests;
     let digests = [
         ("scenario", d.scenario),
@@ -382,10 +383,17 @@ fn cli_meta() -> (oal_scenario::Loaded, TraceMeta) {
     let meta = TraceMeta {
         manifest: "split24.toml".into(),
         policy: serde_json::to_value(&loaded.policy).unwrap(),
-        params: loaded.params.clone(),
+        params: loaded
+            .params
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+            .collect(),
+        overrides: vec![],
+        policy_override: Some("greedy_pull".into()),
         manifest_digests: digests,
         fleet: Some(fleet),
         fleet_assets: Some(count as u64),
+        notes: vec![],
     };
     (loaded, meta)
 }
@@ -617,4 +625,106 @@ fn operations_and_energy_records_export_verify_and_are_described() {
     ] {
         assert!(seen.contains(&k), "no run recorded {k:?}");
     }
+}
+
+/// The ledger's storage deltas are not a storage balance, and the trace says so (review finding
+/// trace-kinds-storage-deltas-unbalanced). On job 42 delivered through D, D committed the 300 MB
+/// input (+), freed it when its work finished (no delta), took the 60 MB result (no delta) and
+/// released it once ground had it (-): its deltas sum to input minus result although it holds
+/// nothing. kinds.json and the header state the coverage instead of leaving a reader to sum.
+/// When the kernel records result custody, this test fails and the notes must change with it.
+#[test]
+fn storage_deltas_cover_job_inputs_only_as_the_kinds_table_states() {
+    let (_, t) = record_file("job42.toml", &["hidden=receipt"], "query_first");
+    let d = t.asset_of("D").unwrap();
+    let job = t.jobs.iter().find(|j| j.id == 42).unwrap();
+    assert!(t
+        .events
+        .iter()
+        .any(|r| r.kind == RecordKind::GroundReceived && r.outcome == oal_core::Outcome::Credited));
+    let released_by_d = t
+        .events
+        .iter()
+        .any(|r| r.kind == RecordKind::CustodyReleased && r.actor == Some(d));
+    assert!(released_by_d, "D hands the result on");
+    let sum: i64 = t
+        .events
+        .iter()
+        .filter(|r| r.actor == Some(d))
+        .map(|r| r.delta.storage)
+        .sum();
+    assert_eq!(sum, job.input_bytes as i64 - job.result_bytes as i64);
+    assert_ne!(
+        sum, 0,
+        "D's deltas would balance if result custody were recorded"
+    );
+
+    let row = |name: &str| t.kinds.iter().find(|k| k.name == name).unwrap().clone();
+    for name in ["custody_released", "job_released", "input_committed"] {
+        assert!(row(name).delta.contains("cover job inputs only"), "{name}");
+    }
+    assert!(row("custody_released")
+        .description
+        .contains("not give occupancy"));
+    assert!(row("work_finished").delta.contains("no storage delta"));
+    assert!(row("result_received")
+        .delta
+        .contains("not recorded as storage"));
+    assert!(t
+        .header
+        .notes
+        .iter()
+        .any(|n| n == trace::STORAGE_DELTA_NOTE));
+}
+
+/// A withdrawn message ends at its withdrawal (review finding trace-unclosed-spans-drawn-wrong).
+/// No committed scenario withdraws a message, so job 42's lost receipt (D to E at 26:00) is
+/// relabelled `msg_withdrawn`, as the kernel records a queued message taken off its link. The
+/// window export must end the span there with fate `withdrawn` and draw nothing for it: the
+/// renderer has no symbol for a withdrawal, and drawing it in flight to the window's end would
+/// show bytes that never arrived as still travelling.
+#[test]
+fn a_withdrawn_message_ends_withdrawn_and_is_not_drawn_in_flight() {
+    let (_, mut t) = record_file("job42.toml", &["hidden=receipt"], "trust");
+    let (d, e) = (t.asset_of("D").unwrap(), t.asset_of("E").unwrap());
+    let lost = t
+        .events
+        .iter()
+        .position(|r| r.kind == RecordKind::MsgLost && r.actor == Some(d) && r.peer == Some(e))
+        .expect("D's receipt to E is lost");
+    let at = t.events[lost].time;
+    assert_eq!(at.0, 26 * 60_000_000);
+    let req = WindowRequest {
+        from: oal_contract::Time::secs(15 * 60),
+        to: oal_contract::Time::secs(30 * 60),
+        actors: vec!["D".into(), "E".into()],
+    };
+    let note = |w: &trace::Window| {
+        w.link_notes
+            .iter()
+            .chain(&w.omitted_links)
+            .find(|n| {
+                n.sender == "D" && n.receiver == "E" && n.start_us <= at.0 && n.end_us == Some(at.0)
+            })
+            .cloned()
+    };
+    let before = trace::window(&t, &req).unwrap();
+    assert_eq!(note(&before).unwrap().fate, "lost");
+    t.events[lost].kind = RecordKind::MsgWithdrawn;
+    t.events[lost].observers = vec![d];
+    let w = trace::window(&t, &req).unwrap();
+    let n = note(&w).expect("the span ends at the withdrawal");
+    assert_eq!(n.fate, "withdrawn");
+    assert!(n
+        .reason
+        .as_deref()
+        .unwrap()
+        .contains("withdrawn before it finished"));
+    assert!(w.omitted_links.iter().any(|o| o.fate == "withdrawn"));
+    assert!(!w.link_notes.iter().any(|o| o.fate == "withdrawn"
+        || o.fate == "in_flight"
+            && o.sender == "D"
+            && o.receiver == "E"
+            && o.start_us <= at.0
+            && o.end_us.is_none()));
 }

@@ -1,0 +1,570 @@
+"""Experiment F scoring, fixed before any model is trained (OAL-CPU-01 section 7 as amended by
+the author's F rulings of 14 December 2026, "Add to §7 before the CPU gate").
+
+Everything here is a function of the frozen corpus (`rows.jsonl` of a run directory) and, for a
+model, of an answers file. No model is needed to compute the baseline table.
+
+    python -m oal.program.f_score baselines RUN_DIR [--out FILE] [--unseal]
+    python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME [--out FILE]
+
+Definitions (binding text in the ruling):
+
+- M is the valid menu, O the outcome-optimal set (step-4 survivors), r the stratum rule's own
+  choice. A row is *decisive* when O is a proper subset of M and *rule-out* when r is not in O.
+  Reported for the development, test and hardware-holdout splits separately, each on all rows,
+  decisive rows and rule-out rows, with row and parent counts.
+- Strict accuracy: the answer is the selected ID. Set accuracy: the answer is in O. Indicators
+  are averaged equally over rows (and over training seeds within a decision first).
+- Share and focal-receipt regret: the best step-1 survivor's four-fork mean for that metric
+  minus the chosen action's mean (receipt uses its own maximum irrespective of share). An unsafe
+  choice (a candidate with a hard violation) keeps its observed means and is flagged. A missing
+  or invalid choice is a miss for accuracy and makes regret unavailable.
+- Four baselines: the unweighted training-majority target action type (lexical tie-break),
+  always `run_local`, r, and the exact uniform expectation over M. A constant type takes the
+  lowest matching ID, else the lowest valid ID.
+- Interval: whole test parents resampled with replacement within strata (all paired rows kept),
+  50,000 draws, PCG64 seed 20261214; each draw recomputes the decisive-row means and subtracts
+  the highest of the four baseline means; the 2.5th and 97.5th percentiles are the 95% interval.
+- A model is called better than the rule *on decisive offline test choices* only if that
+  advantage's lower bound is strictly above zero, its all-test mean share regret is no greater
+  than the rule's, it has zero hard violations and no primary prediction is missing or invalid.
+
+The audit seals the baseline table (`sealed/baselines.json`, hash in freeze.json) and releases
+only the rental gates' pass/fail. A production table is printed only with `--unseal`, which
+records the unsealing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+SCORE_SCHEMA = "oal.f.score/1"
+BASELINES = ("majority", "run_local", "rule", "uniform")
+SUBSETS = ("all", "decisive", "rule_out")
+REPORT_SPLITS = ("dev", "test", "holdout-hardware")
+
+
+def action_type(entry: dict) -> str:
+    a = entry["action"]
+    return a if isinstance(a, str) else next(iter(a))
+
+
+def _mean(xs) -> float:
+    return math.fsum(float(x) for x in xs) / len(xs)
+
+
+class Row:
+    """The facts of one corpus row the scores need."""
+
+    def __init__(self, row: dict):
+        fork = row["fork"]
+        lab = fork["label"]
+        self.example_id = f"{row['parent']}:{row['episode']}:{row['decision']}:{row['teacher']}"
+        self.parent = row["parent"]
+        self.stratum = row["stratum"]
+        self.family = row["family"]
+        self.split = fork["audit"]["split"]
+        self.menu = [int(c["id"]) for c in row["local"]["candidates"]]
+        self.types = {int(c["id"]): action_type(c) for c in row["local"]["candidates"]}
+        self.target = int(row["target"])
+        self.optimal = set(lab["optimal"])
+        self.rule = int(fork["rule_action"])
+        self.decided_by = lab["decided_by"]
+        self.bytes_excess = int(lab["bytes_excess"])
+        self.unsafe = {int(c["id"]) for c in fork["candidates"] if any(c["violation"])}
+        self.share = {int(c["id"]): _mean(c["share"]) for c in fork["candidates"]}
+        self.receipt = {int(c["id"]): _mean(c["receipt"]) for c in fork["candidates"]}
+        safe = [c for c in self.menu if c not in self.unsafe]
+        self.best_share = max(self.share[c] for c in safe)
+        self.best_receipt = max(self.receipt[c] for c in safe)
+        self.decisive = len(self.optimal) < len(self.menu)
+        self.rule_out = self.rule not in self.optimal
+        self.fully_tied = self.optimal == set(self.menu)
+        self.stochastic = bool(fork["audit"]["salt_changed_episode"])
+        self.candidates = fork["candidates"]
+        self.tolerance = fork.get("tie_tolerance", 1e-9)
+
+    def subset(self, name: str) -> bool:
+        return (
+            name == "all"
+            or (name == "decisive" and self.decisive)
+            or (name == "rule_out" and self.rule_out)
+        )
+
+    def lowest_of_type(self, t: str) -> int:
+        return next((c for c in self.menu if self.types[c] == t), self.menu[0])
+
+
+def load_rows(run_dir: Path) -> list[Row]:
+    with open(Path(run_dir) / "rows.jsonl", encoding="utf-8") as f:
+        return [Row(json.loads(line)) for line in f if line.strip()]
+
+
+def training_majority(rows: list[Row]) -> str:
+    """The most frequent target action type among training rows, unweighted; ties broken
+    lexically."""
+    c = Counter(r.types[r.target] for r in rows if r.split == "train" and r.target in r.types)
+    if not c:
+        raise ValueError("no training rows: the majority baseline is undefined")
+    return min(c, key=lambda t: (-c[t], t))
+
+
+# ----------------------------------------------------------------------------
+# Per-row outcomes of one choice (or the uniform expectation)
+# ----------------------------------------------------------------------------
+
+
+def _choice_outcome(r: Row, a: Any) -> dict:
+    """Indicators and regrets of answer `a` on row `r`. None or an ID outside M is a miss with
+    unavailable regret."""
+    if a is None or type(a) is not int or a not in r.menu:
+        return {
+            "strict": 0.0,
+            "set": 0.0,
+            "rule_agree": 0.0,
+            "share_regret": None,
+            "receipt_regret": None,
+            "unsafe": 0.0,
+            "missing": 1.0 if a is None else 0.0,
+            "invalid": 0.0 if a is None else 1.0,
+        }
+    return {
+        "strict": float(a == r.target),
+        "set": float(a in r.optimal),
+        "rule_agree": float(a == r.rule),
+        "share_regret": r.best_share - r.share[a],
+        "receipt_regret": r.best_receipt - r.receipt[a],
+        "unsafe": float(a in r.unsafe),
+        "missing": 0.0,
+        "invalid": 0.0,
+    }
+
+
+def _uniform_outcome(r: Row) -> dict:
+    n = len(r.menu)
+    return {
+        "strict": 1.0 / n,
+        "set": len(r.optimal) / n,
+        "rule_agree": 1.0 / n,
+        "share_regret": r.best_share - _mean([r.share[c] for c in r.menu]),
+        "receipt_regret": r.best_receipt - _mean([r.receipt[c] for c in r.menu]),
+        "unsafe": len(r.unsafe) / n,
+        "missing": 0.0,
+        "invalid": 0.0,
+    }
+
+
+def _avg_outcomes(outs: list[dict]) -> dict:
+    """Average several seeds' outcomes of one decision; a regret is unavailable if any seed's
+    is."""
+    res = {}
+    for k in outs[0]:
+        vals = [o[k] for o in outs]
+        res[k] = None if any(v is None for v in vals) else _mean(vals)
+    return res
+
+
+def baseline_outcomes(rows: list[Row], majority: str) -> dict[str, list[dict]]:
+    return {
+        "majority": [_choice_outcome(r, r.lowest_of_type(majority)) for r in rows],
+        "run_local": [_choice_outcome(r, r.lowest_of_type("run_local")) for r in rows],
+        "rule": [_choice_outcome(r, r.rule) for r in rows],
+        "uniform": [_uniform_outcome(r) for r in rows],
+    }
+
+
+def summarize(rows: list[Row], outs: list[dict]) -> dict:
+    """Means of every metric over the given rows (regret over rows where it is available)."""
+    n = len(rows)
+    if n == 0:
+        return {"rows": 0, "parents": 0}
+    out = {"rows": n, "parents": len({r.parent for r in rows})}
+    for k in ("strict", "set", "rule_agree"):
+        out[k] = _mean([o[k] for o in outs])
+    for k in ("share_regret", "receipt_regret"):
+        vals = [o[k] for o in outs if o[k] is not None]
+        out[k] = _mean(vals) if vals else None
+        out[f"{k}_unavailable"] = sum(o[k] is None for o in outs)
+    out["unsafe"] = math.fsum(o["unsafe"] for o in outs)
+    out["missing"] = math.fsum(o["missing"] for o in outs)
+    out["invalid"] = math.fsum(o["invalid"] for o in outs)
+    return out
+
+
+def table(rows: list[Row], predictors: dict[str, list[dict]]) -> dict:
+    """{split: {subset: {predictor: summary}}} over the reporting splits."""
+    res: dict[str, dict] = {}
+    for split in REPORT_SPLITS:
+        idx = [i for i, r in enumerate(rows) if r.split == split]
+        res[split] = {}
+        for sub in SUBSETS:
+            sel = [i for i in idx if rows[i].subset(sub)]
+            res[split][sub] = {
+                name: summarize([rows[i] for i in sel], [outs[i] for i in sel])
+                for name, outs in predictors.items()
+            }
+    return res
+
+
+# ----------------------------------------------------------------------------
+# Teacher tie report and the rental gates
+# ----------------------------------------------------------------------------
+
+
+def _optimal_on(c_list: list[dict], sl: slice, tol: float) -> set[int]:
+    from oal.ranker.demonstrations import fork_v1_label
+
+    cut = [
+        {k: (v[sl] if isinstance(v, list) else v) for k, v in c.items() if k != "mean"}
+        for c in c_list
+    ]
+    lab = fork_v1_label(cut, tol)
+    return set() if lab is None else set(lab["optimal"])
+
+
+def tie_report(rows: list[Row]) -> dict:
+    """Fully tied (O = M), index-decided and rule-out rates, the nominal-byte cost of rule
+    preference, and among four-salt decisive rows of stochastic parents how often O differs
+    between salts 1-2 and 3-4, by family."""
+    by_split: dict[str, dict] = {}
+    for split in ("all", *sorted({r.split for r in rows})):
+        rs = [r for r in rows if split == "all" or r.split == split]
+        if not rs:
+            continue
+        by_split[split] = {
+            "rows": len(rs),
+            "parents": len({r.parent for r in rs}),
+            "fully_tied": _mean([r.fully_tied for r in rs]),
+            "index_decided": _mean([r.decided_by == "index" for r in rs]),
+            "rule_out": _mean([r.rule_out for r in rs]),
+            "decisive": _mean([r.decisive for r in rs]),
+            "decisive_rows": sum(r.decisive for r in rs),
+            "rule_out_rows": sum(r.rule_out for r in rs),
+            "decided_by": dict(Counter(r.decided_by for r in rs)),
+            "rule_adds_bytes": _mean([r.decided_by == "rule" and r.bytes_excess > 0 for r in rs]),
+            "mean_bytes_excess": _mean([r.bytes_excess for r in rs]),
+            "target_action_type": dict(Counter(r.types[r.target] for r in rs)),
+        }
+    stochastic_parents = {r.parent for r in rows if r.stochastic}
+    flips: dict[str, list[bool]] = defaultdict(list)
+    for r in rows:
+        if r.parent in stochastic_parents and r.decisive:
+            a = _optimal_on(r.candidates, slice(0, 2), r.tolerance)
+            b = _optimal_on(r.candidates, slice(2, 4), r.tolerance)
+            flips[r.family].append(a != b)
+    return {
+        "by_split": by_split,
+        "salt_block_flip": {
+            "definition": "decisive (four-salt) rows of parents where a salt changed some "
+            "continuation; O recomputed on salts 1-2 and on 3-4; a two-salt diagnostic, not the "
+            "four-salt block comparison of the design study",
+            "by_family": {
+                f: {"rows": len(v), "differ": _mean(v)} for f, v in sorted(flips.items())
+            },
+        },
+    }
+
+
+def rental_gates(rows: list[Row], cfg: dict, tier: str) -> dict:
+    """The four corpus gates of the ruling plus the tier, each pass/fail with its value."""
+    g = cfg["rental_gates"]
+    n = len(rows)
+    index_share = _mean([r.decided_by == "index" for r in rows]) if n else None
+    types = Counter(r.types[r.target] for r in rows)
+    largest = max(types.values()) / n if n else None
+    test = [r for r in rows if r.split == "test"]
+    dec = sum(r.decisive for r in test)
+    ro = sum(r.rule_out for r in test)
+    checks = {
+        "tier": {"value": tier, "required": g["tier"], "pass": tier == g["tier"]},
+        "accepted_rows": {
+            "value": n,
+            "required": g["accepted_rows"],
+            "pass": n == g["accepted_rows"],
+        },
+        "index_decided_share": {
+            "value": index_share,
+            "max": g["max_index_decided_share"],
+            "pass": index_share is not None and index_share <= g["max_index_decided_share"],
+        },
+        "largest_action_type_share": {
+            "value": largest,
+            "max": g["max_largest_action_type_share"],
+            "pass": largest is not None and largest <= g["max_largest_action_type_share"],
+        },
+        "test_rows": {
+            "value": len(test),
+            "required": g["test_rows"],
+            "pass": len(test) == g["test_rows"],
+        },
+        "test_decisive": {
+            "value": dec,
+            "min": g["min_test_decisive"],
+            "pass": dec >= g["min_test_decisive"],
+        },
+        "test_rule_out": {
+            "value": ro,
+            "min": g["min_test_rule_out"],
+            "pass": ro >= g["min_test_rule_out"],
+        },
+    }
+    return {"checks": checks, "pass": all(c["pass"] for c in checks.values())}
+
+
+# ----------------------------------------------------------------------------
+# Baselines and model scoring
+# ----------------------------------------------------------------------------
+
+
+def baseline_table(run_dir: Path) -> dict:
+    rows = load_rows(run_dir)
+    majority = training_majority(rows)
+    return {
+        "schema": SCORE_SCHEMA,
+        "evidence": "simulated",
+        "majority_type": majority,
+        "table": table(rows, baseline_outcomes(rows, majority)),
+        "ties": tie_report(rows),
+    }
+
+
+def read_answers(path: Path) -> dict[str, list[Any]]:
+    """{example_id: [answer per seed]} from JSONL lines {"example_id", "answer", "seed"?}."""
+    out: dict[str, dict[Any, Any]] = defaultdict(dict)
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            d = json.loads(line)
+            seed = d.get("seed", 0)
+            if seed in out[d["example_id"]]:
+                raise ValueError(f"{d['example_id']}: seed {seed} answered twice")
+            out[d["example_id"]][seed] = d.get("answer")
+    return {k: [v[s] for s in sorted(v, key=str)] for k, v in out.items()}
+
+
+def cluster_bootstrap(
+    rows: list[Row],
+    values: dict[str, np.ndarray],
+    model: str,
+    baselines: tuple[str, ...],
+    draws: int,
+    seed: int,
+) -> dict:
+    """Paired whole-parent bootstrap within strata of (model decisive set accuracy) minus (the
+    highest baseline decisive set accuracy), recomputed per draw. `values[name]` holds each
+    row's set indicator; only decisive rows enter the means."""
+    names = [model, *baselines]
+    parents = sorted({r.parent for r in rows}, key=lambda p: (len(p), p))
+    pidx = {p: i for i, p in enumerate(parents)}
+    sums = np.zeros((len(parents), len(names)))
+    counts = np.zeros(len(parents))
+    stratum_of: dict[str, str] = {}
+    for i, r in enumerate(rows):
+        stratum_of[r.parent] = r.stratum
+        if r.decisive:
+            j = pidx[r.parent]
+            counts[j] += 1
+            sums[j] += [values[n][i] for n in names]
+    rng = np.random.Generator(np.random.PCG64(seed))
+    num = np.zeros((draws, len(names)))
+    den = np.zeros(draws)
+    for s in sorted(set(stratum_of.values())):
+        members = np.array([pidx[p] for p in parents if stratum_of[p] == s])
+        k = len(members)
+        pick = rng.integers(0, k, size=(draws, k))
+        w = np.zeros((draws, k))
+        np.add.at(w, (np.arange(draws)[:, None], pick), 1.0)
+        num += w @ sums[members]
+        den += w @ counts[members]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        means = num / den[:, None]
+    diff = means[:, 0] - means[:, 1:].max(axis=1)
+    empty = int(np.isnan(diff).sum())
+    point_means = sums.sum(0) / counts.sum() if counts.sum() else np.full(len(names), np.nan)
+    point = float(point_means[0] - point_means[1:].max()) if counts.sum() else None
+    lo, hi = (
+        (float(np.nanpercentile(diff, 2.5)), float(np.nanpercentile(diff, 97.5)))
+        if counts.sum()
+        else (None, None)
+    )
+    return {
+        "decisive_rows": int(counts.sum()),
+        "parents": len(parents),
+        "point": point,
+        "lower": lo,
+        "upper": hi,
+        "empty_draws": empty,
+        "draws": draws,
+        "seed": seed,
+        "rng": "PCG64",
+        "best_baseline_point": names[1 + int(np.argmax(point_means[1:]))] if counts.sum() else None,
+    }
+
+
+def score_answers(run_dir: Path, answers: dict[str, list[Any]], model: str, cfg: dict) -> dict:
+    """The model's rows in the same table as the baselines, its seed summaries, the paired
+    interval on decisive test rows and the prespecified verdict."""
+    rows = load_rows(run_dir)
+    majority = training_majority(rows)
+    base = baseline_outcomes(rows, majority)
+    outs = []
+    per_seed: dict[int, list[dict]] = defaultdict(list)
+    for r in rows:
+        ans = answers.get(r.example_id)
+        if not ans:
+            ans = [None]
+        seed_outs = [_choice_outcome(r, a) for a in ans]
+        for k, o in enumerate(seed_outs):
+            per_seed[k].append(o)
+        outs.append(_avg_outcomes(seed_outs))
+    predictors = {model: outs, **base}
+    tab = table(rows, predictors)
+    test_idx = [i for i, r in enumerate(rows) if r.split == "test"]
+    test_rows = [rows[i] for i in test_idx]
+    values = {name: np.array([predictors[name][i]["set"] for i in test_idx]) for name in predictors}
+    sc = cfg["scoring"]
+    interval = cluster_bootstrap(
+        test_rows, values, model, BASELINES, int(sc["draws"]), int(sc["seed"])
+    )
+    test_all = tab["test"]["all"]
+    m, rule = test_all[model], test_all["rule"]
+    primary_bad = m.get("missing", 0) + m.get("invalid", 0)
+    reasons = []
+    if interval["decisive_rows"] == 0:
+        reasons.append("no decisive test rows: no verdict")
+    elif not (interval["lower"] is not None and interval["lower"] > 0):
+        reasons.append("decisive set-accuracy advantage over the best baseline: lower bound <= 0")
+    if primary_bad:
+        reasons.append(f"{int(primary_bad)} test predictions missing or invalid")
+    if m.get("unsafe", 0) > 0:
+        reasons.append("a test choice incurs a hard violation")
+    if m.get("share_regret") is None or rule.get("share_regret") is None:
+        reasons.append("all-test share regret unavailable")
+    elif m["share_regret"] > rule["share_regret"]:
+        reasons.append("all-test mean share regret is higher than the rule's")
+    seeds = {
+        str(k): summarize(
+            [rows[i] for i in test_idx if rows[i].decisive],
+            [v[i] for i in test_idx if rows[i].decisive],
+        )
+        for k, v in per_seed.items()
+    }
+    return {
+        "schema": SCORE_SCHEMA,
+        "evidence": "simulated",
+        "model": model,
+        "majority_type": majority,
+        "table": tab,
+        "seed_summaries_decisive_test": seeds,
+        "decisive_test_advantage": interval,
+        "better_than_rule_on_decisive_offline_test_choices": not reasons,
+        "reasons": reasons,
+        "scope": "offline choice quality only; neither the five-point service threshold of "
+        "section 1.4 nor a freshness mechanism; a failed comparison cannot establish equivalence",
+    }
+
+
+# ----------------------------------------------------------------------------
+# Sealing and rendering
+# ----------------------------------------------------------------------------
+
+
+def seal(run_dir: Path) -> dict:
+    """Write the baseline table to sealed/baselines.json; return its hash only."""
+    doc = baseline_table(run_dir)
+    d = Path(run_dir) / "sealed"
+    d.mkdir(exist_ok=True)
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    (d / "baselines.json").write_text(text)
+    return {"path": "sealed/baselines.json", "sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def _fmt(v: Any, pct: bool = False) -> str:
+    if v is None:
+        return "–"
+    if isinstance(v, float):
+        return f"{100 * v:.1f}%" if pct else f"{v:.4f}"
+    return str(v)
+
+
+def markdown(doc: dict) -> str:
+    """The table as markdown: one block per split and subset."""
+    lines = []
+    for split, subs in doc["table"].items():
+        for sub, preds in subs.items():
+            first = next(iter(preds.values()))
+            if not first.get("rows"):
+                lines.append(f"**{split} / {sub}**: no rows\n")
+                continue
+            lines.append(
+                f"**{split} / {sub}** ({first['rows']} rows, {first['parents']} parents)\n"
+            )
+            lines.append(
+                "| predictor | strict | set | share regret | receipt regret | rule agreement | unsafe |"
+            )
+            lines.append("|---|---:|---:|---:|---:|---:|---:|")
+            for name, s in preds.items():
+                lines.append(
+                    f"| {name} | {_fmt(s['strict'], True)} | {_fmt(s['set'], True)} | "
+                    f"{_fmt(s['share_regret'])} | {_fmt(s['receipt_regret'])} | "
+                    f"{_fmt(s['rule_agree'], True)} | {_fmt(s['unsafe'])} |"
+                )
+            lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    from oal.program import f_corpus as F
+
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    b = sub.add_parser("baselines", help="the four-baseline table of a frozen corpus")
+    b.add_argument("dir", type=Path)
+    b.add_argument("--out", type=Path, default=None)
+    b.add_argument("--markdown", action="store_true")
+    b.add_argument("--unseal", action="store_true", help="required for a production corpus")
+    s = sub.add_parser("score", help="score a model's answers file")
+    s.add_argument("dir", type=Path)
+    s.add_argument("answers", type=Path)
+    s.add_argument("--model", required=True)
+    s.add_argument("--out", type=Path, default=None)
+    s.add_argument("--config", type=Path, default=F.CONFIG)
+    args = ap.parse_args(argv)
+    info = json.loads((args.dir / "run.json").read_text())
+    if args.cmd == "baselines":
+        if info["profile"] == "production":
+            if not args.unseal:
+                print(
+                    "production baseline table is sealed until model lock (--unseal)",
+                    file=sys.stderr,
+                )
+                return 2
+            rec = {"unsealed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            (args.dir / "sealed").mkdir(exist_ok=True)
+            with open(args.dir / "sealed" / "unsealed.jsonl", "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        doc = baseline_table(args.dir)
+    else:
+        cfg = F.load_config(args.config)
+        doc = score_answers(args.dir, read_answers(args.answers), args.model, cfg)
+    text = markdown(doc) if getattr(args, "markdown", False) else json.dumps(doc, indent=2)
+    if args.out:
+        args.out.write_text(text + "\n")
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

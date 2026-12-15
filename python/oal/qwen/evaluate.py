@@ -26,7 +26,7 @@ from pathlib import Path
 
 from oal.qwen import config as qconfig
 from oal.qwen.dataset import load_split
-from oal.qwen.render import OK, parse_action
+from oal.qwen.render import OK, menu_ids, parse_action
 from oal.qwen.train_lora import (
     end_of_turn_ids,
     load_base,
@@ -144,7 +144,7 @@ def evaluate(
             partial = True
             break
         rec = {"example_id": row["_example_id"], "target": row["target"]}
-        ids = [m["id"] for m in row["local"]["menu"]]
+        ids = list(menu_ids(row["local"]))
         if "constrained" in modes:
             t0 = time.perf_counter()
             prompt = prompt_ids(tok, row["local"], cfg)

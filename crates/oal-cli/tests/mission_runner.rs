@@ -1,6 +1,7 @@
 //! The Experiment E runner (`oal-mission run`) on the hand-checkable small parent: rows do not
-//! depend on the worker count, a rerun resumes without repeating work, and held-out seeds need
-//! `--scored`.
+//! depend on the worker count, a rerun resumes without repeating work, a resume refuses rows of
+//! another run, placement needs the frozen R*, memory admission refuses a budget that cannot
+//! hold an arm, and held-out seeds need `--scored` with one tier of the drop order.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -56,46 +57,6 @@ fn rows_do_not_depend_on_the_worker_count_and_a_rerun_resumes() {
     // Resume: nothing left to run, nothing appended.
     run(&a, 2);
     assert_eq!(rows(&a), ra);
-    // Each invocation is recorded with its start and stop times.
-    let m: Value =
-        serde_json::from_str(&std::fs::read_to_string(a.join("run.json")).unwrap()).unwrap();
-    let inv = m["invocations"].as_array().unwrap();
-    assert_eq!(inv.len(), 2);
-    assert!(inv
-        .iter()
-        .all(|i| i["start_utc"].is_string() && i["stop_utc"].is_string()));
-    // A row or a warm-up attempt written by another run is refused, and nothing is appended.
-    assert!(ra.iter().all(|r| r["run_fingerprint"].is_string()));
-    for file in ["rows.jsonl", "attempts.jsonl"] {
-        let path = a.join(file);
-        let text = std::fs::read_to_string(&path).unwrap();
-        let first = text.lines().next().unwrap();
-        let fp = if file == "rows.jsonl" {
-            serde_json::from_str::<Value>(first).unwrap()["run_fingerprint"].clone()
-        } else {
-            serde_json::from_str::<Value>(first).unwrap()["row"]["run_fingerprint"].clone()
-        };
-        let fp = fp.as_str().unwrap().to_string();
-        let tampered = text.replacen(&fp, &"0".repeat(fp.len()), 1);
-        std::fs::write(&path, &tampered).unwrap();
-        let o = Command::new(bin())
-            .args(["run", "--seeds", "1,2,3", "--arms", "all", "--workers", "1"])
-            .arg("--config")
-            .arg(small())
-            .arg("--out")
-            .arg(&a)
-            .output()
-            .unwrap();
-        assert!(!o.status.success());
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(
-            err.contains("Refusing to resume") && err.contains(file),
-            "{err}"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), tampered);
-        std::fs::write(&path, &text).unwrap();
-    }
-    assert_eq!(rows(&a), ra);
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
@@ -112,20 +73,164 @@ fn held_out_seeds_need_the_scored_flag() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("--scored"), "{err}");
     assert!(!out.join("rows.jsonl").exists());
-    // A scored run refuses any configuration override.
+    // A scored run refuses any configuration override, and an arm selection that is not one
+    // of the drop order's tiers.
+    let small_cfg = small();
+    for extra in [
+        vec!["--config", small_cfg.to_str().unwrap()],
+        vec!["--arms", "E1-nominal-1.00"],
+        vec!["--arms", "E1-nominal-1.25,E1-tight-1.25"],
+    ] {
+        let o = Command::new(bin())
+            .args(["run", "--seeds", "eval", "--scored", "--out"])
+            .arg(&out)
+            .args(&extra)
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "{extra:?}");
+        assert!(!out.join("rows.jsonl").exists());
+    }
+    // There is no warm-up override at all: a shortened warm-up cannot be asked for.
     let o = Command::new(bin())
-        .args([
-            "run",
-            "--seeds",
-            "eval",
-            "--scored",
-            "--warm-cycles",
-            "8",
-            "--out",
-        ])
+        .args(["run", "--seeds", "1", "--warm-cycles", "8", "--out"])
         .arg(&out)
         .output()
         .unwrap();
     assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown option"));
+}
+
+fn run_with(out: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(bin())
+        .args(["run", "--seeds", "1", "--workers", "1", "--config"])
+        .arg(small())
+        .arg("--out")
+        .arg(out)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn every_row_carries_the_run_fingerprint_and_a_resume_refuses_another_run() {
+    let out = out_dir("fingerprint");
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rs = rows(&out);
+    assert_eq!(rs.len(), 2);
+    let run: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    for r in &rs {
+        let fp = &r["fingerprint"];
+        assert_eq!(fp, &run["fingerprint"]);
+        for k in [
+            "revision",
+            "binary_digest",
+            "config_digest",
+            "schema_digest",
+            "policy_digest",
+            "rstar_file_digest",
+        ] {
+            assert!(fp[k].as_str().is_some_and(|s| !s.is_empty()), "{k}");
+        }
+        assert!(fp["tree_dirty"].is_boolean());
+        assert!(r["scenario_digest"].as_str().is_some());
+        assert_eq!(r["placement"], fp["placement"]);
+    }
+    // The first arm ran alone and its own peak memory was measured.
+    let timing = std::fs::read_to_string(out.join("timing.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(timing.lines().next().unwrap()).unwrap();
+    assert!(first["solo_peak_rss_mib"].as_f64().is_some());
+    // Another selection in the same directory is refused.
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("selection"));
+    // A row from another build (here: another revision) is refused, naming the field.
+    let text = std::fs::read_to_string(out.join("rows.jsonl")).unwrap();
+    let mut lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines[1]["fingerprint"]["revision"] = Value::from("0000000");
+    let forged: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    std::fs::write(out.join("rows.jsonl"), &forged).unwrap();
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("different run") && err.contains("revision"),
+        "{err}"
+    );
+    // So is a row whose world is not the one this build generates.
+    lines[1]["fingerprint"] = lines[0]["fingerprint"].clone();
+    lines[1]["scenario_digest"] = Value::from("00");
+    let forged: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    std::fs::write(out.join("rows.jsonl"), &forged).unwrap();
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("scenario digest"));
+    // A torn line is not silently skipped.
+    std::fs::write(out.join("rows.jsonl"), &text[..text.len() / 2]).unwrap();
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("not a row"));
+    // The untouched rows resume with nothing to do.
+    std::fs::write(out.join("rows.jsonl"), &text).unwrap();
+    let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(rows(&out), rs);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn placement_is_the_frozen_rule_with_no_fallback() {
+    let out = out_dir("frozen");
+    std::fs::create_dir_all(&out).unwrap();
+    let missing = out.join("absent.json");
+    let o = run_with(&out, &["--frozen", missing.to_str().unwrap()]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no default rule"));
+    let spec_only = out.join("spec.json");
+    std::fs::write(
+        &spec_only,
+        r#"{"schema": "oal.program.a.rstar/1", "spec": "greedy_pull"}"#,
+    )
+    .unwrap();
+    let o = run_with(&out, &["--frozen", spec_only.to_str().unwrap()]);
+    assert!(!o.status.success());
+    assert!(
+        !out.join("rows.jsonl").exists(),
+        "no row under an unfrozen rule"
+    );
+    // A frozen record with a parameterised rule is used verbatim.
+    let spec = "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]";
+    let good = out.join("rstar.json");
+    std::fs::write(
+        &good,
+        format!(r#"{{"schema": "oal.program.a.rstar/1", "rstar": "{spec}"}}"#),
+    )
+    .unwrap();
+    let o = run_with(
+        &out,
+        &[
+            "--frozen",
+            good.to_str().unwrap(),
+            "--arms",
+            "E2-nominal-1.00",
+        ],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rs = rows(&out);
+    assert_eq!(rs[0]["placement"], spec);
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+#[test]
+fn a_memory_budget_that_cannot_hold_an_arm_is_refused() {
+    let out = out_dir("memory");
+    let o = run_with(&out, &["--max-rss-gb", "0.001"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("memory budget"));
     assert!(!out.join("rows.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&out);
 }

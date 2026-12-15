@@ -364,3 +364,98 @@ fn hidden_truth_on_the_island_is_invisible_until_information_can_arrive() {
     assert_eq!(receipt.saturating_since(sent), Dur::secs(20));
     blind_until("dropped receipt", &slow, &dropped, sent, receipt, 3);
 }
+
+/// Hidden activity on a node with no link to another leaves that node's records and heat store
+/// bit-identical, even on a throttle crossing 0.5 µK deep where the last bits of the `f64`
+/// state decide the microsecond. A node's stores are settled only at its own events, so the
+/// other node's events cannot subdivide its closed-form heat steps. Synthetic values: A draws
+/// cooling plus 1 mW (`T_inf` 0.5 µK above the hot limit, `τ` = 1000 s); B runs a stream of
+/// short jobs.
+#[test]
+fn an_unlinked_nodes_activity_never_reaches_a_heat_store() {
+    use oal_core::{Constraint, NodeEnergy, ThermalParams, Treatments};
+    let build = |with_b: bool| {
+        let h = Time::secs(30_000);
+        let mut b = Builder::new("heat-isolation", h);
+        b.compute(1, "A", 60, 1, 1).compute(2, "B", 60, 1, 1);
+        b.job(1, 1, Time::ZERO, h, 1_000, 1_000);
+        let mut id = 2;
+        if with_b {
+            let mut t = 0i64;
+            while t < 29_000 {
+                t += 1 + (id * 7_919 % 23) as i64;
+                b.job(id, 2, Time::secs(t), h, 1_000, 1_000);
+                id += 1;
+            }
+        }
+        let mut sc = b.build();
+        sc.jobs[0].work *= 1_000;
+        sc.treatments = Treatments {
+            power: Constraint::Unconstrained,
+            thermal: Constraint::Modelled,
+        };
+        for n in &mut sc.nodes {
+            let hw = &mut n.hardware;
+            hw.bus_mw = 10_000_000;
+            hw.cooling_mw = 160_000_000;
+            hw.payload_mw = 150_000_001;
+            hw.hot_limit_mk = 330_000;
+            sc.energy.nodes.push(NodeEnergy {
+                asset: n.asset,
+                power: None,
+                thermal: Some(ThermalParams {
+                    heat_capacity_j_per_k: 2_000_000,
+                    sink_mk: 250_000,
+                    hot_mk: 330_000,
+                    recover_mk: 320_000,
+                    crit_mk: 345_000,
+                    initial_mk: 293_150,
+                    external_mw: 0,
+                    throttle_ppm: 500_000,
+                }),
+            });
+        }
+        sc
+    };
+    let run = |sc: &Scenario| {
+        let mut e = Engine::new(sc, 7, Capture::Off).unwrap();
+        e.run(|_| {
+            Box::new(FnPolicy(|r: &LocalRecord| {
+                r.candidates
+                    .iter()
+                    .find(|c| c.action == Action::RunLocal)
+                    .map_or_else(oal_contract::Choice::abstain, |c| {
+                        oal_contract::Choice::pick(c.id)
+                    })
+            }))
+        })
+        .unwrap();
+        e
+    };
+    let (alone, with) = (run(&build(false)), run(&build(true)));
+    let a = AssetId(1);
+    let mine = |e: &Engine| -> Vec<(Time, u32, RecordKind, u64)> {
+        e.ledger()
+            .records()
+            .iter()
+            .filter(|r| r.actor == Some(a))
+            .map(|r| (r.time, r.round, r.kind, r.bytes))
+            .collect()
+    };
+    let throttled = mine(&alone)
+        .iter()
+        .filter(|r| r.2 == RecordKind::ThermalThrottled)
+        .count();
+    assert!(throttled > 0, "the crossing is reached");
+    assert!(with.stats().events > 10 * alone.stats().events);
+    assert_eq!(mine(&alone), mine(&with));
+    let bits = |e: &Engine| {
+        let t = e.thermal(a).unwrap();
+        (
+            t.temp_k.0.to_bits(),
+            t.heat_in_j.0.to_bits(),
+            t.heat_out_j.0.to_bits(),
+        )
+    };
+    assert_eq!(bits(&alone), bits(&with));
+}

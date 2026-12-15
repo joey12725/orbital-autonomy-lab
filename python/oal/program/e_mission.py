@@ -5,7 +5,7 @@ Reads the directory written by ``oal-mission run`` (``rows.jsonl``, ``trajectori
 ``timing.jsonl``, ``batches.jsonl``, ``run.json``) and writes ``analysis.json`` and
 ``report.html`` next to them::
 
-    python -m oal.program.e_mission DIR [--resamples 50000] [--seed 20261214]
+    python -m oal.program.e_mission DIR [--dev DEV_DIR] [--resamples 50000] [--seed 20261214]
 
 Confirmatory contrasts (split delivery share of the frozen cohort, in points):
 
@@ -14,14 +14,25 @@ Confirmatory contrasts (split delivery share of the frozen cohort, in points):
 3. the 1.25-minus-1.00 benefit under tight cooling minus the same benefit under nominal
    cooling (storage-by-cooling interaction).
 
-Each uses a paired parent bootstrap (50,000 resamples, NumPy ``PCG64`` seeded 20261214) with
-98.33% (Bonferroni over three) and 95% percentile intervals. A parent enters a contrast only
-when every arm of that contrast converged at the incident; the full convergence matrix is
-reported, and so is the same contrast over every parent as a descriptive sensitivity.
+The periodic-state rule as amended (amendment 7, deviation entries 42 and 43):
+
+- A contrast is **eligible** for a periodic verdict only if every one of its arms converged
+  at the incident on all eight development parents (``--dev``, the development run of the
+  same build; a development analysis reads itself).
+- An eligible contrast has a **verdict** only if every one of its arms converged on all 64
+  evaluation parents. Parents are never filtered on convergence: one failed pair makes that
+  periodic contrast unavailable. A verdict uses the paired parent bootstrap (50,000
+  resamples, NumPy ``PCG64`` seeded 20261214) with the three-contrast correction, 98.33%,
+  kept even when a reduced tier runs only the primary contrast, and 95% beside it.
+- Separately and always, the same paired differences after exactly 24 warm-up cycles over
+  every assigned parent, regardless of convergence, with 95% descriptive intervals. They are
+  exploratory and possibly non-stationary.
 
 A confirmatory verdict is given only for the scored run: the held-out evaluation split, run
-with ``--scored`` from a clean tree, every row marked ``scored``. On development seeds the
-module computes the same numbers, labels them development, and refuses the verdict.
+with ``--scored`` from a clean tree, every row marked ``scored`` and carrying the run's
+fingerprint. Arms outside the run's tier are **not run**; assigned rows that are missing make
+a contrast **incomplete**. On development seeds the module computes the same numbers, labels
+them development, and refuses the verdict.
 
 Every number is labelled: ``simulated`` (engine episodes under declared synthetic scenarios)
 or ``measured`` (cost on the machine that ran them).
@@ -46,15 +57,26 @@ from oal.stats.paired import bootstrap_means, percentile_interval
 
 RESAMPLES = 50_000
 SEED = 20261214
+# The three-contrast correction, kept even when only the primary contrast is run.
 ADJUSTED = 1 - 0.05 / 3  # 98.33%
 NOMINAL = 0.95
 RELEVANCE_POINTS = 5.0
-# Held-out parents: namespace mission_eval of the seed registry (experiments/program/seeds.toml).
-EVAL_PARENTS = len(seeds.expand(seeds.load(), "mission_eval"))
+WARM_CYCLES = 24
+CRITERIA = ("charge", "temperature", "pending_work", "backlog_growth", "bus_violation")
+# Parents: namespaces mission_dev and mission_eval of the seed registry
+# (experiments/program/seeds.toml).
+DEV_SEEDS = tuple(int(s) for s in seeds.expand(seeds.load(), "mission_dev"))
+EVAL_SEEDS = tuple(int(s) for s in seeds.expand(seeds.load(), "mission_eval"))
+DEV_PARENTS = len(DEV_SEEDS)
+EVAL_PARENTS = len(EVAL_SEEDS)
 FACTORS = (0.75, 1.0, 1.25)
 E1_ARMS = tuple(f"E1-{c}-{f:.2f}" for c in ("nominal", "tight") for f in FACTORS)
 COLD_ARMS = tuple(f"{s}-nominal-{f:.2f}" for s in ("E2", "E3") for f in FACTORS)
 ALL_ARMS = E1_ARMS + COLD_ARMS
+EXPLORATORY_LABEL = (
+    "exploratory: after exactly 24 warm-up cycles over every assigned parent, regardless of "
+    "convergence; possibly non-stationary"
+)
 
 
 @dataclass(frozen=True)
@@ -115,13 +137,27 @@ class Estimate:
     name: str
     label: str
     parents: int
-    excluded: list[int]
     estimate: float
-    adjusted: tuple[float, float]
     nominal: tuple[float, float]
-    clears: bool
-    relevant: bool
+    adjusted: tuple[float, float] | None = None
+    clears: bool | None = None
+    relevant: bool | None = None
     evidence: str = "simulated"
+    note: str = ""
+
+
+@dataclass
+class Periodic:
+    """The periodic-state outcome of one confirmatory contrast."""
+
+    name: str
+    label: str
+    # "verdict", "development", "unavailable", "not run" or "incomplete".
+    status: str
+    reason: str
+    eligible: bool
+    eligibility: str
+    estimate: Estimate | None = None
 
 
 @dataclass
@@ -131,10 +167,31 @@ class Verdict:
     claims: dict[str, str] = field(default_factory=dict)
 
 
+# ----- reading -------------------------------------------------------------------------------
+
+
 def read_jsonl(path: Path) -> list[dict]:
+    """Every line of a JSON-lines file; a line that does not parse is an error, not skipped."""
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    out = []
+    for i, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError as e:
+            raise SystemExit(f"{path} line {i} does not parse: {e}") from e
+    return out
+
+
+def last_by_key(items: Iterable[Mapping]) -> list[Mapping]:
+    """One item per ``(seed, arm)``, the last written (a trajectory can be rewritten when its
+    arm reran after an interruption before its row was written)."""
+    by: dict[tuple[int, str], Mapping] = {}
+    for x in items:
+        by[(int(x["seed"]), str(x["arm"]))] = x
+    return [by[k] for k in sorted(by)]
 
 
 def share_table(rows: Iterable[Mapping]) -> dict[int, dict[str, float]]:
@@ -148,72 +205,235 @@ def share_table(rows: Iterable[Mapping]) -> dict[int, dict[str, float]]:
     return out
 
 
+def provenance_problems(run: Mapping, rows: Sequence[Mapping]) -> list[str]:
+    """Why these rows cannot be read as one run: a missing fingerprint, rows whose fingerprint
+    differs from the run's, or rows outside the run's selection."""
+    fp = run.get("fingerprint")
+    if not fp:
+        return ["run.json records no fingerprint"]
+    out = []
+    mixed = sorted({(int(r["seed"]), str(r["arm"])) for r in rows if r.get("fingerprint") != fp})
+    if mixed:
+        out.append(f"{len(mixed)} rows carry another fingerprint (mixed provenance)")
+    seeds_ = {int(s) for s in run.get("seeds", [])}
+    arms_ = set(run.get("arms", []))
+    outside = [r for r in rows if int(r["seed"]) not in seeds_ or str(r["arm"]) not in arms_]
+    if outside:
+        out.append(f"{len(outside)} rows lie outside the run's selection")
+    return out
+
+
 def convergence_matrix(rows: Iterable[Mapping]) -> dict[int, dict[str, dict]]:
-    """``{seed: {E1 arm: {...}}}`` with the first converged cycle, the verdict at the incident,
-    the warm-up length and the failing criteria."""
+    """``{seed: {E1 arm: {...}}}``: the verdict at the incident, first eligibility, the judged
+    cycles with their per-criterion values, the failing criteria and the reason."""
     out: dict[int, dict[str, dict]] = {}
     for r in rows:
         if not str(r["arm"]).startswith("E1"):
             continue
         c = r.get("convergence", {})
+        judged = set(c.get("judged_cycles") or [])
         out.setdefault(int(r["seed"]), {})[str(r["arm"])] = {
-            "first_converged": c.get("first_converged"),
             "at_incident": bool(c.get("at_incident")),
+            "first_converged": c.get("first_converged"),
             "warm_cycles": r.get("layout", {}).get("warm_cycles"),
+            "judged_cycles": sorted(judged),
+            "failing": list(c.get("failing") or []),
             "reason": c.get("reason"),
+            "judged": [
+                {
+                    k: x.get(k)
+                    for k in (
+                        "cycle",
+                        "max_soc_change_ppm",
+                        "max_temp_change_mk",
+                        "pending_change",
+                        "unresolved_change",
+                        "bus_violations",
+                        "failed",
+                    )
+                }
+                for x in c.get("checks", [])
+                if x.get("cycle") in judged
+            ],
         }
     return out
 
 
-def converged(matrix: Mapping[int, Mapping[str, Mapping]], seed: int, arms: Sequence[str]) -> bool:
-    m = matrix.get(seed, {})
-    return all(m.get(a, {}).get("at_incident", False) for a in arms if a.startswith("E1"))
+def criterion_counts(matrix: Mapping[int, Mapping[str, Mapping]]) -> dict[str, dict]:
+    """Per E1 arm: parents, parents converged, and parents failing each criterion."""
+    out: dict[str, dict] = {}
+    for arm in E1_ARMS:
+        cells = [m[arm] for m in matrix.values() if arm in m]
+        if not cells:
+            continue
+        out[arm] = {
+            "parents": len(cells),
+            "converged": sum(c["at_incident"] for c in cells),
+            "failing": {k: sum(k in c["failing"] for c in cells) for k in CRITERIA},
+        }
+    return out
 
 
 def contrast_values(
-    shares: Mapping[int, Mapping[str, float]], c: Contrast, seeds: Sequence[int]
+    shares: Mapping[int, Mapping[str, float]], c: Contrast, seeds_: Sequence[int]
 ) -> np.ndarray:
-    return np.array([100.0 * sum(w * shares[s][a] for a, w in c.terms) for s in seeds], dtype=float)
-
-
-def estimate(
-    shares: Mapping[int, Mapping[str, float]],
-    matrix: Mapping[int, Mapping[str, Mapping]],
-    c: Contrast,
-    *,
-    require_convergence: bool,
-    resamples: int = RESAMPLES,
-    seed: int = SEED,
-) -> Estimate | None:
-    """One contrast over the parents that have every arm (and, if required, converged)."""
-    have = sorted(s for s, arms in shares.items() if all(a in arms for a in c.arms))
-    keep = [s for s in have if not require_convergence or converged(matrix, s, c.arms)]
-    excluded = sorted(set(have) - set(keep))
-    if not keep:
-        return None
-    d = contrast_values(shares, c, keep)
-    boot = bootstrap_means(d, resamples, seed)
-    adj = percentile_interval(boot, ADJUSTED)
-    nom = percentile_interval(boot, NOMINAL)
-    lo, hi = float(adj[0]), float(adj[1])
-    est = float(d.mean())
-    clears = lo > 0 if c.direction == "positive" else hi < 0
-    relevant = est >= RELEVANCE_POINTS if c.direction == "positive" else est <= -RELEVANCE_POINTS
-    return Estimate(
-        name=c.name,
-        label=c.label,
-        parents=len(keep),
-        excluded=excluded,
-        estimate=est,
-        adjusted=(lo, hi),
-        nominal=(float(nom[0]), float(nom[1])),
-        clears=bool(clears),
-        relevant=bool(relevant),
+    return np.array(
+        [100.0 * sum(w * shares[s][a] for a, w in c.terms) for s in seeds_], dtype=float
     )
 
 
-def verdict(run: Mapping, rows: Sequence[Mapping], estimates: Mapping[str, Estimate | None]):
-    """Confirmatory only for the complete scored run; otherwise refuse and say why."""
+def interval_estimate(
+    d: np.ndarray,
+    c: Contrast,
+    *,
+    adjusted: bool,
+    resamples: int = RESAMPLES,
+    seed: int = SEED,
+    note: str = "",
+) -> Estimate:
+    """Mean paired difference with its 95% percentile bootstrap interval and, when
+    ``adjusted``, the 98.33% one with the preregistered reading of it."""
+    boot = bootstrap_means(d, resamples, seed)
+    nom = percentile_interval(boot, NOMINAL)
+    est = float(d.mean())
+    out = Estimate(
+        name=c.name,
+        label=c.label,
+        parents=len(d),
+        estimate=est,
+        nominal=(float(nom[0]), float(nom[1])),
+        note=note,
+    )
+    if adjusted:
+        adj = percentile_interval(boot, ADJUSTED)
+        lo, hi = float(adj[0]), float(adj[1])
+        out.adjusted = (lo, hi)
+        out.clears = bool(lo > 0 if c.direction == "positive" else hi < 0)
+        out.relevant = bool(
+            est >= RELEVANCE_POINTS if c.direction == "positive" else est <= -RELEVANCE_POINTS
+        )
+    return out
+
+
+def eligibility(
+    dev_rows: Sequence[Mapping] | None, c: Contrast, why_not: str | None = None
+) -> tuple[bool, str]:
+    """Whether every arm of ``c`` converged on all eight development parents."""
+    if why_not:
+        return False, why_not
+    if dev_rows is None:
+        return False, "no development run of this build was given (--dev)"
+    matrix = convergence_matrix(dev_rows)
+    missing, failed = [], []
+    for a in c.arms:
+        for s in DEV_SEEDS:
+            cell = matrix.get(s, {}).get(a)
+            if cell is None:
+                missing.append(f"{a}@{s}")
+            elif not cell["at_incident"]:
+                failed.append(f"{a}@{s} ({', '.join(cell['failing']) or cell['reason']})")
+    if missing:
+        return False, (
+            f"periodic operation not established in development: {len(missing)} of "
+            f"{len(c.arms) * DEV_PARENTS} development arms missing ({', '.join(missing[:4])}"
+            f"{', ...' if len(missing) > 4 else ''})"
+        )
+    if failed:
+        return False, (
+            f"periodic operation not demonstrated in development: {len(failed)} of "
+            f"{len(c.arms) * DEV_PARENTS} development arms did not converge "
+            f"({'; '.join(failed[:4])}{'; ...' if len(failed) > 4 else ''})"
+        )
+    return True, f"every arm converged on all {DEV_PARENTS} development parents"
+
+
+def periodic(
+    rows: Sequence[Mapping],
+    run: Mapping,
+    c: Contrast,
+    eligible: tuple[bool, str],
+    *,
+    resamples: int = RESAMPLES,
+    seed: int = SEED,
+) -> Periodic:
+    """One contrast's periodic-state outcome over every assigned parent: never a subset."""
+    ok, why = eligible
+    base = {"name": c.name, "label": c.label, "eligible": ok, "eligibility": why}
+    assigned = [int(s) for s in run.get("seeds", [])]
+    arms_ = set(run.get("arms", []))
+    not_run = [a for a in c.arms if a not in arms_]
+    if not_run:
+        return Periodic(**base, status="not run", reason=f"arms outside this run's tier: {not_run}")
+    shares = share_table(rows)
+    absent = [(s, a) for s in assigned for a in c.arms if a not in shares.get(s, {})]
+    if absent:
+        return Periodic(
+            **base,
+            status="incomplete",
+            reason=f"{len(absent)} assigned rows missing (first {absent[0][0]} {absent[0][1]})",
+        )
+    if not ok:
+        return Periodic(**base, status="unavailable", reason=why)
+    matrix = convergence_matrix(rows)
+    failed = [(s, a) for s in assigned for a in c.arms if not matrix[s][a]["at_incident"]]
+    if failed:
+        arms_failed = sorted({a for _, a in failed})
+        return Periodic(
+            **base,
+            status="unavailable",
+            reason=(
+                f"{len(failed)} of {len(assigned) * len(c.arms)} arms did not converge "
+                f"({', '.join(arms_failed)}); a failed pair makes the periodic contrast "
+                "unavailable and no parent is dropped"
+            ),
+        )
+    d = contrast_values(shares, c, assigned)
+    est = interval_estimate(d, c, adjusted=True, resamples=resamples, seed=seed)
+    return Periodic(
+        **base,
+        status="verdict" if run.get("split") == "eval" else "development",
+        reason=f"every arm converged on all {len(assigned)} assigned parents",
+        estimate=est,
+    )
+
+
+def unconditional(
+    rows: Sequence[Mapping],
+    run: Mapping,
+    cs: Sequence[Contrast],
+    *,
+    adjusted: bool = False,
+    label: str = EXPLORATORY_LABEL,
+    resamples: int = RESAMPLES,
+    seed: int = SEED,
+) -> dict[str, dict | None]:
+    """The paired differences over every assigned parent that has the contrast's arms,
+    whatever their convergence: 95% descriptive intervals (98.33% too when ``adjusted``)."""
+    shares = share_table(rows)
+    assigned = [int(s) for s in run.get("seeds", [])] or sorted(shares)
+    out: dict[str, dict | None] = {}
+    for c in cs:
+        have = [s for s in assigned if all(a in shares.get(s, {}) for a in c.arms)]
+        if not have:
+            out[c.name] = None
+            continue
+        missing = len(assigned) - len(have)
+        note = label + (f"; {missing} assigned parents missing" if missing else "")
+        e = interval_estimate(
+            contrast_values(shares, c, have),
+            c,
+            adjusted=adjusted,
+            resamples=resamples,
+            seed=seed,
+            note=note,
+        )
+        out[c.name] = asdict(e)
+    return out
+
+
+def verdict(run: Mapping, rows: Sequence[Mapping], outcomes: Mapping[str, Periodic]) -> Verdict:
+    """Confirmatory only for the scored run of one clean build; per contrast, a claim only
+    where the periodic outcome is a verdict."""
     reasons = []
     if run.get("split") != "eval":
         reasons.append(f"split is {run.get('split')!r}, not the held-out evaluation seeds")
@@ -223,17 +443,18 @@ def verdict(run: Mapping, rows: Sequence[Mapping], estimates: Mapping[str, Estim
         reasons.append("the run's tree was not clean")
     if any(r.get("study_status") != "scored" for r in rows):
         reasons.append("some rows are not marked scored")
-    parents = {int(r["seed"]) for r in rows}
-    if len(parents) < EVAL_PARENTS:
-        reasons.append(f"{len(parents)} of {EVAL_PARENTS} parents present")
+    if sorted(int(s) for s in run.get("seeds", [])) != list(EVAL_SEEDS):
+        reasons.append("the run's parents are not the evaluation namespace")
+    reasons.extend(provenance_problems(run, rows))
     if reasons:
         return Verdict(False, "confirmatory verdict refused: " + "; ".join(reasons))
     claims = {}
     for c in CONFIRMATORY:
-        e = estimates.get(c.name)
-        if e is None:
-            claims[c.name] = "unavailable: no parent has every arm converged"
+        o = outcomes[c.name]
+        if o.status != "verdict" or o.estimate is None:
+            claims[c.name] = f"{o.status}: {o.reason}"
             continue
+        e = o.estimate
         if c.direction == "positive":
             claims[c.name] = (
                 "positive storage effect (adjusted lower bound above zero)"
@@ -274,10 +495,20 @@ DIAGNOSTICS = {
     "on_time_share_all": ("mission", "on_time_share_all"),
     "outside_moved": ("mission", "outside_moved"),
     "outside_unfinished": ("mission", "outside_unfinished"),
+    # Time at an energy reserve (any power latch: payload shed, bus safe, discharge cap at
+    # level 1 or more) and time thermally throttled, kept apart (section 6 diagnostics).
     "reserve_time_island_cut_s": ("mission", "reserve_time", "island_cut_s"),
     "reserve_time_fleet_incident_s": ("mission", "reserve_time", "fleet_incident_s"),
     "throttle_time_island_cut_s": ("mission", "throttle_time", "island_cut_s"),
     "throttle_time_fleet_incident_s": ("mission", "throttle_time", "fleet_incident_s"),
+    # The split scorer's island diagnostics over the whole run: reserve, thermal throttling and
+    # other derating (faults, operating modes), separately, and bus-safe entries apart from
+    # payload sheds (reserve crossings).
+    "reserve_s_island_run": ("diagnostics", "reserve_s"),
+    "thermal_throttle_s_island_run": ("diagnostics", "thermal_throttle_s"),
+    "derate_s_island_run": ("diagnostics", "derate_s"),
+    "reserve_crossings_island": ("diagnostics", "reserve_crossings"),
+    "bus_safe_entries_island": ("diagnostics", "bus_safe_entries"),
     "harvested_j_fleet_incident": ("mission", "fleet_energy_incident", "harvested_j"),
     "curtailed_j_fleet_incident": ("mission", "fleet_energy_incident", "curtailed_j"),
     "deficit_j_fleet_incident": ("mission", "fleet_energy_incident", "deficit_j"),
@@ -296,6 +527,41 @@ DIAGNOSTICS = {
 def diagnostics(rows: Sequence[Mapping]) -> dict[str, dict[str, float]]:
     """Per-arm means of the section 6 diagnostics (simulated)."""
     return {k: mean_by_arm(rows, p) for k, p in DIAGNOSTICS.items()}
+
+
+# The power and heat columns of the report's diagnostics table, in order: time at reserve and
+# time thermally throttled are separate columns, never summed.
+RESOURCE_COLUMNS = (
+    ("reserve_time_island_cut_s", "island at reserve in cut, s"),
+    ("throttle_time_island_cut_s", "island thermally throttled in cut, s"),
+    ("reserve_s_island_run", "island at reserve, run, s"),
+    ("thermal_throttle_s_island_run", "island thermally throttled, run, s"),
+    ("derate_s_island_run", "island other derating, run, s"),
+    ("reserve_crossings_island", "payload sheds"),
+    ("bus_safe_entries_island", "bus-safe entries"),
+    ("thermal_trips", "thermal trips"),
+    ("min_reserve_margin_ppm_island", "min island reserve margin, ppm"),
+    ("peak_temp_mk_island", "peak island temperature, mK"),
+)
+
+
+def diagnostics_table(diag: Mapping[str, Mapping[str, float]]) -> str:
+    """The power and heat diagnostics, one row per arm (means over parents, simulated)."""
+    arms = sorted({a for col, _ in RESOURCE_COLUMNS for a in diag.get(col, {})})
+    if not arms:
+        return "<p>No diagnostics.</p>"
+
+    def fmt(v: float | None) -> str:
+        return "—" if v is None else f"{v:,.1f}"
+
+    head = "<th>Arm</th>" + "".join(f"<th class=num>{escape(t)}</th>" for _, t in RESOURCE_COLUMNS)
+    body = "".join(
+        f"<tr><td>{escape(a)}</td>"
+        + "".join(f"<td class=num>{fmt(diag.get(c, {}).get(a))}</td>" for c, _ in RESOURCE_COLUMNS)
+        + "</tr>"
+        for a in arms
+    )
+    return f"<div class=table-wrap><table><tr>{head}</tr>{body}</table></div>"
 
 
 def asset_examples(rows: Sequence[Mapping]) -> dict[str, dict | None]:
@@ -332,32 +598,40 @@ def asset_examples(rows: Sequence[Mapping]) -> dict[str, dict | None]:
     return {"changes": describe(changed), "does_not_change": describe(same)}
 
 
-def cost(timing: Sequence[Mapping], batches: Sequence[Mapping]) -> dict:
-    """Measured cost per arm and the projection of the full evaluation run."""
+def cost(timing: Sequence[Mapping], batches: Sequence[Mapping], arms: Sequence[str]) -> dict:
+    """Measured cost: CPU seconds and, for arms that ran alone, peak memory per arm; the
+    process peak and admitted concurrency of each invocation; and the projection of the
+    evaluation run for the run's own selection of arms."""
     out: dict = {"evidence": "measured"}
-    for kind, pred in (
-        ("E1", lambda a: a.startswith("E1")),
-        ("E2/E3", lambda a: not a.startswith("E1")),
-    ):
-        t = [x for x in timing if pred(str(x["arm"])) and x.get("thread_cpu_s") is not None]
-        if t:
-            out[kind] = {
-                "arms": len(t),
-                "cpu_s_mean": float(np.mean([x["thread_cpu_s"] for x in t])),
-                "cpu_s_max": float(np.max([x["thread_cpu_s"] for x in t])),
-                "events_per_s_mean": float(np.mean([x["events_per_s"] for x in t])),
-            }
+    per_arm: dict[str, dict] = {}
+    for a in sorted({str(x["arm"]) for x in timing}):
+        t = [x for x in timing if x["arm"] == a]
+        cpu = [x["thread_cpu_s"] for x in t if x.get("thread_cpu_s") is not None]
+        solo = [x["solo_peak_rss_mib"] for x in t if x.get("solo_peak_rss_mib") is not None]
+        per_arm[a] = {
+            "runs": len(t),
+            "cpu_s_mean": float(np.mean(cpu)) if cpu else None,
+            "cpu_s_max": float(np.max(cpu)) if cpu else None,
+            "solo_peak_rss_mib_max": float(np.max(solo)) if solo else None,
+        }
+    out["per_arm"] = per_arm
     rss = [b["peak_rss_mib"] for b in batches if b.get("peak_rss_mib")]
-    out["peak_rss_mib"] = max(rss) if rss else None
-    if "E1" in out and "E2/E3" in out:
-        per_parent = 6 * out["E1"]["cpu_s_mean"] + 6 * out["E2/E3"]["cpu_s_mean"]
+    out["process_peak_rss_mib"] = max(rss) if rss else None
+    out["invocations"] = [
+        {k: b.get(k) for k in ("workers_requested", "workers_admitted", "per_arm_peak_mib")}
+        for b in batches
+    ]
+    means = {a: v["cpu_s_mean"] for a, v in per_arm.items() if v["cpu_s_mean"] is not None}
+    if arms and all(a in means for a in arms):
+        per_parent = sum(means[a] for a in arms)
         total = EVAL_PARENTS * per_parent
         out["projection"] = {
             "evidence": "measured cost, projected",
+            "arms_per_parent": len(arms),
             "cpu_s_per_parent": per_parent,
-            "cpu_s_768_arms": total,
+            "cpu_s_evaluation": total,
             "core_minutes": total / 60,
-            "wall_minutes_ideal": {w: total / w / 60 for w in (8, 20)},
+            "wall_minutes_ideal": {w: total / w / 60 for w in (2, 8)},
         }
     return out
 
@@ -482,65 +756,79 @@ def bottleneck_plot(diag: Mapping[str, Mapping[str, float]]) -> str:
 # ----- report ----------------------------------------------------------------------------
 
 
-def _fmt_ci(e: Estimate | None, which: str) -> str:
-    if e is None:
-        return "unavailable"
-    lo, hi = getattr(e, which)
-    return f"[{lo:+.2f}, {hi:+.2f}]"
+def _ci(x: Sequence[float] | None) -> str:
+    return "—" if x is None else f"[{x[0]:+.2f}, {x[1]:+.2f}]"
 
 
-def _estimate_rows(ests: Sequence[Estimate | None], names: Sequence[str]) -> str:
-    out = []
-    for n, e in zip(names, ests, strict=True):
+def _estimate_table(block: Mapping[str, Mapping | None], cs: Sequence[Contrast]) -> str:
+    head = (
+        "<tr><th>Contrast</th><th class=num>Parents</th><th class=num>Estimate (points)</th>"
+        "<th class=num>95% interval</th><th class=num>98.33% interval</th></tr>"
+    )
+    rows = []
+    for c in cs:
+        e = block.get(c.name)
         if e is None:
-            out.append(f"<tr><td>{escape(n)}</td><td colspan=5>unavailable</td></tr>")
+            rows.append(f"<tr><td>{escape(c.label)}</td><td colspan=4>no rows</td></tr>")
             continue
-        out.append(
-            f"<tr><td>{escape(e.label)}</td><td class=num>{e.parents}</td>"
-            f"<td class=num>{e.estimate:+.2f}</td><td class=num>{_fmt_ci(e, 'adjusted')}</td>"
-            f"<td class=num>{_fmt_ci(e, 'nominal')}</td><td>{len(e.excluded)}</td></tr>"
+        rows.append(
+            f"<tr><td>{escape(c.label)}</td><td class=num>{e['parents']}</td>"
+            f"<td class=num>{e['estimate']:+.2f}</td><td class=num>{_ci(e['nominal'])}</td>"
+            f"<td class=num>{_ci(e.get('adjusted'))}</td></tr>"
         )
-    return "".join(out)
+    return f"<div class=table-wrap><table>{head}{''.join(rows)}</table></div>"
+
+
+def _periodic_table(block: Mapping[str, Mapping]) -> str:
+    head = (
+        "<tr><th>Contrast</th><th>Status</th><th>Why</th><th>Development eligibility</th>"
+        "<th class=num>Estimate</th><th class=num>98.33% interval</th>"
+        "<th class=num>95% interval</th></tr>"
+    )
+    rows = []
+    for c in CONFIRMATORY:
+        p = block[c.name]
+        e = p.get("estimate")
+        rows.append(
+            f"<tr><td>{escape(c.label)}</td><td>{escape(p['status'])}</td>"
+            f"<td>{escape(p['reason'])}</td><td>{escape(p['eligibility'])}</td>"
+            + (
+                f"<td class=num>{e['estimate']:+.2f}</td><td class=num>{_ci(e['adjusted'])}</td>"
+                f"<td class=num>{_ci(e['nominal'])}</td>"
+                if e
+                else "<td colspan=3>—</td>"
+            )
+            + "</tr>"
+        )
+    return f"<div class=table-wrap><table>{head}{''.join(rows)}</table></div>"
 
 
 def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
     status = analysis["status"]
     v = analysis["verdict"]
-    head = (
-        "<tr><th>Contrast</th><th class=num>Parents</th><th class=num>Estimate (points)</th>"
-        "<th class=num>98.33% interval</th><th class=num>95% interval</th>"
-        "<th>Excluded (not converged)</th></tr>"
-    )
-
-    def table(key: str, cs: Sequence[Contrast]) -> str:
-        ests = [
-            None if analysis[key].get(c.name) is None else Estimate(**analysis[key][c.name])
-            for c in cs
-        ]
-        return (
-            f"<div class=table-wrap><table>{head}"
-            f"{_estimate_rows(ests, [c.label for c in cs])}</table></div>"
-        )
-
     cm = analysis["convergence_matrix"]
+    arms_present = [a for a in E1_ARMS if any(a in cm[s] for s in cm)]
+
+    def cell(s: str, a: str) -> str:
+        if a not in cm[s]:
+            return "missing"
+        x = cm[s][a]
+        if x["at_incident"]:
+            return f"yes (first eligible {x['first_converged']})"
+        return "no: " + (", ".join(x["failing"]) or x["reason"] or "")
+
     cm_rows = "".join(
         f"<tr><td>{s}</td>"
-        + "".join(
-            "<td>"
-            + escape(
-                "missing"
-                if a not in cm[s]
-                else (
-                    f"yes (first {cm[s][a]['first_converged']})"
-                    if cm[s][a]["at_incident"]
-                    else f"no: {cm[s][a]['reason'] or ''}"
-                )
-            )
-            + "</td>"
-            for a in E1_ARMS
-        )
+        + "".join(f"<td>{escape(cell(s, a))}</td>" for a in arms_present)
         + "</tr>"
         for s in sorted(cm, key=int)
+    )
+    counts = analysis["convergence_criteria"]
+    count_rows = "".join(
+        f"<tr><td>{escape(a)}</td><td class=num>{x['converged']} / {x['parents']}</td>"
+        + "".join(f"<td class=num>{x['failing'][k]}</td>" for k in CRITERIA)
+        + "</tr>"
+        for a, x in counts.items()
     )
     c = analysis["cost"]
     cost_txt = escape(json.dumps(c, indent=1, sort_keys=True))
@@ -556,18 +844,30 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         f"<p><strong>{escape(v['reason'])}</strong></p>"
         + (f"<ul>{claims}</ul>" if claims else "")
         + "</header>"
-        "<section><h2>Confirmatory contrasts (converged parents)</h2>"
-        + table("confirmatory", CONFIRMATORY)
-        + "<h3>Same contrasts over every parent (descriptive)</h3>"
-        + table("all_parents", CONFIRMATORY)
+        "<section><h2>Periodic-state contrasts</h2>"
+        "<p>Eligible only if every arm converged on all eight development parents; a verdict "
+        "only if every arm converged on every assigned parent. Parents are never dropped. "
+        "98.33% is the three-contrast correction.</p>"
+        + _periodic_table(analysis["periodic"])
+        + f"<h3>After exactly 24 cycles, every assigned parent ({escape(EXPLORATORY_LABEL)})</h3>"
+        + _estimate_table(analysis["unconditional"], CONFIRMATORY)
         + "<h3>Cold-start sensitivities (not averaged into the periodic outcome)</h3>"
-        + table("sensitivity", SENSITIVITY)
+        + _estimate_table(analysis["sensitivity"], SENSITIVITY)
         + "</section><section><h2>Figures</h2>"
         + "".join(f"<figure>{svg}</figure>" for svg in figures.values() if svg)
-        + "</section><section><h2>Convergence matrix</h2><div class=table-wrap><table><tr>"
-        "<th>Parent</th>"
-        + "".join(f"<th>{escape(a)}</th>" for a in E1_ARMS)
+        + "</section><section><h2>Convergence</h2><div class=table-wrap><table><tr>"
+        "<th>Arm</th><th class=num>Converged</th>"
+        + "".join(f"<th class=num>{k}</th>" for k in CRITERIA)
+        + f"</tr>{count_rows}</table></div>"
+        "<div class=table-wrap><table><tr><th>Parent</th>"
+        + "".join(f"<th>{escape(a)}</th>" for a in arms_present)
         + f"</tr>{cm_rows}</table></div></section>"
+        "<section><h2>Power and heat diagnostics <span class='ev ev-simulated'>simulated</span>"
+        "</h2><p>Mean over parents per arm. Time at reserve counts any power latch holding the "
+        "payload off (payload shed, bus safe, discharge cap at level 1 or more), once per node; "
+        "time thermally throttled and other derating are separate.</p>"
+        + diagnostics_table(analysis["diagnostics"])
+        + "</section>"
         "<section><h2>Asset-level examples</h2><pre>"
         + escape(json.dumps(analysis["examples"], indent=1))
         + "</pre></section>"
@@ -577,72 +877,126 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
     )
 
 
-def analyse(directory: Path, *, resamples: int = RESAMPLES, seed: int = SEED) -> dict:
+def _load(directory: Path) -> tuple[dict, list[dict]]:
     rows = read_jsonl(directory / "rows.jsonl")
     if not rows:
         raise SystemExit(f"{directory}: no rows.jsonl")
-    run = (
-        json.loads((directory / "run.json").read_text())
-        if (directory / "run.json").exists()
-        else {}
-    )
-    shares = share_table(rows)
-    matrix = convergence_matrix(rows)
+    run_path = directory / "run.json"
+    run = json.loads(run_path.read_text()) if run_path.exists() else {}
+    return run, rows
 
-    def block(cs: Sequence[Contrast], require: bool) -> dict:
-        out = {}
-        for c in cs:
-            e = estimate(
-                shares, matrix, c, require_convergence=require, resamples=resamples, seed=seed
-            )
-            out[c.name] = None if e is None else asdict(e)
-        return out
 
-    confirmatory = block(CONFIRMATORY, True)
-    v = verdict(
-        run,
-        rows,
-        {k: None if x is None else Estimate(**x) for k, x in confirmatory.items()},
-    )
+def _same_build(a: Mapping, b: Mapping) -> bool:
+    """Two fingerprints of one build, whatever their split."""
+    strip = ("split", "scored")
+    fa, fb = a.get("fingerprint") or {}, b.get("fingerprint") or {}
+    return bool(fa) and {k: v for k, v in fa.items() if k not in strip} == {
+        k: v for k, v in fb.items() if k not in strip
+    }
+
+
+def analyse(
+    directory: Path,
+    *,
+    dev: Path | None = None,
+    resamples: int = RESAMPLES,
+    seed: int = SEED,
+) -> dict:
+    run, rows = _load(directory)
     split = run.get("split", "unknown")
+    problems = provenance_problems(run, rows)
+    # Development eligibility: a development analysis reads itself; any other reads the
+    # development run of the same build.
+    dev_rows: list[dict] | None
+    why_not = None
+    if split == "dev" and dev is None:
+        dev_rows = rows
+        if problems:
+            why_not = "the development rows are of mixed provenance: " + "; ".join(problems)
+    elif dev is None:
+        dev_rows = None
+    else:
+        dev_run, dev_rows = _load(dev)
+        dev_problems = provenance_problems(dev_run, dev_rows)
+        if dev_problems:
+            why_not = "the development run is not one run: " + "; ".join(dev_problems)
+        elif not _same_build(dev_run, run):
+            why_not = "the development run is not of this build (fingerprints differ)"
+    outcomes = {
+        c.name: periodic(
+            rows,
+            run,
+            c,
+            eligibility(dev_rows, c, why_not),
+            resamples=resamples,
+            seed=seed,
+        )
+        for c in CONFIRMATORY
+    }
+    v = verdict(run, rows, outcomes)
     status = (
         "scored evaluation run"
         if v.confirmatory
         else f"{'development' if split == 'dev' else split} run, not confirmatory"
     )
+    matrix = convergence_matrix(rows)
     diag = diagnostics(rows)
     analysis = {
         "experiment": "E",
-        "protocol": "OAL-CPU-01 section 6",
+        "protocol": "OAL-CPU-01 section 6, amendment 7",
         "evidence": "simulated",
         "status": status,
         "split": split,
-        "bootstrap": {"resamples": resamples, "generator": "PCG64", "seed": seed},
+        "provenance_problems": problems,
+        "bootstrap": {
+            "resamples": resamples,
+            "generator": "PCG64",
+            "seed": seed,
+            "adjusted": ADJUSTED,
+            "adjusted_note": "three-contrast correction, kept even when one contrast runs",
+        },
         "verdict": asdict(v),
-        "confirmatory": confirmatory,
-        "all_parents": block(CONFIRMATORY, False),
-        "sensitivity": block(SENSITIVITY, False),
+        "periodic": {k: asdict(o) for k, o in outcomes.items()},
+        "unconditional": unconditional(rows, run, CONFIRMATORY, resamples=resamples, seed=seed),
+        "unconditional_label": EXPLORATORY_LABEL,
+        "sensitivity": unconditional(
+            rows,
+            run,
+            SENSITIVITY,
+            adjusted=True,
+            label="cold-start sensitivity over every assigned parent",
+            resamples=resamples,
+            seed=seed,
+        ),
         "convergence_matrix": {str(k): x for k, x in sorted(matrix.items())},
+        "convergence_criteria": criterion_counts(matrix),
         "diagnostics": diag,
         "examples": asset_examples(rows),
         "cost": cost(
-            read_jsonl(directory / "timing.jsonl"), read_jsonl(directory / "batches.jsonl")
+            read_jsonl(directory / "timing.jsonl"),
+            read_jsonl(directory / "batches.jsonl"),
+            list(run.get("arms", [])),
         ),
         "run": {
             k: run.get(k)
             for k in (
                 "revision",
+                "fingerprint",
+                "selection",
+                "tier",
                 "config_digest",
                 "placement",
                 "placement_source",
                 "warm_ladder",
-                "workers",
+                "convergence",
                 "split",
                 "scored",
             )
         },
+        "development_run": None if dev is None else str(dev),
     }
-    traj = read_jsonl(directory / "trajectories.jsonl")
+    traj = last_by_key(read_jsonl(directory / "trajectories.jsonl"))
+    shares = share_table(rows)
     first = min(shares) if shares else None
     figures = {
         "storage_nominal": storage_plot(shares, "nominal"),
@@ -658,29 +1012,46 @@ def analyse(directory: Path, *, resamples: int = RESAMPLES, seed: int = SEED) ->
 
 def summary(a: Mapping) -> str:
     lines = [f"Experiment E ({a['status']}; evidence: simulated)", a["verdict"]["reason"]]
-    for key, title in (("confirmatory", "converged parents"), ("all_parents", "every parent")):
-        lines.append(f"-- {title}")
-        for c in CONFIRMATORY:
-            e = a[key].get(c.name)
-            if e is None:
-                lines.append(f"{c.label}: unavailable")
-                continue
-            lo, hi = e["adjusted"]
-            nlo, nhi = e["nominal"]
-            lines.append(
-                f"{c.label}: {e['estimate']:+.2f} pts, 98.33% [{lo:+.2f}, {hi:+.2f}], "
-                f"95% [{nlo:+.2f}, {nhi:+.2f}], n={e['parents']}, excluded={len(e['excluded'])}"
-            )
+    lines.append("-- periodic-state contrasts")
+    for c in CONFIRMATORY:
+        p = a["periodic"][c.name]
+        e = p.get("estimate")
+        tail = (
+            f": {e['estimate']:+.2f} pts, 98.33% {_ci(e['adjusted'])}, 95% {_ci(e['nominal'])}, "
+            f"n={e['parents']}"
+            if e
+            else ""
+        )
+        lines.append(f"{c.label}: {p['status']} ({p['reason']}){tail}")
+    lines.append(f"-- {EXPLORATORY_LABEL}")
+    for c in CONFIRMATORY:
+        e = a["unconditional"].get(c.name)
+        if e is None:
+            lines.append(f"{c.label}: no rows")
+            continue
+        lines.append(
+            f"{c.label}: {e['estimate']:+.2f} pts, 95% {_ci(e['nominal'])}, n={e['parents']}"
+        )
+    lines.append("-- convergence (converged / parents; failing criteria)")
+    for arm, x in a["convergence_criteria"].items():
+        fails = ", ".join(f"{k} {n}" for k, n in x["failing"].items() if n)
+        lines.append(f"{arm}: {x['converged']} / {x['parents']}{'; ' + fails if fails else ''}")
     return "\n".join(lines)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("directory", type=Path)
+    p.add_argument(
+        "--dev",
+        type=Path,
+        default=None,
+        help="the development run of the same build (required for periodic eligibility)",
+    )
     p.add_argument("--resamples", type=int, default=RESAMPLES)
     p.add_argument("--seed", type=int, default=SEED)
     args = p.parse_args(argv)
-    a = analyse(args.directory, resamples=args.resamples, seed=args.seed)
+    a = analyse(args.directory, dev=args.dev, resamples=args.resamples, seed=args.seed)
     print(summary(a))
     print(f"wrote {args.directory / 'analysis.json'} and {args.directory / 'report.html'}")
     return 0

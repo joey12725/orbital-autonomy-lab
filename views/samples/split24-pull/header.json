@@ -15,6 +15,8 @@
       "return_open_s": 600,
       "return_window_s": 30
     },
+    "overrides": [],
+    "policy_override": "greedy_pull",
     "exporter": "oal-eval 0.1.0"
   },
   "units": {
@@ -127,6 +129,7 @@
   "notes": [
     "events.jsonl omits a field equal to its default: null, 0, \"ok\", [] or zero deltas.",
     "Observers are the nodes whose knowledge the change updated. A node's perspective is the records it observed and its observation stream.",
-    "Private faults and injections appear only as ledger records, never in a local decision record."
+    "Private faults and injections appear only as ledger records, never in a local decision record.",
+    "Storage deltas cover job inputs only, plus custody releases: storage taken by an input (job_released, input_committed) is positive and storage freed by custody_released (of an input or a result) is negative. A worker freeing the input when its work finishes, and a node taking custody of a result (work_finished, result_received), carry no storage delta. Summing delta.storage per node therefore does not give occupancy and can go negative."
   ]
 }

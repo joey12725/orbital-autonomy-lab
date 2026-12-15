@@ -15,6 +15,15 @@ def _rows(rows):
     return list(enumerate(rows, start=1))
 
 
+def _defer(i):
+    est = dict.fromkeys(("finish", "staged", "slack", "info_age"))
+    return {
+        "id": i,
+        "action": "defer",
+        "estimate": est | {"energy_uj": 0, "displaces_local": False},
+    }
+
+
 def test_valid_row_passes():
     assert validate_row(demo_row()) == []
 
@@ -45,11 +54,11 @@ def test_forbidden_keys_and_menu_limits_in_record_are_rejected():
     row["local"]["peers"][1]["node_id"] = 12
     assert any("forbidden keys" in e for e in validate_row(row))
     row = demo_row()
-    row["local"]["menu"] = [{"id": i, "action": "defer"} for i in range(9)]
+    row["local"]["candidates"] = [_defer(i) for i in range(9)]
     row["target"] = 0
     assert any("more than 8" in e for e in validate_row(row))
     row = demo_row()
-    row["local"]["menu"][2]["id"] = 8
+    row["local"]["candidates"][2]["id"] = 8
     assert any("below 8" in e for e in validate_row(row))
     missing = demo_row()
     del missing["weight"]
@@ -59,11 +68,11 @@ def test_forbidden_keys_and_menu_limits_in_record_are_rejected():
 def test_menu_ids_must_be_engine_indices_and_abstention_is_explicit():
     # crates/oal-contract: candidate id equals its index; a reply is applied as an index.
     row = demo_row(target=5)
-    row["local"]["menu"][0]["id"] = 5
+    row["local"]["candidates"][0]["id"] = 5
     errors = validate_row(row)
     assert any("must equal their index" in e for e in errors), errors
     row = demo_row()
-    row["local"]["menu"][0]["id"], row["local"]["menu"][1]["id"] = 1, 0
+    row["local"]["candidates"][0]["id"], row["local"]["candidates"][1]["id"] = 1, 0
     assert any("must equal their index" in e for e in validate_row(row))
     errors = validate_row(demo_row(target=-1))
     assert any("abstain" in e for e in errors), errors
@@ -120,7 +129,7 @@ def test_oversized_and_duplicate_rows_are_rejected_not_truncated():
     rows = [demo_row("p1", 0), demo_row("p1", 0), demo_row("p2", 0)]
     big = demo_row("p3", 0)
     big["local"]["history"] = [
-        {"at_us": 1_000_000 * i, "kind": "advert", "peer": 1, "job": 0} for i in range(40)
+        {"at": 1_000_000 * i, "kind": "advert", "peer": 1, "job": None} for i in range(40)
     ]
     rows.append(big)
     limit = dataset.byte_length(demo_row()) + 10
@@ -142,7 +151,7 @@ def test_invalid_json_line_is_reported(tmp_path):
 
 def test_hashes_statistics_and_verified_reload(tmp_path):
     rows = [demo_row(f"p{i}", 0) for i in range(30)]
-    rows[3]["local"]["menu"].append({"id": 3, "action": "abstain"})
+    rows[3]["local"]["candidates"].append(_defer(3))
     built = build(_rows(rows), max_length=10_000)
     again = build(_rows(rows), max_length=10_000)
     assert built.dataset_sha256() == again.dataset_sha256()

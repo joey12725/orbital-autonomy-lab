@@ -1009,7 +1009,14 @@ pub fn cli_episode(mut it: impl Iterator<Item = String>) -> Result<String, Strin
         .get_mut("population")
         .and_then(toml::Value::as_table_mut)
     {
-        let abs = ep.manifest.base_dir.join("../experiments/fleet/mixed.toml");
+        // The generator's own fleet path (relative to the scenarios directory), made
+        // absolute: the mixed fleet unless the family names another (`fleet`).
+        let rel = p
+            .get("fleet")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("../experiments/fleet/mixed.toml")
+            .to_string();
+        let abs = ep.manifest.base_dir.join(rel);
         let abs = abs.canonicalize().unwrap_or(abs);
         p.insert(
             "fleet".into(),

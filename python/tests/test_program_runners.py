@@ -1,6 +1,7 @@
 """The experiment runners share one argument convention, environment and output layout.
 
-``experiments/program/common.sh`` is sourced by ``run_a.sh``, ``run_b.sh`` and ``run_e.sh``.
+``experiments/program/common.sh`` is sourced by ``run_a.sh``, ``run_b.sh``, ``run_e.sh`` and
+``run_f.sh``.
 These checks run no engine and build nothing.
 """
 
@@ -17,7 +18,9 @@ from oal.program import b_gaps, e_mission, seeds
 
 REPO = Path(__file__).resolve().parents[2]
 PROGRAM = REPO / "experiments" / "program"
-RUNNERS = {"a": "run_a.sh", "b": "run_b.sh", "e": "run_e.sh"}
+RUNNERS = {"a": "run_a.sh", "b": "run_b.sh", "d": "run_d.sh", "e": "run_e.sh", "f": "run_f.sh"}
+# The caller's OAL_RUNS would move the default output root these tests check.
+_HOST_ENV = {k: v for k, v in os.environ.items() if k != "OAL_RUNS"}
 
 
 def _init(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -29,7 +32,7 @@ def _init(args: list[str], env: dict[str, str] | None = None) -> subprocess.Comp
         ["bash", "-c", script, "runner", *args],
         capture_output=True,
         text=True,
-        env={**os.environ, "OAL_PYTHON": sys.executable, **(env or {})},
+        env={**_HOST_ENV, "OAL_PYTHON": sys.executable, **(env or {})},
         check=False,
     )
 
@@ -53,6 +56,27 @@ def test_the_common_arguments_and_output_root():
     r = _init(["eval"], env={"OAL_RUNS": "/elsewhere"})
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == "eval|8||/elsewhere/program/x/eval|"
+
+
+def test_the_interpreter_falls_back_to_the_main_checkout_from_a_worktree_without_a_venv(tmp_path):
+    """A worktree has no python/.venv of its own; the runners then use the main checkout's."""
+    main = tmp_path / "main"
+    (main / "python" / ".venv" / "bin").mkdir(parents=True)
+    py = main / "python" / ".venv" / "bin" / "python"
+    py.write_text("#!/bin/sh\n")
+    py.chmod(0o755)
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"]
+    subprocess.run([*git, "init", "-q", str(main)], check=True)
+    subprocess.run([*git, "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    wt = tmp_path / "wt"
+    subprocess.run([*git, "-C", str(main), "worktree", "add", "-q", str(wt)], check=True)
+    script = f'source "{PROGRAM / "common.sh"}"; PROGRAM_ROOT="$1"; program_default_python'
+    for root, want in ((wt, py), (main, py)):
+        r = subprocess.run(
+            ["bash", "-c", script, "runner", str(root)], capture_output=True, text=True, check=False
+        )
+        assert r.returncode == 0, r.stderr
+        assert Path(r.stdout.strip()).resolve() == want.resolve()
 
 
 @pytest.mark.parametrize(
@@ -88,3 +112,50 @@ def test_the_analyses_take_their_parents_from_the_registry():
         "incident_generator": "identity",
         "mission_generator": "identity",
     }
+
+
+def test_every_runner_checks_the_one_program_freeze_before_it_writes():
+    """One freeze record (python/oal/program/freeze.py), one checker (program_freeze in
+    common.sh), used by every runner: no runner writes a freeze record of its own."""
+    common = (PROGRAM / "common.sh").read_text()
+    assert "program_freeze()" in common and "--bind" in common
+    for name in RUNNERS.values():
+        text = (PROGRAM / name).read_text()
+        assert "program_freeze" in text, name
+        assert "oal.program.a.freeze" not in text, name
+    run_all = (PROGRAM / "run_all.sh").read_text()
+    assert '"$HERE/freeze.sh" "$MODE"' in run_all
+
+
+def test_run_all_calls_every_runner_with_the_unified_arguments():
+    text = (PROGRAM / "run_all.sh").read_text()
+    assert 'cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads"' in text
+    assert "ORDER=(a b e f c d)" in text
+    d = (PROGRAM / "run_d.sh").read_text()
+    assert "dev) mode=calibrate" in d and "mode=pilot" in d
+
+
+def test_the_freeze_binding_refuses_another_build_for_eval_and_rebinds_dev(tmp_path):
+    from oal.program import freeze as fz
+
+    def rec(mode: str, fp: str) -> dict:
+        return {
+            "mode": mode,
+            "fingerprint": fp,
+            "git_revision": "r" * 40,
+            "frozen": mode == "eval",
+            "created_utc": fp,
+            "machine": {},
+            "resumes": [],
+        }
+
+    runs, run_dir = tmp_path / "runs", tmp_path / "runs" / "b" / "eval"
+    assert fz.bind_run(runs, rec("eval", "f1"), "b", run_dir)[1] == "bound"
+    assert fz.bind_run(runs, rec("eval", "f1"), "b", run_dir)[1] == "resumed"
+    assert fz.binding(run_dir)["fingerprint"] == "f1"
+    with pytest.raises(fz.FreezeError):
+        fz.bind_run(runs, rec("eval", "f2"), "b", run_dir)
+    dev_dir = runs / "b" / "dev"
+    fz.bind_run(runs, rec("dev", "f1"), "b", dev_dir)
+    assert fz.bind_run(runs, rec("dev", "f2"), "b", dev_dir)[1] == "rebound"
+    assert fz.binding(dev_dir)["fingerprint"] == "f2"

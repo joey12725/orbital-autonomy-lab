@@ -36,7 +36,8 @@ pub struct Tolerances {
     pub temp_tol_k: f64,
     /// Fraction of one cycle's offered work.
     pub pending_tol: f64,
-    /// Fraction of one cycle's offered jobs.
+    /// Fraction of one cycle's offered jobs; the amended protocol sets 0, so the unresolved
+    /// count may not grow at all.
     pub backlog_tol: f64,
 }
 
@@ -96,10 +97,12 @@ pub struct CycleCheck {
     pub cycle: u32,
     pub max_soc_change_ppm: u32,
     pub max_temp_change_mk: i32,
-    /// Change of pending work, fraction of one cycle's offered work.
+    /// Absolute change of pending work, fraction of one cycle's offered work.
     pub pending_change: f64,
     /// Growth of unresolved jobs, fraction of one cycle's offered jobs.
     pub backlog_growth: f64,
+    /// Change of the unresolved count, jobs.
+    pub unresolved_change: i64,
     pub bus_violations: u64,
     pub within: bool,
     /// The criteria that failed, by name.
@@ -111,10 +114,14 @@ pub struct CycleCheck {
 pub struct Convergence {
     pub checks: Vec<CycleCheck>,
     /// First boundary at which `consecutive` cycles in a row were within tolerance, at or after
-    /// `min_cycles`.
+    /// `min_cycles` (first eligibility; recorded, never used to stop the warm-up).
     pub first_converged: Option<u32>,
+    /// The cycles the verdict at the incident is judged on: the last `consecutive` ones.
+    pub judged_cycles: Vec<u32>,
     /// The last `consecutive` cycles before the incident were within tolerance.
     pub at_incident: bool,
+    /// The criteria that failed in any judged cycle, by name, sorted (empty when converged).
+    pub failing: Vec<String>,
     /// Why the arm is not periodic at the incident, when it is not.
     pub reason: Option<String>,
 }
@@ -144,8 +151,9 @@ pub fn assess(
             .max()
             .unwrap_or(0);
         let pending =
-            (c.pending_work as f64 - p.pending_work as f64).abs() / (work_per_cycle.max(1) as f64);
-        let backlog = (c.unresolved as f64 - p.unresolved as f64) / (jobs_per_cycle.max(1) as f64);
+            c.pending_work.abs_diff(p.pending_work) as f64 / (work_per_cycle.max(1) as f64);
+        let grew = c.unresolved as i64 - p.unresolved as i64;
+        let backlog = grew as f64 / (jobs_per_cycle.max(1) as f64);
         let mut failed = Vec::new();
         if (soc as f64) >= tol.soc_tol * PPM as f64 {
             failed.push("charge".to_string());
@@ -168,6 +176,7 @@ pub fn assess(
             max_temp_change_mk: temp,
             pending_change: pending,
             backlog_growth: backlog,
+            unresolved_change: grew,
             bus_violations: c.bus_violations,
             within: failed.is_empty(),
             failed,
@@ -183,27 +192,37 @@ pub fn assess(
     let last = checks.len();
     let first_converged = (1..=last).find(|k| converged_at(*k)).map(|k| k as u32);
     let at_incident = last > 0 && converged_at(last);
+    let judged = &checks[last.saturating_sub(n)..];
+    let failing: Vec<String> = judged
+        .iter()
+        .flat_map(|c| c.failed.iter().cloned())
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
     let reason = if at_incident {
         None
-    } else if last < tol.min_cycles as usize {
+    } else if last < tol.min_cycles as usize || last < n {
         Some(format!(
             "warm-up of {last} cycles is shorter than the minimum of {}",
-            tol.min_cycles
+            tol.min_cycles.max(n as u32)
+        ))
+    } else if last > tol.max_cycles as usize {
+        Some(format!(
+            "warm-up of {last} cycles is longer than the cap of {}",
+            tol.max_cycles
         ))
     } else {
-        let mut why: BTreeSet<String> = BTreeSet::new();
-        for c in &checks[last.saturating_sub(n)..] {
-            why.extend(c.failed.iter().cloned());
-        }
         Some(format!(
             "outside tolerance in the last {n} cycles: {}",
-            why.into_iter().collect::<Vec<_>>().join(", ")
+            failing.join(", ")
         ))
     };
     Convergence {
+        judged_cycles: judged.iter().map(|c| c.cycle).collect(),
         checks,
         first_converged,
         at_incident,
+        failing,
         reason,
     }
 }
@@ -287,10 +306,12 @@ pub struct FrozenSplit {
     pub outstanding_value: u64,
 }
 
-/// Scores the frozen cohort with the split qualification rule of [`crate::summarize`].
+/// Scores the frozen cohort with the split qualification rule of [`crate::summarize`]. One pass
+/// over the ledger by reference; only the cohort's own attempts are kept.
 pub fn frozen_split(e: &Engine, cohort: &[JobId]) -> FrozenSplit {
     let s = &e.scenario().scoring;
     let island: BTreeSet<AssetId> = s.island.iter().copied().collect();
+    let cohort: BTreeSet<JobId> = cohort.iter().copied().collect();
     let value: BTreeMap<JobId, u64> = e
         .scenario()
         .jobs
@@ -394,7 +415,10 @@ pub struct MissionDiagnostics {
     pub outside_unfinished: u64,
     /// Island jobs released before the cut and finished outside the arc.
     pub island_exported: u64,
+    /// Time at an energy reserve: any power latch (payload shed, bus safe, discharge cap at
+    /// level 1 or more) holding the payload off, once per node, as `Diagnostics::reserve_s`.
     pub reserve_time: LatchTime,
+    /// Time thermally throttled (`ThermalThrottled` to `ThermalRecovered`), apart from reserve.
     pub throttle_time: LatchTime,
     pub bus_safe_entries: u64,
     pub battery_empty: u64,
@@ -454,6 +478,72 @@ fn interval_s(on: &[(Time, Option<Time>)], from: Time, to: Time, end: Time) -> f
             }
         })
         .sum()
+}
+
+/// The power latches that hold a node's payload off: payload shed, bus safe and the discharge
+/// cap at level 1 or 2. A node is at its energy reserve while any of them holds, counted once
+/// however many hold, exactly as [`Diagnostics::reserve_s`] counts it. Thermal throttling is not
+/// a power latch and is timed apart (`throttle_time`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PowerLatches {
+    shed: bool,
+    bus_safe: bool,
+    cap: bool,
+}
+
+impl PowerLatches {
+    fn holding(&self) -> bool {
+        self.shed || self.bus_safe || self.cap
+    }
+}
+
+/// Feeds one record to the per-node reserve spans; returns false for a record that is not a
+/// power-latch record.
+fn reserve_span_step(
+    latches: &mut BTreeMap<AssetId, PowerLatches>,
+    spans: &mut BTreeMap<AssetId, Vec<(Time, Option<Time>)>>,
+    r: &oal_core::ledger::Record,
+) -> bool {
+    let Some(a) = r.actor else {
+        return false;
+    };
+    let l = latches.entry(a).or_default();
+    let was = l.holding();
+    match r.kind {
+        RecordKind::PayloadShed => l.shed = true,
+        RecordKind::PayloadRestored => l.shed = false,
+        RecordKind::BusSafeEntered => l.bus_safe = true,
+        RecordKind::BusSafeCleared => l.bus_safe = false,
+        RecordKind::DischargeCapped => l.cap = r.bytes >= 1,
+        _ => return false,
+    }
+    match (was, l.holding()) {
+        (false, true) => spans.entry(a).or_default().push((r.time, None)),
+        (true, false) => {
+            if let Some(last) = spans.get_mut(&a).and_then(|v| v.last_mut()) {
+                last.1 = Some(r.time);
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+/// Per node, the spans during which a power latch held the payload off (see
+/// [`PowerLatches`]), in ledger order; an open span has no end.
+pub fn reserve_spans<'a>(
+    records: impl IntoIterator<Item = &'a oal_core::ledger::Record>,
+) -> BTreeMap<AssetId, Vec<(Time, Option<Time>)>> {
+    let (mut latches, mut spans) = (BTreeMap::new(), BTreeMap::new());
+    for r in records {
+        reserve_span_step(&mut latches, &mut spans, r);
+    }
+    spans
+}
+
+/// Seconds inside `[from, to)` covered by `spans`, open spans running to `end`.
+pub fn span_seconds(spans: &[(Time, Option<Time>)], from: Time, to: Time, end: Time) -> f64 {
+    interval_s(spans, from, to, end)
 }
 
 /// Runs one arm from time zero to the horizon with one policy per node made by `factory`.
@@ -578,7 +668,9 @@ where
     let at_incident = at_incident.ok_or("no state at the incident start")?;
 
     // ----- ledger pass -------------------------------------------------------------------
-    let sc = e.scenario().clone();
+    // One pass over the engine's own ledger by reference: no copy of the ledger or of the
+    // scenario, and per-job (not per-record) state only.
+    let sc = e.scenario();
     let clock_jobs: BTreeSet<JobId> = sc
         .jobs
         .iter()
@@ -595,6 +687,8 @@ where
     let relays: BTreeSet<AssetId> = plan.relays.iter().copied().collect();
     let mut released: BTreeMap<JobId, Time> = BTreeMap::new();
     let mut first_finish: BTreeMap<JobId, (Time, AssetId)> = BTreeMap::new();
+    // Time at an energy reserve: any power latch holding the payload off (see `PowerLatches`).
+    let mut latches: BTreeMap<AssetId, PowerLatches> = BTreeMap::new();
     let mut shed: BTreeMap<AssetId, Vec<(Time, Option<Time>)>> = BTreeMap::new();
     let mut throttle: BTreeMap<AssetId, Vec<(Time, Option<Time>)>> = BTreeMap::new();
     let mut violations: Vec<Time> = Vec::new();
@@ -634,16 +728,16 @@ where
                 }
             }
             RecordKind::PayloadShed => {
+                reserve_span_step(&mut latches, &mut shed, r);
                 if let Some(a) = actor {
-                    open(shed.entry(a).or_default(), r.time);
                     shed_fleet = true;
                     shed_island |= island.contains(&a);
                 }
             }
-            RecordKind::PayloadRestored => {
-                if let Some(a) = actor {
-                    close(shed.entry(a).or_default(), r.time);
-                }
+            RecordKind::PayloadRestored
+            | RecordKind::BusSafeCleared
+            | RecordKind::DischargeCapped => {
+                reserve_span_step(&mut latches, &mut shed, r);
             }
             RecordKind::ThermalThrottled => {
                 if let Some(a) = actor {
@@ -661,6 +755,7 @@ where
                 }
             }
             RecordKind::BusSafeEntered => {
+                reserve_span_step(&mut latches, &mut shed, r);
                 bus_safe += 1;
                 violations.push(r.time);
             }
@@ -857,6 +952,11 @@ where
     })
 }
 
+/// BLAKE3 of `bytes`, for run fingerprints (binary, frozen-rule record, schema).
+pub fn digest_of(bytes: &[u8]) -> oal_core::Digest {
+    oal_core::Digest(*blake3::hash(bytes).as_bytes())
+}
+
 /// Kinds of the satellites in plan order, for reports.
 pub fn kinds(sc: &Scenario, plan: &Plan) -> Vec<NodeKind> {
     plan.satellites()
@@ -877,7 +977,7 @@ mod tests {
             soc_tol: 0.005,
             temp_tol_k: 0.5,
             pending_tol: 0.01,
-            backlog_tol: 0.01,
+            backlog_tol: 0.0,
         }
     }
 
@@ -890,6 +990,49 @@ mod tests {
             unresolved: 10,
             bus_violations: 0,
         }
+    }
+
+    fn latch(kind: RecordKind, a: u32, t: i64, bytes: u64) -> oal_core::ledger::Record {
+        let mut r = oal_core::ledger::Record::new(kind, Subject::None);
+        r.actor = Some(AssetId(a));
+        r.time = Time::secs(t);
+        r.bytes = bytes;
+        r
+    }
+
+    /// Reserve time counts bus safe and the discharge cap at level 1 or more as well as the
+    /// payload shed, once per node however many latches overlap; a cap at level 0 is not a
+    /// reserve; the thermal records are not power latches.
+    #[test]
+    fn reserve_time_counts_every_power_latch_once_per_node() {
+        use RecordKind::*;
+        let recs = vec![
+            latch(BusSafeEntered, 1, 10, 0),
+            latch(PayloadShed, 1, 12, 0),
+            latch(BusSafeCleared, 1, 20, 0),
+            latch(PayloadRestored, 1, 25, 0),
+            latch(DischargeCapped, 1, 40, 0),
+            latch(DischargeCapped, 1, 50, 1),
+            latch(DischargeCapped, 1, 55, 2),
+            latch(DischargeCapped, 1, 60, 0),
+            latch(ThermalThrottled, 2, 5, 0),
+            latch(DischargeCapped, 2, 70, 2),
+        ];
+        let spans = reserve_spans(&recs);
+        let t = Time::secs;
+        assert_eq!(
+            spans[&AssetId(1)],
+            vec![(t(10), Some(t(25))), (t(50), Some(t(60)))]
+        );
+        assert_eq!(spans[&AssetId(2)], vec![(t(70), None)]);
+        assert_eq!(
+            span_seconds(&spans[&AssetId(1)], t(0), t(100), t(100)),
+            25.0
+        );
+        assert_eq!(
+            span_seconds(&spans[&AssetId(2)], t(0), t(100), t(100)),
+            30.0
+        );
     }
 
     #[test]
@@ -951,5 +1094,41 @@ mod tests {
         let c = assess(&short, &tol(), 100_000, 1_000);
         assert!(!c.at_incident);
         assert!(c.reason.unwrap().contains("shorter"));
+    }
+
+    #[test]
+    fn one_more_unresolved_job_in_a_judged_cycle_fails_convergence() {
+        // The amended rule: the unresolved count may not grow at all. One job more than at the
+        // previous boundary, out of 1000 offered per cycle (0.1%, inside the former 1%
+        // allowance), fails that cycle; a falling or flat count passes.
+        let mut v: Vec<BoundaryInput> = (0..=24).map(|_| b(900_000, 300_000)).collect();
+        (v[23].unresolved, v[24].unresolved) = (9, 9);
+        let c = assess(&v, &tol(), 100_000, 1_000);
+        assert!(c.at_incident, "a falling then flat count is nonincreasing");
+        assert_eq!(c.judged_cycles, vec![22, 23, 24]);
+        assert!(c.failing.is_empty() && c.reason.is_none());
+        assert_eq!(c.checks[22].unresolved_change, -1);
+        assert_eq!(c.checks[23].unresolved_change, 0);
+        v[24].unresolved = 11;
+        let c = assess(&v, &tol(), 100_000, 1_000);
+        assert!(!c.at_incident);
+        assert_eq!(c.failing, vec!["backlog_growth".to_string()]);
+        assert_eq!(c.checks[23].unresolved_change, 2);
+        assert_eq!(
+            c.first_converged,
+            Some(8),
+            "first eligibility is still recorded"
+        );
+        // Every criterion is named when it fails in a judged cycle.
+        let mut w: Vec<BoundaryInput> = (0..=24).map(|_| b(900_000, 300_000)).collect();
+        w[22].soc_ppm[1] = 895_000;
+        w[23].temp_mk[0] = 300_500;
+        w[24].pending_work = 2_000;
+        w[24].bus_violations = 1;
+        let c = assess(&w, &tol(), 100_000, 1_000);
+        assert_eq!(
+            c.failing,
+            ["bus_violation", "charge", "pending_work", "temperature"].map(String::from)
+        );
     }
 }

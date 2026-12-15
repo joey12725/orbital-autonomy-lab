@@ -196,7 +196,8 @@ pub enum RecordKind {
     /// The payload-reserve latch engaged; `bytes` is the stored energy in microjoules.
     PayloadShed,
     PayloadRestored,
-    /// Bulk transmit paused: payload shed and still net-negative.
+    /// Bulk sends paused: payload shed and still net-negative with the payload off. Links,
+    /// terminals and control traffic stay; `BulkResumed` ends the pause.
     BulkPaused,
     /// The bus-reserve latch engaged.
     BusSafeEntered,
@@ -235,6 +236,9 @@ pub enum RecordKind {
     ForecastReceived,
     /// Neighbours beyond a node's alias space; `bytes` is their number. They get no alias.
     PeerUnaliased,
+    /// Bulk sends resumed: supply covers the load with the payload off, or the payload shed
+    /// cleared. `bytes` is the stored energy in microjoules; the cause is the `BulkPaused`.
+    BulkResumed,
 }
 
 /// Why the fallback replaced a response.

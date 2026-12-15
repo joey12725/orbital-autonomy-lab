@@ -11,7 +11,7 @@ import time
 from datetime import UTC, datetime
 
 import pytest
-from qwen_helpers import LAMBDA_DIR, demo_row, lambda_module
+from qwen_helpers import LAMBDA_DIR, REHEARSAL_HOST_ENV, demo_row, lambda_module
 
 from oal.qwen.canonical import canonical_sha256
 from oal.qwen.dataset import build, write
@@ -175,7 +175,7 @@ def preflight_rental(tmp, tmp_path, api_base: str, **over) -> object:
 
 
 def run_preflight(rental, manifest, run_dir, *flags):
-    env = dict(os.environ, LAMBDA_API_KEY=KEY)
+    env = dict(os.environ, LAMBDA_API_KEY=KEY, **REHEARSAL_HOST_ENV)
     out = subprocess.run(
         [sys.executable, str(LAMBDA_DIR / "preflight.py"), "--rental", str(rental),
          "--manifest", str(manifest), "--run-dir", str(run_dir), *flags],

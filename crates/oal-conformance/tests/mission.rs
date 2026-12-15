@@ -11,7 +11,8 @@ use oal_contract::{AssetId, Time};
 use oal_core::{Boundary, Capture, Credit, Engine, NodeKind, RecordKind, Scenario};
 use oal_eval::mission::{assess, run_arm, ArmRun, BoundaryInput, Plan, Tolerances};
 use oal_scenario::mission_gen::{
-    arms, dev_seeds, generate, Arm, Config, Cooling, MissionEpisode, Parent, Start, CLOCK,
+    arms, dev_seeds, frozen_rule, generate, Arm, Config, Cooling, MissionEpisode, Parent, Start,
+    CLOCK, GATEWAY, RETURN_STATION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,6 +57,13 @@ fn drive(sc: &Scenario, seed: u64, rule: &str) -> Engine {
         }
     }
     e
+}
+
+/// The frozen strongest rule R* the experiment runs under.
+fn rstar() -> String {
+    frozen_rule(&oal_scenario::scenarios_dir().join("../experiments/program/frozen/rstar.json"))
+        .unwrap()
+        .spec
 }
 
 fn records_of(e: &Engine, kind: RecordKind) -> Vec<(Time, AssetId, u64)> {
@@ -182,6 +190,17 @@ fn every_arm_of_a_parent_sees_the_same_exogenous_inputs_and_hardware() {
         let (mut ha, mut hb) = (ha.clone(), hb.clone());
         (ha.cooling_mw, hb.cooling_mw) = (0, 0);
         assert_eq!(ha, hb);
+    }
+    // Deviation entry 49: the tight family's cooling factor is bound per kind, so every relay's
+    // thermal and power parameters are identical across the two families.
+    let relays: BTreeSet<AssetId> = n.layout.relays.iter().copied().collect();
+    assert!(!relays.is_empty());
+    for (a, b) in n.scenario.energy.nodes.iter().zip(&t.scenario.energy.nodes) {
+        assert_eq!(a.asset, b.asset);
+        if relays.contains(&a.asset) {
+            assert!(a.thermal.is_some(), "relays are thermally modelled");
+            assert_eq!(a, b, "relay {} unchanged by tight cooling", a.asset);
+        }
     }
     // E2 and E3 share the incident cycle; E3 starts every node at the same absolute energy.
     let (e2, e3) = (
@@ -452,7 +471,7 @@ fn the_periodic_detector_reads_a_constructed_trajectory() {
         soc_tol: 0.005,
         temp_tol_k: 0.5,
         pending_tol: 0.01,
-        backlog_tol: 0.01,
+        backlog_tol: 0.0,
     };
     // Two nodes. Node 0's boundary charge halves its distance to 0.8 each cycle from 0.9 down;
     // node 1's temperature settles from 300 K toward 310 K with ratio 0.6; pending work and
@@ -492,6 +511,45 @@ fn the_periodic_detector_reads_a_constructed_trajectory() {
     let cl = assess(&late, &tol, 100_000_000, 800);
     assert!(!cl.at_incident);
     assert_eq!(cl.first_converged, Some(8));
+    assert_eq!(cl.failing, vec!["charge".to_string()]);
+    // One more unresolved transaction at the last boundary (1/800 of a cycle's jobs, inside the
+    // former 1% allowance) is growth, and growth fails.
+    let mut grew = v.clone();
+    grew[10].unresolved += 1;
+    let cg = assess(&grew, &tol, 100_000_000, 800);
+    assert!(!cg.at_incident);
+    assert_eq!(cg.failing, vec!["backlog_growth".to_string()]);
+}
+
+/// Amendment 7 of the protocol, as committed: one common 24-cycle warm-up, first eligibility
+/// recorded from cycle 8, the verdict judged on cycles 22-24 with the five criteria, and no
+/// growth of the unresolved count at all.
+#[test]
+fn experiment_e_runs_the_amended_periodic_rule() {
+    let cfg = Config::experiment_e().unwrap();
+    let m = &cfg.mission;
+    assert_eq!((m.warm_cycles, m.warm_ladder.clone()), (24, vec![24]));
+    let c = &m.convergence;
+    assert_eq!((c.min_cycles, c.max_cycles, c.consecutive), (8, 24, 3));
+    assert_eq!(
+        (c.soc_tol, c.temp_tol_k, c.pending_tol, c.backlog_tol),
+        (0.005, 0.5, 0.01, 0.0)
+    );
+    // The generated plan carries the same rule and 25 boundaries (cycles 0..=24) into the driver.
+    let parent = Parent::resolve(&cfg, dev_seeds().start).unwrap();
+    let ep = generate(&cfg, &parent, arm("E1-tight-0.75")).unwrap();
+    let plan = plan_of(&ep);
+    assert_eq!(plan.boundaries.len(), 25);
+    assert_eq!(plan.convergence.backlog_tol, 0.0);
+    // Every E1 arm of the parent warms for exactly as long, so pairs stay paired.
+    for a in arms(&m.battery_factors)
+        .into_iter()
+        .filter(|a| a.start == Start::E1)
+    {
+        let other = generate(&cfg, &parent, a).unwrap();
+        assert_eq!(other.layout.incident_start, ep.layout.incident_start);
+        assert_eq!(other.layout.cut_start, ep.layout.cut_start);
+    }
 }
 
 // ----- determinism -----------------------------------------------------------------------
@@ -551,36 +609,84 @@ fn arm_results_do_not_depend_on_how_many_workers_run_them() {
 /// whatever the state of the link to that peer, so the results queued on a down link until it
 /// reopened at the deadline. Routing now considers only neighbours whose link the node senses
 /// Up (`crates/README.md`, "Links, placement and result custody"); this pins it on the
-/// Experiment E parent.
+/// Experiment E parent, under the frozen R* and under `greedy_pull`.
+///
+/// It also verifies the single constrained exit of deviation entry 45: from the cut until the
+/// deadline every alternate path is suppressed, so every island result that reaches ground in
+/// that interval does so through the first relay's return window to the second station, and the
+/// returner does use it.
 #[test]
 fn island_results_are_never_forwarded_across_a_suppressed_link() {
     let cfg = Config::experiment_e().unwrap();
     let parent = Parent::resolve(&cfg, dev_seeds().start).unwrap();
     let ep = generate(&cfg, &parent, arm("E2-nominal-1.00")).unwrap();
-    let e = drive(&ep.scenario, parent.seed, "greedy_pull");
     let l = &ep.layout;
     let island: BTreeSet<AssetId> = l.island.iter().copied().collect();
     let sats: BTreeSet<AssetId> = l.compute.iter().chain(&l.relays).copied().collect();
-    let crossings: Vec<_> = e
-        .ledger()
-        .of_kind(RecordKind::ResultForwarded)
-        .filter(|r| r.time >= l.cut_start && r.time < l.deadline)
-        .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
-        .filter(|r| {
-            r.peer
-                .is_some_and(|p| sats.contains(&p) && !island.contains(&p))
-        })
-        .map(|r| (r.time, r.actor, r.peer))
-        .collect();
-    assert!(crossings.is_empty(), "{crossings:?}");
-    // Not vacuous: island nodes do forward results inside the island during that interval.
-    let inside = e
-        .ledger()
-        .of_kind(RecordKind::ResultForwarded)
-        .filter(|r| r.time >= l.cut_start && r.time < l.deadline)
-        .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
-        .count();
-    assert!(inside > 0);
+    for rule in [rstar(), "greedy_pull".to_string()] {
+        let e = drive(&ep.scenario, parent.seed, &rule);
+        let in_window = |t: Time| t >= l.cut_start && t < l.deadline;
+        let crossings: Vec<_> = e
+            .ledger()
+            .of_kind(RecordKind::ResultForwarded)
+            .filter(|r| in_window(r.time))
+            .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
+            .filter(|r| {
+                r.peer
+                    .is_some_and(|p| sats.contains(&p) && !island.contains(&p))
+            })
+            .map(|r| (r.time, r.actor, r.peer))
+            .collect();
+        assert!(crossings.is_empty(), "{rule}: {crossings:?}");
+        // Not vacuous: island nodes do forward results inside the island during that interval.
+        let inside = e
+            .ledger()
+            .of_kind(RecordKind::ResultForwarded)
+            .filter(|r| in_window(r.time))
+            .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
+            .count();
+        assert!(inside > 0, "{rule}");
+        // No island node transmits anything to a satellite outside the island, or to the
+        // routine gateway, while the exit is the only path.
+        let out_tx: Vec<_> = e
+            .ledger()
+            .of_kind(RecordKind::TxFinished)
+            .filter(|r| in_window(r.time))
+            .filter(|r| r.actor.is_some_and(|a| island.contains(&a)))
+            .filter(|r| {
+                r.peer
+                    .is_some_and(|p| p == GATEWAY || (sats.contains(&p) && !island.contains(&p)))
+            })
+            .map(|r| (r.time, r.actor, r.peer, r.kind))
+            .collect();
+        assert!(out_tx.is_empty(), "{rule}: {out_tx:?}");
+        // The only bytes reaching the second station come from the returner, and every cohort
+        // job credited by the deadline was received there.
+        let to_exit: Vec<AssetId> = e
+            .ledger()
+            .of_kind(RecordKind::TxFinished)
+            .filter(|r| r.peer == Some(RETURN_STATION))
+            .filter_map(|r| r.actor)
+            .collect();
+        assert!(
+            !to_exit.is_empty(),
+            "{rule}: the return window carries results"
+        );
+        assert!(
+            to_exit.iter().all(|a| *a == l.returner),
+            "{rule}: {to_exit:?}"
+        );
+        let cohort: BTreeSet<_> = l.cohort.iter().copied().collect();
+        let credited: Vec<&Credit> = e
+            .credits()
+            .filter(|c| cohort.contains(&c.job) && c.at <= l.deadline)
+            .collect();
+        assert!(!credited.is_empty(), "{rule}");
+        assert!(
+            credited.iter().all(|c| c.station == RETURN_STATION),
+            "{rule}: a cohort result reached ground by another path"
+        );
+    }
 }
 
 /// A result bounced back to the node that forwarded it used to be discarded there as a

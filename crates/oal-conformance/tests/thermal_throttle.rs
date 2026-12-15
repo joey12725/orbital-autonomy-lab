@@ -93,6 +93,8 @@ fn power(window_end: i64) -> Scenario {
     let mut p = PowerParams::from_hardware(&sc.nodes[0].hardware);
     p.initial_uj = 75_600_000_000;
     p.payload_margin_ppm = 10_000;
+    // No dwell: the payload returns as soon as sunlight lifts the store 1 % above its reserve.
+    p.dwell = Dur::ZERO;
     sc.energy.nodes.push(NodeEnergy {
         asset: E,
         power: Some(p),

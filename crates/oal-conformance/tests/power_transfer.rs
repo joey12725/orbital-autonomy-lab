@@ -10,18 +10,18 @@
 //! 20 % reserve (2 kJ) after 1.2 kJ / 120 W = 10 s exactly, halfway through the transfer:
 //!
 //! - payload shed at 10 s; with its payload off X still draws 120 W against no sunlight, so
-//!   bulk transmit pauses and the radio is restricted;
+//!   its bulk sends pause. The pause holds bulk only: the radio is not restricted, X keeps the
+//!   X-P link and its terminals, and P-G keeps waiting for P's single terminal;
 //! - the transfer is interrupted with 10 MB sent and, under `resume = true`, keeps them;
-//! - X releases the X-P terminals; P-G allocates at once and P's result goes out from 10 s to
-//!   11 s and reaches G at 11 s;
-//! - sunlight returns at 20 s with X at 2 kJ - 100 W × 10 s = 1 kJ. At 1 kW of array and
-//!   100 W of bus the store gains 900 W and reaches the 25 % exit level (2.5 kJ) after
-//!   1.5 kJ / 900 W = 1.666 666 67 s, rounded up to 21.666 667 s (0.33 µs late, so 300 µJ
-//!   above the level); after the 1 s dwell, 900 J later, the payload latch clears at
-//!   22.666 667 s with 3 400 000 300 µJ stored;
-//! - X-P waits for P's terminal until the P-G window closes at 40 s, then the input resumes
-//!   with 10 MB left and finishes at 50 s (or restarts with 20 MB and finishes at 60 s under
-//!   `resume = false`).
+//! - sunlight returns at 20 s with X at 2 kJ - 100 W × 10 s = 1 kJ. 1 kW of array covers the
+//!   100 W bus with the payload off, so the pause ends at sunrise and the input resumes with
+//!   10 MB left, finishing at 30 s (or restarts with 20 MB and finishes at 40 s under
+//!   `resume = false`);
+//! - while transmitting the store gains 1 kW - 120 W = 880 W and reaches the 25 % exit level
+//!   (2.5 kJ) after 1.5 kJ / 880 W = 1.704 545 45 s, rounded up to 21.704 546 s (480 µJ
+//!   above the level); after the 1 s dwell, 880 J later, the payload latch clears at
+//!   22.704 546 s with 3 380 000 480 µJ stored;
+//! - P-G never gets P's terminal before it closes at 40 s, so P's result does not go.
 //! - X then fills to its 10 kJ capacity and spills. Over 70 s it generates 1 kW × 50 s = 50 kJ
 //!   and consumes 100 W × 70 s + 20 W × 20 s = 7.4 kJ, so it spills
 //!   3.2 + 50 - 7.4 - 10 = 35.8 kJ.
@@ -107,6 +107,7 @@ fn story(e: &oal_core::Engine) -> Vec<(i64, RecordKind, Option<AssetId>, u64, Ou
                 r.kind,
                 PayloadShed
                     | BulkPaused
+                    | BulkResumed
                     | RadioRestricted
                     | RadioRestored
                     | PayloadRestored
@@ -124,12 +125,14 @@ fn story(e: &oal_core::Engine) -> Vec<(i64, RecordKind, Option<AssetId>, u64, Ou
         .collect()
 }
 
+/// A payload shed pauses bulk sends only: the radio stays unrestricted, the link and its
+/// terminals stay up, and the pause ends as soon as sunlight covers the payload-off load.
 #[test]
-fn reserve_crossing_mid_transfer_keeps_bytes_and_frees_the_terminal() {
+fn reserve_crossing_mid_transfer_pauses_bulk_and_keeps_the_link() {
     use RecordKind::*;
     let e = run(true);
     let s = 1_000_000i64;
-    let restore = 22_666_667i64;
+    let restore = 22_704_546i64;
     let want = vec![
         // Both links open at 0: X-P takes P's terminal, P-G waits.
         (0, TerminalsAllocated, None, 0, Outcome::Ok),
@@ -137,39 +140,26 @@ fn reserve_crossing_mid_transfer_keeps_bytes_and_frees_the_terminal() {
         // P's own result is queued for G at 5 s and cannot start.
         (10 * s, PayloadShed, Some(X), 2_000_000_000, Outcome::Ok),
         (10 * s, BulkPaused, Some(X), 2_000_000_000, Outcome::Ok),
-        (10 * s, RadioRestricted, Some(X), 2_000_000_000, Outcome::Ok),
         (10 * s, TxInterrupted, Some(X), 10_000_000, Outcome::Kept),
-        (10 * s, TerminalsReleased, None, 0, Outcome::Ok),
-        (10 * s, TerminalsAllocated, None, 0, Outcome::Ok),
-        (10 * s, TxStarted, Some(P), 1_000_000, Outcome::Ok),
-        (11 * s, TxFinished, Some(P), 1_000_000, Outcome::Ok),
-        (
-            11 * s,
-            GroundReceived,
-            Some(G),
-            1_000_000,
-            Outcome::Credited,
-        ),
         (20 * s, IlluminationChanged, Some(X), 1_000_000, Outcome::Ok),
+        (20 * s, BulkResumed, Some(X), 1_000_000_000, Outcome::Ok),
+        (20 * s, TxStarted, Some(X), 10_000_000, Outcome::Ok),
         (
             restore,
             PayloadRestored,
             Some(X),
-            3_400_000_300,
+            3_380_000_480,
             Outcome::Ok,
         ),
-        (restore, RadioRestored, Some(X), 3_400_000_300, Outcome::Ok),
-        // P-G closes at 40 s and frees P's terminal; X-P allocates and resumes.
-        (40 * s, TerminalsReleased, None, 0, Outcome::Ok),
-        (40 * s, TerminalsAllocated, None, 0, Outcome::Ok),
-        (40 * s, TxStarted, Some(X), 10_000_000, Outcome::Ok),
-        (50 * s, TxFinished, Some(X), 20_000_000, Outcome::Ok),
+        (30 * s, TxFinished, Some(X), 20_000_000, Outcome::Ok),
+        // X-P's window closes at the horizon.
+        (70 * s, TerminalsReleased, None, 0, Outcome::Ok),
     ];
     let got = story(&e);
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-        assert_eq!(g, w, "record {i} of the story");
-    }
-    assert!(got.len() >= want.len(), "{got:#?}");
+    assert_eq!(got, want);
+    // The pause names the shed as its cause chain's root, and the resume names the pause.
+    let paused = of(&e, BulkPaused, X)[0].seq;
+    assert_eq!(of(&e, BulkResumed, X)[0].cause, Some(paused));
     // Bytes: 10 MB went out before the interruption and were kept; 10 MB after.
     let bal = e.byte_balance();
     assert!(bal.holds() && bal.dropped == 0, "{bal:?}");
@@ -184,14 +174,27 @@ fn reserve_crossing_mid_transfer_keeps_bytes_and_frees_the_terminal() {
     assert_eq!(p.acc.closing(), p.stored);
     assert_eq!(p.stored_uj(), 10_000_000_000);
     assert_eq!(p.late, 0);
-    // X's link to P went down at the crossing, seen by both ends.
+    // X's link to P never went down and no terminal was released; bus-safe never engaged.
+    for k in [LinkDown, TerminalsReleased, RadioRestricted, BusSafeEntered] {
+        assert!(
+            e.ledger().of_kind(k).all(|r| r.time >= Time::secs(40)),
+            "{k:?} before P-G closes"
+        );
+    }
     let down: Vec<_> = e
         .ledger()
-        .of_kind(RecordKind::LinkDown)
-        .map(|r| (r.time, r.subject))
+        .of_kind(LinkDown)
+        .filter(|r| r.subject == Subject::Link(X, P))
+        .map(|r| r.time)
         .collect();
-    assert_eq!(down[0], (Time::secs(10), Subject::Link(X, P)));
-    assert_eq!(of(&e, RecordKind::BusSafeEntered, X).len(), 0);
+    assert_eq!(
+        down,
+        vec![Time::secs(70)],
+        "X-P goes down only when its window closes"
+    );
+    // P's result never got a terminal: no credit for it.
+    assert_eq!(of(&e, GroundReceived, G).len(), 0);
+    assert!(of(&e, TxStarted, P).is_empty());
 }
 
 #[test]
@@ -207,8 +210,8 @@ fn without_resume_the_interrupted_input_restarts() {
         10_000_000,
         Outcome::Restarted
     )));
-    assert!(story.contains(&(40 * s, TxStarted, Some(X), 20_000_000, Outcome::Ok)));
-    assert!(story.contains(&(60 * s, TxFinished, Some(X), 20_000_000, Outcome::Ok)));
+    assert!(story.contains(&(20 * s, TxStarted, Some(X), 20_000_000, Outcome::Ok)));
+    assert!(story.contains(&(40 * s, TxFinished, Some(X), 20_000_000, Outcome::Ok)));
     let bal = e.byte_balance();
     assert!(bal.holds());
     assert_eq!(bal.dropped, 10_000_000, "the partial bytes are dropped");

@@ -20,7 +20,7 @@ import time
 from datetime import UTC, datetime
 
 import pytest
-from qwen_helpers import LAMBDA_DIR, REPO, lambda_module
+from qwen_helpers import LAMBDA_DIR, REHEARSAL_HOST_ENV, REPO, lambda_module
 
 KEY = "rehearsal-key-not-a-secret"
 mock_mod = lambda_module("mock_lambda")
@@ -74,7 +74,12 @@ def launch_cmd(rental_path, manifest) -> list[str]:
 
 
 def launch_env(**extra: str) -> dict:
-    return dict(os.environ, LAMBDA_API_KEY=KEY, OAL_REHEARSAL_EXPORT_EVERY="2", **extra)
+    return dict(
+        os.environ,
+        LAMBDA_API_KEY=KEY,
+        OAL_REHEARSAL_EXPORT_EVERY="2",
+        **{**REHEARSAL_HOST_ENV, **extra},
+    )
 
 
 def only_run_dir(tmp_path):

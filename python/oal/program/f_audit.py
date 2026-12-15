@@ -1,0 +1,1385 @@
+"""Experiment F audit: the ten leakage checks, regeneration, double assembly and the freeze.
+
+Protocol OAL-CPU-01, section 7 ("Required leakage checks", "Hashing and freezing"). Reads a
+corpus run directory written by `oal.program.f_corpus run` and writes:
+
+- `audit/leakage.json`: every check with status `pass`, `fail` or `not_applicable` and detail;
+- `audit/duplicates.json`: the visible-observation hash intersection audit;
+- `audit/regeneration.json`: an independent regeneration of a keyed ~1% parent sample;
+- `assembly-a/`, `assembly-b/`: two assembly passes over the stored inputs;
+- `parents.json`: parent lists per split with the hash-assignment scheme;
+- `sealed/baselines.json`: the four-baseline table (`oal.program.f_score`), sealed: only its
+  hash and the rental gates' pass/fail are released;
+- `freeze.json`: the freeze manifest (schema `experiments/program/f_freeze.schema.json`).
+
+A production freeze needs every check to pass, no stop condition, a clean tree, every stratum
+and full quotas. A build missing a stratum (or check 8) stays at `development` status (ruling
+6); anything else short of that is `not_frozen` with the reasons, never silently accepted.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from oal.program import f_corpus as F
+
+FREEZE_SCHEMA = "oal.f.freeze/2"
+REGEN_SCHEME = "oal.f.regen/1"
+LABEL_RULE = (
+    "1 remove candidates with a hard violation in any of four matched forks (empty: reject); "
+    "2 retain mean split shares within 1e-9 of the maximum; 3 retain the maximum mean focal "
+    "qualifying receipt; 4 retain the minimum mean executor reserve crossing, the survivors are "
+    "O; 5 if the stratum rule's own choice r is in O select it; 6 otherwise minimize nominal "
+    "input bytes within O (job input for an offer, else 0); 7 lowest menu index"
+)
+# Salts of the hidden-future swap at the actual selected barriers: the identity, two foreign
+# salts and one of the teacher's.
+SWAP_SALTS = (0, 7, 99, 1)
+
+
+def _sha_file(path: Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _check(cid: int, name: str, ok: bool | None, detail: Any) -> dict:
+    status = "not_applicable" if ok is None else ("pass" if ok else "fail")
+    return {"id": cid, "name": name, "status": status, "detail": detail}
+
+
+def _git(*args: str) -> str:
+    out = subprocess.run(["git", *args], cwd=F.REPO, capture_output=True, text=True, check=False)
+    return out.stdout.strip()
+
+
+# ----------------------------------------------------------------------------
+# Leakage checks
+# ----------------------------------------------------------------------------
+
+
+def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict]) -> list:
+    from oal.program import seeds as seedreg
+    from oal.qwen.dataset import example_id, split_of
+    from oal.qwen.render import (
+        SYSTEM_INSTRUCTION,
+        UNITS_LEGEND,
+        RenderError,
+        messages_for,
+        render_record,
+    )
+
+    info = json.loads((run_dir / "run.json").read_text())
+    checks = []
+    split_rows: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        split_rows[r["fork"]["audit"]["split"]].append(r)
+
+    # 1. Parent overlap across splits, and against every other namespace of the registry.
+    parent_split: dict[str, set] = defaultdict(set)
+    for e in ledger:
+        if e["kind"] == "parent":
+            parent_split[e["parent"]].add(e["split"])
+    for r in rows:
+        parent_split[r["parent"]].add(r["fork"]["audit"]["split"])
+    crossing = sorted(p for p, s in parent_split.items() if len(s) > 1)
+    reg = seedreg.load()
+    source = info["source"]
+    corpus = np.array(sorted({int(p) for p in parent_split}), np.uint64)
+    overlaps = {}
+    in_source = True
+    for name in seedreg.all_names(reg):
+        exp = seedreg.expand(reg, name)
+        hit = int(np.isin(corpus, exp).sum())
+        if name == source:
+            in_source = hit == len(corpus)
+        elif hit:
+            overlaps[name] = hit
+    rehash = [
+        p
+        for p, s in parent_split.items()
+        if not any(x.startswith("holdout-") for x in s) and s != {split_of(p)}
+    ]
+    checks.append(
+        _check(
+            1,
+            "zero parent overlap across splits and other experiments' namespaces",
+            not crossing and not overlaps and in_source and not rehash,
+            {
+                "parents": len(parent_split),
+                "parents_in_several_splits": crossing[:10],
+                "overlap_with_namespaces": overlaps,
+                "all_parents_in_source_namespace": in_source,
+                "source_namespace": source,
+                "split_not_the_hash_rule": rehash[:10],
+                "registry_sha256": _sha_file(seedreg.REGISTRY),
+            },
+        )
+    )
+
+    # 2. Snapshots and continuation descendants never shared across partitions, checked on
+    #    every individual continuation identity (not a grouped digest), and repeated
+    #    observations told apart from repeated physical states.
+    snap = defaultdict(set)
+    desc = defaultdict(set)
+    obs = defaultdict(set)
+    for e in ledger:
+        if e["kind"] != "decision":
+            continue
+        where = (e["parent"], e["split"])
+        snap[e["audit"]["snapshot_sha256"]].add(where)
+        obs[e["record_sha256"]].add(where)
+        for per_c in e["audit"]["continuation_digests"]:
+            for d in per_c:
+                desc[d].add(where)
+    # Two decisions at one barrier of one parent legitimately share the snapshot.
+    shared = [
+        h for h, v in snap.items() if len({x[1] for x in v}) > 1 or len({x[0] for x in v}) > 1
+    ]
+    shared_d = [h for h, v in desc.items() if len({x[1] for x in v}) > 1]
+    shared_d_parents = [h for h, v in desc.items() if len({x[0] for x in v}) > 1]
+    rep_obs = {h: v for h, v in obs.items() if len(v) > 1}
+    checks.append(
+        _check(
+            2,
+            "zero shared snapshots or continuation descendants across partitions",
+            not shared and not shared_d,
+            {
+                "snapshots": len(snap),
+                "snapshots_shared": len(shared),
+                "continuation_identities": len(desc),
+                "continuation_identities_across_partitions": len(shared_d),
+                "continuation_identities_across_parents": len(shared_d_parents),
+                "repeated_observations": len(rep_obs),
+                "repeated_observations_across_partitions": sum(
+                    len({x[1] for x in v}) > 1 for v in rep_obs.values()
+                ),
+                "repeated_physical_states": sum(
+                    len(v) > 1 and len({x[0] for x in v}) > 1 for v in snap.values()
+                ),
+                "method": "every (candidate, salt) continuation digest of every logged decision "
+                "mapped to its partitions; a repeated observation is one canonical record seen "
+                "at several decisions, a repeated physical state one engine snapshot",
+            },
+        )
+    )
+
+    # 3. No routing keys, asset IDs, seeds, counters, salts, hidden causes, futures or outcomes
+    #    in rendered inputs: structural on the renderer's input, then exact on every
+    #    identifier the row actually used, then a metadata perturbation through the trainer's
+    #    own encoding path.
+    problems = []
+    used_counts = Counter()
+    for r in rows:
+        eid = example_id(r)
+        local = r["local"]
+        problems.extend((eid, p) for p in record_structure_problems(local))
+        try:
+            msgs = messages_for(local)
+            rendered = render_record(local)
+        except RenderError as e:
+            problems.append((eid, f"the strict renderer refuses the record: {e}"))
+            continue
+        user = msgs[1]["content"]
+        if len(msgs) != 2 or msgs[0]["content"] != SYSTEM_INSTRUCTION:
+            problems.append((eid, "the prompt is not the fixed system turn and one user turn"))
+        if not user.startswith(UNITS_LEGEND + "\n" + rendered.text + "\n"):
+            problems.append((eid, "prompt holds more than the legend, record and ids"))
+        ids = row_identifiers(r)
+        used_counts.update(k for k, v in ids.items() if v)
+        text = msgs[0]["content"] + user
+        strings = list(_string_leaves(local))
+        for kind, values in ids.items():
+            for v in values:
+                sv = str(v)
+                if any(sv in x for x in strings):
+                    problems.append((eid, f"{kind} {sv} inside a string field of the record"))
+                if len(sv) >= TEXT_SEARCH_MIN and sv in text:
+                    problems.append((eid, f"{kind} {sv} in the prompt text"))
+        bad = perturbation_problems(r)
+        if bad:
+            problems.append((eid, bad))
+        au = r["fork"]["audit"]
+        if not (au["prefork_record_identical"] and au["prefork_all_slots_identical"]):
+            problems.append((eid, "record not captured before the fork"))
+    checks.append(
+        _check(
+            3,
+            "no routing keys, asset ids, seeds, counters, salts, hidden faults, futures or "
+            "outcomes in rendered inputs",
+            not problems,
+            {
+                "rows": len(rows),
+                "problems": problems[:10],
+                "identifier_kinds_checked": dict(used_counts),
+                "method": "(a) allowlist: every leaf path of the renderer's input is a field of "
+                "record schema 1 (oal.qwen.render.FIELDS) and no key is forbidden; the only "
+                "identity-typed leaves are node-local aliases (render units peer and job), "
+                "checked against the record's own peer list and alias range; (b) exact "
+                "containment: every seed, asset id, routing key (slot, node, sequence), "
+                "barrier counter, selection priority, salt, digest and scenario name the row "
+                "used is absent from every string leaf, and every one of at least "
+                f"{TEXT_SEARCH_MIN} characters is absent from the prompt text (shorter "
+                "numbers are covered by (a), never by a text search); (c) the trainer's own "
+                "encoding (oal.qwen.train_lora.encode_row) gives identical prompt token ids "
+                "when every non-input field of the row (parent and short seed, episode, "
+                "decision, family, regime, stratum, teacher, weight, target, fork) is perturbed "
+                "with the observation fixed; (d) the regeneration sample replays the actual "
+                "selected barriers with the scenario name (family, regime and seed) perturbed",
+            },
+        )
+    )
+
+    # 4. Targets inside the menu, ids equal indices, fork candidates = valid menu, and every
+    #    row's eligibility, r, O, label, costs and weight recomputed.
+    bad4 = []
+    for r in rows:
+        ids = [c["id"] for c in r["local"]["candidates"]]
+        if ids != list(range(len(ids))) or r["target"] not in ids:
+            bad4.append((example_id(r), "target or menu ids"))
+        if [c["id"] for c in r["fork"]["candidates"]] != ids:
+            bad4.append((example_id(r), "fork candidates are not the menu"))
+        bad4.extend((example_id(r), p) for p in row_validation_problems(r, cfg))
+    checks.append(
+        _check(
+            4,
+            "every target in the valid menu; menu ids equal indices; eligibility, r, O, label, "
+            "costs and weight valid on every row",
+            not bad4,
+            {"rows": len(rows), "problems": bad4[:10]},
+        )
+    )
+
+    # 5. Canonical records agree with the native barrier that produced the row.
+    bad5 = [
+        example_id(r)
+        for r in rows
+        if r["fork"]["audit"]["join_errors"]
+        or not r["fork"]["audit"]["prefork_record_identical"]
+        or not r["fork"]["audit"]["prefork_tensor_identical"]
+    ]
+    checks.append(
+        _check(
+            5,
+            "canonical records agree with the native barrier (record-tensor join, re-observed)",
+            not bad5,
+            {"rows": len(rows), "failing": bad5[:10]},
+        )
+    )
+
+    # 6. Visible-observation hash intersection across splits; same-state duplicates.
+    dup = duplicate_audit(rows)
+    (run_dir / "audit").mkdir(exist_ok=True)
+    (run_dir / "audit" / "duplicates.json").write_text(json.dumps(dup, indent=2) + "\n")
+    checks.append(
+        _check(
+            6,
+            "visible-observation hash intersection audit; no duplicate copied from one state",
+            dup["same_state_duplicates"] == 0,
+            {k: v for k, v in dup.items() if k != "examples"},
+        )
+    )
+
+    # 7. Swapping hidden futures leaves prompts, tensors, candidate order and delays unchanged.
+    bad7 = [example_id(r) for r in rows if not r["fork"]["audit"]["prefork_all_slots_identical"]]
+    checks.append(
+        _check(
+            7,
+            "swapping hidden futures leaves prompts, tensors, candidate order and delays unchanged",
+            not bad7,
+            {
+                "rows": len(rows),
+                "failing": bad7[:10],
+                "method": "every (candidate, salt) slot of every row re-observed after restore and "
+                "reseed exposes a byte-identical record (including due, hence the assigned "
+                "delay) and tensor row; the regeneration sample repeats this at the actual "
+                f"selected barriers under salts {list(SWAP_SALTS)} for every row of the barrier "
+                "(complete prompts, tensors, routing order)",
+            },
+        )
+    )
+
+    # 8. Freshness-redacted estimates cannot reveal the age treatment.
+    judgment = (
+        F.stratum(cfg, "judgment") if any(s["name"] == "judgment" for s in cfg["strata"]) else None
+    )
+    checks.append(
+        _check(
+            8,
+            "assigned age treatment not reconstructible from a freshness-redacted field",
+            None,
+            "no freshness-redacted view exists in this corpus: "
+            + (
+                "the judgment stratum is unavailable ("
+                + (judgment["_reason"] if judgment else "not configured")
+                + ") and "
+                if not (judgment and judgment["_available"])
+                else ""
+            )
+            + "the no-freshness ablation and its fallback belong to Experiment C's ranker "
+            "(oal.ranker / oal_policy::ablation); paired invariance through both ablations and "
+            "fallbacks is checked when both exist",
+        )
+    )
+
+    # 9. No test or held-out rows in normalization, prompt examples or balancing.
+    from oal.ranker.demonstrations import FORK_V1_REVISION
+
+    bad9 = []
+    cache: dict = {}
+    for r in rows:
+        a = F.assign(cfg, r["parent"], cache)
+        au = r["fork"]["audit"]
+        if (a.split, a.stratum, a.family, a.regime) != (
+            au["split"],
+            r["stratum"],
+            r["family"],
+            r["regime"],
+        ):
+            bad9.append((example_id(r), "assignment is not the keyed function of the parent"))
+        if au["selection_priority"] != F.keyed_u64(
+            F.SELECT_SCHEME, r["parent"], au["node"], au["seq"]
+        ):
+            bad9.append((example_id(r), "selection priority is not keyed"))
+        if r["fork"]["revision"] != FORK_V1_REVISION:
+            bad9.append((example_id(r), "teacher revision differs"))
+        if au["split"] != "train" and r["weight"] != 1.0:
+            bad9.append((example_id(r), "a non-training row carries a loss weight"))
+    invariant = heldout_label_invariance(rows, cfg)
+    if not invariant["unchanged"]:
+        bad9.append(("*", "changing held-out labels changed a training-side artefact"))
+    checks.append(
+        _check(
+            9,
+            "no test or held-out rows in normalization statistics, prompt examples or balancing",
+            not bad9,
+            {
+                "problems": bad9[:10],
+                "heldout_label_invariance": invariant,
+                "method": "prompts carry no examples (system + one user turn of the row's own "
+                "record, check 3); split, stratum, family and regime are keyed on the parent and "
+                "selection on (parent, node, seq) only, recomputed here for every row; quotas "
+                "are per split and stratum and never read a label; balancing weights are the "
+                "Qwen loss weights, nonunit only on decisive training rows; every held-out "
+                "label (target, O, r, outcomes) is perturbed and the training weights, the "
+                "training-majority baseline and the (empty) fitted preprocessing recomputed",
+            },
+        )
+    )
+
+    # 10. Preprocessing fitted on train only and frozen.
+    checks.append(
+        _check(
+            10,
+            "all preprocessing fitted on the training split and frozen",
+            True,
+            {
+                "fitted_preprocessing": [],
+                "method": "the corpus ships raw engine tensors and a fixed-revision renderer; "
+                "the numeric companion is one file per split so a consumer fits only on "
+                "numeric/train.npz; consumers must record what they fit",
+            },
+        )
+    )
+    return checks
+
+
+# Identifiers shorter than this are never text-searched (they collide with ordinary numbers
+# in the prompt); the structural checks cover them.
+TEXT_SEARCH_MIN = 5
+# Record fields whose values are identities: node-local aliases (render units peer and job).
+PEER_ALIAS_PATHS = ("attempts[].peer", "history[].peer", "candidates[].action.peer")
+JOB_ALIAS_PATHS = ("job.alias", "history[].job")
+ALIAS_LIMIT = 1 << 16
+
+
+def _leaf_paths(obj: Any, prefix: str = ""):
+    """(path, value) of every leaf, with list indices collapsed to `[]` and a candidate's
+    action variant collapsed (`candidates[].action.peer` for any variant's peer)."""
+    if prefix == "candidates[].action" and isinstance(obj, dict) and len(obj) == 1:
+        body = next(iter(obj.values()))
+        if isinstance(body, dict):
+            for k, v in body.items():
+                yield from _leaf_paths(v, f"{prefix}.{k}")
+        else:
+            yield prefix, body
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _leaf_paths(v, f"{prefix}.{k}" if prefix else k)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _leaf_paths(v, f"{prefix}[]")
+    else:
+        yield prefix, obj
+
+
+def _allowed_paths() -> set[str]:
+    from oal.qwen.render import FIELDS
+
+    out = set()
+    for ctx, keys in FIELDS.items():
+        for k in keys:
+            out.add(f"{ctx}.{k}" if ctx else k)
+    return out
+
+
+def record_structure_problems(local: dict) -> list[str]:
+    """Structural check of the renderer's input: allowlisted fields only, no forbidden key,
+    identity-typed leaves are node-local aliases."""
+    from oal.qwen.render import is_forbidden_key
+
+    allowed = _allowed_paths()
+    probs = []
+    bad_keys = sorted({k for k in _keys(local) if is_forbidden_key(k)})
+    if bad_keys:
+        probs.append(f"forbidden keys {bad_keys[:3]}")
+    peers = [p["alias"] for p in local.get("peers", [])]
+    if len(set(peers)) != len(peers) or any(not (0 <= a < 4) for a in peers):
+        probs.append("peer aliases are not distinct node-local aliases p0-p3")
+    for path, v in _leaf_paths(local):
+        if path not in allowed and not path.startswith("candidates[].action"):
+            probs.append(f"field {path} is not in record schema 1")
+        if path in PEER_ALIAS_PATHS and v is not None and v not in peers:
+            probs.append(f"{path} = {v} names no peer of the record")
+        if path in JOB_ALIAS_PATHS and v is not None and not (0 <= v < ALIAS_LIMIT):
+            probs.append(f"{path} = {v} is not a node-local job alias")
+    return probs
+
+
+def row_identifiers(r: dict) -> dict[str, list]:
+    """Every identifier the row's generation used, by kind."""
+    from oal.ranker.demonstrations import FORK_V1_SALTS
+
+    au = r["fork"]["audit"]
+    return {
+        "parent_seed": [r["parent"]],
+        "asset_id": sorted(set(au.get("assets", {}).values())),
+        "routing_key": [0, au["node"], au["seq"]],
+        "counter": [au["barrier"], au["parent_index"]],
+        "selection_priority": [au["selection_priority"]],
+        "salt": sorted({*FORK_V1_SALTS, *SWAP_SALTS}),
+        "digest": [
+            au["physics_digest"],
+            au["behaviour_digest"],
+            au["snapshot_sha256"],
+            au["continuation_digests_sha256"],
+            *[d for c in au.get("continuation_digests", []) for d in c],
+        ],
+        "scenario_name": [
+            r["family"],
+            r["regime"],
+            r["stratum"],
+            f"{r['family']}/{r['regime']}",
+            f"{r['family']}/{r['regime']}/{r['parent']}",
+        ],
+    }
+
+
+def _string_leaves(obj: Any):
+    for _p, v in _leaf_paths(obj):
+        if isinstance(v, str):
+            yield v
+
+
+class _RecordingTokenizer:
+    """A stand-in tokenizer for the trainer's encoding path: the chat template is the JSON of
+    the messages and every byte is a token, so equal ids mean an equal prompt."""
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, **_kw):
+        return json.dumps(messages, sort_keys=True) + ("<gen>" if add_generation_prompt else "")
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": [0] if text == "<eot>" else list(text.encode("utf-8"))}
+
+    def convert_tokens_to_ids(self, _tok):
+        return 0
+
+
+def perturbation_problems(r: dict) -> str | None:
+    """Encode the row and a copy with every non-input field perturbed (the observation fixed)
+    through oal.qwen.train_lora.encode_row; the prompt ids must be identical."""
+    from oal.qwen.train_lora import encode_row
+
+    cfg = {"chat": {"template_kwargs": {}, "end_of_turn": "<eot>"}}
+    tok = _RecordingTokenizer()
+    other = json.loads(json.dumps(r))
+    short = str(int(r["parent"]) % 9973 + 1) if r["parent"].isdigit() else "1"
+    other.update(
+        {
+            "parent": short,
+            "episode": "c99_perturbed",
+            "decision": "n0s0",
+            "family": "perturbed_family",
+            "regime": "c99_perturbed",
+            "stratum": "perturbed",
+            "teacher": "perturbed",
+            "weight": 7.0,
+            "target": next(c["id"] for c in r["local"]["candidates"] if c["id"] != r["target"]),
+            "fork": {"perturbed": True},
+        }
+    )
+    a = encode_row(tok, r | {"_example_id": "a"}, cfg)
+    b = encode_row(tok, other | {"_example_id": "b"}, cfg)
+    if a.input_ids[: a.prompt_len] != b.input_ids[: b.prompt_len]:
+        return "perturbing non-input metadata changed the trainer's prompt"
+    return None
+
+
+def row_validation_problems(r: dict, cfg: dict) -> list[str]:
+    """Eligibility, r, O, label, costs and weight of one row, recomputed."""
+    from oal.ranker.demonstrations import transferred_input_bytes, validate_fork
+
+    au = r["fork"]["audit"]
+    probs = []
+    menu = [c["id"] for c in r["local"]["candidates"]]
+    if au.get("role") not in cfg["decision_roles"]:
+        probs.append(f"role {au.get('role')} is not an island decision role")
+    elif au.get("assets", {}).get(au["role"]) != au["node"]:
+        probs.append("the decision's node is not its role's asset")
+    if au.get("n_valid") != len(menu) or len(menu) < int(cfg["min_feasible_actions"]):
+        probs.append("fewer feasible actions than required, or the menu is not the valid set")
+    st = F.stratum(cfg, r["stratum"])
+    if st.get("focal") and au.get("role") != st["focal"]["role"]:
+        probs.append("not the stratum's focal role")
+    if (
+        r["fork"].get("focal_rule_spec") != st["_rule"]
+        or r["fork"].get("rule") != cfg["_rules"]["rstar"]
+    ):
+        probs.append("rule specifications differ from the frozen files")
+    probs.extend(validate_fork(r["fork"], menu, r["target"]))
+    for c in r["fork"]["candidates"]:
+        if c["input_bytes"] != transferred_input_bytes(r["local"], c["id"]):
+            probs.append(f"candidate {c['id']}: nominal bytes differ from the record")
+    decisive = len(r["fork"]["label"]["optimal"]) < len(menu)
+    want = (
+        float(cfg["weights"]["qwen_decisive_train"]) if decisive and au["split"] == "train" else 1.0
+    )
+    if r["fork"].get("decisive") != decisive or r["weight"] != want:
+        probs.append(f"weight {r['weight']} or decisive flag is not the ruling's ({want})")
+    return probs
+
+
+def heldout_label_invariance(rows: list[dict], cfg: dict) -> dict:
+    """Perturb every non-training row's label (target, O, r and outcomes) and recompute the
+    training-side artefacts: they must not change."""
+    import tempfile
+
+    from oal.program import f_score
+
+    def artefacts(rs: list[dict]) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            _write_rows(Path(d), rs)
+            loaded = f_score.load_rows(Path(d))
+        train = [r for r in rs if r["fork"]["audit"]["split"] == "train"]
+        return {
+            "train_weights": [r["weight"] for r in train],
+            "training_majority": f_score.training_majority(loaded) if train else None,
+            "fitted_preprocessing": [],
+            "prompt_examples": [],
+        }
+
+    base = artefacts(rows)
+    other = json.loads(json.dumps(rows))
+    for r in other:
+        if r["fork"]["audit"]["split"] == "train":
+            continue
+        ids = [c["id"] for c in r["local"]["candidates"]]
+        r["target"] = ids[-1] if r["target"] != ids[-1] else ids[0]
+        r["fork"]["rule_action"] = r["target"]
+        r["fork"]["label"] = r["fork"]["label"] | {"target": r["target"], "optimal": ids}
+        for c in r["fork"]["candidates"]:
+            c["share"] = [1.0 - x for x in c["share"]]
+    pert = artefacts(other)
+    return {
+        "unchanged": base == pert,
+        "perturbed_rows": sum(r["fork"]["audit"]["split"] != "train" for r in rows),
+    }
+
+
+def _write_rows(d: Path, rows: list[dict]) -> None:
+    with open(d / "rows.jsonl", "w") as f:
+        f.writelines(json.dumps(r) + "\n" for r in rows)
+
+
+def _keys(obj: Any):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k
+            yield from _keys(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _keys(v)
+
+
+def duplicate_audit(rows: list[dict]) -> dict:
+    """Exact canonical-record hashes and normalized (rendered) observation hashes per split."""
+    from oal.qwen.canonical import canonical_sha256
+    from oal.qwen.render import RenderError, render_record
+
+    exact: dict[str, list] = defaultdict(list)
+    norm: dict[str, list] = defaultdict(list)
+    for r in rows:
+        sp = r["fork"]["audit"]["split"]
+        exact[canonical_sha256(r["local"])].append((r["parent"], sp))
+        try:
+            text = render_record(r["local"]).text
+        except RenderError:
+            text = "unrenderable:" + canonical_sha256(r["local"])
+        norm[hashlib.sha256(text.encode()).hexdigest()].append((r["parent"], sp))
+
+    def summarize(table):
+        within = sum(len(v) - 1 for v in table.values() if len(v) > 1)
+        cross = [h for h, v in table.items() if len({x[1] for x in v}) > 1]
+        same_parent = sum(len(v) - len({x[0] for x in v}) for v in table.values())
+        natural = sum(1 for v in table.values() if len(v) > 1 and len({x[0] for x in v}) == len(v))
+        return {
+            "distinct": len(table),
+            "repeated_rows": within,
+            "cross_split_hashes": len(cross),
+            "same_parent_repeats": same_parent,
+            "natural_repeats_across_parents": natural,
+        }
+
+    e, n = summarize(exact), summarize(norm)
+    return {
+        "exact_record": e,
+        "normalized_observation": n,
+        "same_state_duplicates": e["same_parent_repeats"],
+        "examples": [v for v in exact.values() if len(v) > 1][:10],
+    }
+
+
+# ----------------------------------------------------------------------------
+# Regeneration of a keyed sample, with the hidden-future swap on whole barriers
+# ----------------------------------------------------------------------------
+
+
+def regen_sample(rows: list[dict], fraction: float) -> list[str]:
+    parents = sorted({r["parent"] for r in rows}, key=lambda p: F.keyed_u64(REGEN_SCHEME, p))
+    k = max(1, round(fraction * len(parents)))
+    return parents[:k]
+
+
+def _regen_task(task: dict) -> dict:
+    res = F._process_parent(task)
+    keys = [
+        (r["row"]["fork"]["audit"]["node"], r["row"]["fork"]["audit"]["seq"]) for r in res["rows"]
+    ]
+    barriers = sorted({r["row"]["fork"]["audit"]["barrier"] for r in res["rows"]})
+    probe = selected_barrier_probe(task, barriers, keys)
+    return {
+        "rows": [r["row"] for r in res["rows"]],
+        "statuses": [r["status"] for r in res["rows"]],
+        "probe": probe,
+    }
+
+
+def _replay_to(task: dict, manifest: str, barriers: list[int]):
+    """Replay the behaviour episode (R*, with the focal rule at the stratum's focal decision)
+    and return the snapshot at each requested barrier."""
+    from oal.program.f_corpus import behaviour_pass
+
+    f = F.factory_for(manifest, task["rule"], 1)
+    env = f(1)
+    assets = F.role_assets(manifest)
+    asset_role = {a: r for r, a in assets.items()}
+    eligible, *_ = behaviour_pass(
+        env,
+        task["seed"],
+        task["rule"],
+        task["focal_rule"],
+        asset_role,
+        tuple(task["decision_roles"]),
+        task["min_feasible_actions"],
+        task.get("focal"),
+    )
+    override = {(n, s): r for _, n, s, r, *_ in eligible}
+    want = set(barriers)
+    blobs = {}
+    b = env.reset(np.array([task["seed"]], np.uint64))
+    barrier = 0
+    while len(b) and len(blobs) < len(want):
+        if barrier in want:
+            blobs[barrier] = env.snapshot(0)
+        ch = np.asarray(env.rule_choices(task["rule"]), np.int16).copy()
+        if task["focal_rule"] != task["rule"]:
+            for i in range(len(b)):
+                k = (int(b.keys[i, 1]), int(b.keys[i, 2]))
+                if k in override:
+                    ch[i] = override[k]
+        b = env.step(ch)
+        barrier += 1
+    return f, blobs
+
+
+def _views(fenv, n_slots: int) -> list[list]:
+    from oal.qwen.render import messages_for
+    from oal.ranker.demonstrations import tensor_row_sha256
+
+    ob = fenv.observe()
+    recs = fenv.records_json()
+    per = defaultdict(list)
+    for i in range(len(ob)):
+        j = int(ob.keys[i, 0])
+        rec = json.loads(recs[i])
+        per[j].append(
+            (
+                int(ob.keys[i, 1]),
+                int(ob.keys[i, 2]),
+                json.dumps(messages_for(rec)),
+                rec["due"] - rec["now"],
+                tensor_row_sha256(ob, i),
+            )
+        )
+    return [per[j] for j in range(n_slots)]
+
+
+def selected_barrier_probe(task: dict, barriers: list[int], keys: list) -> dict:
+    """At the actual selected barriers of a parent: (1) restore under SWAP_SALTS, every row of
+    the barrier must expose identical prompts, delays, tensors and order; (2) salt 0 must
+    reproduce the unsalted continuation under identical actions; (3) the scenario name
+    (family, regime and seed) perturbed with the physics fixed must leave the selected rows'
+    prompts and tensors unchanged."""
+    manifest = F.generate_manifest(
+        Path(task["oal_bin"]), task["family_file"], task["family"], task["regime"], task["seed"]
+    )
+    f, blobs = _replay_to(task, manifest, barriers)
+    swap_ok, rows_checked, salt0_ok = True, 0, True
+    for barrier in barriers:
+        blob = blobs[barrier]
+        fenv = f(len(SWAP_SALTS))
+        for j, s in enumerate(SWAP_SALTS):
+            fenv.restore(j, blob)
+            fenv.reseed_future(j, s)
+        views = _views(fenv, len(SWAP_SALTS))
+        swap_ok &= all(v == views[0] for v in views) and bool(views[0])
+        rows_checked += len(views[0])
+        # Salt 0 is the identity: restore with and without reseed_future(0), same actions.
+        z = f(2)
+        z.restore(0, blob)
+        z.restore(1, blob)
+        z.reseed_future(1, 0)
+        b = z.observe()
+        while len(b):
+            b = z.step(z.rule_choices(task["rule"]))
+        from oal.env import outcome_rows
+
+        d = {int(o["episode"]): o["digest"] for o in outcome_rows(z.outcomes())}
+        salt0_ok &= d[0] == d[1]
+    # Scenario-name perturbation: the manifest's name carries family, regime and the parent seed.
+    name = f"{task['family']}/{task['regime']}/{task['seed']}"
+    other = f"perturbed_family/c99_perturbed/{int(task['seed']) % 9973 + 1}"
+    renamed = manifest.replace(f'name = "{name}"', f'name = "{other}"')
+    name_ok = renamed != manifest
+    if name_ok:
+        a_f, a_blobs = _replay_to(task, manifest, barriers)
+        b_task = dict(task)
+        b_f, b_blobs = _replay_to(b_task, renamed, barriers)
+        for barrier in barriers:
+            va, vb = a_f(1), b_f(1)
+            va.restore(0, a_blobs[barrier])
+            vb.restore(0, b_blobs[barrier])
+            name_ok &= _views(va, 1) == _views(vb, 1)
+    return {
+        "barriers": len(barriers),
+        "rows": rows_checked,
+        "selected": len(keys),
+        "swap_identical": bool(swap_ok),
+        "salt0_identity": bool(salt0_ok),
+        "scenario_name_invariant": bool(name_ok),
+    }
+
+
+def regenerate(run_dir: Path, cfg: dict, rows: list[dict], fraction: float, jobs: int) -> dict:
+    """Independently regenerate the rows of a keyed sample of parents from scratch and
+    compare records, r, O, labels, costs, weights and candidate outcomes byte for byte; probe
+    the actual selected barriers (hidden-future swap, salt-0 identity, scenario-name
+    perturbation)."""
+    from oal.qwen.canonical import canonical_bytes
+
+    info = json.loads((run_dir / "run.json").read_text())
+    sample = regen_sample(rows, fraction)
+    by_parent = defaultdict(list)
+    for r in rows:
+        by_parent[r["parent"]].append(r)
+    tasks = []
+    for p in sample:
+        r0 = by_parent[p][0]
+        a = F.assign(cfg, p, {})
+        tasks.append(
+            {
+                "rule": cfg["_rules"]["rstar"],
+                "salts": list(cfg["salts"]),
+                "decision_roles": list(cfg["decision_roles"]),
+                "min_feasible_actions": int(cfg["min_feasible_actions"]),
+                "max_decisions_per_parent": int(cfg["max_decisions_per_parent"]),
+                "max_length": info["max_length_bytes"],
+                "oal_bin": str(F.oal_binary()),
+                "fork_workers": 1,
+                "source": info["source"],
+                "qwen_decisive_train": float(cfg["weights"]["qwen_decisive_train"]),
+                "index": r0["fork"]["audit"]["parent_index"],
+                "seed": int(p),
+            }
+            | F.stratum_task(cfg, a)
+        )
+    import multiprocessing as mp
+
+    with ProcessPoolExecutor(
+        max_workers=max(1, min(jobs, len(tasks))), mp_context=mp.get_context("spawn")
+    ) as pool:
+        results = list(pool.map(_regen_task, tasks))
+    compared, mismatches = 0, []
+    probes = []
+    for p, res in zip(sample, results, strict=True):
+        regen = {f"{r['parent']}:{r['episode']}:{r['decision']}": r for r in res["rows"]}
+        probes.append(res["probe"])
+        for r in by_parent[p]:
+            key = f"{r['parent']}:{r['episode']}:{r['decision']}"
+            g = regen.get(key)
+            compared += 1
+            if g is None:
+                mismatches.append((key, "not regenerated"))
+                continue
+            for field in ("local", "target", "weight"):
+                if canonical_bytes(g[field]) != canonical_bytes(r[field]):
+                    mismatches.append((key, field))
+            for field in (
+                "candidates",
+                "label",
+                "salts",
+                "revision",
+                "rule_action",
+                "rule",
+                "focal_rule_spec",
+                "decisive",
+                "tie_break",
+            ):
+                if canonical_bytes(g["fork"][field]) != canonical_bytes(r["fork"][field]):
+                    mismatches.append((key, f"fork.{field}"))
+    probe = {
+        "barriers": sum(x["barriers"] for x in probes),
+        "rows": sum(x["rows"] for x in probes),
+        "swap_identical": all(x["swap_identical"] for x in probes),
+        "salt0_identity": all(x["salt0_identity"] for x in probes),
+        "scenario_name_invariant": all(x["scenario_name_invariant"] for x in probes),
+        "salts": list(SWAP_SALTS),
+    }
+    return {
+        "scheme": REGEN_SCHEME,
+        "fraction": fraction,
+        "parents": sample,
+        "rows_compared": compared,
+        "mismatches": mismatches,
+        "selected_barrier_probe": probe,
+        "passed": compared > 0
+        and not mismatches
+        and probe["swap_identical"]
+        and probe["salt0_identity"]
+        and probe["scenario_name_invariant"],
+    }
+
+
+def stochastic_probe(rows: list[dict]) -> dict:
+    """Matched histories, four streams and changed future draws on a stochastic row: the first
+    row (in example order) where a salt changed some continuation."""
+    for r in sorted(rows, key=lambda x: (int(x["parent"]), x["decision"])):
+        au = r["fork"]["audit"]
+        if not au["salt_changed_episode"]:
+            continue
+        distinct = [len(set(d)) for d in au["continuation_digests"]]
+        return {
+            "example": f"{r['parent']}:{r['episode']}:{r['decision']}",
+            "salts": r["fork"]["salts"],
+            "matched_histories": bool(au["prefork_all_slots_identical"]),
+            "streams_per_candidate": [len(d) for d in au["continuation_digests"]],
+            "distinct_futures_per_candidate": distinct,
+            "passed": bool(au["prefork_all_slots_identical"])
+            and all(len(d) == 4 for d in au["continuation_digests"])
+            and max(distinct) > 1,
+        }
+    return {"passed": False, "reason": "no stochastic row in the corpus: unverified"}
+
+
+# ----------------------------------------------------------------------------
+# Corpus statistics
+# ----------------------------------------------------------------------------
+
+
+def corpus_statistics(rows: list[dict], ledger: list[dict]) -> dict:
+    from oal.qwen.dataset import byte_length
+    from oal.qwen.render import action_type
+
+    by_split: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_split[r["fork"]["audit"]["split"]].append(r)
+
+    def q(values):
+        if not values:
+            return {}
+        v = np.sort(np.asarray(values))
+        return {
+            "n": len(v),
+            "min": float(v[0]),
+            "p50": float(np.quantile(v, 0.5)),
+            "p95": float(np.quantile(v, 0.95)),
+            "max": float(v[-1]),
+            "mean": float(v.mean()),
+        }
+
+    out = {}
+    for split, rs in sorted(by_split.items()):
+        labels = [r["fork"]["label"] for r in rs]
+        out[split] = {
+            "rows": len(rs),
+            "parents": len({r["parent"] for r in rs}),
+            "strata": dict(Counter(r["stratum"] for r in rs)),
+            "regimes": dict(Counter(r["regime"] for r in rs)),
+            "target_action": dict(
+                Counter(action_type(r["local"]["candidates"][r["target"]]) for r in rs)
+            ),
+            "target_index": dict(Counter(str(r["target"]) for r in rs)),
+            "menu_size": dict(Counter(str(len(r["local"]["candidates"])) for r in rs)),
+            "rendered_bytes": q([byte_length(r) for r in rs]),
+            "examples_per_parent": dict(
+                Counter(str(v) for v in Counter(r["parent"] for r in rs).values())
+            ),
+            "decided_by": dict(Counter(lab["decided_by"] for lab in labels)),
+            "index_decided_rate": float(np.mean([lab["decided_by"] == "index" for lab in labels])),
+            "fully_tied_rate": float(
+                np.mean(
+                    [
+                        len(lab["optimal"]) == len(r["local"]["candidates"])
+                        for r, lab in zip(rs, labels, strict=True)
+                    ]
+                )
+            ),
+            "decisive_rows": int(sum(r["fork"]["decisive"] for r in rs)),
+            "rule_out_rows": int(sum(not lab["rule_in_optimal"] for lab in labels)),
+            "rule_action": dict(
+                Counter(action_type(r["local"]["candidates"][r["fork"]["rule_action"]]) for r in rs)
+            ),
+            "label_differs_from_rule": float(
+                np.mean([r["target"] != r["fork"]["rule_action"] for r in rs])
+            ),
+            "rule_adds_bytes_rate": float(
+                np.mean([lab["decided_by"] == "rule" and lab["bytes_excess"] > 0 for lab in labels])
+            ),
+            "mean_bytes_excess": float(np.mean([lab["bytes_excess"] for lab in labels])),
+            "weights": dict(Counter(str(r["weight"]) for r in rs)),
+            "regimes_by_stratum": {
+                st: dict(Counter(r["regime"] for r in rs if r["stratum"] == st))
+                for st in sorted({r["stratum"] for r in rs})
+            },
+            "salt_exposure_by_stratum": {
+                st: {
+                    "rows": sum(r["stratum"] == st for r in rs),
+                    "salt_changed_episode": float(
+                        np.mean(
+                            [
+                                r["fork"]["audit"]["salt_changed_episode"]
+                                for r in rs
+                                if r["stratum"] == st
+                            ]
+                        )
+                    ),
+                    "deterministic_futures": float(
+                        np.mean(
+                            [
+                                not r["fork"]["audit"]["salt_changed_episode"]
+                                for r in rs
+                                if r["stratum"] == st
+                            ]
+                        )
+                    ),
+                }
+                for st in sorted({r["stratum"] for r in rs})
+            },
+            "salt_changed_episode_rate": float(
+                np.mean([r["fork"]["audit"]["salt_changed_episode"] for r in rs])
+            ),
+            "salt_changed_outcome_rate": float(
+                np.mean([r["fork"]["audit"]["salt_changed_outcome"] for r in rs])
+            ),
+            "candidate_spread_share": q(
+                [
+                    max(np.mean(c["share"]) for c in r["fork"]["candidates"])
+                    - min(np.mean(c["share"]) for c in r["fork"]["candidates"])
+                    for r in rs
+                ]
+            ),
+        }
+    rejected = Counter(
+        e["status"] for e in ledger if e["kind"] == "decision" and e["status"] != "ok"
+    )
+    parents = Counter(e["status"] for e in ledger if e["kind"] == "parent")
+    realized = Counter(
+        (e["stratum"], e["regime"]) for e in ledger if e["kind"] == "parent" and e.get("regime")
+    )
+    return {
+        "splits": out,
+        "rejected_decisions": dict(rejected),
+        "parents": dict(parents),
+        "realized_parent_regimes": {f"{k[0]}/{k[1]}": v for k, v in sorted(realized.items())},
+    }
+
+
+# ----------------------------------------------------------------------------
+# Freeze
+# ----------------------------------------------------------------------------
+
+
+def _strip_paths(summary: dict) -> dict:
+    return {k: v for k, v in summary.items() if k not in ("statistics",)}
+
+
+def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
+    import oal_engine
+
+    from oal.qwen import dataset as qd
+    from oal.qwen import render
+    from oal.ranker.demonstrations import FORK_V1_REVISION, SHARE_TIE_TOLERANCE
+
+    t0 = time.perf_counter()
+    info = json.loads((run_dir / "run.json").read_text())
+    rows = F.read_jsonl(run_dir / "rows.jsonl")
+    ledger = F.read_jsonl(run_dir / "ledger.jsonl")
+    (run_dir / "audit").mkdir(exist_ok=True)
+
+    # Two assembly passes over the stored inputs must agree on every hash and file.
+    a = F.assemble(run_dir, run_dir / "assembly-a", cfg)
+    b = F.assemble(run_dir, run_dir / "assembly-b", cfg)
+    files_a = {
+        p.relative_to(run_dir / "assembly-a").as_posix(): _sha_file(p)
+        for p in sorted((run_dir / "assembly-a").rglob("*"))
+        if p.is_file() and p.suffix != ".npz"
+    }
+    files_b = {
+        p.relative_to(run_dir / "assembly-b").as_posix(): _sha_file(p)
+        for p in sorted((run_dir / "assembly-b").rglob("*"))
+        if p.is_file() and p.suffix != ".npz"
+    }
+    double = {
+        "identical": _strip_paths(a) == _strip_paths(b) and files_a == files_b,
+        "dataset_sha256": a["dataset_sha256"],
+        "numeric_sha256": a["numeric_sha256"],
+    }
+
+    checks = leakage_checks(run_dir, cfg, rows, ledger)
+    regen = regenerate(run_dir, cfg, rows, sample, jobs) if rows else {"passed": False}
+    (run_dir / "audit" / "regeneration.json").write_text(json.dumps(regen, indent=2) + "\n")
+    leak = {"schema": "oal.f.leakage/1", "checks": checks}
+    (run_dir / "audit" / "leakage.json").write_text(json.dumps(leak, indent=2) + "\n")
+
+    parents: dict[str, list] = defaultdict(list)
+    phys = {}
+    for e in ledger:
+        if e["kind"] == "parent" and e["status"] == "processed":
+            phys[e["parent"]] = {
+                "physics_digest": e["physics_digest"],
+                "manifest_sha256": e["manifest_sha256"],
+                "family": e["family"],
+                "regime": e["regime"],
+                "stratum": e["stratum"],
+            }
+    for r in rows:
+        parents[r["fork"]["audit"]["split"]].append(r["parent"])
+    parent_doc = {
+        "scheme": {
+            "split": qd.SPLIT_SCHEME,
+            "bounds": list(qd.SPLIT_BOUNDS),
+            "stratum": F.STRATUM_SCHEME,
+            "regime": F.REGIME_SCHEME,
+            "select": F.SELECT_SCHEME,
+        },
+        "source": info["source"],
+        "splits": {k: sorted(set(v), key=int) for k, v in sorted(parents.items())},
+        "processed": phys,
+    }
+    (run_dir / "parents.json").write_text(json.dumps(parent_doc, indent=2, sort_keys=True) + "\n")
+
+    snapshot_audit = hashlib.sha256(
+        "\n".join(
+            sorted(e["audit"]["snapshot_sha256"] for e in ledger if e["kind"] == "decision")
+        ).encode()
+    ).hexdigest()
+    outcome_audit = hashlib.sha256(
+        "\n".join(
+            sorted(
+                e["audit"]["continuation_digests_sha256"] for e in ledger if e["kind"] == "decision"
+            )
+        ).encode()
+    ).hexdigest()
+    git_rev = _git("rev-parse", "HEAD")
+    dirty = _git("status", "--porcelain")
+    stats = corpus_statistics(rows, ledger)
+    stoch = stochastic_probe(rows)
+    passed = all(c["status"] != "fail" for c in checks)
+    full = all(v["missing"] == 0 for v in info["shortfall"].values())
+    # At least rows/4 distinct parents in every split (the tiers' parent floor).
+    parents_ok = {
+        split: len(set(v)) >= -(-len(v) // 4) for split, v in parent_doc["splits"].items()
+    }
+    unavailable = [n for n, st in info["strata"].items() if not st["available"]]
+    reasons = []
+    if not passed:
+        reasons.append("a leakage check failed")
+    if not regen.get("passed"):
+        reasons.append("independent regeneration failed")
+    if not stoch["passed"]:
+        reasons.append("stochastic probe failed or unverified")
+    if not double["identical"]:
+        reasons.append("two assembly passes differ")
+    if info["stop"]:
+        reasons.extend(info["stop"])
+    if not full:
+        reasons.append("quotas not met (see shortfall)")
+    if not all(parents_ok.values()):
+        reasons.append("fewer than rows/4 distinct parents in a split")
+    if dirty:
+        reasons.append("work tree not clean")
+    if unavailable:
+        reasons.append(f"strata unavailable: {unavailable}")
+    if any(c["status"] == "not_applicable" for c in checks):
+        reasons.append("a leakage check is not applicable yet (see leakage.json)")
+    incomplete = bool(unavailable) or any(c["status"] == "not_applicable" for c in checks)
+    if info["profile"] == "development" or incomplete:
+        status = "development"  # ruling 6: an incomplete build stays at development status
+    else:
+        status = "frozen" if not reasons else "not_frozen"
+
+    # The four-baseline table is sealed; only its hash and the gates' pass/fail are released.
+    from oal.program import f_score
+
+    sealed = f_score.seal(run_dir) if rows else None
+    gates = f_score.rental_gates(f_score.load_rows(run_dir), cfg, info["tier"]) if rows else None
+    rental = rental_conditions(status, info, checks, regen, double, gates, stoch)
+
+    engine_file = Path(oal_engine.__file__).parent
+    so = sorted(engine_file.glob("*.so"))
+    families = {
+        str(Path(f["file"]).resolve().relative_to(F.REPO)): _sha_file(F._repo_path(f["file"]))
+        for st in cfg["strata"]
+        for f in st["_families"]
+    }
+    rules = cfg["_rules"]
+    labels_sha = hashlib.sha256(
+        b"".join(
+            F._canon(
+                {
+                    "example_id": qd.example_id(r),
+                    "target": r["target"],
+                    "label": r["fork"]["label"],
+                    "rule_action": r["fork"]["rule_action"],
+                    "weight": r["weight"],
+                }
+            )
+            for r in rows
+        )
+    ).hexdigest()
+    audit_sha = hashlib.sha256(b"".join(F._canon(r["fork"]["audit"]) for r in rows)).hexdigest()
+    freeze = {
+        "schema": FREEZE_SCHEMA,
+        "protocol": cfg["protocol"],
+        "profile": info["profile"],
+        "tier": info["tier"],
+        "tier_quotas": info["tier_quotas"],
+        "index_cap": info["index_cap"],
+        "status": status,
+        "reasons": reasons,
+        "evidence": "simulated",
+        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git": {"revision": git_rev, "clean": not dirty},
+        "config": {"path": "experiments/program/f_corpus.toml", "sha256": F.config_sha256(cfg)},
+        "rstar": {
+            "rule": rules["rstar"],
+            "file_sha256": _sha_file(rules["_files"]["rstar"]),
+        },
+        "rules": {
+            "rstar": rules["rstar"],
+            "rstar_age": rules["rstar_age"],
+            "files_sha256": {k: _sha_file(v) for k, v in rules["_files"].items()},
+            "focal_rule_by_stratum": {st["name"]: st["focal_rule"] for st in cfg["strata"]},
+        },
+        "strata": info["strata"],
+        "teacher": {
+            "name": "fork-v1",
+            "revision": FORK_V1_REVISION,
+            "tie_break": cfg["tie_break"],
+            "continuation_policy": f"rule/{rules['rstar']} on every other simultaneous and every "
+            "later choice (EngineRule, explicit menu index; never abstention)",
+            "salts": list(cfg["salts"]),
+            "k_effective": len(cfg["salts"]),
+            "label_rule": LABEL_RULE,
+            "share_tie_tolerance": SHARE_TIE_TOLERANCE,
+            "qwen_loss_weights": {
+                "decisive_train": cfg["weights"]["qwen_decisive_train"],
+                "otherwise": 1.0,
+                "ranker": "unweighted",
+            },
+        },
+        "sampler": {
+            "select_scheme": F.SELECT_SCHEME,
+            "stratum_scheme": F.STRATUM_SCHEME,
+            "family_scheme": F.FAMILY_SCHEME,
+            "regime_scheme": F.REGIME_SCHEME,
+            "regime_mix": cfg["regime_mix"],
+            "max_decisions_per_parent": cfg["max_decisions_per_parent"],
+            "decision_roles": cfg["decision_roles"],
+            "min_feasible_actions": cfg["min_feasible_actions"],
+        },
+        "native": {
+            "obs_schema": str(oal_engine.OBS_SCHEMA),
+            "schema_digest": str(oal_engine.schema_digest()),
+            "module_sha256": _sha_file(so[0]) if so else None,
+            "oal_cli_sha256": _sha_file(F.oal_binary()),
+            "layout_sha256": hashlib.sha256(oal_engine.layout_json().encode()).hexdigest(),
+        },
+        "renderer": {
+            "revision": render.RENDER_REVISION,
+            "record_schema": render.RECORD_SCHEMA,
+            "counter": "utf8_bytes, prompt plus the longest valid response",
+            "max_tokens": cfg["max_tokens"],
+            "template_overhead": cfg["template_overhead"],
+            "max_length_bytes": info["max_length_bytes"],
+            "assumed_bytes_per_token": ">= 1.0 (byte-level BPE)",
+            "tokenizer_revision": "not pinned: model.id and model.revision are TODO-PIN; "
+            "python -m oal.qwen.token_fit runs on the GPU host",
+        },
+        "inputs": {
+            "families": families,
+            "seeds_toml_sha256": _sha_file(F.PROGRAM / "seeds.toml"),
+            "rows_sha256": a["rows_sha256"],
+            "tensors_sha256": a["tensors_sha256"],
+            "ledger_sha256": _sha_file(run_dir / "ledger.jsonl"),
+            "parents_sha256": _sha_file(run_dir / "parents.json"),
+        },
+        "hashes": {
+            "dataset_sha256": a["dataset_sha256"],
+            "split_sha256": a["split_sha256"],
+            "qwen_files": a["qwen_files"],
+            "numeric_sha256": a["numeric_sha256"],
+            "numeric": a["numeric"],
+            "row_hashes_sha256": a["row_hashes_sha256"],
+            "labels_sha256": labels_sha,
+            "audit_fields_sha256": audit_sha,
+            "snapshot_audit_sha256": snapshot_audit,
+            "outcome_audit_sha256": outcome_audit,
+            "leakage_sha256": _sha_file(run_dir / "audit" / "leakage.json"),
+            "baselines_sealed": sealed,
+        },
+        "checks": {
+            "leakage": {c["name"]: c["status"] for c in checks},
+            "regeneration": {
+                k: regen.get(k)
+                for k in ("passed", "rows_compared", "fraction", "selected_barrier_probe")
+            },
+            "stochastic_probe": stoch,
+            "double_assembly": double,
+            "distinct_parents_per_split": parents_ok,
+        },
+        "rental": rental,
+        "quotas": info["quotas"],
+        "shortfall": info["shortfall"],
+        "stop": info["stop"],
+        "oversize_rate": info["oversize_rate"],
+        "stratum_loss": info["stratum_loss"],
+        "statistics": stats,
+        "cost_measured": info["cost_measured"] | {"audit_wall_s": time.perf_counter() - t0},
+    }
+    (run_dir / "freeze.json").write_text(json.dumps(freeze, indent=2, sort_keys=True) + "\n")
+    print(
+        json.dumps(
+            {
+                "status": status,
+                "reasons": reasons,
+                "checks": freeze["checks"]["leakage"],
+                "regeneration": freeze["checks"]["regeneration"]["passed"],
+                "double_assembly": double["identical"],
+                "rental_gates": {
+                    k: v["pass"] for k, v in (gates or {"checks": {}})["checks"].items()
+                },
+                "rental": rental["decision"],
+            },
+            indent=2,
+        )
+    )
+    return passed and bool(regen.get("passed")) and double["identical"]
+
+
+def rental_conditions(status, info, checks, regen, double, gates, stoch) -> dict:
+    """Every machine-checkable rental condition of the ruling, and the ones only the GPU host
+    or a later step can verify (listed as unverified, which means no-go)."""
+    conds = {
+        "production_status_frozen": status == "frozen" and info["profile"] == "production",
+        "all_ten_leakage_checks_pass": all(c["status"] == "pass" for c in checks),
+        "regeneration_1pct_passed": bool(regen.get("passed")),
+        "stochastic_probe_passed": bool(stoch.get("passed")),
+        "double_assembly_identical": bool(double["identical"]),
+        "corpus_gates_pass": bool(gates and gates["pass"]),
+    }
+    unverified = [
+        "weighted 20 versus fresh-process 10+10 exact resume on the frozen rows (dryrun.json)",
+        (
+            "token fit of every accepted prompt with every valid response, pinned template and "
+            "one end token at 3,072 tokens per rental size (python -m oal.qwen.token_fit)"
+        ),
+        "model and tokenizer pins, access and licence, LoRA and lock checks",
+        "launch and termination rehearsal, independent watchdog, no persistent volume",
+        "fresh quote within the $20 compute and $25 monthly ceilings",
+    ]
+    ok = all(conds.values())
+    return {
+        "conditions": conds,
+        "corpus_gates": gates,
+        "unverified": unverified,
+        "decision": "eligible for consideration (imitation research only)"
+        if ok and not unverified
+        else "no-go",
+        "scope": "a pass permits consideration for imitation research alone, never delivery "
+        "evidence on this distribution (ruling 5)",
+    }
+
+
+def verify_freeze(run_dir: Path, cfg: dict) -> bool:
+    """Recompute the assembly from the stored inputs and compare with freeze.json."""
+    freeze = json.loads((run_dir / "freeze.json").read_text())
+    s = F.assemble(run_dir, run_dir / "assembly-verify", cfg)
+    problems = []
+    for k in ("dataset_sha256", "split_sha256", "numeric_sha256", "row_hashes_sha256"):
+        if s[k] != freeze["hashes"][k]:
+            problems.append(k)
+    if s["qwen_files"] != freeze["hashes"]["qwen_files"]:
+        problems.append("qwen_files")
+    if s["rows_sha256"] != freeze["inputs"]["rows_sha256"]:
+        problems.append("rows")
+    if F.config_sha256(cfg) != freeze["config"]["sha256"]:
+        problems.append("config")
+    if _sha_file(run_dir / "ledger.jsonl") != freeze["inputs"]["ledger_sha256"]:
+        problems.append("ledger")
+    sealed = freeze["hashes"].get("baselines_sealed")
+    if sealed:
+        from oal.program import f_score
+
+        text = json.dumps(f_score.baseline_table(run_dir), indent=2, sort_keys=True) + "\n"
+        if hashlib.sha256(text.encode()).hexdigest() != sealed["sha256"]:
+            problems.append("sealed baseline table")
+    print(
+        json.dumps(
+            {
+                "verified": not problems,
+                "problems": problems,
+                "status": freeze["status"],
+                # A successful reassembly of a development manifest cannot pass the rental gate.
+                "rental_decision": freeze.get("rental", {}).get("decision", "no-go"),
+            }
+        )
+    )
+    return not problems

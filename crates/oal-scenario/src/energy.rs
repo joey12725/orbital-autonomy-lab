@@ -34,8 +34,9 @@
 
 use oal_contract::{AssetId, Dur, Time, PPM};
 use oal_core::{
-    energy::schedule, Constraint, NodeEnergy, NodeKind, PeriodicSunlight, PowerParams, Scenario,
-    ScriptedEclipses, ThermalParams,
+    energy::{schedule, DEFAULT_DWELL, DEFAULT_MARGIN_PPM},
+    Constraint, NodeEnergy, NodeKind, PeriodicSunlight, PowerParams, Scenario, ScriptedEclipses,
+    ThermalParams,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -112,10 +113,10 @@ impl Default for KindConstants {
             discharge_cap_kw: 0.0,
             charge_efficiency: 1.0,
             discharge_efficiency: 1.0,
-            payload_margin: 0.05,
+            payload_margin: DEFAULT_MARGIN_PPM as f64 / PPM as f64,
             bus_reserve: 0.10,
-            bus_margin: 0.05,
-            dwell_s: 60.0,
+            bus_margin: DEFAULT_MARGIN_PPM as f64 / PPM as f64,
+            dwell_s: DEFAULT_DWELL.0 as f64 / 1e6,
             heat_capacity_kj_per_k: 2_000.0,
             sink_k: 250.0,
             hot_k: 330.0,
