@@ -8,6 +8,7 @@ This is an index of the pages under `docs/`, in reading order. Most of the desig
 - **Design intent**: describes what the project is meant to do. Parts may exist; do not read "will" or "should" as "does". The as-built contracts are in [crates/README.md](../crates/README.md).
 - **Protocol**: the pre-registered experiment program and the rulings made on it.
 - **Background**: public sources, not a description of the software.
+- **Exploratory**: a measurement made outside the registered protocol, on development parents only. It is not a registered analysis and makes no confirmatory claim.
 - **Explainer**: a self-contained interactive HTML page. Open it from disk. Its numbers are illustrative unless the page says otherwise.
 
 Where a page and the code disagree, the code and its tests are right.
@@ -43,6 +44,12 @@ Where a page and the code disagree, the code and its tests are right.
 | [amendments-experiment-f.md](amendments-experiment-f.md) | Protocol | The same day's rulings on Experiment F: the amended teacher `fork-v1/2`, sampling, scoring, deviation entries 58 to 75 and the go/no-go gates for a GPU rental. |
 
 Section 12 of the protocol, the deviation log, points to the two amendment pages. They hold the entries.
+
+## Exploratory
+
+| Page | Kind | What it is |
+|---|---|---|
+| [headroom-map.md](headroom-map.md) | Exploratory | Whether any decision family has five points of development oracle headroom over its tuned rule, the bar the Experiment F rulings set before a GPU rental. None of the four measured did; mission scheduling could not be measured. Simulated, development parents only. Code: `python/oal/explore/`. |
 
 ### How the code cites the protocol
 
