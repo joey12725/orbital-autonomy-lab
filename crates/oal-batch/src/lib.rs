@@ -23,18 +23,20 @@ pub mod layout;
 pub mod outcome;
 
 pub use layout::{feature_names, shapes, Batch};
+pub use oal_scenario::Loaded;
 pub use outcome::EpisodeOutcome;
 
 use oal_contract::{AssetId, Choice, DecisionKey, DecisionRequest, LocalRecord, Policy};
 use oal_core::{
     Boundary, Capture, DecisionProfile, Engine, Outcome, RecordKind, Snapshot, Subject,
 };
-use oal_scenario::{Loaded, Manifest};
+use oal_scenario::Manifest;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The choice that abstains: the engine applies the manifest fallback and logs it.
 pub const ABSTAIN: i16 = -1;
@@ -98,14 +100,14 @@ pub fn rule_policies() -> &'static [&'static str] {
 
 /// Read-only facts every episode shares.
 struct Shared {
-    loaded: Loaded,
+    loaded: Arc<Loaded>,
     controlled: Controlled,
     roles: BTreeMap<AssetId, String>,
 }
 
 impl Shared {
     /// Checks that every listed role exists and every rule policy the manifest names is known.
-    fn new(loaded: Loaded, controlled: Controlled) -> Result<Shared, BatchError> {
+    fn new(loaded: Arc<Loaded>, controlled: Controlled) -> Result<Shared, BatchError> {
         let roles: BTreeMap<AssetId, String> = loaded
             .scenario
             .nodes
@@ -337,7 +339,7 @@ impl BatchEnv {
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
         Self::check_count(num_episodes)?;
-        let shared = vec![Shared::new(loaded, controlled)?];
+        let shared = vec![Shared::new(Arc::new(loaded), controlled)?];
         Self::with_shared(shared, num_episodes, workers)
     }
 
@@ -349,6 +351,19 @@ impl BatchEnv {
         controlled: Controlled,
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
+        Self::new_mixed_arc(
+            loaded.into_iter().map(Arc::new).collect(),
+            controlled,
+            workers,
+        )
+    }
+
+    /// Like [`BatchEnv::new_mixed`], taking pre-wrapped [`Arc<Loaded>`] manifests without copying.
+    pub fn new_mixed_arc(
+        loaded: Vec<Arc<Loaded>>,
+        controlled: Controlled,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
         let n = loaded.len();
         Self::check_count(n)?;
         let shared = loaded
@@ -356,6 +371,39 @@ impl BatchEnv {
             .map(|l| Shared::new(l, controlled.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         Self::with_shared(shared, n, workers)
+    }
+
+    /// Replaces every slot's manifest in place (reusing this environment's rayon pool) and starts
+    /// every slot from `seeds`. If any manifest or argument is invalid, nothing changes.
+    pub fn reset_mixed(
+        &mut self,
+        loaded: Vec<Arc<Loaded>>,
+        seeds: &[u64],
+    ) -> Result<Batch, BatchError> {
+        if loaded.len() != self.slots.len() {
+            return Err(BatchError::Invalid(format!(
+                "reset_mixed needs {} manifests, got {}",
+                self.slots.len(),
+                loaded.len()
+            )));
+        }
+        if seeds.len() != self.slots.len() {
+            return Err(BatchError::Invalid(format!(
+                "reset_mixed needs {} seeds, got {}",
+                self.slots.len(),
+                seeds.len()
+            )));
+        }
+        let controlled = self.shared[0].controlled.clone();
+        let new_shared = loaded
+            .into_iter()
+            .map(|l| Shared::new(l, controlled.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.shared = new_shared;
+        self.last_applied.clear();
+        self.restored = None;
+        let indices: Vec<usize> = (0..seeds.len()).collect();
+        self.start(&indices, seeds)
     }
 
     fn check_count(num_episodes: usize) -> Result<(), BatchError> {
@@ -406,7 +454,7 @@ impl BatchEnv {
 
     /// The resolved manifest of one slot.
     pub fn loaded_of(&self, episode: usize) -> Option<&Loaded> {
-        (episode < self.slots.len()).then(|| &shared_of(&self.shared, episode).loaded)
+        (episode < self.slots.len()).then(|| shared_of(&self.shared, episode).loaded.as_ref())
     }
 
     /// Per slot: no engine yet, ended, or failed.
