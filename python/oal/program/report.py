@@ -1255,6 +1255,10 @@ class DStudy(_Base):
         rep = self._report(run_dir)
         if not rep:
             return []
+        # Ruling H: the section 5 table and its caption only for a complete, valid pilot; an
+        # incomplete pilot or a harness check in the pilot directory shows neither.
+        if run_dir.name == "eval" and st != "complete":
+            return []
         ev = self._evidence(run_dir, rep)
         rows = rep.get("evaluation") or []
         keys = [
@@ -1290,6 +1294,8 @@ class DStudy(_Base):
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         rep = self._report(run_dir) or {}
+        if run_dir.name == "eval" and st != "complete":
+            return []  # ruling H: no section 5 figure or caption for an incomplete pilot
         ev = self._evidence(run_dir, rep)
         f = _svg_fragment(
             self._root(run_dir) / "report" / "training_curves.svg",
@@ -1861,11 +1867,24 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
     t = ctx.get("timings") or {}
     for step in t.get("steps", []):
+        # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
+        extra = [
+            f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
+            f"peak {step['peak_rss_mib_process']:,.0f} MiB"
+            if step.get("peak_rss_mib_process") is not None
+            else None,
+            f"{step['restarts']} restarts" if step.get("restarts") else None,
+            f"{len(step['failures'])} failures" if step.get("failures") else None,
+            step.get("status"),
+        ]
         rows.append(
             [
                 f"run_all step {step.get('name')}",
                 f"{step.get('wall_s', 0):,.1f} s wall",
-                f"exit {step.get('exit')}, {step.get('threads', '?')} threads",
+                "; ".join(
+                    [f"exit {step.get('exit')}, {step.get('threads', '?')} threads"]
+                    + [x for x in extra if x]
+                ),
             ]
         )
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
@@ -1888,7 +1907,6 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 e.upper(),
                 p.get("tier", ""),
                 p.get("threads", ""),
-                p.get("cap_minutes", ""),
                 p.get("projected_minutes", ""),
                 p.get("reason", ""),
             ]
@@ -1897,15 +1915,20 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         parts.append(
             "<h3>Run plan</h3>"
             f"<p class=notes>{escape(str(plan.get('mode', '')))} plan written "
-            f"{escape(str(plan.get('created_utc', '')))}, budget "
-            f"{escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
-            f"{escape(str(plan.get('workers', '')))} threads. Tiers are frozen from measured "
-            "development throughput with 20% headroom before any held-out row.</p>"
+            f"{escape(str(plan.get('created_utc', '')))}, "
+            + (
+                "uncapped and sequential at full allocation (ruling G), "
+                if plan.get("uncapped")
+                else f"budget {escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
+            )
+            + f"{escape(str(plan.get('workers', '')))} threads. Written before any held-out "
+            "row; projections are from measured development throughput with 20% headroom. A "
+            "bounded contingency, if any, is recorded separately with its constraint.</p>"
             "<div class=table-wrap>"
             + _table(
-                ("exp", "tier", "threads", "cap (min)", "projected (min)", "reason"),
+                ("exp", "tier", "threads", "projected (min)", "reason"),
                 prow,
-                numeric={2, 3, 4},
+                numeric={2, 3},
             )
             + "</div>"
         )

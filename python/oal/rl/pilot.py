@@ -25,8 +25,14 @@ Modes, each with its own seeds (checked against experiments/program/seeds.toml):
 
     python -m oal.rl.pilot calibrate --out DIR [--decisions 20000]
     python -m oal.rl.pilot harness   --out DIR [--decisions N] [--trainer-seed 3999]
-    python -m oal.rl.pilot pilot     --out DIR [--tier full|3101-3102|3101] [--cap-min 60]
+    python -m oal.rl.pilot pilot     --out DIR [--tier full|3101-3102|3101] [--cap-min M]
     python -m oal.rl.pilot train ...   (one run; used by the three commands above)
+
+The pilot is uncapped (rulings G and H of docs/amendments-before-freeze.md): without
+``--cap-min`` no deadline reaches a trainer, and every run stops only at the first complete
+16-episode wave reaching 1,000,000 submitted decisions. ``--cap-min`` exists only for a
+documented contingency (run_all.sh passes its window less three minutes); it must be positive,
+and a block whose deadline has passed before it starts is not started.
 
 A run directory is resumable: rerunning the same command continues from
 ``checkpoints/latest.pt`` after checking the run's fingerprint (commit, native module, `oal`
@@ -855,8 +861,9 @@ def print_calibration(report: dict) -> None:
 
 def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     """The registered pilot: the checkpoint restart check, R* on the 256 parents, then the
-    tier's matched blocks in seed order, three runs at a time. A run stopped by the cap is
-    checkpointed and incomplete.
+    tier's matched blocks in seed order, three runs at a time. Uncapped unless ``cap_min``
+    (a contingency only, positive): a run stopped by the cap is checkpointed and incomplete,
+    and a block is not started once the deadline has passed.
 
     R* rows and the restart check are reused only when they carry this build's fingerprint
     (BUILD_KEYS) and the frozen R*; otherwise they are recomputed. A restart check that is not
@@ -865,12 +872,17 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
 
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {sorted(TIERS)}")
+    if cap_min is not None and not cap_min > 0:
+        raise ValueError(
+            f"--cap-min {cap_min}: a contingency's training cap must be positive; without a "
+            "positive remainder D does not start training (ruling G)"
+        )
     if git_state()["git_dirty"] and os.environ.get("OAL_ALLOW_DIRTY") != "1":
         raise RuntimeError("the pilot runs on a frozen commit; the work tree has changes")
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "manifests"
     parents = evaluation_parents("pilot")
-    deadline = time.time() + 60 * cap_min if cap_min else None
+    deadline = time.time() + 60 * cap_min if cap_min is not None else None
     src = ManifestSource(oal_bin, workers=2, cache_dir=cache)
     build = build_fingerprint(src)
     plan = {
@@ -884,6 +896,8 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
         "eval_namespace": EVAL_NAMESPACE,
         "eval_parents": len(parents),
         "cap_min": cap_min,
+        "deadline": deadline,
+        "uncapped": deadline is None,
         "rstar": rstar_spec(),
         **git_state(),
         **module_fingerprint(),
@@ -916,6 +930,17 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     src.close()
     results = []
     for seed in TIERS[tier]:
+        if deadline is not None and time.time() >= deadline:
+            results += [
+                {
+                    "algo": a,
+                    "trainer_seed": seed,
+                    "status": "not started",
+                    "reason": "the contingency's training cap had passed before this block",
+                }
+                for a in METHODS
+            ]
+            continue
         results += run_block(seed, "pilot", root, BUDGET, None, deadline, oal_bin, cache)
     write_json(root / "runs.json", results)
     return {"plan": plan, "runs": results}
@@ -1008,7 +1033,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pilot", help="the registered pilot (frozen commit only)")
     p.add_argument("--out", required=True)
     p.add_argument("--tier", default="full", choices=sorted(TIERS))
-    p.add_argument("--cap-min", type=float, default=60.0)
+    p.add_argument(
+        "--cap-min",
+        type=float,
+        default=None,
+        help="a contingency's training cap in minutes (positive); none by default: uncapped",
+    )
     p.add_argument("--oal-bin", default=None)
     r = sub.add_parser("restart-check", help="checkpoint restart equivalence")
     r.add_argument("--out", required=True)

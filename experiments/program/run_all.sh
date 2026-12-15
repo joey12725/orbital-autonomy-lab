@@ -1,42 +1,55 @@
 #!/usr/bin/env bash
 # The whole program of protocol OAL-CPU-01, one command, then the evidence report.
 #
-#   experiments/program/run_all.sh dev|eval [--workers N] [--budget-minutes M] [--parents N]
-#                                  [--gates] [--non-e-gib G] [--fresh] [--dry-run]
+#   experiments/program/run_all.sh dev|eval [--workers N] [--parents N] [--gates]
+#                                  [--budget-minutes M --constraint TEXT] [--non-e-gib G]
+#                                  [--fresh] [--dry-run]
 #
-# Steps, in priority order: freeze, entry gates, run plan, then A, B, F, E, C and D (the plan's
-# order: amendment 8 runs F early), then the report (runs/program/report.html). A step whose
-# runner (experiments/program/run_<x>.sh) is absent is skipped and the reason recorded. Every
-# step resumes: rerun the same command after an interruption; finished steps are skipped
-# (--fresh reruns them; the runners themselves skip work already written).
+# The registered plan (ruling G of docs/amendments-before-freeze.md): freeze, entry gates, the
+# plan (persisted before the first scored row), then A, B, F, E, C and D one after another,
+# each at its full allocation, with no outer timeout and no implicit trainer deadline, then the
+# report (runs/program/report.html). Each study needs its own entry gates; C's evaluation also
+# needs F's full production run (the F-to-C dependency). A runner that is absent is skipped
+# and the reason recorded. Every step resumes: rerun the same command after an interruption;
+# finished steps are skipped (--fresh reruns them; the runners themselves skip work already
+# written). An infrastructure failure is retried at most twice with identical inputs; a
+# refusal or a blocked check is not (python -m oal.program.launch).
 #
-#   --workers N          total threads for the whole program (default 8; the plan never exceeds it)
-#   --budget-minutes M   run concurrently under the protocol's timeline and wall caps, with tiers
-#                        frozen from measured development throughput (+20% headroom) before any
-#                        scored row; without it every experiment runs at its full tier, in order.
-#                        An experiment never starts before its planned start offset and its window
-#                        ends at start + cap; offsets count from the run's first start, kept in
-#                        runs/program/start[-dev].json, so a resumed run keeps its original windows
-#                        (and the kept evaluation plan's budget and threads, whatever this command
-#                        line says)
+#   --workers N          threads for each study, native and math pools included (default 20
+#                        for eval, 8 for dev; at most 20). E runs at most 8 workers, admitted
+#                        by measured peak memory within what is available less 5 GiB.
 #   --parents N          development only: the first N parents of A, B and E
 #   --gates              development only: run the entry gates too (always run for eval)
-#   --non-e-gib G        measured memory demand of the non-E work running beside E (default 0)
-#   --fresh              rerun finished steps (dev also restarts the clock of the windows)
+#   --budget-minutes M --constraint TEXT
+#                        the contingency only: a documented loss of resources independent of
+#                        outcomes leaves M minutes from now. The drop order then applies to
+#                        unstarted studies, from the plan's frozen development costs (python -m
+#                        oal.program.plan contingency); E's tier is fixed once at its launch
+#                        (ruling E); D trains to its window less 3 minutes, and not at all
+#                        without a positive remainder. The window's end is recorded once and
+#                        never reset on resume. Neither flag works without the other.
+#   --non-e-gib G        measured memory demand of other work beside E (default 0)
+#   --fresh              rerun finished steps (development also drops a recorded contingency)
 #   --dry-run            print the plan and the commands, run nothing
 #
-# eval needs a clean committed tree, a passing G0 and the experiment's own gates; a failed gate
-# makes that experiment not run. A and B are protected: on their cap they archive complete
-# consecutive 64-parent blocks (python -m oal.program.plan archive). Step times go to
-# runs/program/timings[-dev].json (measured). Environment: see experiments/program/common.sh.
+# eval needs a clean committed tree, a passing G0 and the study's own gates; a failed gate
+# makes that study not run. A and B are protected: interrupted at a contingency's end they
+# archive complete consecutive 64-parent blocks (python -m oal.program.plan archive). Each step
+# is recorded in runs/program/steps[-dev].jsonl with its attempts, wall and CPU times, peak
+# memory, actual threads, failures and restarts (measured), gathered in timings[-dev].json.
+# Environment: see experiments/program/common.sh.
 set -euo pipefail
 # shellcheck source=experiments/program/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+given_workers=0
+for a in "$@"; do [[ $a == --workers ]] && given_workers=1; done
 program_init all "" "$@"
 MODE=$PROGRAM_SPLIT
 WORKERS=$PROGRAM_WORKERS
+[[ $MODE == eval && $given_workers == 0 ]] && WORKERS=20
 BUDGET=
+CONSTRAINT=
 GATES=0
 DRY=0
 FRESH=0
@@ -44,7 +57,8 @@ NON_E=0
 set -- "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"
 while [[ $# -gt 0 ]]; do
     case $1 in
-    --budget-minutes) BUDGET=$2; shift 2 ;;
+    --budget-minutes) BUDGET=${2:?--budget-minutes needs a value}; shift 2 ;;
+    --constraint) CONSTRAINT=${2:?--constraint needs a value}; shift 2 ;;
     --gates) GATES=1; shift ;;
     --non-e-gib) NON_E=$2; shift 2 ;;
     --fresh) FRESH=1; shift ;;
@@ -52,6 +66,16 @@ while [[ $# -gt 0 ]]; do
     *) program_usage ;;
     esac
 done
+if ((WORKERS > 20)); then
+    echo "--workers $WORKERS exceeds the 20-thread ceiling of the plan (ruling G)" >&2
+    exit 2
+fi
+if [[ -n $BUDGET && -z $CONSTRAINT ]] || [[ -z $BUDGET && -n $CONSTRAINT ]]; then
+    echo "--budget-minutes and --constraint go together: only a documented loss of resources" \
+        "independent of outcomes activates the drop order (ruling G); without both the" \
+        "registered plan runs uncapped" >&2
+    exit 2
+fi
 [[ $MODE == eval ]] && GATES=1
 RUNS=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
 export OAL_RUNS=${RUNS%/program}
@@ -61,22 +85,19 @@ HERE=$PROGRAM_ROOT/experiments/program
 PARENTS=()
 KEY=${PROGRAM_PARENTS:+@$PROGRAM_PARENTS-parents} # a step is "done" only for the same parent count
 [[ -n $PROGRAM_PARENTS ]] && PARENTS=(--parents "$PROGRAM_PARENTS")
-budget=()
-[[ -n $BUDGET ]] && budget=(--budget-minutes "$BUDGET")
 
 plan() { program_py -m oal.program.plan "$@"; }
 pget() { plan get --mode "$MODE" --runs "$RUNS" "$@"; }
 calc() { awk "BEGIN { print $* }"; }
-elapsed() { calc "$(date +%s.%N) - $1"; }
 
-# record NAME EXIT WALL_S THREADS STATUS REASON
+# record NAME EXIT STATUS REASON: a step that did not run a command.
 record() {
     mkdir -p "$RUNS"
     "$PROGRAM_PY" - "$STEPS" "$@" <<'PY'
 import json, sys
-path, name, code, wall, threads, status, reason = sys.argv[1:8]
-row = {"name": name, "exit": int(code), "wall_s": float(wall), "threads": int(threads or 0),
-       "status": status, "reason": reason, "evidence": "measured"}
+path, name, code, status, reason = sys.argv[1:6]
+row = {"name": name, "exit": int(code), "wall_s": 0.0, "threads": 0, "status": status,
+       "reason": reason, "evidence": "measured"}
 open(path, "a").write(json.dumps(row) + "\n")
 PY
 }
@@ -86,48 +107,45 @@ done_before() {
     grep -Eq "\"name\": \"$1\", \"exit\": 0, .*\"status\": \"(done|passed)\"" "$STEPS"
 }
 
-echo "== OAL-CPU-01 program, mode $MODE, $WORKERS threads${BUDGET:+, budget $BUDGET min}" >&2
+echo "== OAL-CPU-01 program, mode $MODE, $WORKERS threads${BUDGET:+, contingency of $BUDGET min}" >&2
 echo "   output $RUNS" >&2
 
 # ---- freeze, gates, plan ----------------------------------------------------------------
 if [[ $DRY == 1 ]]; then
-    plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" "${budget[@]+"${budget[@]}"}" \
-        --non-e-gib "$NON_E" --dry-run
-    if [[ -f $RUNS/start$SUFFIX.json ]]; then
-        echo "   windows would count from the first start recorded in $RUNS/start$SUFFIX.json" >&2
+    plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" --non-e-gib "$NON_E" --dry-run
+    if [[ -n $BUDGET ]]; then
+        echo "   (a contingency of $BUDGET minutes would then be recorded: $CONSTRAINT)" >&2
     fi
-    echo "   (dry run: nothing executed; steps would be freeze, gates, plan, the experiments in" \
-        "the plan's order, each not before its start offset, then the report)" >&2
+    echo "   (dry run: nothing executed; steps would be freeze, gates, plan, then A, B, F, E," \
+        "C and D in that order, each at its full allocation unless a contingency is recorded," \
+        "then the report)" >&2
     exit 0
 fi
 [[ -n ${OAL_BIN:-} ]] || program_build
 export OAL_BIN
 "$HERE/freeze.sh" "$MODE" --workers "$WORKERS"
 if [[ $GATES == 1 ]] && ! done_before gates; then
-    t0=$(date +%s.%N)
-    set +e
-    program_py -m oal.program.gates --mode "$MODE" --runs "$RUNS"
-    code=$?
-    set -e
-    record gates "$code" "$(elapsed "$t0")" "$WORKERS" \
-        "$([[ $code == 0 ]] && echo passed || echo failed)" "entry gates G0-G6"
+    program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
+        --tier "G0-G6" --retries 0 --reason "entry gates G0-G6" -- \
+        "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
 fi
 replan=()
 [[ $MODE == dev ]] && replan=(--replan)
-plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" "${budget[@]+"${budget[@]}"}" \
-    --non-e-gib "$NON_E" "${replan[@]+"${replan[@]}"}"
-# A kept evaluation plan is the schedule: its budget decides concurrency and windows.
-PLANNED=$(pget budget_minutes)
-if [[ $PLANNED != "$BUDGET" ]] &&
-    ! [[ -n $PLANNED && -n $BUDGET && $(calc "($PLANNED == $BUDGET) ? 1 : 0") == 1 ]]; then
-    echo "   the plan was made with budget '${PLANNED:-none}' minutes," \
-        "not '${BUDGET:-none}': following the plan" >&2
-fi
-BUDGET=$PLANNED
+plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" --non-e-gib "$NON_E" \
+    "${replan[@]+"${replan[@]}"}"
+# A kept evaluation plan is the schedule: its threads decide.
 PLANNED=$(pget workers)
 if [[ $PLANNED != "$WORKERS" ]]; then
     echo "   the plan was made for $PLANNED threads, not $WORKERS: following the plan" >&2
     WORKERS=$PLANNED
+fi
+CONT=$RUNS/contingency$SUFFIX.json
+[[ $FRESH == 1 && $MODE == dev ]] && rm -f "$CONT" "$RUNS/e/dev/tier-lock.json"
+if [[ -n $BUDGET ]]; then
+    plan contingency --mode "$MODE" --runs "$RUNS" --budget-minutes "$BUDGET" \
+        --constraint "$CONSTRAINT"
+elif [[ -f $CONT ]]; then
+    echo "   a contingency is recorded ($CONT): following it, its window end unchanged" >&2
 fi
 
 gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen commit
@@ -142,40 +160,67 @@ sys.exit(0 if all(g.get(n, {}).get("status") == "passed" for n in sys.argv[2:]) 
 PY
 }
 
-# ---- one experiment ----------------------------------------------------------------------
-# launch LETTER: runs the experiment at its planned tier and threads, under its cap.
+# dep_ok LETTER: eval needs each study the plan names (C needs F's full production run, ruling
+# G and the F-to-C dependency); development C draws its own demonstrations.
+dep_ok() {
+    [[ $MODE == dev ]] && return 0
+    local deps
+    deps=$(pget "$1" depends_on | tr -d "[]',\"")
+    for dep in $deps; do
+        done_before "$dep" || return 1
+        [[ $(pget "$dep" tier) == full ]] || return 1
+    done
+    return 0
+}
+
+# ---- one study ---------------------------------------------------------------------------
+# launch LETTER: runs the study at its tier and threads; under a contingency, until its window.
 launch() {
-    local x=$1 tier threads cap start tmo=() cmd=() gates left= dcap=()
+    local x=$1 tier threads cmd=() gates until= left= dcap=() arms
     tier=$(pget "$x" tier)
     threads=$(pget "$x" threads)
-    cap=$(pget "$x" cap_minutes)
-    start=$(pget "$x" start_minutes)
-    case $x in a) gates="G0 G1" ;; b) gates="G0 G2" ;; c) gates="G0 G3 G4" ;; d) gates="G0 G3" ;;
-    e) gates="G0 G5" ;; f) gates="G0 G4" ;; esac
+    gates=$(pget "$x" gates | tr -d "[]',\"")
     if [[ $tier == "not run" || $tier == omit ]]; then
-        record "$x" 0 0 0 skipped "$(pget "$x" reason)"
+        record "$x" 0 skipped "$(pget "$x" reason)"
         echo "-- $x: skipped ($(pget "$x" reason))" >&2
         return 0
     fi
     # shellcheck disable=SC2086
     if ! gate_ok $gates; then
-        record "$x" 0 0 0 "not run" "entry gate ($gates) not passed"
+        record "$x" 0 "not run" "entry gate ($gates) not passed"
         echo "-- $x: not run (entry gate $gates not passed)" >&2
         return 0
     fi
-    if [[ -n $BUDGET && -n $cap ]]; then
-        left=$(calc "$start + $cap - ($(date +%s) - $T0) / 60")
+    if ! dep_ok "$x"; then
+        record "$x" 0 "not run" "needs $(pget "$x" depends_on) complete at its full tier"
+        echo "-- $x: not run (F did not complete its full production run: C is blocked)" >&2
+        return 0
+    fi
+    until=$(pget "$x" window_end_epoch)
+    if [[ -n $until ]]; then
+        left=$(calc "($until - $(date +%s.%N)) / 60")
         if [[ $(calc "($left <= 0) ? 1 : 0") == 1 ]]; then
-            record "$x" 0 0 0 "not run" "window passed before it could start"
+            record "$x" 0 "not run" "window passed before it could start"
+            echo "-- $x: not run (its contingency window has passed)" >&2
             return 0
         fi
-        tmo=(timeout --signal=INT --kill-after=60 "$(printf '%.0f' "$(calc "$left * 60")")")
-        # D checkpoints at its cap and stops (run plan; drop order 3): its training cap is
-        # what is left of its window, less 3 minutes for the checkpoint and the analysis.
-        [[ $x == d && $MODE == eval ]] && dcap=(--cap-min "$(calc "($left > 4) ? $left - 3 : 1")")
+        # D: what is left of its window less 3 minutes for the checkpoint and the analysis;
+        # no training without a positive remainder (ruling G).
+        if [[ $x == d ]]; then
+            local cap
+            cap=$(calc "$left - 3")
+            if [[ $(calc "($cap <= 0) ? 1 : 0") == 1 ]]; then
+                record "$x" 0 "not run" "no positive remainder of D's window after the 3-minute reserve"
+                echo "-- d: not run (no positive training remainder in its window)" >&2
+                return 0
+            fi
+            dcap=(--cap-min "$cap")
+        fi
     fi
-    export OMP_NUM_THREADS=$threads OPENBLAS_NUM_THREADS=$threads MKL_NUM_THREADS=$threads
-    export RAYON_NUM_THREADS=$threads OAL_TIER=$tier
+    # The study's pools: worker processes single-threaded, C's training up to 8, D its own.
+    local kv
+    for kv in $(pget "$x" pools); do export "${kv?}"; done
+    export OAL_TIER=$tier
     OAL_C_PARENTS=$(pget "$x" OAL_C_PARENTS) OAL_D_SEEDS=$(pget "$x" OAL_D_SEEDS)
     OAL_F_QUOTAS=$(pget "$x" OAL_F_QUOTAS) OAL_E_ARMS=$(pget "$x" OAL_E_ARMS)
     export OAL_C_PARENTS OAL_D_SEEDS OAL_F_QUOTAS OAL_E_ARMS
@@ -183,7 +228,7 @@ launch() {
     a | b | c | d | f)
         # Every runner takes the unified arguments (dev|eval, --workers N); A and B also take the
         # development --parents; F's production tier is the plan's (development stays smoke);
-        # D reads its tier from OAL_D_SEEDS.
+        # D reads its tier from OAL_D_SEEDS and has no cap unless a contingency gives one.
         local extra=()
         [[ $x == a || $x == b ]] && extra=("${PARENTS[@]+"${PARENTS[@]}"}")
         [[ $x == f && $MODE == eval ]] && extra=(--tier "$tier")
@@ -191,110 +236,64 @@ launch() {
         [[ $x == d ]] && extra=("${dcap[@]+"${dcap[@]}"}")
         cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads" "${extra[@]+"${extra[@]}"}") ;;
     e)
-        # Every tier of the drop order (all twelve arms, the six E1 arms, E1 nominal 1.00 and
-        # 1.25) through run_e.sh --arms: a program `timeout` can run, with run_e.sh's checks
-        # (clean tree and --scored for eval, frozen R*, the freeze binding, the analysis).
-        cmd=("$HERE/run_e.sh" "$MODE" --workers "$threads" --arms "${OAL_E_ARMS:-all}"
+        # E's tier is fixed once, before its first arm, and locked (ruling E): the registered
+        # tier, or in a contingency the largest that fits its window from the actual launch.
+        # Every tier runs through run_e.sh --arms, a program a real `timeout` can run.
+        arms=$(plan e-launch --mode "$MODE" --runs "$RUNS" --non-e-gib "$NON_E")
+        if [[ $arms == omit ]]; then
+            record "$x" 0 skipped "ruling E: no tier fits its window from the actual launch"
+            echo "-- e: omitted at launch (ruling E; see $RUNS/e/$MODE/tier-lock.json)" >&2
+            return 0
+        fi
+        tier=$("$PROGRAM_PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["tier"])' \
+            "$RUNS/e/$MODE/tier-lock.json")
+        cmd=("$HERE/run_e.sh" "$MODE" --workers "$threads" --arms "$arms"
             "${PARENTS[@]+"${PARENTS[@]}"}") ;;
     esac
-    echo "-- $x: tier $tier, $threads threads${tmo:+, cap ${cap} min}: ${cmd[*]}" >&2
-    local t0 code
-    t0=$(date +%s.%N)
-    set +e
-    "${tmo[@]+"${tmo[@]}"}" "${cmd[@]}"
-    code=$?
-    set -e
-    local wall status=done
-    wall=$(elapsed "$t0")
-    if [[ $code == 124 || $code == 130 || $code == 137 ]]; then
-        status="capped"
-        if [[ $x == a || $x == b ]]; then
-            plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
-            status="capped; archived complete 64-parent blocks"
-        fi
-    elif [[ $code != 0 ]]; then
-        status="failed"
+    echo "-- $x: tier $tier, $threads threads${until:+, window ends $(date -d "@${until%.*}" '+%F %T')}: ${cmd[*]}" >&2
+    local code=0 status
+    program_py -m oal.program.launch --steps "$STEPS" --name "$x$KEY" --threads "$threads" \
+        --tier "$tier" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
+    status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+    if [[ $status == capped && ($x == a || $x == b) ]]; then
+        plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
+        echo "-- $x: capped at the window's end; complete 64-parent blocks archived" >&2
     fi
-    record "$x$KEY" "$code" "$wall" "$threads" "$status" "tier $tier"
+    return 0
 }
 
-# The run's first start: start offsets and windows count from it. A resumed run keeps it, so a
-# resume never grants a fresh window. An evaluation run always keeps it; a development run
-# restarts it with --fresh, without a budget, or once its whole budget has passed (that run is
-# over: this is a new one).
-START=$RUNS/start$SUFFIX.json
-T0=
-if [[ -f $START && ! ($FRESH == 1 && $MODE == dev) ]]; then
-    T0=$("$PROGRAM_PY" -c 'import json, sys; print(int(json.load(open(sys.argv[1]))["t0_epoch"]))' \
-        "$START")
-    if [[ $MODE == dev ]] &&
-        [[ -z $BUDGET || $(calc "($(date +%s) - $T0 > $BUDGET * 60) ? 1 : 0") == 1 ]]; then
-        T0=
-    else
-        echo "   resuming: windows count from the first start, $(date -d "@$T0" '+%F %T')" >&2
-    fi
-fi
-if [[ -z $T0 ]]; then
-    T0=$(date +%s)
-    "$PROGRAM_PY" - "$START" "$T0" "$MODE" "${BUDGET:-}" <<'PY'
-import json, sys
-from datetime import UTC, datetime
-path, t0, mode, budget = sys.argv[1:5]
-json.dump({"schema": "oal.program.start/1", "t0_epoch": int(t0), "mode": mode,
-           "utc": datetime.fromtimestamp(int(t0), UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-           "budget_minutes": float(budget) if budget else None}, open(path, "w"), indent=2)
-PY
-fi
-read -r -a ORDER <<<"$(pget order)" # the plan's priority order: A, B, F, E, C, D
-if [[ -z $BUDGET ]]; then
-    for x in "${ORDER[@]}"; do
-        done_before "$x$KEY" && { echo "-- $x: done in an earlier run" >&2; continue; }
-        launch "$x"
-    done
-else
-    # Concurrent, in priority order: an experiment starts once its planned start offset has
-    # passed and its threads fit in --workers (or nothing else runs); it never starts early.
-    declare -A PID=() USED=()
-    pending=()
-    for x in "${ORDER[@]}"; do
-        if done_before "$x$KEY"; then echo "-- $x: done in an earlier run" >&2; else pending+=("$x"); fi
-    done
-    while ((${#pending[@]} + ${#PID[@]} > 0)); do
-        for x in "${!PID[@]}"; do
-            if ! kill -0 "${PID[$x]}" 2>/dev/null; then
-                wait "${PID[$x]}" || true
-                unset "PID[$x]" "USED[$x]"
-            fi
-        done
-        busy=0
-        for x in "${!USED[@]}"; do busy=$((busy + USED[$x])); done
-        if ((${#pending[@]} > 0)); then
-            # oal.program.plan.launchable: the plan's order, start offsets and threads
-            read -r -a due <<<"$(plan due --mode "$MODE" --runs "$RUNS" --busy "$busy" \
-                --workers "$WORKERS" --elapsed-minutes "$(elapsed "$T0" | awk '{ print $1 / 60 }')" \
-                --pending "${pending[*]}")"
-            for x in "${due[@]+"${due[@]}"}"; do
-                launch "$x" &
-                PID[$x]=$!
-                USED[$x]=$(pget "$x" threads)
-            done
-            rest=()
-            for x in "${pending[@]}"; do
-                [[ " ${due[*]+"${due[*]}"} " == *" $x "* ]] || rest+=("$x")
-            done
-            pending=("${rest[@]+"${rest[@]}"}")
-        fi
-        sleep 5
-    done
-fi
+read -r -a ORDER <<<"$(pget order)" # the registered order: A, B, F, E, C, D
+for x in "${ORDER[@]}"; do
+    done_before "$x$KEY" && { echo "-- $x: done in an earlier run" >&2; continue; }
+    launch "$x"
+done
 
 # ---- timings and the report --------------------------------------------------------------
-"$PROGRAM_PY" - "$STEPS" "$RUNS/timings$SUFFIX.json" "$MODE" "$WORKERS" "${BUDGET:-}" <<'PY'
-import json, sys
-steps_path, out, mode, workers, budget = sys.argv[1:6]
+"$PROGRAM_PY" - "$STEPS" "$RUNS/timings$SUFFIX.json" "$MODE" "$WORKERS" "$CONT" <<'PY'
+import json, os, sys
+steps_path, out, mode, workers, cont = sys.argv[1:6]
 steps = [json.loads(l) for l in open(steps_path) if l.strip()]
-json.dump({"schema": "oal.program.timings/1", "mode": mode, "workers": int(workers),
-           "budget_minutes": float(budget) if budget else None, "evidence": "measured",
-           "steps": steps}, open(out, "w"), indent=2)
+per = {}
+for s in steps:
+    name = s["name"].split("@")[0]
+    p = per.setdefault(name, {"launches": 0, "attempts": 0, "restarts": 0, "failures": [],
+                              "wall_s": 0.0, "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None,
+                              "peak_threads_sampled": None, "last_status": None})
+    p["launches"] += 1
+    p["attempts"] += len(s.get("attempts") or [])
+    p["restarts"] += int(s.get("restarts") or 0)
+    p["failures"] += list(s.get("failures") or [])
+    p["wall_s"] += float(s.get("wall_s") or 0)
+    p["cpu_s"] += float(s.get("cpu_s") or 0)
+    for k in ("peak_rss_mib_tree_sampled", "peak_threads_sampled"):
+        if s.get(k) is not None:
+            p[k] = max(p[k] or 0, s[k])
+    p["last_status"] = s.get("status")
+# A resumed run_all adds a launch: every launch after the first that ran is a restart.
+for p in per.values():
+    p["restarts_across_launches"] = max(0, p["attempts"] - 1)
+json.dump({"schema": "oal.program.timings/2", "mode": mode, "workers": int(workers),
+           "contingency": json.load(open(cont)) if os.path.exists(cont) else None,
+           "evidence": "measured", "per_study": per, "steps": steps}, open(out, "w"), indent=2)
 PY
 program_py -m oal.program.report --runs "$RUNS" --out "$RUNS/report.html"

@@ -1,0 +1,743 @@
+"""The run plan (oal.program.plan), its launcher (oal.program.launch) and run_all.sh under
+ruling G of docs/amendments-before-freeze.md (the uncapped sequential plan, retries,
+dependencies, the documented contingency and its drop order) and ruling E (E's tier fixed once
+at its launch). Every cost, row and time here is a synthetic test fixture; no engine runs."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from oal.program import c_judgment as cj
+from oal.program import launch as ln
+from oal.program import plan as pl
+
+REPO = Path(__file__).resolve().parents[2]
+PROGRAM = REPO / "experiments" / "program"
+_HOST_ENV = {k: v for k, v in os.environ.items() if k not in ("OAL_RUNS", "OAL_BIN")}
+
+
+def _dev_costs(
+    runs: Path,
+    e1_cpu_s: float = 30.0,
+    *,
+    cold_cpu_s: float | None = 1.0,
+    rss_mib: float = 3000.0,
+    workers: int = 3,
+    analysis_s: float | None = 30.0,
+    a_s: float = 0.01,
+    b_s: float = 0.002,
+) -> None:
+    """Development records in the shapes the real writers produce (a_rules, b_gaps,
+    e_mission, oal-mission's batches.jsonl)."""
+    a = runs / "a/dev/analysis"
+    a.mkdir(parents=True, exist_ok=True)
+    a.joinpath("summary.json").write_text(
+        json.dumps({"cost": {"worker_seconds_per_scored_row": a_s}})
+    )
+    b = runs / "b/dev/report"
+    b.mkdir(parents=True, exist_ok=True)
+    b.joinpath("summary.json").write_text(
+        json.dumps({"throughput_measured": {"cpu_s_per_episode": b_s}})
+    )
+    e = runs / "e/dev"
+    e.mkdir(parents=True, exist_ok=True)
+    per_arm = {"E1-nominal-1.00": {"cpu_s_mean": e1_cpu_s, "cpu_s_max": e1_cpu_s}}
+    if cold_cpu_s is not None:
+        per_arm["E2-nominal-1.00"] = {"cpu_s_mean": cold_cpu_s, "cpu_s_max": cold_cpu_s}
+    cost: dict = {"per_arm": per_arm}
+    if analysis_s is not None:
+        cost["analysis_wall_s"] = analysis_s
+    e.joinpath("analysis.json").write_text(
+        json.dumps({"periodic": {}, "unconditional": {}, "cost": cost})
+    )
+    batch = {"peak_rss_mib": rss_mib * workers, "workers_admitted": workers, "arms_run": 12}
+    e.joinpath("batches.jsonl").write_text(
+        json.dumps({**batch, "workers_requested": workers, "per_arm_peak_mib": rss_mib}) + "\n"
+    )
+
+
+def _cost_json(runs: Path, letter: str, cpu_s_per_unit: float) -> None:
+    d = runs / letter / "dev"
+    d.mkdir(parents=True, exist_ok=True)
+    d.joinpath("cost.json").write_text(json.dumps({"cpu_s_per_unit": cpu_s_per_unit}))
+
+
+def _root_with_runners(tmp_path: Path, letters="abcdef") -> Path:
+    root = tmp_path / "root"
+    (root / "experiments/program").mkdir(parents=True, exist_ok=True)
+    for x in letters:
+        (root / f"experiments/program/run_{x}.sh").write_text("")
+    return root
+
+
+# ----------------------------------------------------------------------------- registered
+
+
+def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_path):
+    """Ruling G: one uncapped sequential plan, A, B, F, E, C, D, each at its full tier, with
+    no outer timeout and no implicit trainer deadline, however expensive development made each
+    study look; at most 20 threads, E at most 8; entry gates per study and C after F."""
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    _dev_costs(runs, e1_cpu_s=5000.0)  # an E far over any old window
+    for x, unit in (("c", 10.0), ("d", 1.0), ("f", 100.0)):
+        _cost_json(runs, x, unit)
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)
+    assert plan["schema"] == "oal.program.plan/2" and plan["kind"] == "registered"
+    assert plan["order"] == ["a", "b", "f", "e", "c", "d"]
+    assert plan["uncapped"] is True
+    assert plan["outer_timeout"] is None and plan["trainer_deadline"] is None
+    assert plan["retries"]["max"] == 2 and "identical inputs" in plan["retries"]["of"]
+    assert plan["thread_ceiling"] == 20 and plan["host_reserve_gib"] == 5.0
+    exps = plan["experiments"]
+    assert {x: e["tier"] for x, e in exps.items()} == {
+        "a": "full",
+        "b": "full",
+        "f": "full",
+        "e": "64x12",
+        "c": "1024-parents",
+        "d": "3-blocks",
+    }
+    assert exps["f"]["env"] == {"OAL_F_QUOTAS": "3584/768/768/512"}
+    assert exps["d"]["env"] == {"OAL_D_SEEDS": "3101,3102,3103"}
+    for e in exps.values():
+        assert "cap_minutes" not in e and "start_minutes" not in e and "window_end_epoch" not in e
+        assert e["thread_total"] <= 20
+        assert e["reason"] == "registered full allocation, uncapped"
+    th = {x: e["threads"] for x, e in exps.items()}
+    assert th == {"a": 20, "b": 20, "f": 20, "e": 8, "c": 20, "d": 6}
+    assert exps["d"]["thread_total"] == 15  # three trainers x (2 torch + 2 step + 1 eval)
+    assert exps["a"]["pools"]["OMP_NUM_THREADS"] == "1" == exps["f"]["pools"]["RAYON_NUM_THREADS"]
+    assert exps["c"]["pools"]["OMP_NUM_THREADS"] == "8"
+    assert exps["d"]["pools"]["OMP_NUM_THREADS"] == "2"
+    assert exps["c"]["gates"] == ["G0", "G3", "G4"] and exps["c"]["depends_on"] == ["f"]
+    assert exps["e"]["gates"] == ["G0", "G5"] and exps["a"]["depends_on"] == []
+    # The frozen development costs, for a contingency only.
+    assert exps["e"]["measured"]["solo_arm_cpu_s"] == 5000.0
+    assert exps["e"]["measured"]["analysis_wall_s"] == 30.0
+    assert exps["e"]["memory"]["host_reserve_gib"] == 5.0
+    assert pl.make_plan(runs, "dev", 4, mem_gib=64, root=root)["experiments"]["e"]["threads"] == 4
+    with pytest.raises(ValueError, match="thread ceiling"):
+        pl.make_plan(runs, "eval", 21, mem_gib=64, root=root)
+    # Without measured costs the registered plan is still full: nothing is sized from them.
+    bare = pl.make_plan(tmp_path / "bare", "eval", 20, mem_gib=64, root=root)["experiments"]
+    assert [bare[x]["tier"] for x in pl.ORDER] == [
+        "full",
+        "full",
+        "full",
+        "64x12",
+        "1024-parents",
+        "3-blocks",
+    ]
+
+
+def test_the_evaluation_plan_precedes_the_first_scored_row(tmp_path):
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abe")
+    plan = pl.make_plan(runs, "eval", 8, mem_gib=64, root=root)
+    assert pl.write_plan(runs, plan) == (runs / "plan.json", "written")
+    assert pl.write_plan(runs, pl.make_plan(runs, "eval", 20, root=root))[1] == "kept"
+    (runs / "plan.json").unlink()
+    d = runs / "a/eval"
+    d.mkdir(parents=True)
+    d.joinpath("rows.jsonl").write_text('{"seed": 100000}\n')
+    with pytest.raises(pl.PlanError, match="precede the first scored row"):
+        pl.write_plan(runs, plan)
+
+
+# ----------------------------------------------------------------------------- contingency
+
+
+def _full_plan(tmp_path: Path, **costs) -> dict:
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    _dev_costs(runs, **costs)
+    for x, unit in (("c", 0.01), ("d", 0.0001), ("f", 0.5)):
+        _cost_json(runs, x, unit)
+    return pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)
+
+
+def _minutes(plan: dict, x: str, tier: str) -> float:
+    e = plan["experiments"][x]
+    t = next(t for t in pl.SPECS[x].tiers if t.name == tier)
+    if x == "e":
+        return pl.e_tier_minutes(t, e["measured"], e["threads"])
+    return pl.tier_minutes(pl.SPECS[x], t, e["measured"], e["threads"]) + (
+        pl.D_RESERVE_MINUTES if x == "d" else 0.0
+    )
+
+
+def test_a_contingency_needs_a_documented_constraint(tmp_path):
+    """Ruling G: only a documented loss of resources independent of outcomes activates the
+    drop order; a budget alone is refused."""
+    plan = _full_plan(tmp_path)
+    for bad in ("", "   "):
+        with pytest.raises(pl.PlanError, match="documented loss of resources"):
+            pl.make_contingency(plan, budget_minutes=60, constraint=bad, started_=[])
+    with pytest.raises(pl.PlanError, match="positive"):
+        pl.make_contingency(plan, budget_minutes=0, constraint="host reclaimed", started_=[])
+
+
+def test_the_drop_order_reduces_unstarted_work_e_then_d_then_c_then_f(tmp_path):
+    """Ruling G's drop order on unstarted work, from the frozen costs: E to six E1 arms and
+    then the two nominal arms, D to blocks 3101-3102 and then 3101, C to 512 and then 256
+    parents, F to half and then quarter quotas; reduced F blocks C; then studies are omitted.
+    A and B are never reduced."""
+    plan = _full_plan(tmp_path)
+    m = {x: {t.name: _minutes(plan, x, t.name) for t in pl.SPECS[x].tiers} for x in "abfecd"}
+    full = sum(m[x][pl.SPECS[x].tiers[0].name] for x in "abfecd")
+    roomy = pl.make_contingency(plan, budget_minutes=full + 1, constraint="x", started_=[])
+    assert roomy["drop_steps_applied"] == [] and roomy["fits"]
+    assert {x: e["tier"] for x, e in roomy["experiments"].items()} == {
+        x: plan["experiments"][x]["tier"] for x in "abfecd"
+    }
+    # Just short of the full projection: E's six E1 arms come off first, nothing else.
+    budget = full - m["e"]["64x12"] + m["e"]["64x6-E1"] + 0.01
+    c1 = pl.make_contingency(plan, budget_minutes=budget, constraint="x", started_=[])
+    assert c1["drop_steps_applied"] == ["E to 64x6-E1"]
+    assert c1["experiments"]["e"]["env"] == {"OAL_E_ARMS": pl.E_ARMS_E1}
+    assert c1["experiments"]["d"]["tier"] == "3-blocks"
+    # After E is at its smallest tier, D comes next.
+    budget = full - m["e"]["64x12"] + m["e"]["64x2-nominal"] - m["d"]["3-blocks"]
+    budget += m["d"]["2-blocks"] + 0.01
+    c2 = pl.make_contingency(plan, budget_minutes=budget, constraint="x", started_=[])
+    assert c2["drop_steps_applied"] == ["E to 64x6-E1", "E to 64x2-nominal", "D to 2-blocks"]
+    assert c2["experiments"]["d"]["env"] == {"OAL_D_SEEDS": "3101,3102"}
+    assert c2["experiments"]["c"]["tier"] == "1024-parents"
+    # Nothing fits but A and B: every step, then omissions; reduced F blocks C on the way.
+    tiny = pl.make_contingency(
+        plan, budget_minutes=m["a"]["full"] + m["b"]["full"], constraint="x", started_=[]
+    )
+    assert tiny["drop_steps_applied"][:7] == [
+        "E to 64x6-E1",
+        "E to 64x2-nominal",
+        "D to 2-blocks",
+        "D to 1-block",
+        "C to 512-parents",
+        "C to 256-parents",
+        "F to half",
+    ]
+    exps = tiny["experiments"]
+    assert exps["a"]["tier"] == exps["b"]["tier"] == "full"
+    assert exps["c"]["tier"] == "omit" and "reduced F blocks C" in exps["c"]["reason"]
+    assert all(exps[x]["tier"] == "omit" for x in "edf")
+    assert tiny["optional_work"].startswith("none scheduled")
+
+
+def test_a_started_study_keeps_its_tier_and_protected_studies_run_to_the_window_end(tmp_path):
+    """The drop order touches unstarted work only; A and B may run to the end of the window;
+    every other unstarted study gets a sequential window in the registered order."""
+    plan = _full_plan(tmp_path)
+    t0 = 1_000_000.0
+    c = pl.make_contingency(
+        plan, budget_minutes=1.0, constraint="x", started_=["a", "b", "f"], now=t0
+    )
+    assert set(c["experiments"]) == {"e", "c", "d"}  # started studies are untouched
+    assert c["unchanged"] == ["a", "b", "f"]
+    assert c["end_epoch"] == t0 + 60
+    roomy = pl.make_contingency(plan, budget_minutes=10_000, constraint="x", started_=[], now=t0)
+    ex = roomy["experiments"]
+    assert ex["a"]["window_end_epoch"] == ex["b"]["window_end_epoch"] == roomy["end_epoch"]
+    ends = [ex[x]["window_end_epoch"] for x in ("f", "e", "c", "d")]
+    assert ends == sorted(ends) and ends[-1] <= roomy["end_epoch"]
+    m = {x: _minutes(plan, x, plan["experiments"][x]["tier"]) for x in "abfe"}
+    assert ex["e"]["window_end_epoch"] == pytest.approx(t0 + 60 * sum(m.values()), abs=0.01)
+    assert roomy["costs"].startswith("the registered plan's frozen development costs")
+
+
+def test_an_unmeasured_cost_is_never_sized(tmp_path):
+    """A study whose frozen cost is missing cannot be sized in a contingency, so it is omitted
+    (never a guess); E without a measured analysis time likewise; a protected study without a
+    cost runs to the end of the window and leaves nothing to the others."""
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    _dev_costs(runs, analysis_s=None)
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)
+    c = pl.make_contingency(plan, budget_minutes=10_000, constraint="x", started_=[])
+    for x in "ecdf":
+        assert c["experiments"][x]["tier"] == "omit", x
+        assert "unmeasured cost is never zero" in c["experiments"][x]["reason"]
+    assert c["experiments"]["a"]["tier"] == "full"
+    bare = pl.make_plan(tmp_path / "bare", "eval", 20, mem_gib=64, root=root)
+    c = pl.make_contingency(bare, budget_minutes=10_000, constraint="x", started_=[])
+    assert c["experiments"]["a"]["tier"] == c["experiments"]["b"]["tier"] == "full"
+    assert not c["fits"] or all(c["experiments"][x]["tier"] == "omit" for x in "fecd")
+
+
+def test_the_contingency_uses_cs_own_projection(tmp_path):
+    """Program review F4, kept under the contingency: C's demonstrations, R*age runs and serial
+    training do not shrink with the tier, and training does not speed up with threads, so the
+    tier's projection is C's own (c_judgment.projected_wall_s) for every tier and thread
+    count, and C drops to 512 parents only when the full tier does not fit after E and D."""
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abc")
+    _dev_costs(runs)
+    proj = {
+        "cpu_s_per_episode": 0.01,
+        "episode_runs_fixed": 77120.0,
+        "episode_runs_per_eval_parent": 120.0,
+        "episode_runs_full": 200000,
+        "training_s_full_serial": 2700.0,
+        "python_s_full": 0.0,
+    }
+    c = runs / "c" / "dev"
+    c.mkdir(parents=True)
+    c.joinpath("analysis.json").write_text(
+        json.dumps({"schema": "oal.program.c/1", "projection": proj})
+    )
+    plan = pl.make_plan(runs, "eval", 6, mem_gib=64, root=root)
+    cost = plan["experiments"]["c"]["measured"]
+    for t in pl.SPECS["c"].tiers:
+        n = int(t.env["OAL_C_PARENTS"])
+        for threads in (1, 6, 20):
+            assert pl.tier_minutes(pl.SPECS["c"], t, cost, threads) == pytest.approx(
+                cj.projected_wall_s(proj, n, threads) * pl.HEADROOM / 60
+            )
+    full = cj.projected_wall_s(proj, 1024, 6) * pl.HEADROOM / 60
+    half = cj.projected_wall_s(proj, 512, 6) * pl.HEADROOM / 60
+    ab = _minutes(plan, "a", "full") + _minutes(plan, "b", "full")
+    got = pl.make_contingency(
+        plan, budget_minutes=ab + (full + half) / 2, constraint="x", started_=[]
+    )
+    assert got["experiments"]["c"]["tier"] == "512-parents"
+    assert got["experiments"]["c"]["projected_minutes"] == pytest.approx(half, abs=0.01)
+    assert got["drop_steps_applied"] == ["C to 512-parents"]  # E and D are not run here
+
+
+# ----------------------------------------------------------------------------- ruling E
+
+
+def _contingency_runs(tmp_path: Path, budget_minutes: float, now: float, **costs) -> Path:
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abe")
+    _dev_costs(runs, **costs)
+    plan = pl.make_plan(runs, "dev", 20, mem_gib=64, root=root)
+    pl.write_plan(runs, plan)
+    pl.write_contingency(
+        runs,
+        pl.make_contingency(
+            plan, budget_minutes=budget_minutes, constraint="x", started_=[], now=now
+        ),
+    )
+    return runs
+
+
+def test_e_without_a_contingency_keeps_its_registered_tier_however_late(tmp_path):
+    """Ruling E: with the uncapped plan, lateness has no effect."""
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abe")
+    _dev_costs(runs)
+    pl.write_plan(runs, pl.make_plan(runs, "dev", 20, mem_gib=64, root=root))
+    rec = pl.e_launch(runs, "dev", now=time.time() + 10**7, mem_gib=0.0)
+    assert rec["tier"] == "64x12" and rec["arms"] == "all"
+    assert "lateness has no effect" in rec["reason"] and "calculation" not in rec
+    assert json.loads(pl.e_lock_path(runs, "dev").read_text()) == rec
+
+
+def test_e_is_reduced_once_at_its_launch_from_the_window_left_and_locked(tmp_path):
+    """Ruling E in a contingency: the window's original end minus the actual launch time,
+    against the frozen warm and cold costs, the memory-admitted workers, the serial solo arm
+    and the analysis with 20% headroom, downward from the planned tier, then omit. Recorded,
+    locked, and never recomputed on resume."""
+    t0 = 2_000_000.0
+    costs = {"e1_cpu_s": 30.0, "cold_cpu_s": 30.0, "rss_mib": 1.0, "analysis_s": 30.0}
+    runs = _contingency_runs(tmp_path, 10_000, t0, **costs)
+    plan = json.loads(pl.plan_path(runs, "dev").read_text())
+    e = plan["experiments"]["e"]
+    m = {t.name: pl.e_tier_minutes(t, e["measured"], 8) for t in pl.SPECS["e"].tiers}
+    # 64x12: (64 x 12 x 30 / 8 + 30 + 30) x 1.2 / 60 = 58.8 minutes
+    assert m["64x12"] == pytest.approx((64 * 12 * 30 / 8 + 60) * 1.2 / 60)
+    end = json.loads(pl.contingency_path(runs, "dev").read_text())["experiments"]["e"][
+        "window_end_epoch"
+    ]
+    late = end - 60 * (m["64x6-E1"] + 1)  # launched late: 64 x 12 no longer fits
+    rec = pl.e_launch(runs, "dev", now=late, mem_gib=64)
+    assert rec["tier"] == "64x6-E1" and rec["arms"] == pl.E_ARMS_E1
+    calc = rec["calculation"]
+    assert calc["remaining_minutes"] == pytest.approx(m["64x6-E1"] + 1, abs=0.01)
+    assert calc["workers"] == 8 and calc["memory"]["host_reserve_gib"] == 5.0
+    assert [t["tier"] for t in calc["tiers_tried"]] == ["64x12", "64x6-E1"]
+    assert calc["frozen_costs"]["analysis_wall_s"] == 30.0
+    # Locked: a resume later, with less time left, never recomputes or shrinks it.
+    again = pl.e_launch(runs, "dev", now=end - 1, mem_gib=64)
+    assert again == rec
+    # Later launches choose the two nominal arms, then omit.
+    for left, want in ((m["64x2-nominal"] + 0.5, "64x2-nominal"), (1.0, "omit")):
+        pl.e_lock_path(runs, "dev").unlink()
+        got = pl.e_launch(runs, "dev", now=end - 60 * left, mem_gib=64)
+        assert got["tier"] == want, (left, got)
+    assert got["arms"] is None
+
+
+def test_e_memory_admission_and_arms_already_run(tmp_path):
+    """E's workers at launch: (available - 5 GiB - concurrent demand) / measured peak, at most
+    eight; none without a measured peak; and an E that already ran arms without a lock keeps
+    its planned tier (never shrunk after an arm)."""
+    assert pl.e_workers_that_fit(1024.0, 64.0, 0.0) == 8
+    assert pl.e_workers_that_fit(1024.0, 7.5, 0.0) == 2
+    assert pl.e_workers_that_fit(1024.0, 7.5, 1.0) == 1
+    assert pl.e_workers_that_fit(1024.0, 5.5, 0.0) == 0
+    assert pl.e_workers_that_fit(None, 64.0, 0.0) == 0
+    t0 = 3_000_000.0
+    runs = _contingency_runs(tmp_path, 10_000, t0, rss_mib=3072.0)
+    rec = pl.e_launch(runs, "dev", now=t0, mem_gib=5.5)
+    assert rec["tier"] == "omit" and rec["calculation"]["workers"] == 0
+    pl.e_lock_path(runs, "dev").unlink()
+    rows = runs / "e" / "dev" / "rows.jsonl"
+    rows.write_text('{"seed": 500000, "arm": "E1-nominal-1.00"}\n')
+    rec = pl.e_launch(runs, "dev", now=t0 + 10**6, mem_gib=5.5)
+    assert rec["tier"] == "64x12" and "never shrunk after an arm" in rec["reason"]
+
+
+def test_an_unmeasured_cold_start_cost_is_priced_as_an_e1_arm(tmp_path):
+    runs = tmp_path / "runs"
+    _dev_costs(runs, e1_cpu_s=5.0, cold_cpu_s=None)
+    cost = pl.measured_cost(runs, "e")
+    assert cost["cold_cpu_s"] == 5.0 and cost["cold_measured"] is False
+    spec = pl.SPECS["e"]
+    assert pl.tier_cpu_s(spec, spec.tiers[0], cost) == 64 * 12 * 5.0
+
+
+# ----------------------------------------------------------------------------- launch
+
+
+def _steps(path: Path) -> list[dict]:
+    return [json.loads(x) for x in path.read_text().splitlines()]
+
+
+def test_an_infrastructure_failure_is_retried_twice_with_identical_inputs(tmp_path):
+    """Ruling G: at most two retries of an infrastructure failure, the same command each time;
+    every attempt is recorded with its time, CPU and memory."""
+    count = tmp_path / "count"
+    script = tmp_path / "flaky.sh"
+    script.write_text(
+        f'#!/bin/sh\necho "$*" >> "{count}"\n'
+        f'[ "$(wc -l < "{count}")" -ge "$1" ] && exit 0\nkill -9 $$\n'
+    )
+    script.chmod(0o755)
+    steps = tmp_path / "steps.jsonl"
+    row = ln.launch([str(script), "3", "same"], steps=steps, name="f", threads=4, tier="full")
+    assert row["status"] == "done" and row["restarts"] == 2
+    assert [a["classification"] for a in row["attempts"]] == [
+        "infrastructure failure",
+        "infrastructure failure",
+        "done",
+    ]
+    assert count.read_text().splitlines() == ["3 same"] * 3  # identical inputs
+    for k in ("cpu_s", "peak_rss_mib_process", "peak_rss_mib_tree_sampled", "wall_s"):
+        assert row[k] is not None, k
+    assert row["failures"] == ["infrastructure failure", "infrastructure failure"]
+    count.unlink()
+    row = ln.launch([str(script), "9", "same"], steps=steps, name="f", threads=4, tier="full")
+    assert row["status"] == "failed" and len(row["attempts"]) == 3  # never a third retry
+    assert len(_steps(steps)) == 2
+    assert list(_steps(steps)[0])[:2] == ["name", "exit"]  # run_all.sh's done_before
+
+
+@pytest.mark.parametrize(("code", "cls"), [(2, "refused"), (3, "blocked")])
+def test_a_refusal_or_a_blocked_check_is_never_retried(tmp_path, code, cls):
+    steps = tmp_path / "steps.jsonl"
+    row = ln.launch(["sh", "-c", f"exit {code}"], steps=steps, name="c", threads=1, tier="t")
+    assert row["classification"] == cls and len(row["attempts"]) == 1
+    assert row["status"] == "failed" and row["exit"] == code
+
+
+def test_a_window_ends_an_attempt_through_a_real_timeout_and_is_not_retried(tmp_path):
+    steps = tmp_path / "steps.jsonl"
+    row = ln.launch(
+        ["sleep", "30"], steps=steps, name="e", threads=1, tier="t", until=time.time() + 1.5
+    )
+    assert row["classification"] == "capped" and len(row["attempts"]) == 1
+    assert row["wall_s"] < 20
+    row = ln.launch(["true"], steps=steps, name="e", threads=1, tier="t", until=time.time() - 1)
+    assert row["status"] == "not run" and "window passed" in row["reason"]
+    assert ln.classify(124, windowed=False, window_over=False) == "infrastructure failure"
+    assert ln.classify(130, windowed=False, window_over=False) == "interrupted"
+
+
+# ----------------------------------------------------------------------------- run_all.sh
+
+
+def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) -> Path:
+    """A copy of run_all.sh and common.sh beside stand-in runners that record how they were
+    called and whether a `timeout` is their parent."""
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    prog.mkdir(parents=True)
+    for name in ("run_all.sh", "common.sh"):
+        shutil.copy(PROGRAM / name, prog / name)
+    (root / "python").symlink_to(REPO / "python")
+    calls = tmp_path / "calls.log"
+    for x in runners:
+        extra = (body or {}).get(x, "")
+        (prog / f"run_{x}.sh").write_text(
+            "#!/bin/sh\n"
+            f'echo "$(basename "$0") $* parent=$(cat /proc/$PPID/comm)" >> "{calls}"\n'
+            f"{extra}\n"
+        )
+    (prog / "freeze.sh").write_text("#!/bin/sh\nexit 0\n")
+    for p in prog.glob("*.sh"):
+        p.chmod(0o755)
+    return root
+
+
+def _run_all(root: Path, runs: Path, *args: str, env: dict | None = None):
+    return subprocess.run(
+        ["bash", str(root / "experiments/program/run_all.sh"), *args],
+        capture_output=True,
+        text=True,
+        env={
+            **_HOST_ENV,
+            "OAL_PYTHON": sys.executable,
+            "OAL_RUNS": str(runs),
+            "OAL_BIN": "/bin/true",
+            **(env or {}),
+        },
+        check=False,
+        timeout=600,
+    )
+
+
+def test_run_all_refuses_a_budget_without_a_constraint_and_threads_over_the_ceiling(tmp_path):
+    root = _tree(tmp_path)
+    runs = tmp_path / "out"
+    for args in (
+        ["dev", "--budget-minutes", "60"],
+        ["dev", "--constraint", "host reclaimed"],
+        ["dev", "--workers", "21"],
+    ):
+        r = _run_all(root, runs, *args)
+        assert r.returncode == 2, (args, r.stderr)
+    assert not (tmp_path / "calls.log").exists()
+
+
+def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
+    """The registered plan end to end with stand-in runners: A, B, F, E, C, D one after
+    another, none under a timeout, D with no cap, E at its registered tier (locked), and every
+    step measured."""
+    root = _tree(tmp_path)
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev", "--workers", "4")
+    assert r.returncode == 0, r.stderr[-3000:]
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abfecd"]
+    assert all("parent=timeout" not in c for c in calls), calls
+    d = next(c for c in calls if c.startswith("run_d.sh"))
+    assert "--cap-min" not in d and d.startswith("run_d.sh dev --workers 6")
+    e = next(c for c in calls if c.startswith("run_e.sh"))
+    assert "--arms all" in e
+    lock = json.loads((runs / "program/e/dev/tier-lock.json").read_text())
+    assert lock["tier"] == "64x12" and "lateness has no effect" in lock["reason"]
+    steps = _steps(runs / "program/steps-dev.jsonl")
+    by = {s["name"]: s for s in steps}
+    for x in "abfecd":
+        s = by[x]
+        assert s["status"] == "done" and s["exit"] == 0 and s["window_end_epoch"] is None
+        assert s["attempts"] and s["cpu_s"] is not None and s["peak_threads_sampled"]
+    t = json.loads((runs / "program/timings-dev.json").read_text())
+    assert t["schema"] == "oal.program.timings/2" and t["contingency"] is None
+    assert t["per_study"]["e"]["launches"] == 1 and t["per_study"]["e"]["restarts"] == 0
+    plan = json.loads((runs / "program/plan-dev.json").read_text())
+    assert plan["uncapped"] and plan["workers"] == 4
+    # A rerun skips what is done.
+    (tmp_path / "calls.log").unlink()
+    r = _run_all(root, runs, "dev", "--workers", "4")
+    assert r.returncode == 0 and not (tmp_path / "calls.log").exists(), r.stderr[-2000:]
+
+
+def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_path):
+    """eval: F crashes three times (two retries, identical inputs), so C, which needs F's full
+    production run, is not run; D and the rest are independent and run. Gates are recorded as
+    passed beforehand (they are not what this tests)."""
+    root = _tree(tmp_path, body={"f": "kill -9 $$"})
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    (prog / "steps.jsonl").write_text(
+        json.dumps(
+            {
+                "name": "gates",
+                "exit": 0,
+                "wall_s": 0,
+                "threads": 0,
+                "status": "done",
+                "reason": "fixture",
+            }
+        )
+        + "\n"
+    )
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    r = _run_all(root, runs, "eval")
+    assert r.returncode == 0, r.stderr[-3000:]
+    calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
+    assert calls == [
+        "run_a.sh",
+        "run_b.sh",
+        "run_f.sh",
+        "run_f.sh",
+        "run_f.sh",
+        "run_e.sh",
+        "run_d.sh",
+    ]
+    by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
+    assert by["f"]["status"] == "failed" and by["f"]["restarts"] == 2
+    assert by["c"]["status"] == "not run" and "full tier" in by["c"]["reason"]
+    assert by["a"]["threads"] == 20  # eval: the registered 20 threads
+    # A failed gate stops only its own study.
+    (prog / "steps.jsonl").write_text(
+        json.dumps(
+            {
+                "name": "gates",
+                "exit": 0,
+                "wall_s": 0,
+                "threads": 0,
+                "status": "done",
+                "reason": "fixture",
+            }
+        )
+        + "\n"
+    )
+    gates["G5"] = {"status": "failed"}
+    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    (tmp_path / "calls.log").unlink()
+    r = _run_all(root, runs, "eval")
+    assert r.returncode == 0, r.stderr[-3000:]
+    by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
+    assert by["e"]["status"] == "not run" and "G5" in by["e"]["reason"]
+    assert "run_d.sh" in (tmp_path / "calls.log").read_text()
+
+
+@pytest.mark.parametrize(
+    ("budget", "tier", "arms"),
+    [(40.0, "64x6-E1", pl.E_ARMS_E1), (15.0, "64x2-nominal", pl.E_ARMS_TWO)],
+)
+def test_both_reduced_mission_launches_run_through_a_real_timeout(tmp_path, budget, tier, arms):
+    """Rulings E and G: a documented contingency whose window fits only a reduced E tier runs
+    that tier through the executable run_e.sh --arms path under coreutils `timeout` (program
+    review F3: a shell function given to `timeout` exited 127 and never ran). Costs are synthetic: 30 CPU s per arm, warm
+    or cold, 30 s solo arm and 30 s analysis, 1 MiB per arm."""
+    root = _tree(tmp_path, runners="abe")
+    runs = tmp_path / "out"
+    _dev_costs(
+        runs / "program",
+        e1_cpu_s=30.0,
+        cold_cpu_s=30.0,
+        rss_mib=1.0,
+        analysis_s=30.0,
+        a_s=0.0001,
+        b_s=0.0001,
+    )
+    r = _run_all(
+        root,
+        runs,
+        "dev",
+        "--workers",
+        "8",
+        "--budget-minutes",
+        str(budget),
+        "--constraint",
+        "synthetic: the host is reclaimed early",
+        env={pl.MEM_OVERRIDE: "64"},
+    )
+    assert r.returncode == 0, r.stderr[-3000:]
+    cont = json.loads((runs / "program/contingency-dev.json").read_text())
+    assert cont["experiments"]["e"]["tier"] == tier
+    lock = json.loads((runs / "program/e/dev/tier-lock.json").read_text())
+    assert lock["tier"] == tier and lock["calculation"]["workers"] == 8
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    e = [c for c in calls if c.startswith("run_e.sh")]
+    assert e == [f"run_e.sh dev --workers 8 --arms {arms} parent=timeout"], calls
+    steps = {s["name"]: s for s in _steps(runs / "program/steps-dev.jsonl")}
+    assert steps["e"]["status"] == "done" and steps["e"]["tier"] == tier
+    assert steps["e"]["window_end_epoch"] == pytest.approx(
+        cont["experiments"]["e"]["window_end_epoch"]
+    )
+    # A resume follows the recorded contingency: its window end is never reset.
+    r = _run_all(
+        root,
+        runs,
+        "dev",
+        "--workers",
+        "8",
+        "--budget-minutes",
+        "999",
+        "--constraint",
+        "another",
+        env={pl.MEM_OVERRIDE: "64"},
+    )
+    assert r.returncode == 0 and "already recorded" in r.stderr, r.stderr[-2000:]
+    assert json.loads((runs / "program/contingency-dev.json").read_text()) == cont
+
+
+def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
+    """Ruling G: in a bounded contingency D's cap is its window's remainder less three minutes;
+    with no positive remainder D is not started."""
+    root = _tree(tmp_path)
+    runs = tmp_path / "out"
+    # A and B cost next to nothing; F, E and C have no measured cost, so the contingency
+    # omits them; D is sized from its cost.
+    _dev_costs(runs / "program", a_s=0.0001, b_s=0.0001)
+    shutil.rmtree(runs / "program" / "e")
+    _cost_json(runs / "program", "d", 0.0000001)
+    r = _run_all(
+        root, runs, "dev", "--workers", "4", "--budget-minutes", "60", "--constraint", "synthetic"
+    )
+    assert r.returncode == 0, r.stderr[-3000:]
+    d = [c for c in (tmp_path / "calls.log").read_text().splitlines() if c.startswith("run_d")]
+    assert len(d) == 1 and "--cap-min" in d[0] and "parent=timeout" in d[0]
+    cap = float(d[0].split("--cap-min ")[1].split()[0])
+    cont = json.loads((runs / "program/contingency-dev.json").read_text())
+    window = (cont["experiments"]["d"]["window_end_epoch"] - cont["start_epoch"]) / 60
+    assert 0 < cap <= window - 3 + 0.01
+    # The same window, now with less than three minutes left: D is not started.
+    cont["experiments"]["d"]["window_end_epoch"] = time.time() + 120
+    (runs / "program/contingency-dev.json").write_text(json.dumps(cont))
+    steps = runs / "program/steps-dev.jsonl"
+    steps.write_text("".join(json.dumps(s) + "\n" for s in _steps(steps) if s["name"] != "d"))
+    (tmp_path / "calls.log").unlink()
+    r = _run_all(root, runs, "dev", "--workers", "4")  # resumes under the recorded contingency
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert not (tmp_path / "calls.log").exists()
+    d = {s["name"]: s for s in _steps(steps)}["d"]
+    assert d["status"] == "not run" and "no positive remainder" in d["reason"]
+
+
+def test_run_e_refuses_arms_other_than_the_locked_tier(tmp_path):
+    """Ruling E: once run_all has locked E's tier, run_e.sh eval runs only that tier."""
+    lock = tmp_path / "tier-lock.json"
+    assert pl.e_arms_refusal(lock, pl.E_ARMS_ALL) is None  # no lock yet: the runner's own tier
+    lock.write_text(json.dumps({"tier": "64x6-E1", "arms": pl.E_ARMS_E1}))
+    assert pl.e_arms_refusal(lock, pl.E_ARMS_E1) is None
+    assert "locked tier is 64x6-E1" in pl.e_arms_refusal(lock, pl.E_ARMS_ALL)
+    assert pl.main(["check-e-arms", "--lock", str(lock), "--arms", pl.E_ARMS_TWO]) == 2
+    lock.write_text(json.dumps({"tier": "omit", "arms": None}))
+    assert pl.e_arms_refusal(lock, pl.E_ARMS_TWO) is not None
+    lock.write_text(json.dumps({"tier": "64x12", "arms": pl.E_ARMS_ALL}))
+    assert pl.main(["check-e-arms", "--lock", str(lock), "--arms", "all"]) == 0
+
+
+def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp_path):
+    """Ruling G: the engineering section names the uncapped plan and, per launch, the actual
+    threads, CPU, peak memory, restarts and failures recorded by the launcher."""
+    from oal.program import report as rp
+
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    pl.write_plan(runs, pl.make_plan(runs, "dev", 7, mem_gib=64, root=root))
+    step = {
+        "name": "a",
+        "exit": 0,
+        "wall_s": 12.0,
+        "threads": 7,
+        "status": "done",
+        "cpu_s": 80.5,
+        "peak_rss_mib_process": 321.0,
+        "restarts": 1,
+        "failures": [{"exit": 137, "classification": "infrastructure failure"}],
+    }
+    (runs / "timings-dev.json").write_text(json.dumps({"steps": [step]}))
+    html, _ = rp.build_report(runs)
+    assert "uncapped and sequential at full allocation" in html
+    assert "80.5 s CPU; peak 321 MiB; 1 restarts; 1 failures; done" in html
+    assert "cap (min)" not in html

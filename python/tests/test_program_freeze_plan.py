@@ -1,5 +1,5 @@
-"""The program freeze (oal.program.freeze), the run plan and the archive (oal.program.plan).
-Every cost and row here is a synthetic test fixture."""
+"""The program freeze (oal.program.freeze) and the archive of the run plan (oal.program.plan;
+the plan itself: test_program_plan.py). Every cost and row here is a synthetic test fixture."""
 
 from __future__ import annotations
 
@@ -102,91 +102,6 @@ def test_freeze_refuses_a_native_schema_that_differs_from_the_layout(tmp_path, m
         fz.build_record("dev", root=root)
 
 
-def _dev_costs(runs: Path, e1_cpu_s: float, rss_mib: float = 3000.0, workers: int = 3) -> None:
-    a = runs / "a/dev/analysis"
-    a.mkdir(parents=True)
-    a.joinpath("summary.json").write_text(
-        json.dumps({"cost": {"worker_seconds_per_scored_row": 0.01}})
-    )
-    b = runs / "b/dev/report"
-    b.mkdir(parents=True)
-    b.joinpath("summary.json").write_text(
-        json.dumps({"throughput_measured": {"cpu_s_per_episode": 0.002}})
-    )
-    e = runs / "e/dev"
-    e.mkdir(parents=True)
-    # The shape oal.program.e_mission.analyse writes (cost.per_arm by arm label).
-    per_arm = {"E1-nominal-1.00": {"cpu_s_mean": e1_cpu_s}, "E2-nominal-1.00": {"cpu_s_mean": 1.0}}
-    e.joinpath("analysis.json").write_text(
-        json.dumps({"periodic": {}, "unconditional": {}, "cost": {"per_arm": per_arm}})
-    )
-    # The keys oal-mission writes to batches.jsonl (crates/oal-cli/src/bin/oal-mission.rs).
-    batch = {"peak_rss_mib": rss_mib * workers, "workers_admitted": workers, "arms_run": 12}
-    e.joinpath("batches.jsonl").write_text(
-        json.dumps({**batch, "workers_requested": workers, "per_arm_peak_mib": rss_mib}) + "\n"
-    )
-
-
-def _root_with_runners(tmp_path: Path, letters="abe") -> Path:
-    root = tmp_path / "root"
-    (root / "experiments/program").mkdir(parents=True)
-    for x in letters:
-        (root / f"experiments/program/run_{x}.sh").write_text("")
-    return root
-
-
-def test_plan_freezes_the_largest_tier_that_fits_each_cap(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=78.0)
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)
-    e = plan["experiments"]["e"]
-    # 64 x 12 and 64 x 6 E1 arms overrun the 45-minute cap at 8 threads with 20% headroom
-    assert e["tier"] == "64x2-nominal" and e["env"]["OAL_E_ARMS"] == pl.E_ARMS_TWO
-    assert e["projected_minutes"] <= e["cap_minutes"] == 45
-    assert plan["experiments"]["a"]["tier"] == "full" and plan["experiments"]["a"]["protected"]
-    for x in "cdf":
-        assert plan["experiments"][x]["tier"] == "not run"
-        assert "runner absent" in plan["experiments"][x]["reason"]
-    assert sum(plan["experiments"][x]["threads"] for x in "abf") <= 20
-
-    cheap = tmp_path / "cheap"
-    _dev_costs(cheap, e1_cpu_s=5.0)
-    assert (
-        pl.make_plan(cheap, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["e"]["tier"]
-        == "64x12"
-    )
-    # a short budget shrinks every cap: min(author cap, budget - 15 - start)
-    short = pl.make_plan(cheap, "eval", 20, 40, mem_gib=64, root=root)
-    assert short["experiments"]["e"]["cap_minutes"] == 15
-    assert short["experiments"]["a"]["cap_minutes"] == 25
-
-
-def test_plan_bounds_e_workers_by_memory_and_omits_what_cannot_run(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=5.0, rss_mib=3072.0)
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=11.5, root=root)["experiments"]["e"]
-    assert e["memory"]["workers_that_fit"] == 2 and e["threads"] == 2
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=6, root=root)["experiments"]["e"]
-    assert e["tier"] == "omit" and e["threads"] == 0
-    # no measured cost: a budgeted plan cannot size the tier, so it omits (never guesses)
-    bare = tmp_path / "bare"
-    p = pl.make_plan(bare, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
-    assert p["e"]["tier"] == "omit" and p["a"]["tier"] == "full"
-
-
-def test_the_evaluation_plan_precedes_the_first_scored_row(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    plan = pl.make_plan(runs, "eval", 8, None, mem_gib=64, root=root)
-    assert pl.write_plan(runs, plan) == (runs / "plan.json", "written")
-    assert pl.write_plan(runs, pl.make_plan(runs, "eval", 20, 60, root=root))[1] == "kept"
-    (runs / "plan.json").unlink()
-    d = runs / "a/eval"
-    d.mkdir(parents=True)
-    d.joinpath("rows.jsonl").write_text('{"seed": 100000}\n')
-    with pytest.raises(pl.PlanError, match="precede the first scored row"):
-        pl.write_plan(runs, plan)
-
-
 def test_archive_keeps_complete_consecutive_64_parent_blocks(tmp_path):
     d = tmp_path / "b/eval"
     d.mkdir(parents=True)
@@ -268,142 +183,6 @@ def test_analysis_binding_records_rows_freeze_and_code(tmp_path, native):
     (tmp_path / "loose").mkdir()
     (tmp_path / "loose/rows.jsonl").write_text("{}\n")
     assert fz.analysis_binding(tmp_path / "loose/rows.jsonl")["freeze_fingerprint"] is None
-
-
-def test_budgeted_e_needs_a_measured_peak_and_prices_unmeasured_cold_arms_as_e1(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=5.0)
-    (runs / "e/dev/batches.jsonl").unlink()  # no measured peak resident memory
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["e"]
-    assert e["tier"] == "omit" and "peak RSS" in e["reason"]
-    # Without a budget E runs alone and oal-mission admits workers by its own measured peak.
-    assert pl.make_plan(runs, "eval", 20, None, mem_gib=64, root=root)["experiments"]["e"][
-        "tier"
-    ] == ("64x12")
-    a = json.loads((runs / "e/dev/analysis.json").read_text())
-    del a["cost"]["per_arm"]["E2-nominal-1.00"]  # no cold-start arm measured
-    (runs / "e/dev/analysis.json").write_text(json.dumps(a))
-    cost = pl.measured_cost(runs, "e")
-    assert cost["cold_cpu_s"] == 5.0 and cost["cold_measured"] is False
-    spec = pl.SPECS["e"]
-    assert pl.tier_cpu_s(spec, spec.tiers[0], cost) == 64 * 12 * 5.0
-
-
-def _budget_plan(tmp_path) -> dict:
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abcdef")
-    _dev_costs(runs, e1_cpu_s=5.0)
-    for x in "cdf":
-        (runs / x / "dev").mkdir(parents=True, exist_ok=True)
-        (runs / x / "dev/cost.json").write_text(json.dumps({"cpu_s_per_unit": 0.001}))
-    return pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)
-
-
-def test_run_all_launches_f_before_e_and_nothing_before_its_start(tmp_path):
-    """The author's timeline at 20 threads. A 8, B 4 and F 8 start at 0; E (from
-    minute 10) waits for threads inside its fixed window; C and D start at 45."""
-    plan = _budget_plan(tmp_path)
-    assert plan["order"] == ["a", "b", "f", "e", "c", "d"]
-    th = {x: e["threads"] for x, e in plan["experiments"].items()}
-    assert (th["a"], th["b"], th["f"], th["e"], th["c"], th["d"]) == (8, 4, 8, 8, 6, 6)
-    pending = list(plan["order"])
-    assert pl.launchable(plan, 0, pending, 0, 20) == ["a", "b", "f"]
-    assert pl.launchable(plan, 9.9, ["e", "c", "d"], 0, 20) == []  # E not before minute 10
-    assert pl.launchable(plan, 10, ["e", "c", "d"], 20, 20) == []  # E waits for threads
-    assert pl.launchable(plan, 25, ["e", "c", "d"], 8, 20) == ["e"]  # A and B done
-    assert pl.launchable(plan, 44, ["c", "d"], 8, 20) == []
-    assert pl.launchable(plan, 45, ["c", "d"], 8, 20) == ["c", "d"]
-    # E's window still ends at start + cap from the run's first start: 55 minutes.
-    e = plan["experiments"]["e"]
-    assert e["start_minutes"] + e["cap_minutes"] == 55
-    # What the plan does not run is recorded at once, before its start offset, using no thread.
-    plan["experiments"]["c"]["tier"] = "omit"
-    plan["experiments"]["d"]["tier"] = "not run"
-    assert pl.launchable(plan, 0, ["e", "c", "d"], 20, 20) == ["c", "d"]
-
-
-def test_drop_order_last_fallbacks_as_written(tmp_path):
-    """Drop order 3: D keeps trainer block 3101 only, "else checkpoint and stop" (never
-    omitted); drop order 5: below the quarter tier F is "harness only"; C and E are omitted."""
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abcdef")
-    _dev_costs(runs, e1_cpu_s=500.0)
-    for x, unit in (("c", 1.0), ("d", 0.01), ("f", 60.0)):
-        (runs / x / "dev").mkdir(parents=True, exist_ok=True)
-        (runs / x / "dev/cost.json").write_text(json.dumps({"cpu_s_per_unit": unit}))
-    exps = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
-    d = exps["d"]
-    assert d["tier"] == "1-block" and d["env"] == {"OAL_D_SEEDS": "3101"}
-    assert d["projected_minutes"] > d["cap_minutes"] and "checkpoints at the cap" in d["reason"]
-    assert exps["f"]["tier"] == "omit" and "harness check only" in exps["f"]["reason"]
-    assert exps["c"]["tier"] == "omit" and "harness" not in exps["c"]["reason"]
-    assert exps["e"]["tier"] == "omit"
-    assert exps["a"]["tier"] == "full" and exps["b"]["tier"] == "full"  # protected
-
-
-def test_run_all_resume_keeps_the_original_windows(tmp_path):
-    """A resumed run_all counts every window from the run's first start (kept in
-    start-dev.json), so A and B whose 25-minute windows have passed are not given new ones."""
-    import shutil
-    import time
-
-    root = tmp_path / "root"
-    prog = root / "experiments/program"
-    prog.mkdir(parents=True)
-    for name in ("common.sh", "run_all.sh"):
-        shutil.copy(REPO / "experiments/program" / name, prog / name)
-    (root / "python").symlink_to(REPO / "python")
-    (prog / "freeze.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
-    for x in "abcdef":
-        (prog / f"run_{x}.sh").write_text(
-            f'#!/usr/bin/env bash\necho "{x} $*" >>"$OAL_RUNS/launched"\n'
-        )
-    for p in prog.glob("*.sh"):
-        p.chmod(0o755)
-    runs = tmp_path / "out"
-    (runs / "program").mkdir(parents=True)
-    t0 = int(time.time()) - 30 * 60
-    start = runs / "program/start-dev.json"
-    start.write_text(json.dumps({"schema": "oal.program.start/1", "t0_epoch": t0}))
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "OAL_PYTHON": str(Path(__import__("sys").executable)),
-        "OAL_RUNS": str(runs),
-        "OAL_BIN": "/bin/true",
-        "HOME": str(tmp_path),
-    }
-    r = subprocess.run(
-        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "4", "--budget-minutes", "120"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=600,
-    )
-    assert r.returncode == 0, r.stderr
-    assert "resuming: windows count from the first start" in r.stderr
-    assert not (runs / "launched").exists(), (runs / "launched").read_text()
-    steps = [json.loads(x) for x in (runs / "program/steps-dev.jsonl").read_text().splitlines()]
-    by = {s["name"]: s for s in steps}
-    for x in "ab":
-        assert by[x]["status"] == "not run" and "window passed" in by[x]["reason"]
-    for x in "cdef":  # no measured development cost: recorded at once, never waited for
-        assert by[x]["status"] == "skipped", by[x]
-    assert json.loads(start.read_text())["t0_epoch"] == t0
-    # A development run whose whole budget has passed is over: the next one starts the clock.
-    old = int(time.time()) - 200 * 60
-    start.write_text(json.dumps({"schema": "oal.program.start/1", "t0_epoch": old}))
-    (runs / "program/steps-dev.jsonl").unlink()
-    r = subprocess.run(
-        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "4", "--budget-minutes", "120"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=600,
-    )
-    assert r.returncode == 0, r.stderr
-    assert "resuming" not in r.stderr
-    assert sorted(x.split()[0] for x in (runs / "launched").read_text().splitlines()) == ["a", "b"]
-    assert json.loads(start.read_text())["t0_epoch"] > old
 
 
 def test_one_build_identity_for_every_runner(tmp_path, native):
@@ -521,8 +300,9 @@ def test_the_freeze_records_rustc_and_refuses_another_release_for_eval(
     monkeypatch.setattr(fz, "rust_toolchain", lambda root=None: _pinned_toolchain(root, "1.99.0"))
     with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
         fz.build_record("eval", root=root, oal_bin=bins / "oal")
-    monkeypatch.setattr(fz, "rust_toolchain", lambda root=None: {"pinned_channel": "1.100.0",
-                                                                  "rustc": None})
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root=None: {"pinned_channel": "1.100.0", "rustc": None}
+    )
     with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
         fz.build_record("eval", root=root, oal_bin=bins / "oal")
     # A development record keeps whatever it found, and every record holds it.
@@ -535,55 +315,6 @@ def test_the_freeze_records_rustc_and_refuses_another_release_for_eval(
     monkeypatch.setattr(
         fz, "rust_toolchain", lambda root=None: {**_pinned_toolchain(), "rustc": {"release": "x"}}
     )
-    assert fz.build_record("dev", root=root, oal_bin=bins / "oal")["fingerprint"] != rec[
-        "fingerprint"
-    ]
-
-
-def test_the_plan_projects_c_as_cs_own_projection_does(tmp_path):
-    """Program review F4: C's demonstrations, R*age runs and serial training do not shrink with
-    the tier, and training does not speed up with threads. The plan used to fold them into a
-    per-episode rate divided by C's threads, so it accepted 1,024 parents for a C that its own
-    projection puts over the 60-minute cap. Every number here is a synthetic fixture."""
-    from oal.program import c_judgment as cj
-
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abec")
-    proj = {
-        "cpu_s_per_episode": 0.01,
-        "episode_runs_fixed": 77120.0,
-        "episode_runs_per_eval_parent": 120.0,
-        "episode_runs_full": 200000,
-        "training_s_full_serial": 2700.0,
-        "python_s_full": 0.0,
-    }
-    c = runs / "c" / "dev"
-    c.mkdir(parents=True)
-    c.joinpath("analysis.json").write_text(
-        json.dumps({"schema": "oal.program.c/1", "projection": proj})
+    assert (
+        fz.build_record("dev", root=root, oal_bin=bins / "oal")["fingerprint"] != rec["fingerprint"]
     )
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
-    assert plan["threads"] == 6 and plan["cap_minutes"] == 60
-    # C's own projection: 1,024 parents take (200,000 x 0.01 / 6 + 2,700) s x 1.2 = 60.7 min.
-    full = cj.projected_wall_s(proj, 1024, 6) * pl.HEADROOM / 60
-    assert full == pytest.approx((200000 * 0.01 / 6 + 2700) * 1.2 / 60)
-    assert full > plan["cap_minutes"]
-    assert plan["tier"] == "512-parents" and plan["env"]["OAL_C_PARENTS"] == "512"
-    assert plan["projected_minutes"] == pytest.approx(
-        cj.projected_wall_s(proj, 512, 6) * pl.HEADROOM / 60, abs=0.01
-    )
-    assert plan["projected_minutes"] <= plan["cap_minutes"]
-    # The tier's projection is C's own for every tier and thread count.
-    cost = pl.measured_cost(runs, "c")
-    for t in pl.SPECS["c"].tiers:
-        n = int(t.env["OAL_C_PARENTS"])
-        for threads in (1, 6, 20):
-            assert pl.tier_minutes(pl.SPECS["c"], t, cost, threads) == pytest.approx(
-                cj.projected_wall_s(proj, n, threads) * pl.HEADROOM / 60
-            )
-    # Training alone over the cap leaves no tier: C is omitted, never started to be killed.
-    over = {**proj, "training_s_full_serial": 3100.0}
-    c.joinpath("analysis.json").write_text(
-        json.dumps({"schema": "oal.program.c/1", "projection": over})
-    )
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
-    assert plan["tier"] == "omit"

@@ -428,8 +428,30 @@ def test_the_report_shim_calls_a_harness_check_a_harness_check(tmp_path):
     st = report.DStudy().status(run_dir)
     assert st.state == "incomplete" and "harness check" in st.reason
     assert st.qualifiers == ("harness check",)
-    frags = report.DStudy().tables(run_dir) + report.DStudy().figures(run_dir)
-    assert frags and all(f.evidence != "pilot" for f in frags)
+    # Ruling H: no section 5 table, figure or caption for anything but a complete, valid pilot.
+    assert report.DStudy().tables(run_dir) + report.DStudy().figures(run_dir) == []
+
+
+def test_the_report_shows_the_section_5_table_and_caption_only_for_a_complete_pilot(tmp_path):
+    """Ruling H: the program report carries D's section 5 table and its caption for a complete,
+    valid nine-run pilot, and nothing of it for a complete matched prefix (an incomplete pilot)
+    or an incomplete run."""
+    from oal.program import report
+
+    full = tmp_path / "full" / "eval"
+    d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
+    assert report.DStudy().status(full).state == "complete"
+    tables = report.DStudy().tables(full)
+    assert tables and tables[0].evidence == "pilot" and d_rl.CAPTION in tables[0].caption
+    assert report.DStudy().figures(full)
+    for name, kw in (
+        ("prefix", {"tier": "3101", "seeds": (3101,)}),
+        ("short", {"incomplete": {("ippo", 3103)}}),
+    ):
+        run_dir = tmp_path / name / "eval"
+        d_rl.analyze(make_pilot(run_dir / "pilot", **kw), resamples=200)
+        assert report.DStudy().status(run_dir).state == "incomplete", name
+        assert report.DStudy().tables(run_dir) == [] and report.DStudy().figures(run_dir) == []
 
 
 # ---------------------------------------------------------------------------------------------
@@ -624,3 +646,123 @@ def test_a_pilot_mode_run_refuses_any_budget_but_the_registered_one(tmp_path, bu
     P.check_budget("pilot", P.BUDGET)
     P.check_budget("harness", budget)
     P.check_budget("calibrate", budget)
+
+
+# ---------------------------------------------------------------------------------------------
+# The uncapped pilot (rulings G and H; entry 95): no implicit deadline reaches a trainer
+# ---------------------------------------------------------------------------------------------
+
+
+class _Proc:
+    def wait(self):
+        return 0
+
+
+_REAL_RUN_BLOCK = P.run_block  # before any fixture replaces it
+
+
+def test_the_uncapped_pilot_reaches_the_trainers_with_no_deadline(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """Ruling G retired D's one-hour default: `pilot` without --cap-min passes no deadline to
+    its blocks, and a block's trainer command carries no --deadline, so `train` runs with
+    deadline None and stops only at the registered budget."""
+    assert P.build_parser().parse_args(["pilot", "--out", "x"]).cap_min is None
+    real_run_block = _REAL_RUN_BLOCK
+    seen = []
+    monkeypatch.setattr(P, "run_block", lambda *a, **k: seen.append(a) or [])
+    assert P.main(["pilot", "--out", str(tmp_path / "p"), "--tier", "full"]) == 0
+    assert [a[0] for a in seen] == [3101, 3102, 3103]
+    assert all(a[5] is None for a in seen)  # run_block(seed, mode, root, budget, n, deadline)
+    plan = json.loads((tmp_path / "p" / "plan.json").read_text())
+    assert plan["cap_min"] is None and plan["deadline"] is None and plan["uncapped"] is True
+    # A block's three trainer commands, as the real run_block builds them: none has a deadline.
+    cmds = []
+    monkeypatch.setattr(P.subprocess, "Popen", lambda cmd, **k: cmds.append(cmd) or _Proc())
+    real_run_block(3101, "pilot", tmp_path / "blk", P.BUDGET, None, None, None, tmp_path / "c")
+    assert len(cmds) == 3 and all("--deadline" not in c for c in cmds), cmds
+    assert all(c[c.index("--decisions") + 1] == str(P.BUDGET) for c in cmds)
+    args = P.build_parser().parse_args(cmds[0][3:])  # after `python -m oal.rl.pilot`
+    assert args.cmd == "train" and args.deadline is None
+
+
+def test_a_contingency_cap_must_be_positive_and_no_block_starts_past_it(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """Ruling G: in a bounded contingency D trains only with a positive remainder of its
+    window; a cap that has run out before a block starts leaves that block unstarted."""
+    calls, _ = stubbed_pilot
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError, match="positive"):
+            P.pilot(tmp_path / f"bad{bad}", "full", bad, None)
+        assert not (tmp_path / f"bad{bad}").exists()
+    res = P.pilot(tmp_path / "late", "full", 1e-9, None)  # the cap has passed at once
+    assert "run_block" not in calls
+    assert {r["status"] for r in res["runs"]} == {"not started"}
+    assert len(res["runs"]) == 9
+    assert json.loads((tmp_path / "late" / "plan.json").read_text())["uncapped"] is False
+
+
+def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
+    """The uncapped invocation end to end through the real run_d.sh: `run_d.sh eval` (what
+    run_all.sh runs for the registered plan) calls the pilot with the plan's tier and no
+    --cap-min. Nothing is built or trained: cargo and maturin are stand-ins, and the
+    interpreter records the pilot's arguments instead of running it."""
+    import os
+    import sys
+
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    log = tmp_path / "pilot-args"
+    py = fake / "python"
+    py.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in\n'
+        f'  *" -m oal.rl.pilot "*) echo "$@" >> "{log}"; exit 0 ;;\n'
+        '  *" -m oal.program.freeze "* | *" -m oal.program.d_rl "*) exit 0 ;;\n'
+        "esac\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    env = {
+        **{k: v for k, v in os.environ.items() if k not in ("OAL_BIN", "PYTHONPATH")},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "OAL_PYTHON": str(py),
+        "OAL_RUNS": str(tmp_path / "runs"),
+        "OAL_ALLOW_DIRTY": "1",
+        "OAL_D_SEEDS": "3101,3102,3103",
+    }
+    for extra, want in (([], None), (["--cap-min", "12.5"], "12.5")):
+        log.unlink(missing_ok=True)
+        r = subprocess.run(
+            ["bash", str(RUN_D), "eval", "--workers", "6", *extra],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        args = log.read_text().split()
+        assert args[:3] == ["-m", "oal.rl.pilot", "pilot"], args
+        assert args[args.index("--tier") + 1] == "full"
+        if want is None:
+            assert "--cap-min" not in args, args
+            parsed = P.build_parser().parse_args(args[2:])
+            assert parsed.cap_min is None
+        else:
+            assert args[args.index("--cap-min") + 1] == want
