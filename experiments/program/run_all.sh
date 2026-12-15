@@ -4,19 +4,25 @@
 #   experiments/program/run_all.sh dev|eval [--workers N] [--budget-minutes M] [--parents N]
 #                                  [--gates] [--non-e-gib G] [--fresh] [--dry-run]
 #
-# Steps, in priority order: freeze, entry gates, run plan, then A, B, E, F, C and D, then the
-# report (runs/program/report.html). A step whose runner (experiments/program/run_<x>.sh) is
-# absent is skipped and the reason recorded. Every step resumes: rerun the same command after an
-# interruption; finished steps are skipped (--fresh reruns them; the runners themselves skip
-# work already written).
+# Steps, in priority order: freeze, entry gates, run plan, then A, B, F, E, C and D (the plan's
+# order: amendment 8 runs F early), then the report (runs/program/report.html). A step whose
+# runner (experiments/program/run_<x>.sh) is absent is skipped and the reason recorded. Every
+# step resumes: rerun the same command after an interruption; finished steps are skipped
+# (--fresh reruns them; the runners themselves skip work already written).
 #
 #   --workers N          total threads for the whole program (default 8; the plan never exceeds it)
 #   --budget-minutes M   run concurrently under the author's timeline and wall caps, with tiers
 #                        frozen from measured development throughput (+20% headroom) before any
-#                        scored row; without it every experiment runs at its full tier, in order
+#                        scored row; without it every experiment runs at its full tier, in order.
+#                        An experiment never starts before its planned start offset and its window
+#                        ends at start + cap; offsets count from the run's first start, kept in
+#                        runs/program/start[-dev].json, so a resumed run keeps its original windows
+#                        (and the kept evaluation plan's budget and threads, whatever this command
+#                        line says)
 #   --parents N          development only: the first N parents of A, B and E
 #   --gates              development only: run the entry gates too (always run for eval)
 #   --non-e-gib G        measured memory demand of the non-E work running beside E (default 0)
+#   --fresh              rerun finished steps (dev also restarts the clock of the windows)
 #   --dry-run            print the plan and the commands, run nothing
 #
 # eval needs a clean committed tree, a passing G0 and the experiment's own gates; a failed gate
@@ -59,7 +65,7 @@ budget=()
 [[ -n $BUDGET ]] && budget=(--budget-minutes "$BUDGET")
 
 plan() { program_py -m oal.program.plan "$@"; }
-pget() { plan get --mode "$MODE" --runs "$RUNS" "$1" "$2"; }
+pget() { plan get --mode "$MODE" --runs "$RUNS" "$@"; }
 calc() { awk "BEGIN { print $* }"; }
 elapsed() { calc "$(date +%s.%N) - $1"; }
 
@@ -87,7 +93,11 @@ echo "   output $RUNS" >&2
 if [[ $DRY == 1 ]]; then
     plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" "${budget[@]+"${budget[@]}"}" \
         --non-e-gib "$NON_E" --dry-run
-    echo "   (dry run: nothing executed; steps would be freeze, gates, plan, A B E F C D, report)" >&2
+    if [[ -f $RUNS/start$SUFFIX.json ]]; then
+        echo "   windows would count from the first start recorded in $RUNS/start$SUFFIX.json" >&2
+    fi
+    echo "   (dry run: nothing executed; steps would be freeze, gates, plan, the experiments in" \
+        "the plan's order, each not before its start offset, then the report)" >&2
     exit 0
 fi
 [[ -n ${OAL_BIN:-} ]] || program_build
@@ -106,6 +116,19 @@ replan=()
 [[ $MODE == dev ]] && replan=(--replan)
 plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" "${budget[@]+"${budget[@]}"}" \
     --non-e-gib "$NON_E" "${replan[@]+"${replan[@]}"}"
+# A kept evaluation plan is the schedule: its budget decides concurrency and windows.
+PLANNED=$(pget budget_minutes)
+if [[ $PLANNED != "$BUDGET" ]] &&
+    ! [[ -n $PLANNED && -n $BUDGET && $(calc "($PLANNED == $BUDGET) ? 1 : 0") == 1 ]]; then
+    echo "   the plan was made with budget '${PLANNED:-none}' minutes," \
+        "not '${BUDGET:-none}': following the plan" >&2
+fi
+BUDGET=$PLANNED
+PLANNED=$(pget workers)
+if [[ $PLANNED != "$WORKERS" ]]; then
+    echo "   the plan was made for $PLANNED threads, not $WORKERS: following the plan" >&2
+    WORKERS=$PLANNED
+fi
 
 gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen commit
     [[ $MODE == dev ]] && return 0
@@ -140,7 +163,7 @@ run_e_tier() (
 # ---- one experiment ----------------------------------------------------------------------
 # launch LETTER: runs the experiment at its planned tier and threads, under its cap.
 launch() {
-    local x=$1 tier threads cap start tmo=() cmd=() gates
+    local x=$1 tier threads cap start tmo=() cmd=() gates left= dcap=()
     tier=$(pget "$x" tier)
     threads=$(pget "$x" threads)
     cap=$(pget "$x" cap_minutes)
@@ -159,13 +182,15 @@ launch() {
         return 0
     fi
     if [[ -n $BUDGET && -n $cap ]]; then
-        local left
         left=$(calc "$start + $cap - ($(date +%s) - $T0) / 60")
         if [[ $(calc "($left <= 0) ? 1 : 0") == 1 ]]; then
             record "$x" 0 0 0 "not run" "window passed before it could start"
             return 0
         fi
         tmo=(timeout --signal=INT --kill-after=60 "$(printf '%.0f' "$(calc "$left * 60")")")
+        # D checkpoints at its cap and stops (run plan; drop order 3): its training cap is
+        # what is left of its window, less 3 minutes for the checkpoint and the analysis.
+        [[ $x == d && $MODE == eval ]] && dcap=(--cap-min "$(calc "($left > 4) ? $left - 3 : 1")")
     fi
     export OMP_NUM_THREADS=$threads OPENBLAS_NUM_THREADS=$threads MKL_NUM_THREADS=$threads
     export RAYON_NUM_THREADS=$threads OAL_TIER=$tier
@@ -180,6 +205,7 @@ launch() {
         local extra=()
         [[ $x == a || $x == b ]] && extra=("${PARENTS[@]+"${PARENTS[@]}"}")
         [[ $x == f && $MODE == eval ]] && extra=(--tier "$tier")
+        [[ $x == d ]] && extra=("${dcap[@]+"${dcap[@]}"}")
         cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads" "${extra[@]+"${extra[@]}"}") ;;
     e)
         if [[ ${OAL_E_ARMS:-all} == all ]]; then
@@ -209,15 +235,42 @@ launch() {
     record "$x$KEY" "$code" "$wall" "$threads" "$status" "tier $tier"
 }
 
-T0=$(date +%s)
-ORDER=(a b e f c d)
+# The run's first start: start offsets and windows count from it. A resumed run keeps it, so a
+# resume never grants a fresh window. An evaluation run always keeps it; a development run
+# restarts it with --fresh, without a budget, or once its whole budget has passed (that run is
+# over: this is a new one).
+START=$RUNS/start$SUFFIX.json
+T0=
+if [[ -f $START && ! ($FRESH == 1 && $MODE == dev) ]]; then
+    T0=$("$PROGRAM_PY" -c 'import json, sys; print(int(json.load(open(sys.argv[1]))["t0_epoch"]))' \
+        "$START")
+    if [[ $MODE == dev ]] &&
+        [[ -z $BUDGET || $(calc "($(date +%s) - $T0 > $BUDGET * 60) ? 1 : 0") == 1 ]]; then
+        T0=
+    else
+        echo "   resuming: windows count from the first start, $(date -d "@$T0" '+%F %T')" >&2
+    fi
+fi
+if [[ -z $T0 ]]; then
+    T0=$(date +%s)
+    "$PROGRAM_PY" - "$START" "$T0" "$MODE" "${BUDGET:-}" <<'PY'
+import json, sys
+from datetime import UTC, datetime
+path, t0, mode, budget = sys.argv[1:5]
+json.dump({"schema": "oal.program.start/1", "t0_epoch": int(t0), "mode": mode,
+           "utc": datetime.fromtimestamp(int(t0), UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "budget_minutes": float(budget) if budget else None}, open(path, "w"), indent=2)
+PY
+fi
+read -r -a ORDER <<<"$(pget order)" # the plan's priority order: A, B, F, E, C, D
 if [[ -z $BUDGET ]]; then
     for x in "${ORDER[@]}"; do
         done_before "$x$KEY" && { echo "-- $x: done in an earlier run" >&2; continue; }
         launch "$x"
     done
 else
-    # Concurrent, in priority order: an experiment starts once its threads fit in --workers.
+    # Concurrent, in priority order: an experiment starts once its planned start offset has
+    # passed and its threads fit in --workers (or nothing else runs); it never starts early.
     declare -A PID=() USED=()
     pending=()
     for x in "${ORDER[@]}"; do
@@ -232,19 +285,22 @@ else
         done
         busy=0
         for x in "${!USED[@]}"; do busy=$((busy + USED[$x])); done
-        rest=()
-        for x in "${pending[@]+"${pending[@]}"}"; do
-            t=$(pget "$x" threads)
-            if ((busy + t <= WORKERS)) || ((busy == 0)); then
+        if ((${#pending[@]} > 0)); then
+            # oal.program.plan.launchable: the plan's order, start offsets and threads
+            read -r -a due <<<"$(plan due --mode "$MODE" --runs "$RUNS" --busy "$busy" \
+                --workers "$WORKERS" --elapsed-minutes "$(elapsed "$T0" | awk '{ print $1 / 60 }')" \
+                --pending "${pending[*]}")"
+            for x in "${due[@]+"${due[@]}"}"; do
                 launch "$x" &
                 PID[$x]=$!
-                USED[$x]=$t
-                busy=$((busy + t))
-            else
-                rest+=("$x")
-            fi
-        done
-        pending=("${rest[@]+"${rest[@]}"}")
+                USED[$x]=$(pget "$x" threads)
+            done
+            rest=()
+            for x in "${pending[@]}"; do
+                [[ " ${due[*]+"${due[*]}"} " == *" $x "* ]] || rest+=("$x")
+            done
+            pending=("${rest[@]+"${rest[@]}"}")
+        fi
         sleep 5
     done
 fi

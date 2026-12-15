@@ -18,7 +18,11 @@ otherwise it is reported as not run, with the reason.
 Statuses follow the author's not-available table (decision record, "Conditions for
 not-available verdicts") literally: an absent runner or an unmet entry gate means **not
 run** for evaluation; development seeds alone mean **development only**; missing assigned
-rows mean **incomplete**. A section that is not complete shows no confirmatory verdict.
+rows mean **incomplete**. A section that is not complete shows no confirmatory verdict. An
+evaluation run is complete only under a frozen evaluation freeze (:func:`freeze_problem`), with
+a recorded commit and a frozen binding to the freeze's fingerprint, and only from a summary or
+analysis bound to its rows, that fingerprint and the analysis code (:func:`analysis_problem`);
+otherwise it is incomplete, ``unverified`` or ``stale`` (decision record, row 57).
 Mock-environment rows are refused by the loader: the report will not build while any run
 directory holds a row whose ``backend`` is ``mock``.
 """
@@ -411,6 +415,32 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) 
     return f"<table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>"
 
 
+def analysis_problem(doc: Mapping, rows: Path, run_dir: Path) -> tuple[str, str] | None:
+    """Why a summary or analysis cannot be read as computed from ``rows`` under the freeze its
+    run directory is bound to (decision record, row 57: no stale or unverified rows in
+    verdicts), as ``(reason, qualifier)``; None when it can. It must record the sha256 of the
+    rows, the run's freeze fingerprint and the freeze's analysis code digest
+    (:func:`oal.program.freeze.analysis_binding`)."""
+    from .freeze import binding, freeze_path
+
+    if not doc.get("rows_sha256"):
+        return "the analysis records no digest of the rows it was computed from", "unverified"
+    if doc["rows_sha256"] != sha256_file(rows):
+        return "the analysis does not match rows.jsonl", "stale"
+    if not doc.get("freeze_fingerprint"):
+        return "the analysis records no freeze fingerprint", "unverified"
+    b = binding(run_dir) or {}
+    if doc["freeze_fingerprint"] != b.get("fingerprint"):
+        return "the analysis was computed under another freeze than its run's", "stale"
+    mode = "eval" if run_dir.name == "eval" else "dev"
+    fz = _json(freeze_path(run_dir.parent.parent, mode)) or {}
+    if not doc.get("analysis_code_digest"):
+        return "the analysis records no analysis code digest", "unverified"
+    if fz.get("analysis_code_digest") and doc["analysis_code_digest"] != fz["analysis_code_digest"]:
+        return "the analysis was computed by other analysis code than the freeze's", "stale"
+    return None
+
+
 class _Base:
     letter = ""
     protocol_text: str = ""
@@ -446,10 +476,8 @@ class AStudy(_Base):
             "rows": n_rows,
             "missing_cells": int(s.get("missing_cells", 0)),
         }
-        if s.get("rows_sha256") and s["rows_sha256"] != sha256_file(rows):
-            return Status(
-                "incomplete", counts, "the analysis does not match rows.jsonl", ("stale",)
-            )
+        if bad := analysis_problem(s, rows, run_dir):
+            return Status("incomplete", counts, bad[0], (bad[1],))
         from . import a_rules
 
         if s.get("mode") == a_rules.DEVELOPMENT:
@@ -588,6 +616,8 @@ class BStudy(_Base):
             return Status(
                 "incomplete", counts, "the analysis does not match rows.jsonl", ("stale",)
             )
+        if bad := analysis_problem(s, rows, run_dir):
+            return Status("incomplete", counts, bad[0], (bad[1],))
         if s.get("split") == "dev":
             return Status("development", counts, "development parents (incident_dev) only")
         if s.get("split") == "eval" and s.get("complete") and n_rows == planned:
@@ -775,6 +805,17 @@ class EStudy(_Base):
             return Status(
                 "incomplete", counts, "no current analysis (run oal.program.e_mission)", ("stale",)
             )
+        if bad := analysis_problem(a, rows, run_dir):
+            return Status("incomplete", counts, bad[0], (bad[1],))
+        if a.get("development_run"):  # eligibility read the development rows: bound to them too
+            dev_rows = Path(a["development_run"]) / "rows.jsonl"
+            if not dev_rows.exists() or a.get("development_rows_sha256") != sha256_file(dev_rows):
+                return Status(
+                    "incomplete",
+                    counts,
+                    "the development rows its periodic eligibility read have changed",
+                    ("stale",),
+                )
         q: list[str] = []
         periodic = a.get("periodic") or {}
         if not periodic or not all(p.get("eligible") for p in periodic.values()):
@@ -944,7 +985,9 @@ class EStudy(_Base):
                 p = periodic.get(k) or {}
                 e = p.get("estimate")
                 label = by_name[k].label if k in by_name else k
-                if not e or p.get("status") != "verdict":
+                # A verdict only from the periodic contrast over every one of the 64 evaluation
+                # parents (amendment 7: never a converged subset).
+                if not e or p.get("status") != "verdict" or e.get("parents") != em.EVAL_PARENTS:
                     out.append(
                         Claim(
                             f"{d}: {label}",
@@ -952,7 +995,10 @@ class EStudy(_Base):
                             NOT_AVAILABLE,
                             "simulated",
                             st.state,
-                            str(p.get("reason", "not converged")),
+                            str(p.get("reason", "not converged"))
+                            if not e or p.get("status") != "verdict"
+                            else f"the periodic estimate covers {e.get('parents')} of "
+                            f"{em.EVAL_PARENTS} evaluation parents",
                         )
                     )
                     continue
@@ -991,16 +1037,23 @@ class EStudy(_Base):
         e1 = mean(("E1",))
         if e1 is None:
             return None
+        cold = mean(("E2", "E3"))
         solo = [
             x["solo_peak_rss_mib_max"] for x in per_arm.values() if x.get("solo_peak_rss_mib_max")
         ]
+        admitted = [
+            int(i["workers_admitted"])
+            for i in (a.get("cost") or {}).get("invocations") or []
+            if i.get("workers_admitted")
+        ]
         return {
             "seconds_per_unit": float(e1),
-            "seconds_per_cold_arm": float(mean(("E2", "E3")) or 0.0),
+            # None when no cold-start arm was measured (the plan then prices them as E1).
+            "seconds_per_cold_arm": None if cold is None else float(cold),
             "unit": "E1 arm",
             "peak_rss_mib": max(solo) if solo else None,
             "peak_rss_mib_per_worker": max(solo) if solo else e_rss_per_worker(run_dir),
-            "threads": int((a.get("run") or {}).get("workers") or 0),
+            "threads": max(admitted) if admitted else 0,
             "label": "measured",
         }
 
@@ -1150,7 +1203,13 @@ class FStudy(_Base):
         counts = {"rows": n}
         if f is None:
             return Status("incomplete", counts, "rows present but no freeze (f_corpus audit)")
-        q = tuple(f"shortfall: {s}" for s in (f.get("shortfall") or [])[:3])
+        # f_corpus writes the shortfall by "split/stratum" cell: {quota, accepted, missing}.
+        short = [
+            f"shortfall: {cell} {v.get('missing')} of {v.get('quota')} missing"
+            for cell, v in sorted((f.get("shortfall") or {}).items())
+            if isinstance(v, Mapping) and v.get("missing")
+        ]
+        q = tuple(short[:3])
         if run_dir.name == "dev" or f.get("profile") != "production":
             return Status(
                 "development",
@@ -1357,6 +1416,38 @@ def _gate_ok(
     return True, ""
 
 
+def freeze_problem(freeze: Mapping) -> str | None:
+    """Why the program freeze cannot carry a confirmatory verdict: not an evaluation freeze, not
+    frozen (a dirty tree under ``OAL_ALLOW_DIRTY=1``, at the freeze or at any resume), not a
+    production freeze (no hash of the native module or of the ``oal`` and ``oal-mission``
+    binaries the runners used, as ``freeze.sh`` and every runner record them) or no
+    fingerprint. None when it can."""
+    if freeze.get("mode") != "eval":
+        return f"the freeze is not an evaluation freeze (mode {freeze.get('mode')})"
+    bins = freeze.get("binaries_sha256") or {}
+    if not freeze.get("native_module_sha256") or not all(bins.get(b) for b in PRODUCTION_BINARIES):
+        return (
+            "the freeze is not a production freeze (no hash of the native module or of the "
+            + " and ".join(PRODUCTION_BINARIES)
+            + " binaries)"
+        )
+    if freeze.get("frozen") is not True or freeze.get("work_tree_clean") is not True:
+        dirty = freeze.get("dirty_paths") or [
+            p for r in freeze.get("resumes") or [] for p in r.get("dirty_paths") or []
+        ]
+        return (
+            "the freeze is not frozen (work tree not clean"
+            + (f": {str(dirty[0]).strip()}" if dirty else "")
+            + ")"
+        )
+    if not freeze.get("fingerprint"):
+        return "the freeze records no fingerprint"
+    return None
+
+
+PRODUCTION_BINARIES = ("oal", "oal-mission")  # hashed by freeze.sh and program_freeze
+
+
 def collect(
     runs: Path, protocol_text: str, studies: Mapping[str, Study] | None = None
 ) -> tuple[list[Section], dict]:
@@ -1383,7 +1474,16 @@ def collect(
                 st = Status(
                     "incomplete", ev.counts, "no freeze manifest", (*ev.qualifiers, "unverified")
                 )
-            elif rev and rev != freeze.get("git_revision"):
+            elif not_frozen := freeze_problem(freeze):
+                st = Status("incomplete", ev.counts, not_frozen, (*ev.qualifiers, "unverified"))
+            elif not rev:
+                st = Status(
+                    "incomplete",
+                    ev.counts,
+                    "the run records no commit",
+                    (*ev.qualifiers, "unverified"),
+                )
+            elif rev != freeze.get("git_revision"):
                 st = Status(
                     "incomplete",
                     ev.counts,
@@ -1401,6 +1501,15 @@ def collect(
                     else "the run was bound to another build's freeze",
                     (*ev.qualifiers, "mixed provenance" if b else "unverified"),
                 )
+            elif b.get("mode") != "eval" or b.get("frozen") is not True:
+                st = Status(
+                    "incomplete",
+                    ev.counts,
+                    "the run was bound by an invocation that was not frozen "
+                    f"(mode {b.get('mode')}, frozen {b.get('frozen')})",
+                    (*ev.qualifiers, "unverified"),
+                )
+            st = Status(st.state, st.counts, st.reason, tuple(dict.fromkeys(st.qualifiers)))
         elif dv.state != "not_run":
             split, st, run_dir = "dev", dv, dev_dir
             if st.state != "development":
@@ -1698,6 +1807,8 @@ def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
                 items.append(f"<li>Experiment {s.letter.upper()}: {escape(n)}</li>")
     if not ctx.get("freeze"):
         items.append("<li>No freeze manifest (runs/program/freeze.json): no scored run.</li>")
+    elif why := freeze_problem(ctx["freeze"]):
+        items.append(f"<li>Freeze: {escape(why)}; no confirmatory verdict from any study.</li>")
     gates = (ctx.get("gates") or {}).get("gates") or {}
     for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6"):
         st = (gates.get(g) or {}).get("status")
@@ -1718,7 +1829,15 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     fdev = ctx.get("freeze_dev")
     if freeze:
         fz = f"{sha256_file(runs / 'freeze.json')} (runs/program/freeze.json)"
-        fz_note = f"frozen commit {freeze.get('git_revision', '?')}"
+        not_frozen = freeze_problem(freeze)
+        unfrozen_resumes = sum(r.get("frozen") is False for r in freeze.get("resumes") or [])
+        fz_note = (
+            f"{'NOT FROZEN: ' + not_frozen + '; no confirmatory verdict' if not_frozen else 'frozen'}"
+            f"; mode {freeze.get('mode', '?')}; commit {freeze.get('git_revision', '?')}; "
+            f"work tree clean {freeze.get('work_tree_clean')}; fingerprint "
+            f"{str(freeze.get('fingerprint') or 'none')[:16]}; "
+            f"{len(freeze.get('resumes') or [])} resume(s), {unfrozen_resumes} not frozen"
+        )
     elif fdev:
         fz = f"{sha256_file(runs / 'freeze-dev.json')} (development freeze, not a scored run)"
         fz_note = f"development commit {fdev.get('git_revision', '?')}"

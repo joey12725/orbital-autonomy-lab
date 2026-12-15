@@ -130,7 +130,11 @@ def test_every_runner_checks_the_one_program_freeze_before_it_writes():
 def test_run_all_calls_every_runner_with_the_unified_arguments():
     text = (PROGRAM / "run_all.sh").read_text()
     assert 'cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads"' in text
-    assert "ORDER=(a b e f c d)" in text
+    # The launch order is the plan's: F before E (docs/amendments.md, amendment 8).
+    from oal.program import plan as pl
+
+    assert 'read -r -a ORDER <<<"$(pget order)"' in text
+    assert pl.ORDER == ("a", "b", "f", "e", "c", "d")
     d = (PROGRAM / "run_d.sh").read_text()
     assert "dev) mode=calibrate" in d and "mode=pilot" in d
 
@@ -144,6 +148,7 @@ def test_the_freeze_binding_refuses_another_build_for_eval_and_rebinds_dev(tmp_p
             "fingerprint": fp,
             "git_revision": "r" * 40,
             "frozen": mode == "eval",
+            "work_tree_clean": True,
             "created_utc": fp,
             "machine": {},
             "resumes": [],
