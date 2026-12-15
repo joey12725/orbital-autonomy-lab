@@ -4,6 +4,7 @@
 //! ```text
 //! oal-mission run   --seeds dev|eval|A..B|a,b,c --out DIR [--arms all|e1|LABEL,..]
 //!                   [--workers N] [--max-rss-gb G] [--config FILE] [--frozen FILE] [--scored]
+//!                   [--full-ledger]
 //! oal-mission episode --seed S [--arm LABEL] [--config FILE]
 //! ```
 //!
@@ -18,18 +19,21 @@
 //! run takes only the reduced tiers of the protocol's drop order, fixed before results: `all`,
 //! `e1`, or `E1-nominal-1.00,E1-nominal-1.25`.
 //!
-//! **Memory.** An arm keeps its whole ledger, so arms in flight are bounded by measured peak
+//! **Memory.** An arm keeps only the record kinds its scorers read and folds the rest as they go
+//! by (`oal_eval::mission::ArmLedger::Lean`); `--full-ledger` keeps every record instead, with
+//! identical rows, at about forty times the memory. Arms in flight are bounded by measured peak
 //! memory. The budget is `--max-rss-gb` (default: everything available) less nothing for the
 //! runner itself, never more than the memory available at start less 5 GiB reserved for the
 //! host. The first arm (the heaviest of the selection: tight before nominal, lowest battery
 //! factor first, periodic before cold starts) runs alone and its peak is measured; then at most
-//! `budget / peak` arms run at once, never more than `--workers`. A budget that cannot hold one
-//! arm is refused.
+//! `budget / peak` arms run at once, never more than `--workers` (default: the host's hardware
+//! threads). A budget that cannot hold one arm is refused.
 //!
 //! **Resume and provenance.** Each finished arm is appended to `DIR/rows.jsonl` (one JSON object
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
 //! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Every row
-//! carries the run's fingerprint: git revision and dirty flag, BLAKE3 of this binary, the
+//! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
+//! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
 //! configuration digest, generator revision, the placement rule with the digest of its frozen
 //! record, the warm-up and the row schema digest; and its own scenario digest. A rerun with the
 //! same selection skips finished arms after checking every one of them: a row whose fingerprint
@@ -44,8 +48,14 @@
 //! evaluation namespace, a clean tree (untracked files included), the committed configuration
 //! and frozen record, and one of the three tiers.
 
+// The shared build identity (the SHA-256 of the running executable, as the program freeze
+// record holds it); the rest of the module serves `oal`'s runners.
+#[allow(dead_code)]
+#[path = "../provenance.rs"]
+mod provenance;
+
 use oal_core::Scenario;
-use oal_eval::mission::{digest_of, run_arm, Plan};
+use oal_eval::mission::{digest_of, run_arm_with, ArmLedger, Plan};
 use oal_scenario::mission_gen::{
     arms, dev_seeds, eval_seeds, frozen_rule, generate, Arm, Config, Cooling, FrozenRule, Parent,
     Start, GENERATOR_REVISION, ILLUMINATION_LABEL,
@@ -112,10 +122,15 @@ struct Opts {
     config: PathBuf,
     frozen: PathBuf,
     scored: bool,
+    /// What each arm's engine keeps of its ledger (`--full-ledger`); rows are the same either
+    /// way.
+    ledger: ArmLedger,
 }
 
+/// The checkout this run reads its configuration and frozen rule from, resolved at run time
+/// (`oal_scenario::repo_dir`; the runners set `OAL_REPO`), never a path compiled in.
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    oal_scenario::repo_dir()
 }
 
 fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
@@ -194,19 +209,20 @@ fn parse_arms(s: &str, factors: &[f64]) -> Result<(Vec<Arm>, Option<&'static str
 fn opts(args: &[String]) -> Result<Opts, String> {
     let mut seeds = None;
     let mut arms_s = "all".to_string();
-    let mut workers = 1usize;
+    let mut workers = None;
     let mut max_rss_gb = None;
     let mut out = None;
     let mut config = repo().join("scenarios/mission-e.toml");
     let mut frozen = repo().join("experiments/program/frozen/rstar.json");
     let mut scored = false;
+    let mut ledger = ArmLedger::Lean;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("{a} needs a value"));
         match a.as_str() {
             "--seeds" => seeds = Some(val()?),
             "--arms" => arms_s = val()?,
-            "--workers" => workers = val()?.parse().map_err(|_| "bad --workers")?,
+            "--workers" => workers = Some(val()?.parse().map_err(|_| "bad --workers")?),
             "--max-rss-gb" => {
                 let g: f64 = val()?.parse().map_err(|_| "bad --max-rss-gb")?;
                 if !(g.is_finite() && g > 0.0) {
@@ -218,9 +234,15 @@ fn opts(args: &[String]) -> Result<Opts, String> {
             "--config" => config = PathBuf::from(val()?),
             "--frozen" => frozen = PathBuf::from(val()?),
             "--scored" => scored = true,
+            "--full-ledger" => ledger = ArmLedger::Full,
             x => return Err(format!("unknown option `{x}`")),
         }
     }
+    // By default as many arms as the host has hardware threads; memory admission (`admit`)
+    // then lowers it to what the budget holds at the measured peak of one arm.
+    let workers = workers.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+    });
     if workers == 0 {
         return Err("--workers needs a positive integer".into());
     }
@@ -263,6 +285,7 @@ fn opts(args: &[String]) -> Result<Opts, String> {
         config,
         frozen,
         scored,
+        ledger,
     })
 }
 
@@ -395,14 +418,16 @@ fn fingerprint(
     split: &str,
     scored: bool,
 ) -> Result<Value, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this binary: {e}"))?;
-    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let build = provenance::Build::current();
+    if build.binary_sha256 == "unreadable" {
+        return Err("cannot read this binary to identify the build".into());
+    }
     Ok(json!({
         "schema": ROW_SCHEMA,
         "schema_digest": schema_digest(),
         "revision": git(&["rev-parse", "HEAD"])?,
         "tree_dirty": tree_dirty()?,
-        "binary_digest": digest_of(&bytes).to_string(),
+        "binary_sha256": build.binary_sha256,
         "config_digest": cfg.digest.to_string(),
         "generator": GENERATOR_REVISION,
         "illumination": ILLUMINATION_LABEL,
@@ -444,6 +469,7 @@ fn run_one(
     arm: Arm,
     fp: &Value,
     split: &str,
+    ledger: ArmLedger,
 ) -> Result<ArmOut, String> {
     let wall = Instant::now();
     let cpu0 = thread_cpu_s();
@@ -456,9 +482,10 @@ fn run_one(
     let rule = fp["placement"]
         .as_str()
         .ok_or("fingerprint has no placement")?;
-    let run = run_arm(sc, &plan, parent.seed, |_| {
+    let (run, engine) = run_arm_with(sc, &plan, parent.seed, ledger, |_| {
         oal_policy::by_name(rule).expect("placement rule resolves")
     })?;
+    drop(engine);
     let wall_s = wall.elapsed().as_secs_f64();
     let cpu_s = match (cpu0, thread_cpu_s()) {
         (Some(a), Some(b)) => Some(b - a),
@@ -783,7 +810,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let solo = |t: (u64, Arm)| -> Result<f64, String> {
         let reset = reset_peak();
         let before = rss_mib().unwrap_or(0.0);
-        let out = run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split)
+        let out = run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split, o.ledger)
             .map_err(|e| format!("{} {}: {e}", t.0, t.1.label()))?;
         let peak = (peak_rss_mib().unwrap_or(0.0) - if reset { before } else { 0.0 }).max(0.0);
         write(t, out, Some(peak))?;
@@ -821,7 +848,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             let errs: Vec<String> = pool.install(|| {
                 rest.par_iter()
                     .filter_map(|t| {
-                        run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split)
+                        run_one(&cfg, parent_of(t.0), t.1, &fp, &o.split, o.ledger)
                             .and_then(|out| write(*t, out, None))
                             .err()
                             .map(|e| format!("{} {}: {e}", t.0, t.1.label()))

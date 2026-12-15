@@ -1,5 +1,0 @@
-{
-  "schema": "oal.program.c.rstar_age/standin",
-  "rstar_age": "greedy_pull",
-  "note": "test fixture: stand-in R*_age"
-}

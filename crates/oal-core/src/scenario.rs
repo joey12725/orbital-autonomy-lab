@@ -6,7 +6,7 @@
 //! schedules, and a geometric source can be passed to [`crate::Engine::with_contacts`].
 
 use crate::ids::JobId;
-use crate::message::{Class, MsgKind};
+use crate::message::{Class, CustodyKind, MsgKind};
 use oal_contract::{AssetId, Dur, Fallback, Mode, Time};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -217,6 +217,17 @@ pub struct ForecastSpec {
     pub rate: u64,
 }
 
+/// An advertisement a node already holds at the epoch: the sender's own state sampled at
+/// `sampled` (at or before the epoch) and received at the epoch. Before the epoch the world is
+/// its provisioned initial state, so the sample is the sender's genuine advert at that instant,
+/// never an invented payload. The kernel delivers them before the first event (`epoch_advert.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochAdvert {
+    pub sender: AssetId,
+    pub to: AssetId,
+    pub sampled: Time,
+}
+
 /// Decision delay and cost assigned by the engine.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionProfile {
@@ -329,6 +340,13 @@ pub struct MsgIdent {
     pub attempt: Option<(AssetId, u16)>,
     /// Occurrence of this identity from this sender, counted from 0.
     pub nth: u32,
+    /// For a receipt, the custody it acknowledges. An injection that leaves it out matches
+    /// receipts of either kind by attempt and occurrence, as before. An injection that names it
+    /// names no attempt, and matches every receipt of that kind for the job from its sender to
+    /// its recipient, whatever the attempt, drawing one coin per occurrence among those
+    /// receipts: no attempt ordinal, which the policy chooses, escapes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<CustodyKind>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +432,10 @@ pub struct Scenario {
     /// treatments.
     #[serde(default)]
     pub energy: crate::energy::EnergySpec,
+    /// Adverts held at the epoch, sampled before it. Omitted from the serialized scenario when
+    /// empty, so a scenario without them serializes as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub epoch_adverts: Vec<EpochAdvert>,
 }
 
 impl Scenario {
@@ -435,6 +457,7 @@ impl Scenario {
             limits: Limits::default(),
             ops: crate::ops::OpsSpec::default(),
             energy: crate::energy::EnergySpec::default(),
+            epoch_adverts: Vec::new(),
         }
     }
 
@@ -525,6 +548,50 @@ impl Scenario {
                 return Err(format!("fault names missing node {}", f.node));
             }
         }
+        for i in &self.private.injections {
+            let id = &i.ident;
+            if id.custody.is_some()
+                && (id.kind != MsgKind::Receipt || id.attempt.is_some() || id.nth != 0)
+            {
+                return Err(format!(
+                    "an injection from {} names a custody kind, so it must be a receipt \
+                     injection with no attempt and no occurrence: it covers them all",
+                    i.sender
+                ));
+            }
+        }
+        let mut held = BTreeSet::new();
+        for a in &self.epoch_adverts {
+            let linked = self
+                .links
+                .iter()
+                .any(|l| (l.a == a.sender && l.b == a.to) || (l.a == a.to && l.b == a.sender));
+            let satellite = |x: AssetId| self.node(x).is_some_and(|n| n.kind != NodeKind::Ground);
+            if !linked || !satellite(a.sender) || !satellite(a.to) {
+                return Err(format!(
+                    "epoch advert from {} to {} needs two linked satellites",
+                    a.sender, a.to
+                ));
+            }
+            if a.sampled > Time::ZERO {
+                return Err(format!(
+                    "epoch advert from {} to {} is sampled after the epoch",
+                    a.sender, a.to
+                ));
+            }
+            if a.sampled.saturating_add(self.protocol.advert_ttl) < Time::ZERO {
+                return Err(format!(
+                    "epoch advert from {} to {} has expired by the epoch",
+                    a.sender, a.to
+                ));
+            }
+            if !held.insert((a.sender, a.to)) {
+                return Err(format!(
+                    "duplicate epoch advert from {} to {}",
+                    a.sender, a.to
+                ));
+            }
+        }
         self.ops.validate(self)?;
         if self.protocol.lease == 0 {
             return Err("protocol lease must allow at least one copy".into());
@@ -585,6 +652,26 @@ impl Scenario {
                 non_negative("fault.reboot", &format!("fault on {}", f.node), down)?;
             }
         }
+        // The protective controller's timings and the operator's staleness limit: a negative
+        // value would be clamped to now by the timer and silently change behaviour.
+        let ps = &self.ops.protect;
+        for (field, v) in [
+            ("ops.protect.detect_after", ps.detect_after),
+            ("ops.protect.settle", ps.settle),
+            ("ops.protect.interval", ps.interval),
+            ("ops.protect.self_test", ps.self_test),
+            ("ops.protect.dwell", ps.dwell),
+            ("ops.protect.timeout", ps.timeout),
+            ("ops.protect.retry_after", ps.retry_after),
+            ("ops.protect.monitor", ps.monitor),
+        ] {
+            non_negative(field, &"operations", v)?;
+        }
+        non_negative(
+            "ops.operator.stale_after",
+            &"operations",
+            self.ops.operator.stale_after,
+        )?;
         Ok(())
     }
 }

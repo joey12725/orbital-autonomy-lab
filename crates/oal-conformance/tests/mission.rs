@@ -229,9 +229,8 @@ fn an_e2_arm_of_the_full_parent_runs_and_closes_its_energy_accounts() {
     assert_eq!(r.mission.thermal_trips, 0);
     // The study's frozen cohort (jobs released to the arc's compute nodes in [cut start, cut
     // end)) is the split scorer's `Summary.cohort`, frozen from the ledger at the cut start,
-    // less two kinds of job: island work still pending at the cut start (released before it),
-    // and jobs released exactly at the cut end, which `Summary.cohort` admits (its release
-    // bound is inclusive) although no attempt on them can start and finish inside the cut.
+    // less island work still pending at the cut start (released before it). Both exclude a
+    // job released exactly at the cut end: no attempt on it can start and finish inside the cut.
     let ours: BTreeSet<_> = ep.layout.cohort.iter().copied().collect();
     let theirs: BTreeSet<_> = r.split_scorer.cohort.iter().copied().collect();
     assert!(ours.is_subset(&theirs), "{:?}", ours.difference(&theirs));
@@ -245,7 +244,7 @@ fn an_e2_arm_of_the_full_parent_runs_and_closes_its_energy_accounts() {
             at_end += 1;
         }
     }
-    assert!(pending > 0 && at_end > 0, "{pending} {at_end}");
+    assert!(pending > 0 && at_end == 0, "{pending} {at_end}");
     // Same qualification rule over a larger cohort: the scorer counts at least the study's
     // qualifying deliveries.
     assert!(r.split_scorer.split_delivered >= r.score.split_delivered);
@@ -600,6 +599,59 @@ fn arm_results_do_not_depend_on_how_many_workers_run_them() {
         });
         let parallel: Vec<String> = parallel.into_iter().map(Option::unwrap).collect();
         assert_eq!(serial, parallel, "{workers} workers");
+    }
+}
+
+/// The lean arm ledger (`ArmLedger::Lean`, what the driver runs) keeps only the scored kinds
+/// and folds the returner's transmissions, yet every number of the arm, the digest and the
+/// record count included, is what the full ledger gives.
+#[test]
+fn lean_and_full_arms_score_identically() {
+    use oal_eval::mission::{run_arm_with, ArmLedger, SCORED_KINDS};
+    let cfg = small();
+    for seed in [1u64, 4] {
+        let parent = Parent::resolve(&cfg, seed).unwrap();
+        for a in arms(&cfg.mission.battery_factors) {
+            let ep = generate(&cfg, &parent, a).unwrap();
+            for rule in ["greedy_pull", "local_only"] {
+                let go = |ledger| {
+                    run_arm_with(&ep.scenario, &plan_of(&ep), seed, ledger, |_| {
+                        oal_policy::by_name(rule).unwrap()
+                    })
+                    .unwrap()
+                };
+                let (lean, le) = go(ArmLedger::Lean);
+                let (full, fe) = go(ArmLedger::Full);
+                let what = format!("seed {seed} {} {rule}", a.label());
+                assert_eq!(
+                    serde_json::to_string(&lean).unwrap(),
+                    serde_json::to_string(&full).unwrap(),
+                    "{what}"
+                );
+                assert_eq!(full.records, fe.ledger().len() as u64, "{what}");
+                assert_eq!(lean.records, full.records, "{what}");
+                assert!(
+                    le.ledger().len() < fe.ledger().len(),
+                    "{what}: nothing dropped"
+                );
+                let kept: BTreeSet<RecordKind> = SCORED_KINDS
+                    .into_iter()
+                    .chain(oal_core::KERNEL_KINDS)
+                    .collect();
+                assert!(
+                    le.ledger().records().iter().all(|r| kept.contains(&r.kind)),
+                    "{what}"
+                );
+                let full_scored: Vec<_> = fe
+                    .ledger()
+                    .records()
+                    .iter()
+                    .filter(|r| kept.contains(&r.kind))
+                    .cloned()
+                    .collect();
+                assert_eq!(le.ledger().records(), full_scored, "{what}");
+            }
+        }
     }
 }
 

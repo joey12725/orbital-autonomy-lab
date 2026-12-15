@@ -698,7 +698,7 @@ def _replay_to(task: dict, manifest: str, barriers: list[int]):
         asset_role,
         tuple(task["decision_roles"]),
         task["min_feasible_actions"],
-        task.get("focal"),
+        F.resolve_focal(task.get("focal"), manifest),
     )
     override = {(n, s): r for _, n, s, r, *_ in eligible}
     want = set(barriers)
@@ -1149,6 +1149,34 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         reasons.append(f"strata unavailable: {unavailable}")
     if any(c["status"] == "not_applicable" for c in checks):
         reasons.append("a leakage check is not applicable yet (see leakage.json)")
+    # The one program freeze record holds the build: the corpus directory must be bound to it
+    # (run_f.sh calls program_freeze) and the record must hold the binaries that built it.
+    from oal.program import freeze as programfreeze
+
+    build = programfreeze.build_identity(F.oal_binary())
+    bound = programfreeze.binding(run_dir) or {}
+    record = {}
+    if bound.get("freeze"):
+        try:
+            record = json.loads(Path(bound["freeze"]).read_text())
+        except (OSError, json.JSONDecodeError):
+            record = {}
+    program_freeze = {
+        "path": bound.get("freeze"),
+        "fingerprint": bound.get("fingerprint"),
+        "mode": bound.get("mode"),
+        "frozen": bound.get("frozen"),
+        "holds_this_build": bool(record)
+        and record.get("fingerprint") == bound.get("fingerprint")
+        and all((record.get("binaries_sha256") or {}).get(k) == v for k, v in build.items()),
+    }
+    if info["profile"] == "production":
+        if not bound:
+            reasons.append("the corpus directory is not bound to the program freeze record")
+        elif not program_freeze["holds_this_build"]:
+            reasons.append("the program freeze record does not hold the binaries that built it")
+        elif bound.get("mode") != "eval" or bound.get("frozen") is not True:
+            reasons.append("the corpus was bound by an invocation that was not frozen")
     incomplete = bool(unavailable) or any(c["status"] == "not_applicable" for c in checks)
     if info["profile"] == "development" or incomplete:
         status = "development"  # ruling 6: an incomplete build stays at development status
@@ -1162,8 +1190,6 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
     gates = f_score.rental_gates(f_score.load_rows(run_dir), cfg, info["tier"]) if rows else None
     rental = rental_conditions(status, info, checks, regen, double, gates, stoch)
 
-    engine_file = Path(oal_engine.__file__).parent
-    so = sorted(engine_file.glob("*.so"))
     families = {
         str(Path(f["file"]).resolve().relative_to(F.REPO)): _sha_file(F._repo_path(f["file"]))
         for st in cfg["strata"]
@@ -1197,6 +1223,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         "evidence": "simulated",
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": {"revision": git_rev, "clean": not dirty},
+        "program_freeze": program_freeze,
         "config": {"path": "experiments/program/f_corpus.toml", "sha256": F.config_sha256(cfg)},
         "rstar": {
             "rule": rules["rstar"],
@@ -1238,8 +1265,9 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         "native": {
             "obs_schema": str(oal_engine.OBS_SCHEMA),
             "schema_digest": str(oal_engine.schema_digest()),
-            "module_sha256": _sha_file(so[0]) if so else None,
-            "oal_cli_sha256": _sha_file(F.oal_binary()),
+            "module_sha256": programfreeze.native_sha256(oal_engine.__file__),
+            "oal_cli_sha256": programfreeze.binary_sha256(F.oal_binary()),
+            "binaries_sha256": build,
             "layout_sha256": hashlib.sha256(oal_engine.layout_json().encode()).hexdigest(),
         },
         "renderer": {

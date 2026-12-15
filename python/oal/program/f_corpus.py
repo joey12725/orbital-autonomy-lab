@@ -22,7 +22,8 @@ Order of operations, fixed before any fork:
    a held-out family takes the whole parent. A parent is never moved to meet a quota. A1-A3
    and hardware regimes are two independent keyed draws (return 4:3:1:4, cut equiprobable).
 3. The behaviour episode is run once to list eligible decisions (an island-role node with at
-   least two valid menu entries; in the judgment stratum only the common focal decision) and
+   least two valid menu entries; in the judgment stratum only Experiment C's focal decision:
+   the holder of the family's focal job deciding on it at its release) and
    the stratum rule's choice r at each. At most four are selected by keyed priority
    (`SELECT_SCHEME`), never by outcome.
 4. The episode is replayed; at each selected barrier one snapshot, the canonical record and the
@@ -64,6 +65,11 @@ STRATUM_SCHEME = "oal.f.stratum/1"
 FAMILY_SCHEME = "oal.f.family/1"
 # Two independent keyed draws per parent: `<scheme>:return:<parent>` and `<scheme>:cut:<parent>`.
 REGIME_SCHEME = "oal.f.regime/2"
+# Experiment C's controlled family (scenarios/families/prereg-c-judgment.toml) is built by its
+# own generator, `crates/oal-scenario/src/judgment_gen.rs`, and its manifests by the
+# `oal-judgment` binary. Its "regimes" are the eight matched cells of section 4.
+JUDGMENT_GENERATOR = "judgment"
+JUDGMENT_BINARY = "oal-judgment"
 SPLITS = ("train", "dev", "test")
 OBS = ("self_job", "peers", "history", "candidates", "valid")
 
@@ -161,6 +167,13 @@ def _resolve_stratum(cfg: dict, s: dict) -> None:
         reason = f"family files missing: {missing}"
     elif cfg["_rules"][s["focal_rule"]] is None:
         reason = f"{cfg['rstar_age_file']} (R*_age) is missing"
+    if not reason and any(is_judgment(_family_doc(f)) for f in fams):
+        focal = s.get("focal") or {}
+        if s["regimes"] != "family" or not {"role", "job", "trigger"} <= set(focal):
+            raise ValueError(
+                f"stratum {s['name']}: the judgment family needs regimes = 'family' and "
+                "focal = {role, job, trigger}"
+            )
     s["_families"] = fams
     s["_available"] = not reason
     s["_reason"] = reason
@@ -245,11 +258,44 @@ def _read_family(path: str, name: str) -> dict:
     return doc
 
 
+def is_judgment(doc: dict) -> bool:
+    """Whether a family file is built by Experiment C's judgment generator."""
+    return doc["family"].get("generator") == JUDGMENT_GENERATOR
+
+
+def judgment_cells(doc: dict) -> list[tuple[str, float]]:
+    """The eight matched cells of the judgment family with their section 4 weights, in the
+    generator's canonical order (`JudgmentFamily::cells`, `Cell::label`, `weight_ppm`): an equal
+    mixture of ages and actual loads, adverts accurate with the age's conditional accuracy
+    (90% at 2 s, 50% at 90 s), so 0.225 per accurate fresh cell, 0.025 per inaccurate fresh cell
+    and 0.125 per stale cell."""
+    c = doc["cells"]
+    ages = list(c["ages_s"])
+    if len(ages) != 2:
+        raise ValueError("the judgment family has exactly two advertisement ages")
+    out = []
+    for age in ages:
+        acc = int(c["fresh_accuracy_ppm"] if age == ages[0] else c["stale_accuracy_ppm"])
+        for adv in ("empty", "busy"):
+            for act in ("empty", "busy"):
+                p = acc if adv == act else 1_000_000 - acc
+                out.append((f"age{age}-adv_{adv}-act_{act}", (p // 4) / 1e6))
+    if abs(math.fsum(w for _, w in out) - 1.0) > 1e-12:
+        raise ValueError("the judgment cell weights must sum to one")
+    return out
+
+
 def regime_of(cfg: dict, s: dict, f: dict, parent: str) -> str:
     """The parent's regime in family `f` of stratum `s`. `mix`: return condition and cut
     length are independent keyed draws with the configured weights (labels `cNN_<return>`);
-    `family`: the family file's own regime probabilities."""
+    `family`: the family file's own regime probabilities. For Experiment C's judgment family
+    (`regimes = "family"` only) the regime is one of its eight cells, drawn with the section 4
+    weights (`judgment_cells`): the protocol's judgment mixture."""
     doc = _family_doc(f)
+    if is_judgment(doc):
+        if s["regimes"] != "family":
+            raise ValueError(f"{f['file']}: the judgment family takes regimes = 'family'")
+        return _pick(keyed_unit(REGIME_SCHEME, "family", parent), judgment_cells(doc))
     labels = [r["label"] for r in doc["regimes"]]
     if s["regimes"] == "family":
         weighted = [(r["label"], float(r["probability"])) for r in doc["regimes"]]
@@ -336,24 +382,41 @@ def oal_binary() -> Path:
     return Path(target) / "release" / "oal"
 
 
+def judgment_binary(binary: Path) -> Path:
+    """`oal-judgment`, built beside `oal` (same cargo target)."""
+    return Path(binary).parent / JUDGMENT_BINARY
+
+
+def check_judgment_binary(cfg: dict, binary: Path) -> None:
+    """With the judgment stratum available, `oal-judgment` must exist beside `oal` and accept
+    the frozen R*: its construction and its continuations are built for one R*
+    (`judgment_gen::RSTAR`), and it refuses any other rather than disagree silently."""
+    for st in cfg["strata"]:
+        if not st["_available"]:
+            continue
+        for f in st["_families"]:
+            if not is_judgment(_family_doc(f)):
+                continue
+            jb = judgment_binary(binary)
+            if not jb.exists():
+                raise SystemExit(f"{jb} not found: build oal-cli (cargo build --release)")
+            cmd = [str(jb), "identity", "--rstar", cfg["_rules"]["rstar"]]
+            cmd += ["--family", str(_repo_path(f["file"]))]
+            out = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if out.returncode != 0:
+                raise SystemExit(f"stratum {st['name']}: {out.stderr.strip()[-500:]}")
+
+
 def generate_manifest(binary: Path, family_file: str, family: str, regime: str, seed: int) -> str:
-    out = subprocess.run(
-        [
-            str(binary),
-            "episode",
-            "--families",
-            str(Path(family_file).parent),
-            "--family",
-            family,
-            "--regime",
-            regime,
-            "--seed",
-            str(seed),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    """The parent's manifest: `oal episode` for the split families, `oal-judgment manifest`
+    (the regime is the cell) for Experiment C's judgment family."""
+    if is_judgment(_read_family(str(family_file), family)):
+        cmd = [str(judgment_binary(binary)), "manifest", "--parent", str(seed)]
+        cmd += ["--cell", regime, "--family", str(family_file)]
+    else:
+        cmd = [str(binary), "episode", "--families", str(Path(family_file).parent)]
+        cmd += ["--family", family, "--regime", regime, "--seed", str(seed)]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if out.returncode != 0:
         raise GeneratorRejected(out.stderr.strip()[-500:])
     return out.stdout
@@ -366,6 +429,30 @@ class GeneratorRejected(RuntimeError):
 def role_assets(manifest: str) -> dict[str, int]:
     doc = tomllib.loads(manifest)
     return {r["role"]: int(r["asset"]) for r in doc["population"]["roles"]}
+
+
+def resolve_focal(focal: dict | None, manifest: str) -> dict | None:
+    """The stratum's focal decision made concrete for one manifest. `focal = {job, role,
+    trigger}` is Experiment C's focal decision (`oal-judgment`'s `drive_to_focal`): the holder
+    of the job with id `job` deciding on that job, by `trigger`, at the job's release time. The
+    holder must be `role`. Returns the role, the decision time in microseconds, the job's value
+    (a record names its job by value, not id) and the trigger."""
+    if focal is None:
+        return None
+    doc = tomllib.loads(manifest)
+    jobs = [j for j in doc["scenario"]["jobs"] if int(j["first_id"]) == int(focal["job"])]
+    if len(jobs) != 1:
+        raise GeneratorRejected(f"the manifest has {len(jobs)} job blocks with id {focal['job']}")
+    (job,) = jobs
+    if job["holder"] != focal["role"]:
+        raise GeneratorRejected(f"the focal job is held by {job['holder']}, not {focal['role']}")
+    return {
+        "role": focal["role"],
+        "job": int(focal["job"]),
+        "trigger": focal["trigger"],
+        "time_us": round(float(job["release_s"]) * 1_000_000),
+        "value": job["value"],
+    }
 
 
 def _sha(b: bytes | str) -> str:
@@ -409,14 +496,16 @@ def behaviour_pass(
 
     r is `focal_rule`'s own choice at that decision, computed from the pre-decision local record
     (rule policies keep no memory: the choice is a function of the row). Eligible: a node with
-    a role in `roles` and at least `min_actions` valid entries; with `focal` (judgment) only the
-    `ordinal`-th such decision of the focal role whose trigger is not excluded. When the focal
-    rule differs from R*, the focal rule applies the eligible decision in behaviour too."""
+    a role in `roles` and at least `min_actions` valid entries; with `focal` (judgment, made
+    concrete by `resolve_focal`) only the first such decision of the focal role at the focal
+    job's release time, with the focal trigger, on a job of the focal job's value. When the
+    focal rule differs from R*, the focal rule applies the eligible decision in behaviour
+    too."""
     from oal.env import outcome_rows
 
     b = env.reset(np.array([seed], np.uint64))
     barrier, rows, eligible = 0, 0, []
-    focal_seen, focal_done = 0, False
+    focal_done = False
     while len(b):
         ch = np.asarray(env.rule_choices(rule), np.int16).copy()
         idx = [
@@ -426,16 +515,22 @@ def behaviour_pass(
         ]
         if focal is not None:
             keep = []
-            recs = env.records_json(idx) if idx and focal.get("exclude_triggers") else None
-            for j, i in enumerate(idx):
-                if focal_done or asset_role[int(b.keys[i, 1])] != focal["role"]:
-                    continue
-                if recs and json.loads(recs[j])["trigger"] in focal["exclude_triggers"]:
-                    continue
-                if focal_seen == int(focal["ordinal"]):
+            cand = (
+                []
+                if focal_done
+                else [i for i in idx if asset_role[int(b.keys[i, 1])] == focal["role"]]
+            )
+            recs = env.records_json(cand) if cand else []
+            for i, rec in zip(cand, recs, strict=True):
+                rec = json.loads(rec)
+                if (
+                    rec["now"] == focal["time_us"]
+                    and rec["trigger"] == focal["trigger"]
+                    and rec["job"]["value"] == focal["value"]
+                ):
                     keep.append(i)
                     focal_done = True
-                focal_seen += 1
+                    break
             idx = keep
         if idx:
             fch = ch if focal_rule == rule else np.asarray(env.rule_choices(focal_rule), np.int16)
@@ -539,7 +634,7 @@ def _process_parent(task: dict) -> dict:
         asset_role,
         tuple(task["decision_roles"]),
         task["min_feasible_actions"],
-        task.get("focal"),
+        resolve_focal(task.get("focal"), manifest),
     )
     info = {(n, s): (r, role, nv) for _, n, s, r, role, nv in eligible}
     prio = {(n, s): keyed_u64(SELECT_SCHEME, parent, n, s) for _, n, s, *_ in eligible}
@@ -788,6 +883,7 @@ def run(
     binary = oal_binary()
     if not binary.exists():
         raise SystemExit(f"oal binary {binary} not found; build it or set OAL_BIN")
+    check_judgment_binary(cfg, binary)
     from oal.qwen.dataset import SPLIT_SCHEME
 
     quota = quotas(cfg, tier)

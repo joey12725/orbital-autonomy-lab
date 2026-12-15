@@ -17,9 +17,9 @@
 # experiments/program/frozen/rstar.json (written by run_a.sh dev). There is no default; the
 # runner refuses to start without it, and every row records the rule and its record's digest.
 #
-# Memory: an E1 arm keeps its whole ledger in memory (about 2.4 GiB at peak for the 24-cycle
-# warm-up, measured before the fix waves). `oal-mission` runs the heaviest arm alone first,
-# measures its peak, and then runs at most budget / peak arms at once, never more than
+# Memory: an arm keeps only the record kinds its scorers read (about 0.11 GiB at peak for a
+# 24-cycle E1 nominal arm, 2.4 GiB with every record). `oal-mission` runs the heaviest arm alone
+# first, measures its peak, and then runs at most budget / peak arms at once, never more than
 # --workers. The budget is --max-rss-gb, never more than the memory available at start less
 # 5 GiB reserved for the host; give --max-rss-gb when other studies share the machine.
 #
@@ -62,8 +62,8 @@ esac
 echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
 program_build
 program_freeze
-# oal-mission reads experiments/program/frozen/rstar.json of its own source tree, and the
-# scored run accepts only that path.
+# oal-mission reads experiments/program/frozen/rstar.json of this checkout (OAL_REPO, set by
+# common.sh; no path is compiled into the binary), and the scored run accepts only that path.
 "$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms "$arms" --workers "$PROGRAM_WORKERS" \
     --out "$PROGRAM_OUT" "${memory[@]+"${memory[@]}"}" "${extra[@]+"${extra[@]}"}"
 

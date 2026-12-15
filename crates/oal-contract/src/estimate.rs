@@ -28,7 +28,8 @@
 use crate::decision::{Action, Candidate, Estimate};
 use crate::ids::PeerAlias;
 use crate::record::{
-    AttemptState, LinkState, LocalRecord, Mode, PeerView, MAX_CANDIDATES, REFERENCE_JOB_WORK,
+    Advert, AttemptState, LinkState, LocalRecord, Mode, PeerView, MAX_CANDIDATES,
+    REFERENCE_JOB_WORK,
 };
 use crate::time::{Dur, Time};
 
@@ -339,8 +340,15 @@ fn offer_estimate(r: &LocalRecord, alias: PeerAlias) -> Estimate {
 }
 
 /// The latest time this node could start sending the job in hand to a peer that has no live
-/// attempt for it and still have the result staged by the ground contact it expects. `None`
-/// when no such peer or no contact is known. The engine sets its retry-deadline timer from this.
+/// attempt for it and still have the result back here by the ground contact it expects. `None`
+/// when no such peer or no contact is known, or when even an offer sent now would miss it. The
+/// engine sets its retry-deadline timer from this.
+///
+/// The peer's finish time follows the queue model of the offer estimate exactly
+/// ([`finish_at_peer`]): the advertised backlog, the reservations of other holders, and this
+/// node's own transfers and outbox entries for that peer all come first. That finish time never
+/// decreases as the offer is sent later, so the latest feasible start is found by bisection
+/// over whole microseconds between now and the contact.
 pub fn last_feasible_start(r: &LocalRecord) -> Option<Time> {
     let eta = route(r).eta()?;
     let mut best: Option<Time> = None;
@@ -351,33 +359,75 @@ pub fn last_feasible_start(r: &LocalRecord) -> Option<Time> {
         let Some(adv) = p.advert.as_ref() else {
             continue;
         };
-        let Some(per_ref) = bounded(adv.service) else {
-            continue;
-        };
-        let svc = service_for(r.job.work, per_ref);
-        let Some(to) = xfer(r.job.input_bytes, p.rate_out) else {
-            continue;
-        };
-        let Some(back) = xfer(r.job.result_bytes, p.rate_in) else {
-            continue;
-        };
-        let lead = p
-            .delay
-            .checked_mul(3)
-            .and_then(|d| d.checked_add(to))
-            .and_then(|d| d.checked_add(svc));
-        let Some(lead) = lead
-            .and_then(|d| d.checked_add(back))
-            .and_then(|d| d.checked_add(p.delay))
+        // The result must be back at this node by the contact: its transfer and the delay.
+        let Some(due) = xfer(r.job.result_bytes, p.rate_in)
+            .and_then(|back| back.checked_add(p.delay))
+            .and_then(|back| eta.checked_sub(back))
         else {
             continue;
         };
-        let Some(latest) = eta.checked_sub(lead) else {
+        let feasible = |t0: Time| finish_at_peer(r, p, adv, t0).is_some_and(|f| f <= due);
+        if !feasible(r.now) {
             continue;
-        };
+        }
+        // The finish is never before the offer is sent, so no start after `due` is feasible.
+        let (mut lo, mut hi) = (r.now.0, due.0.max(r.now.0));
+        while lo < hi {
+            let mid = (lo as i128 + (hi as i128 - lo as i128 + 1) / 2) as i64;
+            if feasible(Time(mid)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let latest = Time(lo);
         best = Some(best.map_or(latest, |b| b.max(latest)));
     }
     best
+}
+
+/// When the job in hand would finish at peer `p` if this node began offering it at `t0`, no
+/// earlier than now: the queue model of the offer estimate with the link clock started at `t0`.
+/// The peer's workers are free, as known now, after its dated backlog and the reservations
+/// held for other holders; this node's accepted transfers and outbox entries for the peer go
+/// ahead of the job, each with its handshake, and each takes a worker for one service time.
+/// `None` when the peer advertises unbounded service or backlog, or the arithmetic would
+/// overflow. At `t0 = now` it equals the offer estimate's `finish`.
+fn finish_at_peer(r: &LocalRecord, p: &PeerView, adv: &Advert, t0: Time) -> Option<Time> {
+    let w = adv.workers.max(1) as i64;
+    let svc = service_for(r.job.work, bounded(adv.service)?);
+    let step = ceil_div(svc, w);
+    let handshake = p.delay.checked_mul(2)?;
+    let mut free = r.now.max(
+        adv.sampled
+            .checked_add(ceil_div(bounded(adv.backlog)?, w))?,
+    );
+    let others = adv.reserved.saturating_sub(p.inflight) as i64;
+    free = free.checked_add(step.checked_mul(others)?)?;
+    let mut link = t0;
+    let mut queue = |n: u8, total: u64, hs: Dur| -> Option<()> {
+        if n == 0 {
+            return Some(());
+        }
+        let per = total / n as u64;
+        let first = per + total % n as u64;
+        for k in 0..n {
+            let bytes = if k == 0 { first } else { per };
+            link = link
+                .checked_add(hs)?
+                .checked_add(xfer(bytes, p.rate_out)?)?;
+            let start = link.checked_add(p.delay)?.max(free);
+            free = start.checked_add(step)?;
+        }
+        Some(())
+    };
+    queue(p.inflight, p.out_queue_bytes, Dur::ZERO)?;
+    queue(p.pending, p.pending_bytes, handshake)?;
+    link = link
+        .checked_add(handshake)?
+        .checked_add(xfer(r.job.input_bytes, p.rate_out)?)?;
+    let start = link.checked_add(p.delay)?.max(free);
+    start.checked_add(svc)
 }
 
 fn has_live_attempt(r: &LocalRecord, alias: PeerAlias) -> bool {
@@ -869,6 +919,62 @@ mod tests {
             query_pending: false,
         });
         assert_eq!(last_feasible_start(&r), Some(Time::mins(44)));
+    }
+
+    #[test]
+    fn the_retry_deadline_uses_the_offer_estimates_queue_model() {
+        // Sample record: contact at 600 s, 1 s of result transfer back, so the result must
+        // finish at a peer by 599 s. Idle peers: 5 s of input and 60 s of service, so the
+        // latest start is 534 s.
+        let r = sample_record();
+        assert_eq!(last_feasible_start(&r), Some(Time::secs(534)));
+        // A dated backlog of 500 s at both peers: an offer sent now finishes at 560 s, and any
+        // offer that arrives before the workers free up finishes there too. The latest start
+        // is the one whose input still arrives by 539 s.
+        let mut busy = r.clone();
+        for p in &mut busy.peers {
+            p.advert.as_mut().unwrap().backlog = Dur::secs(500);
+        }
+        assert_eq!(last_feasible_start(&busy), Some(Time::secs(534)));
+        // At 545 s of backlog the workers free up too late for any offer.
+        for p in &mut busy.peers {
+            p.advert.as_mut().unwrap().backlog = Dur::secs(545);
+        }
+        assert_eq!(last_feasible_start(&busy), None);
+        // Reservations held for other holders count a service time each: two reserved slots
+        // at one worker keep it busy 120 s past its backlog, so 460 s of backlog is too much.
+        let mut reserved = r.clone();
+        for p in &mut reserved.peers {
+            p.advert.as_mut().unwrap().reserved = 2;
+            p.advert.as_mut().unwrap().backlog = Dur::secs(460);
+        }
+        assert_eq!(last_feasible_start(&reserved), None);
+        for p in &mut reserved.peers {
+            p.advert.as_mut().unwrap().backlog = Dur::secs(400);
+        }
+        assert_eq!(last_feasible_start(&reserved), Some(Time::secs(534)));
+        // This node's own inputs queued for a peer go first: one 5 MB transfer ahead on the
+        // link and its service push the latest start 5 s and 60 s later respectively.
+        let mut queued = r.clone();
+        queued.peers.truncate(1);
+        queued.peers[0].inflight = 1;
+        queued.peers[0].out_queue_bytes = 5_000_000;
+        queued.peers[0].advert.as_mut().unwrap().reserved = 1;
+        assert_eq!(last_feasible_start(&queued), Some(Time::secs(474)));
+        // The finish the deadline assumes is the offer estimate's finish.
+        for rec in [&r, &busy, &reserved, &queued] {
+            for p in &rec.peers {
+                let adv = p.advert.as_ref().unwrap();
+                let offer = estimate(
+                    rec,
+                    &Action::Offer {
+                        peer: p.alias,
+                        duplicate: false,
+                    },
+                );
+                assert_eq!(finish_at_peer(rec, p, adv, rec.now), offer.finish);
+            }
+        }
     }
 
     #[test]

@@ -107,6 +107,7 @@ fn bounce(receipt_delay: Option<Dur>) -> Scenario {
                 job: Some(JobId(1)),
                 attempt: Some((AssetId(P), 1)),
                 nth: 0,
+                custody: None,
             },
             effect: InjectionEffect::Delay(d),
             probability_ppm: 1_000_000,
@@ -309,6 +310,7 @@ fn a_lost_result_message_is_sent_again_when_its_receipt_is_overdue() {
             job: Some(JobId(1)),
             attempt: Some((AssetId(e_id), 1)),
             nth: 0,
+            custody: None,
         },
         effect: InjectionEffect::Drop,
         probability_ppm: 1_000_000,
@@ -380,6 +382,7 @@ fn a_repeated_result_is_acknowledged_idempotently() {
             job: Some(JobId(1)),
             attempt: Some((AssetId(e_id), 1)),
             nth: 0,
+            custody: None,
         },
         effect: InjectionEffect::Drop,
         probability_ppm: 1_000_000,
@@ -531,6 +534,7 @@ fn flapping(seed: u64) -> Scenario {
                             job: Some(JobId(j)),
                             attempt: Some((holder, 1)),
                             nth: 0,
+                            custody: None,
                         },
                         effect: InjectionEffect::Drop,
                         probability_ppm: 300_000,
@@ -614,4 +618,466 @@ fn every_split24_result_ends_at_ground_or_held() {
             "{p}"
         );
     }
+}
+
+/// The reviewer's three-node loop. P sends its result to Q (transfer 1) and holds it as sent
+/// to Q; Q's custody receipt for that transfer is 20 s late. Q forwards the result to W, W's
+/// link to Q drops and W routes it on to P: the copy has come back to P round a loop of three.
+/// P acknowledges it because it holds its own copy, and W releases. Before the fix P kept its
+/// own copy as sent to Q, Q's late receipt (still for the current transfer) released it, and no
+/// copy was left anywhere. Now P takes its own copy back whatever hop it was sent to, so the
+/// late receipt names a forgotten transfer and releases nothing.
+fn three_node_loop() -> Scenario {
+    const W: u32 = 40;
+    let h = Time::secs(1000);
+    let mut b = Builder::new("loop3", h);
+    b.compute(P, "P", 10, 1, 4)
+        .compute(Q, "Q", 1000, 1, 4)
+        .compute(W, "W", 1000, 1, 4)
+        .ground(G, "G", 4);
+    b.link(P, Q, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    // Q to W closes just after W has received the result, while W's copy is still queued
+    // back toward Q; W then routes it to P.
+    b.link(
+        Q,
+        W,
+        1_000_000,
+        Dur::ZERO,
+        &[(Time::ZERO, Time(20_200_000))],
+    );
+    b.link(W, P, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    b.link(Q, G, 1_000_000, Dur::ZERO, &[(Time::secs(30), h)]);
+    b.link(
+        W,
+        G,
+        1_000_000,
+        Dur::ZERO,
+        &[(Time::secs(16), Time::secs(17))],
+    );
+    b.forecast(Q, G, Time::secs(30), h, 1_000_000);
+    b.job(1, P, Time::ZERO, Time::secs(900), 1_000_000, 5_000_000);
+    let mut sc = b.build();
+    // W learns of a short contact at 12 s, so for a while it advertises the best route.
+    sc.forecasts.push(oal_core::scenario::ForecastSpec {
+        node: AssetId(W),
+        station: AssetId(G),
+        issued: Time::secs(12),
+        opens: Time::secs(16),
+        closes: Time::secs(17),
+        rate: 1_000_000,
+    });
+    sc.private.injections.push(Injection {
+        sender: AssetId(Q),
+        ident: MsgIdent {
+            kind: MsgKind::Receipt,
+            to: AssetId(P),
+            job: Some(JobId(1)),
+            attempt: Some((AssetId(P), 1)),
+            nth: 0,
+            custody: None,
+        },
+        effect: InjectionEffect::Delay(Dur::secs(20)),
+        probability_ppm: 1_000_000,
+    });
+    sc
+}
+
+#[test]
+fn a_result_that_returns_round_a_loop_of_three_is_never_released_by_a_late_receipt() {
+    const W: u32 = 40;
+    let e = run_checked(&three_node_loop(), 7, run_local);
+    let a = attempt(1, P, 1);
+    // The copy that came back from W is merged into P's own, which P takes back from Q.
+    assert_eq!(
+        at(&e, RecordKind::ResultDiscarded, P),
+        vec![Time(25_200_000)]
+    );
+    assert_eq!(
+        at(&e, RecordKind::CustodyReleased, W),
+        vec![Time(25_200_000)]
+    );
+    // Q's late receipt at 35 s releases nothing at P: P's copy is released by the hop it
+    // was sent on afterwards.
+    assert!(e
+        .ledger()
+        .of_kind(RecordKind::CustodyReleased)
+        .filter(|r| r.actor == Some(AssetId(P)))
+        .all(|r| r.time != Time::secs(35)));
+    let credits: Vec<_> = e.credits().map(|c| (c.job, c.on_time)).collect();
+    assert_eq!(credits, vec![(JobId(1), true)]);
+    assert_eq!(e.custody().unwrap(), vec![(a, CustodyState::Ground)]);
+}
+
+/// The job-42 return plan as half-duplex slots on every E-G window: command (G to E, control)
+/// 0-2 s, health 2-6 s, result (E to G, bulk) 6-26 s, incident 26-30 s. Nothing travels from
+/// G to E after the result slot, so ground's custody receipt for a result sent in one window
+/// crosses in the next window's command slot, after E's custody timer has fired.
+fn half_duplex_return(windows: &[i64]) -> Scenario {
+    use oal_core::message::Class;
+    const E: u32 = 42;
+    let h = Time::secs(2000);
+    let mut b = Builder::new("hd-return", h);
+    b.compute(E, "E", 10, 1, 4).ground(G, "G", 4);
+    let w: Vec<(Time, Time)> = windows
+        .iter()
+        .map(|s| (Time::secs(*s), Time::secs(*s + 30)))
+        .collect();
+    b.link(E, G, 3_000_000, Dur::ZERO, &w);
+    for (o, c) in &w {
+        b.forecast(E, G, *o, *c, 3_000_000);
+    }
+    // Job 1: done at 10 s, 60 MB fills a 20 s result slot; returned in the first window.
+    b.job(
+        1,
+        E,
+        Time::ZERO,
+        Time::secs(windows[0] + 30),
+        1_000_000,
+        60_000_000,
+    );
+    // Job 2: released after the first window, due by the end of the second.
+    b.job(
+        2,
+        E,
+        Time::secs(windows[0] + 100),
+        Time::secs(windows[1] + 30),
+        1_000_000,
+        60_000_000,
+    );
+    let mut sc = b.build();
+    let slot = |from: i64, to: i64, dir: SlotDir, class: Class| Slot {
+        from: Dur::secs(from),
+        to: Dur::secs(to),
+        dir,
+        class: Some(class),
+    };
+    // Pairs are added as (E, G): Forward is E to G.
+    for cw in sc.contacts.pairs[0].windows.iter_mut() {
+        cw.slots = vec![
+            slot(0, 2, SlotDir::Reverse, Class::Control),
+            slot(2, 6, SlotDir::Forward, Class::Control),
+            slot(6, 26, SlotDir::Forward, Class::Bulk),
+            slot(26, 30, SlotDir::Forward, Class::Control),
+        ];
+    }
+    sc
+}
+
+/// The reviewer's credited-resend case on the job-42 slot plan. Before ground receipts counted
+/// across transfers, E sent job 1's credited result to ground again every other window and job
+/// 2 missed its window. Now the receipt that crosses at 400 s withdraws the queued resend.
+#[test]
+fn a_ground_receipt_for_an_earlier_transfer_proves_delivery_on_a_half_duplex_plan() {
+    let e = run_checked(&half_duplex_return(&[100, 400, 700, 1000]), 7, run_local);
+    let ground: Vec<_> = e
+        .ledger()
+        .of_kind(RecordKind::GroundReceived)
+        .map(|r| (r.time, r.subject, r.outcome))
+        .collect();
+    assert_eq!(
+        ground,
+        vec![
+            (
+                Time::secs(126),
+                Subject::Attempt(attempt(1, 42, 1)),
+                Outcome::Credited
+            ),
+            (
+                Time::secs(426),
+                Subject::Attempt(attempt(2, 42, 1)),
+                Outcome::Credited
+            ),
+        ]
+    );
+    assert_eq!(e.duplicate_receipts(), 0);
+    assert!(e.credits().all(|c| c.on_time));
+}
+
+/// A ground receipt that crosses while a resend of the same result is on the air. E's link to
+/// G is always up, but every custody receipt from G is 120 s late, past E's 60 s custody timer.
+/// Job 1's 100 MB result goes at 10-110 s and is credited; at 170 s the timer resends it
+/// (on the air until 270 s); at 230 s ground's receipt for the first transfer arrives, while the
+/// resend is on the air, so the copy cannot be withdrawn. The receipt still marks job 1
+/// delivered at E, so when the resend's own receipt is late too, E releases its copy at the
+/// custody timer instead of sending it a third time. Before the fix E sent it at every timer.
+#[test]
+fn a_ground_receipt_marks_the_job_delivered_even_while_a_resend_is_on_the_air() {
+    const E: u32 = 42;
+    let h = Time::secs(1200);
+    let mut b = Builder::new("late-ground-receipts", h);
+    b.compute(E, "E", 10, 1, 4).ground(G, "G", 4);
+    b.link(E, G, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    b.forecast(E, G, Time::ZERO, h, 1_000_000);
+    b.job(1, E, Time::ZERO, Time::secs(600), 1_000_000, 100_000_000);
+    b.job(
+        2,
+        E,
+        Time::secs(300),
+        Time::secs(1100),
+        1_000_000,
+        100_000_000,
+    );
+    let mut sc = b.build();
+    for job in [1, 2] {
+        for nth in 0..4 {
+            sc.private.injections.push(Injection {
+                sender: AssetId(G),
+                ident: MsgIdent {
+                    kind: MsgKind::Receipt,
+                    to: AssetId(E),
+                    job: Some(JobId(job)),
+                    attempt: Some((AssetId(E), 1)),
+                    nth,
+                    custody: None,
+                },
+                effect: InjectionEffect::Delay(Dur::secs(120)),
+                probability_ppm: 1_000_000,
+            });
+        }
+    }
+    let e = run_checked(&sc, 7, run_local);
+    let received = |job: u64| -> Vec<(Time, Outcome)> {
+        e.ledger()
+            .of_kind(RecordKind::GroundReceived)
+            .filter(|r| r.subject == Subject::Attempt(attempt(job, E, 1)))
+            .map(|r| (r.time, r.outcome))
+            .collect()
+    };
+    // The resend already on the air when the first receipt crossed arrives once more; no
+    // later path sends it again.
+    assert_eq!(
+        received(1),
+        vec![
+            (Time::secs(110), Outcome::Credited),
+            (Time::secs(270), Outcome::Duplicate)
+        ]
+    );
+    assert_eq!(
+        at(&e, RecordKind::ResultRetransmitted, E)
+            .into_iter()
+            .filter(|t| *t < Time::secs(300))
+            .collect::<Vec<_>>(),
+        vec![Time::secs(170)]
+    );
+    // Job 2 is not pushed late by resends of job 1.
+    assert_eq!(received(2).first().map(|r| r.1), Some(Outcome::Credited));
+    assert!(e.credits().all(|c| c.on_time));
+    assert_eq!(e.duplicate_receipts(), 2);
+}
+
+/// The reviewer's flapping hop. P's only route to ground is via Q, over a link up 6 s in every
+/// 10 s; P's 10 MB result needs 10 s of airtime and the protocol declares `resume`. When the
+/// link drops, the result stays queued on it with the 6 MB already sent (the hop is unchanged,
+/// only down for now), and the next window finishes it. Before the fix every drop pulled the
+/// copy back, threw its progress away, and the result never crossed in 30 windows.
+#[test]
+fn an_interrupted_result_keeps_its_progress_while_its_next_hop_is_only_down() {
+    let h = Time::secs(400);
+    let mut b = Builder::new("flap-hop", h);
+    b.compute(P, "P", 10, 1, 4)
+        .compute(Q, "Q", 1000, 1, 4)
+        .ground(G, "G", 4);
+    let w: Vec<(Time, Time)> = (0..30)
+        .map(|k| (Time::secs(10 * k + 12), Time::secs(10 * k + 18)))
+        .collect();
+    b.link(P, Q, 1_000_000, Dur::ZERO, &w);
+    b.link(Q, G, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    b.forecast(Q, G, Time::ZERO, h, 1_000_000);
+    b.job(1, P, Time::ZERO, Time::secs(390), 1_000_000, 10_000_000);
+    let sc = b.build();
+    assert!(sc.protocol.resume);
+    let e = run_checked(&sc, 7, run_local);
+    assert!(e
+        .ledger()
+        .of_kind(RecordKind::MsgWithdrawn)
+        .next()
+        .is_none());
+    let kept: Vec<_> = e
+        .ledger()
+        .of_kind(RecordKind::TxInterrupted)
+        .map(|r| (r.time, r.bytes, r.outcome))
+        .collect();
+    assert_eq!(kept, vec![(Time::secs(18), 6_000_000, Outcome::Kept)]);
+    // Q receives the whole result at 26 s, 4 s into the second window, and sends it on.
+    assert_eq!(at(&e, RecordKind::ResultReceived, Q), vec![Time::secs(26)]);
+    assert_eq!(e.bytes().dropped, 0);
+    let credits: Vec<_> = e.credits().map(|c| (c.at, c.on_time)).collect();
+    assert_eq!(credits, vec![(Time::secs(36), true)]);
+    let s = oal_eval::diagnose(&e, &oal_eval::Observed::default());
+    assert_eq!(s.discarded_partial_bytes, 0);
+}
+
+/// A partly sent result that moves to a different next hop loses its progress, and the
+/// diagnostic counts those bytes. P sends its 10 MB result to Q over a link that closes at
+/// 16 s, 6 MB in; Z's better route appears at 20 s and the copy moves to Z from byte 0.
+#[test]
+fn partial_bytes_withdrawn_from_a_link_are_counted_as_discarded() {
+    let h = Time::secs(1000);
+    let mut b = Builder::new("withdrawn-partial", h);
+    b.compute(P, "P", 10, 1, 4)
+        .compute(Q, "Q", 10, 1, 4)
+        .compute(Z, "Z", 10, 1, 4)
+        .ground(G, "G", 4);
+    b.link(
+        P,
+        Q,
+        1_000_000,
+        Dur::ZERO,
+        &[(Time::ZERO, Time::secs(16)), (Time::secs(300), h)],
+    );
+    b.link(P, Z, 1_000_000, Dur::ZERO, &[(Time::secs(20), h)]);
+    b.link(Q, G, 1_000_000, Dur::ZERO, &[(Time::secs(100), h)]);
+    b.link(Z, G, 1_000_000, Dur::ZERO, &[(Time::secs(50), h)]);
+    b.forecast(Q, G, Time::secs(100), h, 1_000_000)
+        .forecast(Z, G, Time::secs(50), h, 1_000_000);
+    b.job(1, P, Time::ZERO, Time::secs(900), 1_000_000, 10_000_000);
+    let e = run_checked(&b.build(), 7, run_local);
+    let withdrawn: Vec<_> = e
+        .ledger()
+        .of_kind(RecordKind::MsgWithdrawn)
+        .map(|r| (r.time, r.peer, r.bytes))
+        .collect();
+    assert_eq!(
+        withdrawn,
+        vec![(Time::secs(20), Some(AssetId(Q)), 6_000_000)]
+    );
+    let s = oal_eval::diagnose(&e, &oal_eval::Observed::default());
+    assert_eq!(s.discarded_partial_bytes, 6_000_000);
+    assert_eq!(e.credits().count(), 1);
+}
+
+/// Offers to the first peer whose advert shows a spare slot and that has not denied this job;
+/// otherwise runs the job locally. Records (time, spare slots) of every advert it sees.
+fn offer_where_spare(
+    seen: std::sync::Arc<std::sync::Mutex<Vec<(Time, u8)>>>,
+) -> impl Fn() -> Box<dyn Policy> {
+    move || {
+        let seen = seen.clone();
+        Box::new(FnPolicy(move |r: &LocalRecord| {
+            let spare = |alias| {
+                r.peers
+                    .iter()
+                    .find(|p| p.alias == alias)
+                    .and_then(|p| p.advert.as_ref())
+                    .map_or(0, |a| a.spare_slots)
+            };
+            for p in &r.peers {
+                if let Some(a) = &p.advert {
+                    seen.lock().unwrap().push((r.now, a.spare_slots));
+                }
+            }
+            let denied = |alias| {
+                r.attempts
+                    .iter()
+                    .any(|a| a.peer == Some(alias) && a.state == oal_contract::AttemptState::Denied)
+            };
+            r.candidates
+                .iter()
+                .find(|c| {
+                    matches!(c.action, Action::Offer { peer, duplicate: false }
+                        if spare(peer) > 0 && !denied(peer))
+                })
+                .or_else(|| r.candidates.iter().find(|c| c.action == Action::RunLocal))
+                .or_else(|| r.candidates.iter().find(|c| c.action == Action::Defer))
+                .map(|c| Choice::pick(c.id))
+                .unwrap_or_else(Choice::abstain)
+        }))
+    }
+}
+
+/// A worker whose free storage cannot take the smallest input it has been offered advertises
+/// no spare slots. Worker D holds 1 MB; E's four jobs carry 5 MB inputs over a zero-delay link,
+/// and E offers to a peer only while its advert shows a spare slot. Before the fix D kept
+/// advertising its free slots, so E offered it every job and D denied every one (at 5, 10, 15
+/// and 20 s). With a policy that offers the same job again after a denial, the same advert
+/// gave the zero-time offer-deny cycles the custody stress test found (seeds 247, 289, 336,
+/// 512 and 566 of its first 600).
+#[test]
+fn a_worker_short_of_storage_advertises_no_spare_slots() {
+    const E: u32 = 42;
+    const D: u32 = 1;
+    let h = Time::secs(600);
+    let mut b = Builder::new("deny-storage", h);
+    b.compute(E, "E", 10, 1, 4)
+        .compute(D, "D", 1000, 2, 4)
+        .ground(G, "G", 4);
+    b.link(E, D, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    b.link(E, G, 1_000_000, Dur::ZERO, &[(Time::secs(400), h)]);
+    b.forecast(E, G, Time::secs(400), h, 1_000_000);
+    for j in 1..=4 {
+        b.job(
+            j,
+            E,
+            Time::secs(5 * j as i64),
+            Time::secs(590),
+            5_000_000,
+            1_000,
+        );
+    }
+    let mut sc = b.build();
+    sc.nodes
+        .iter_mut()
+        .find(|n| n.asset == AssetId(D))
+        .unwrap()
+        .storage_bytes = 1_000_000;
+    let seen = std::sync::Arc::default();
+    let e = run_checked(&sc, 7, offer_where_spare(std::sync::Arc::clone(&seen)));
+    assert_eq!(at(&e, RecordKind::OfferDenied, D), vec![Time::secs(5)]);
+    // Once D has been offered a 5 MB input, it advertises no spare slots.
+    let seen = seen.lock().unwrap();
+    assert!(seen.iter().any(|(t, s)| *t >= Time::secs(10) && *s == 0));
+    assert!(seen.iter().all(|(t, s)| *t <= Time::secs(5) || *s == 0));
+    let mut credits: Vec<_> = e.credits().map(|c| (c.job, c.on_time)).collect();
+    credits.sort();
+    assert_eq!(
+        credits,
+        (1..=4).map(|j| (JobId(j), true)).collect::<Vec<_>>()
+    );
+}
+
+/// A holder that a worker denied while advertising a spare slot waits out a back-off before
+/// offering to it again. D holds 3 MB and accepts job 1's 1 MB input at 5 s; it still has room
+/// for a 1 MB input, so it advertises a spare slot, but denies job 2's 5 MB input at 10 s. Job 3
+/// (1 MB), assigned to D at 20 s, is offered only when the back-off ends at 70 s.
+#[test]
+fn a_holder_backs_off_from_a_worker_that_denied_it_for_storage() {
+    const E: u32 = 42;
+    const D: u32 = 1;
+    let h = Time::secs(3000);
+    let mut b = Builder::new("deny-backoff", h);
+    b.compute(E, "E", 10, 1, 4)
+        .compute(D, "D", 100, 2, 4)
+        .ground(G, "G", 4);
+    b.link(E, D, 1_000_000, Dur::ZERO, &[(Time::ZERO, h)]);
+    b.link(E, G, 1_000_000, Dur::ZERO, &[(Time::secs(400), h)]);
+    b.forecast(E, G, Time::secs(400), h, 1_000_000);
+    b.job(1, E, Time::secs(5), Time::secs(2900), 1_000_000, 1_000)
+        .job(2, E, Time::secs(10), Time::secs(2900), 5_000_000, 1_000)
+        .job(3, E, Time::secs(20), Time::secs(2900), 1_000_000, 1_000);
+    let mut sc = b.build();
+    sc.nodes
+        .iter_mut()
+        .find(|n| n.asset == AssetId(D))
+        .unwrap()
+        .storage_bytes = 3_000_000;
+    let e = run_checked(&sc, 7, offer_where_spare(std::sync::Arc::default()));
+    let answered = |kind| -> Vec<(Time, Subject)> {
+        e.ledger()
+            .of_kind(kind)
+            .filter(|r| r.actor == Some(AssetId(D)))
+            .map(|r| (r.time, r.subject))
+            .collect()
+    };
+    assert_eq!(
+        answered(RecordKind::OfferDenied),
+        vec![(Time::secs(10), Subject::Attempt(attempt(2, E, 1)))]
+    );
+    assert_eq!(
+        answered(RecordKind::OfferAccepted),
+        vec![
+            (Time::secs(5), Subject::Attempt(attempt(1, E, 1))),
+            (Time::secs(70), Subject::Attempt(attempt(3, E, 1))),
+        ]
+    );
+    assert_eq!(e.credits().count(), 3);
 }

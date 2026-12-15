@@ -3,7 +3,7 @@
 //! ```text
 //! oal sweep [--families DIR|FILE[,FILE...]] [--family NAME]... [--regime LABEL]...
 //!           [--policies SPEC[,SPEC...]] [--seeds dev:N|test:N|dev:A..B|S[,S...]]
-//!           [--workers N] [--out results.jsonl] [--manifest-out run.json]
+//!           [--workers N] [--out results.jsonl] [--manifest-out run.json] [--freeze FILE]
 //! oal tune  [--families ...] [--family NAME]... [--policies SPEC[,...]|grid] [--seeds dev:N]
 //!           [--workers N]
 //! ```
@@ -15,7 +15,18 @@
 //! bound, the manifest and exogenous digests and the event digest. Nothing per event is
 //! written. Units run in parallel on `--workers` threads in fixed chunks, and rows are written in
 //! unit order, so the file is identical for any worker count. A rerun skips rows already in the
-//! output. Column names follow `python/oal/report/load.py`; `evidence` is always `simulated`.
+//! output, after checking every one of them carries the run fingerprint this run would write
+//! (see [`crate::provenance`]); it refuses to append to a file written by another build, family
+//! version, policy spelling, rules revision or row schema. The run manifest keeps one entry per
+//! invocation, with its start and stop times. Column names follow `python/oal/report/load.py`;
+//! `evidence` is always `simulated`.
+//!
+//! Every row carries `binary_sha256`, the identity of the build that wrote it (the SHA-256 of
+//! the `oal` executable, see [`crate::provenance`]). `--freeze FILE` names the program freeze
+//! record (`python/oal/program/freeze.py`): the sweep refuses to write a row unless the record
+//! holds this binary's digest under `binaries_sha256.oal`. Held-out parents (a `held_out`
+//! namespace of `experiments/program/seeds.toml`) run only with `--freeze`, and only against an
+//! evaluation freeze record.
 //!
 //! `oal episode --family NAME --regime LABEL --seed S [--uncut]` prints one generated
 //! manifest as TOML, with the fleet path made absolute so `oal run` can read it from anywhere
@@ -25,11 +36,13 @@
 //! share (regimes weighted by their inclusion probabilities, families equally), then on-time
 //! share. `--policies grid` searches [`oal_policy::rules::tuning_grid`].
 
+use crate::provenance::{self, Build};
 use oal_core::{Capture, Engine};
 use oal_eval::{diagnose, feasibility_bound, run_observed, Bound, Diagnostics, Paired};
 use oal_policy::rules::{Spec, RULES_REVISION};
 use oal_scenario::families::{self, split_of, Family, Split};
 use oal_scenario::split_gen::Episode;
+use oal_scenario::Digests;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,7 +57,7 @@ pub const COMMANDS: [&str; 3] = ["sweep", "tune", "episode"];
 const USAGE: &str =
     "usage: oal sweep [--families DIR|FILE[,FILE...]] [--family NAME]... [--regime LABEL]... \
 [--policies SPEC[,SPEC...]] [--seeds dev:N|test:N|dev:A..B|S[,S...]] [--workers N] \
-[--out results.jsonl] [--manifest-out run.json]\n       oal tune [same options] [--policies grid]";
+[--out results.jsonl] [--manifest-out run.json] [--freeze freeze.json]\n       oal tune [same options] [--policies grid]";
 
 /// The rule field run by default.
 pub const DEFAULT_POLICIES: [&str; 6] = [
@@ -70,6 +83,8 @@ pub struct Opts {
     pub workers: usize,
     pub out: PathBuf,
     pub manifest_out: Option<PathBuf>,
+    /// The program freeze record this binary must match (required for held-out parents).
+    pub freeze: Option<PathBuf>,
 }
 
 impl Default for Opts {
@@ -83,6 +98,7 @@ impl Default for Opts {
             workers: 1,
             out: PathBuf::from("results.jsonl"),
             manifest_out: None,
+            freeze: None,
         }
     }
 }
@@ -158,6 +174,7 @@ fn parse_opts(mut it: impl Iterator<Item = String>, tune: bool) -> Result<Opts, 
             }
             "--out" => o.out = PathBuf::from(val("--out")?),
             "--manifest-out" => o.manifest_out = Some(PathBuf::from(val("--manifest-out")?)),
+            "--freeze" if !tune => o.freeze = Some(PathBuf::from(val("--freeze")?)),
             s => return Err(format!("unknown option `{s}`\n{USAGE}")),
         }
     }
@@ -226,8 +243,29 @@ pub fn units(fams: &[Family], regimes: &[String], seeds: &[u64]) -> Vec<Unit> {
     out
 }
 
+/// The row schema tag; the schema digest adds the column names.
+pub const ROW_SCHEMA: &str = "oal.sweep.row/1";
+
+/// The digest of the sweep row schema.
+pub fn row_schema_digest() -> String {
+    provenance::schema_digest(ROW_SCHEMA, &Row::default())
+}
+
+/// The run fingerprint of a row of `family_digest` under the canonical spec `policy`.
+pub fn row_fingerprint(build: &Build, schema: &str, family_digest: &str, policy: &str) -> String {
+    provenance::fingerprint(
+        build,
+        schema,
+        &[
+            ("family_digest", family_digest),
+            ("policy", policy),
+            ("rules_revision", RULES_REVISION),
+        ],
+    )
+}
+
 /// One JSON line of the results table.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Row {
     // Identity.
     pub policy: String,
@@ -254,10 +292,14 @@ pub struct Row {
     pub satellite_hours: f64,
     pub interventions: u64,
     pub missed_reviews: u64,
-    // Diagnostics.
+    // Diagnostics. The funnel (protocol Figure A2): finished inside the cut, staged by the cut
+    // end, staged by the deadline, accepted (the split value), and accepted but staged only
+    // after the cut end. All-on-time value is `on_time_value`.
     pub value_finished: u64,
     pub value_staged: u64,
+    pub value_staged_by_deadline: u64,
     pub value_accepted: u64,
+    pub value_accepted_staged_after_cut: u64,
     pub unrecovered_value: u64,
     pub time_to_first_receipt_s: Option<f64>,
     pub time_to_90pct_s: Option<f64>,
@@ -312,6 +354,11 @@ pub struct Row {
     pub placement_digest: String,
     pub faults_digest: String,
     pub capacity_digest: String,
+    /// Binds the row to the build and inputs that wrote it (see [`crate::provenance`]).
+    pub run_fingerprint: String,
+    /// The identity of the build that wrote the row: SHA-256 of the `oal` executable, the
+    /// digest the program freeze record holds under `binaries_sha256.oal`.
+    pub binary_sha256: String,
 }
 
 /// What one unit produced.
@@ -378,7 +425,10 @@ pub fn run_unit(
         }
     };
     let sc = &ep.loaded.scenario;
-    let bound = feasibility_bound(sc);
+    let bound = match feasibility_bound(sc) {
+        Ok(b) => b,
+        Err(e) => return UnitResult::Failed(format!("feasibility bound: {e}")),
+    };
     let all = control_specs(policies);
     let mut cut_runs: BTreeMap<String, Run> = BTreeMap::new();
     let mut uncut_runs: BTreeMap<String, Run> = BTreeMap::new();
@@ -417,6 +467,7 @@ pub fn run_unit(
         }
     }
     let mut rows = Vec::new();
+    let mut manifest = ep.manifest.clone();
     for p in policies {
         if skip.contains(p) {
             continue;
@@ -429,11 +480,27 @@ pub fn run_unit(
             cut_runs.get("static_split").map(|r| &r.diag),
             Some(&uncut.diag),
         );
-        rows.push(row(fam, &ep, p, run, uncut, &paired, &bound));
+        let digests = policy_digests(&ep, &mut manifest, p);
+        rows.push(row(fam, &ep, p, run, uncut, &paired, &bound, &digests));
     }
     UnitResult::Rows { rows, runs, sim_s }
 }
 
+/// The manifest digests of `ep` under `policy`, as `ep.manifest_for(policy).digests()` gives
+/// them. `m` is one copy of the episode's manifest reused across the unit's policies: setting
+/// its default policy makes it equal to `manifest_for(policy)` (debug builds check this), so a
+/// row costs no deep copy of the manifest.
+fn policy_digests(ep: &Episode, m: &mut oal_scenario::Manifest, policy: &str) -> Digests {
+    m.blocks
+        .get_mut("policy")
+        .and_then(toml::Value::as_table_mut)
+        .expect("policy block")
+        .insert("default".into(), toml::Value::String(policy.into()));
+    debug_assert!(*m == ep.manifest_for(policy));
+    m.digests()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row(
     fam: &Family,
     ep: &Episode,
@@ -442,10 +509,10 @@ fn row(
     uncut: &Run,
     paired: &Paired,
     bound: &Bound,
+    digests: &Digests,
 ) -> Row {
     let d = &run.diag;
     let spec = Spec::parse(policy).expect("validated spec");
-    let digests = ep.manifest_for(policy).digests();
     let sc = &ep.loaded.scenario;
     let sats = sc.nodes.iter().filter(|n| !n.asset.is_external()).count();
     let floor = ep.success_floor_ppm as f64 / 1e6;
@@ -484,7 +551,9 @@ fn row(
         missed_reviews: 0,
         value_finished: d.value_finished,
         value_staged: d.value_staged,
+        value_staged_by_deadline: d.value_staged_by_deadline,
         value_accepted: d.value_accepted,
+        value_accepted_staged_after_cut: d.value_accepted_staged_after_cut,
         unrecovered_value: d.unrecovered_value,
         time_to_first_receipt_s: d.time_to_first_receipt_s,
         time_to_90pct_s: d.time_to_90pct_s,
@@ -536,12 +605,19 @@ fn row(
         placement_digest: ep.exo.placement.to_string(),
         faults_digest: ep.exo.faults.to_string(),
         capacity_digest: ep.exo.capacity.to_string(),
+        // Set by the sweep, which knows the build.
+        run_fingerprint: String::new(),
+        binary_sha256: String::new(),
     }
 }
 
 /// Rows already present in an output file, by `(policy, family, regime, seed)`. A final line
-/// cut short by an interrupted write is removed from the file.
-fn existing(path: &Path) -> Result<BTreeSet<(String, String, String, u64)>, String> {
+/// cut short by an interrupted write is removed from the file. `check` sees every row, with
+/// its line number, and refuses the file by returning an error.
+fn existing(
+    path: &Path,
+    check: impl Fn(usize, &serde_json::Value) -> Result<(), String>,
+) -> Result<BTreeSet<(String, String, String, u64)>, String> {
     let mut out = BTreeSet::new();
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) else {
         return Ok(out);
@@ -556,13 +632,14 @@ fn existing(path: &Path) -> Result<BTreeSet<(String, String, String, u64)>, Stri
         f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         text.truncate(keep);
     }
-    for line in BufReader::new(text.as_bytes()).lines() {
+    for (n, line) in BufReader::new(text.as_bytes()).lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
         }
         let v: serde_json::Value = serde_json::from_str(&line)
             .map_err(|e| format!("{}: unreadable row: {e}", path.display()))?;
+        check(n + 1, &v)?;
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         out.insert((
             s("policy"),
@@ -584,13 +661,60 @@ pub struct Report {
     pub sim_seconds: f64,
     pub rejected: Vec<serde_json::Value>,
     pub errors: Vec<serde_json::Value>,
+    /// The build and row schema every row of this run is bound to, and the freeze record the
+    /// build was checked against.
+    pub provenance: serde_json::Value,
 }
 
-/// Runs a sweep, appending rows to `o.out`.
-pub fn sweep(o: &Opts) -> Result<Report, String> {
+/// Checks `build` against the freeze record `o.freeze`, which held-out parents require.
+/// Returns what the run manifest keeps of the record, or `null` without one.
+pub fn check_freeze(o: &Opts, build: &Build) -> Result<serde_json::Value, String> {
+    let held: BTreeSet<String> = o
+        .seeds
+        .iter()
+        .filter_map(|s| oal_scenario::seed_registry::held_out_namespace_of(*s))
+        .collect();
+    let Some(path) = &o.freeze else {
+        if held.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        return Err(format!(
+            "held-out parents ({}) run only against the program freeze record: pass --freeze \
+             FILE (experiments/program/run_a.sh eval passes runs/program/freeze.json)",
+            held.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    };
+    let mut kept = build
+        .check_freeze(&provenance::read_freeze(path)?, "oal", !held.is_empty())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    kept["path"] = path.display().to_string().into();
+    Ok(kept)
+}
+
+/// Runs a sweep as `build`, appending rows to `o.out`. Refuses an output holding any row this
+/// build would not have written with these families, and a build the freeze record (required
+/// for held-out parents) does not hold.
+pub fn sweep(o: &Opts, build: &Build) -> Result<Report, String> {
+    let freeze = check_freeze(o, build)?;
     let fams = load_families(o)?;
     let all = units(&fams, &o.regimes, &o.seeds);
-    let have = existing(&o.out)?;
+    let schema = row_schema_digest();
+    let digest_of: BTreeMap<&str, String> = fams
+        .iter()
+        .map(|f| (f.name.as_str(), f.digest.to_string()))
+        .collect();
+    let fingerprint_of = |family: &str, policy: &str| -> Result<String, String> {
+        let d = digest_of
+            .get(family)
+            .ok_or_else(|| format!("family `{family}` is not in this sweep's family set"))?;
+        let spec = Spec::parse(policy).map_err(|e| format!("policy `{policy}`: {e}"))?;
+        Ok(row_fingerprint(build, &schema, d, &spec.canonical()))
+    };
+    let have = existing(&o.out, |n, v| {
+        let s = |k: &str| v[k].as_str().unwrap_or_default();
+        let want = fingerprint_of(s("scenario_family"), s("policy"));
+        provenance::check_row(&o.out, n, v, want, build)
+    })?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.workers)
         .build()
@@ -602,6 +726,8 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
         .map_err(|e| format!("{}: {e}", o.out.display()))?;
     let mut rep = Report {
         units: all.len(),
+        provenance: serde_json::json!({ "build": build.json(), "row_schema": ROW_SCHEMA,
+                                        "row_schema_digest": schema, "freeze": freeze }),
         ..Report::default()
     };
     for chunk in all.chunks(CHUNK) {
@@ -646,7 +772,9 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
                 UnitResult::Rows { rows, runs, sim_s } => {
                     rep.runs += runs;
                     rep.sim_seconds += sim_s;
-                    for row in rows {
+                    for mut row in rows {
+                        row.run_fingerprint = fingerprint_of(&row.scenario_family, &row.policy)?;
+                        row.binary_sha256 = build.binary_sha256.clone();
                         serde_json::to_writer(&mut buf, &row).map_err(|e| e.to_string())?;
                         buf.push(b'\n');
                         rep.rows_written += 1;
@@ -686,6 +814,7 @@ fn run_manifest(o: &Opts, fams: &[Family], rep: &Report, wall_s: f64) -> serde_j
         "oal_version": env!("CARGO_PKG_VERSION"),
         "rules_revision": RULES_REVISION,
         "evidence": "simulated",
+        "provenance": rep.provenance,
         "families": fams.iter().map(|f| serde_json::json!({
             "name": f.name,
             "digest": f.digest.to_string(),
@@ -723,19 +852,49 @@ fn run_manifest(o: &Opts, fams: &[Family], rep: &Report, wall_s: f64) -> serde_j
 pub fn cli_sweep(args: impl Iterator<Item = String>) -> Result<String, String> {
     let o = parse_opts(args, false)?;
     let fams = load_families(&o)?;
-    let t0 = Instant::now();
-    let rep = sweep(&o)?;
-    let wall = t0.elapsed().as_secs_f64();
-    let m = run_manifest(&o, &fams, &rep, wall);
     let mpath = o
         .manifest_out
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}.run.json", o.out.display())));
-    std::fs::write(
-        &mpath,
-        serde_json::to_string_pretty(&m).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("{}: {e}", mpath.display()))?;
+    // Record the invocation before running, so an interrupted or refused run leaves a trace.
+    let build = Build::current();
+    let begun = serde_json::json!({
+        "start_utc": provenance::utc_now(),
+        "workers": o.workers,
+        "build": build.json(),
+    });
+    let top = std::fs::read_to_string(&mpath)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({ "schema": "oal.sweep/1", "evidence": "simulated" }));
+    provenance::write_manifest(&mpath, top, begun)?;
+    let t0 = Instant::now();
+    let rep = match sweep(&o, &build) {
+        Ok(r) => r,
+        Err(e) => {
+            provenance::finish_invocation(
+                &mpath,
+                None,
+                serde_json::json!({ "stop_utc": provenance::utc_now(), "refused": e }),
+            )?;
+            return Err(e);
+        }
+    };
+    let wall = t0.elapsed().as_secs_f64();
+    let m = run_manifest(&o, &fams, &rep, wall);
+    let this = serde_json::json!({
+        "stop_utc": provenance::utc_now(),
+        "wall_s": wall,
+        "workers": o.workers,
+        "units": rep.units,
+        "rows_written": rep.rows_written,
+        "rows_skipped": rep.rows_skipped,
+        "engine_runs": rep.runs,
+        "rejected": rep.rejected.len(),
+        "errors": rep.errors.len(),
+        "provenance": rep.provenance,
+    });
+    provenance::finish_invocation(&mpath, Some(m), this)?;
     eprintln!(
         "oal sweep: {} units, {} rows written, {} skipped, {} rejected, {} errors; {} engine runs, \
          {:.0} simulated s in {:.2} wall s: {:.0} simulated s per wall s, {:.1} episodes per s (measured)",
@@ -769,14 +928,27 @@ pub struct Ranked {
     pub units: usize,
 }
 
-/// Ranks policies on development seeds. Refuses any held-out test seed.
+/// Where the preregistered program tunes: `oal tune` is the generic generator-dev search and
+/// never stands in for it.
+const PROGRAM_TUNING: &str = "the preregistered resource-aware grid is tuned only by \
+     `experiments/program/run_a.sh dev` (nine-point grid, seeds from experiments/program/seeds.toml)";
+
+/// Ranks policies on development seeds. Refuses any held-out test seed, and the program's
+/// registered parents and families.
 pub fn tune(o: &Opts) -> Result<Vec<Ranked>, String> {
     if let Some(s) = o.seeds.iter().find(|s| split_of(**s) != Some(Split::Dev)) {
         return Err(format!(
-            "tuning reads development seeds only; seed {s} is not a dev seed"
+            "oal tune reads the generator's development seeds only; seed {s} is not one. \
+             {PROGRAM_TUNING}"
         ));
     }
     let fams = load_families(o)?;
+    if let Some(f) = fams.iter().find(|f| f.name.starts_with("prereg_")) {
+        return Err(format!(
+            "oal tune does not tune program family `{}`: {PROGRAM_TUNING}",
+            f.name
+        ));
+    }
     let all = units(&fams, &o.regimes, &o.seeds);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.workers)
@@ -994,8 +1166,8 @@ mod tests {
         let d = scratch("workers");
         let one = opts(&d, 1);
         let many = opts(&d, 24);
-        let r1 = sweep(&one).unwrap();
-        let r24 = sweep(&many).unwrap();
+        let r1 = sweep(&one, &Build::current()).unwrap();
+        let r24 = sweep(&many, &Build::current()).unwrap();
         assert!(
             r1.errors.is_empty() && r1.rejected.is_empty(),
             "{:?}",
@@ -1036,17 +1208,96 @@ mod tests {
         let mut o = opts(&d, 2);
         o.family_names = vec!["controls".into()];
         o.seeds = families::seeds(Split::Dev, 2);
-        let first = sweep(&o).unwrap();
+        let first = sweep(&o, &Build::current()).unwrap();
         assert_eq!(first.rows_written, 3 * 2 * 4);
         let text = std::fs::read_to_string(&o.out).unwrap();
         // Cut the file in the middle of its last line, as an interrupted write would.
         let cut = text.len() - 10;
         std::fs::write(&o.out, &text[..cut]).unwrap();
-        let again = sweep(&o).unwrap();
+        let again = sweep(&o, &Build::current()).unwrap();
         assert_eq!(again.rows_written, 1);
         assert_eq!(again.rows_skipped, 3 * 2 * 4 - 1);
         assert_eq!(std::fs::read_to_string(&o.out).unwrap(), text);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_resume_refuses_rows_written_by_another_build_or_family_version() {
+        let d = scratch("fingerprint");
+        let mut o = opts(&d, 2);
+        o.family_names = vec!["controls".into()];
+        o.seeds = families::seeds(Split::Dev, 1);
+        let b = Build::current();
+        let first = sweep(&o, &b).unwrap();
+        assert_eq!(first.rows_written, 3 * 4);
+        let text = std::fs::read_to_string(&o.out).unwrap();
+        for line in text.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["run_fingerprint"].as_str().unwrap().len(), 64);
+        }
+        // The same build resumes; more seeds append.
+        o.seeds = families::seeds(Split::Dev, 2);
+        assert_eq!(sweep(&o, &b).unwrap().rows_skipped, 3 * 4);
+        let full = std::fs::read_to_string(&o.out).unwrap();
+        // Another binary is refused, and nothing is written. The build's identity is the
+        // binary's digest alone: the source tree is not read at run time.
+        let mut other = b.clone();
+        other.binary_sha256 = "f".repeat(64);
+        let e = sweep(&o, &other).unwrap_err();
+        assert!(
+            e.contains("Refusing to resume") && e.contains("line 1"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&o.out).unwrap(), full);
+        for line in full.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["binary_sha256"], b.binary_sha256.as_str());
+        }
+        // A row from an edited family file, and a row without a fingerprint, are refused.
+        let mut lines: Vec<serde_json::Value> = full
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let write = |rows: &[serde_json::Value]| {
+            let t: String = rows.iter().map(|r| format!("{r}\n")).collect();
+            std::fs::write(&o.out, t).unwrap();
+        };
+        let fam = families::families_dir().join("controls.toml");
+        let digest = oal_scenario::families::Family::from_path(&fam)
+            .unwrap()
+            .digest
+            .to_string();
+        lines[5]["run_fingerprint"] = row_fingerprint(
+            &b,
+            &row_schema_digest(),
+            &format!("{digest}-edited"),
+            lines[5]["policy"].as_str().unwrap(),
+        )
+        .into();
+        write(&lines);
+        assert!(sweep(&o, &b).unwrap_err().contains("line 6"));
+        lines[5].as_object_mut().unwrap().remove("run_fingerprint");
+        write(&lines);
+        assert!(sweep(&o, &b).unwrap_err().contains("no run fingerprint"));
+        // A family outside this sweep's set cannot be checked and is refused.
+        lines[5]["scenario_family"] = "elsewhere".into();
+        write(&lines);
+        assert!(sweep(&o, &b)
+            .unwrap_err()
+            .contains("not in this sweep's family set"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_row_schema_digest_covers_every_column() {
+        let v = serde_json::to_value(Row::default()).unwrap();
+        let cols = v.as_object().unwrap();
+        assert!(cols.contains_key("run_fingerprint") && cols.contains_key("value_staged"));
+        assert_eq!(row_schema_digest(), row_schema_digest());
+        assert_ne!(
+            row_schema_digest(),
+            provenance::schema_digest("oal.sweep.row/0", &Row::default())
+        );
     }
 
     #[test]
@@ -1056,5 +1307,27 @@ mod tests {
             ..Opts::default()
         };
         assert!(tune(&o).unwrap_err().contains("development"));
+    }
+
+    #[test]
+    fn tuning_refuses_registered_program_parents_and_families_and_points_to_run_a() {
+        // A split_dev parent of the preregistered program.
+        let o = Opts {
+            seeds: vec![10_000],
+            ..Opts::default()
+        };
+        let e = tune(&o).unwrap_err();
+        assert!(
+            e.contains("seed 10000") && e.contains("run_a.sh dev"),
+            "{e}"
+        );
+        // A program family, even on generator development seeds.
+        let o = Opts {
+            families: vec![families::families_dir().join("prereg-a")],
+            seeds: families::seeds(Split::Dev, 1),
+            ..Opts::default()
+        };
+        let e = tune(&o).unwrap_err();
+        assert!(e.contains("prereg_a") && e.contains("run_a.sh dev"), "{e}");
     }
 }

@@ -1,4 +1,4 @@
-# Shared by run_a.sh, run_b.sh, run_e.sh and run_f.sh: one argument convention, one environment
+# Shared by run_a.sh to run_f.sh: one argument convention, one environment
 # and one output layout for every experiment runner of protocol OAL-CPU-01. Sourced, not
 # executed.
 #
@@ -12,12 +12,12 @@
 #   OAL_PYTHON        interpreter with numpy (default: python/.venv/bin/python of this checkout;
 #                     in a git worktree without one, the main checkout's python/.venv. Python
 #                     always runs from this checkout's python/, so `oal` imports from here)
-#   OAL_BIN           the `oal` binary; `oal-mission` is taken from the same directory
+#   OAL_BIN           the `oal` binary; `oal-mission` and `oal-judgment` are taken from the same directory
 #                     (default: cargo build --release -p oal-cli into CARGO_TARGET_DIR)
 #   CARGO_TARGET_DIR  build directory when OAL_BIN is unset (default: target/ of this checkout)
 #   OAL_RUNS          root of all run outputs (default: runs/ of this checkout, git-ignored)
 #
-# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b, e or f).
+# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a to f).
 #
 # The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
 # the one recorded. Every runner checks the one program freeze record (program_freeze) before it
@@ -25,6 +25,39 @@
 
 PROGRAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PROGRAM_FROZEN=$PROGRAM_ROOT/experiments/program/frozen/rstar.json
+# The binaries and the native module read scenarios/ and experiments/ of this checkout,
+# resolved at run time (oal_scenario::repo_dir), never a path compiled into them.
+export OAL_REPO=$PROGRAM_ROOT
+
+# The one way the release binaries (oal, oal-mission, oal-judgment) and the native module
+# oal_engine are built, by program_build and program_native here and by check.sh: cargo (or
+# maturin) --release with RUSTFLAGS that remap the checkout, the target directory and the cargo
+# home to fixed names, and CFLAGS that do the same for the C and assembly a dependency's build
+# script compiles (blake3). A build's identity is the SHA-256 of its bytes (freeze.py BINARIES,
+# native_sha256), so it must not depend on where the checkout is: the same commit built in two
+# checkouts at different paths gives byte-identical binaries and extension (amendment 1 of
+# docs/amendments.md binds runs to the build). Any RUSTFLAGS or CFLAGS already set are
+# replaced, for the same reason. OAL_BUILD_SCHEME names this scheme in the freeze record; an evaluation freeze
+# refuses binaries built any other way.
+PROGRAM_BUILD_SCHEME=release-remapped/1
+program_cargo_env() {
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
+    local root target home from rust=() c=()
+    root=$(cd "$PROGRAM_ROOT" && pwd -P)
+    target=$(realpath -m "$CARGO_TARGET_DIR")
+    home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+    # rustc and gcc use the last prefix that matches, so the most specific comes last.
+    local -a map=("$home=/cargo")
+    [[ $PROGRAM_ROOT != "$root" ]] && map+=("$PROGRAM_ROOT=/oal")
+    map+=("$root=/oal" "$target=/target")
+    for from in "${map[@]}"; do
+        rust+=("--remap-path-prefix=$from")
+        c+=("-ffile-prefix-map=$from")
+    done
+    export RUSTFLAGS="${rust[*]}"
+    export CFLAGS="${c[*]}"
+    export OAL_BUILD_SCHEME=$PROGRAM_BUILD_SCHEME
+}
 
 # program_init LETTER EXTRA_SPLITS "$@": parses the common arguments and sets PROGRAM_SPLIT,
 # PROGRAM_WORKERS, PROGRAM_PARENTS (empty for all), PROGRAM_REST (array), PROGRAM_PY,
@@ -91,11 +124,15 @@ program_require_clean() {
 # before it writes a row: writes or resumes $OAL_RUNS/program/freeze.json (freeze-dev.json for
 # dev, smoke and other development modes) and binds the run directory (default PROGRAM_OUT) to
 # its fingerprint in freeze-binding.json. eval refuses a different build. Call after
-# program_build.
+# program_build. Sets PROGRAM_FREEZE_RECORD to the record's path: the record holds the SHA-256
+# of each binary (binaries_sha256), the build identity every `oal sweep` row carries and checks
+# with --freeze.
 program_freeze() {
     local dir=${1:-$PROGRAM_OUT} mode=dev runs
     [[ $PROGRAM_SPLIT == eval ]] && mode=eval
     runs=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
+    PROGRAM_FREEZE_RECORD=$runs/freeze-dev.json
+    [[ $mode == eval ]] && PROGRAM_FREEZE_RECORD=$runs/freeze.json
     local extra=()
     if [[ -n ${OAL_DECISION_RECORD:-} ]]; then extra=(--decision-record "$(realpath "$OAL_DECISION_RECORD")"); fi
     program_py -m oal.program.freeze --mode "$mode" --runs "$runs" --oal-bin "$OAL_BIN" \
@@ -119,15 +156,82 @@ program_seeds() {
     echo "$s"
 }
 
-# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them when OAL_BIN is unset.
+# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them (program_cargo_env) when OAL_BIN is unset.
+# A build is identified by the SHA-256 of its binary (the freeze record holds it), so a held-out
+# (eval) run accepts a prebuilt OAL_BIN only when its binaries are the ones this clean tree
+# builds: the frozen binary is then known to come from the frozen commit. That build does not
+# depend on the checkout's path, so a binary pinned in a committed frozen file matches it in
+# any fresh clone of the commit.
 program_build() {
-    if [[ -z ${OAL_BIN:-} ]]; then
+    local given=${OAL_BIN:-}
+    if [[ -z $given || $PROGRAM_SPLIT == eval ]]; then
         [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
-        export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
+        program_cargo_env
         (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins)
         OAL_BIN=$CARGO_TARGET_DIR/release/oal
     fi
+    if [[ -n $given && $given != "$OAL_BIN" ]]; then
+        local name
+        for name in oal oal-mission oal-judgment; do
+            program_same_binary "$(dirname "$given")/$name" "$(dirname "$OAL_BIN")/$name" || {
+                echo "eval: OAL_BIN $given is not the build of this tree ($name differs from" \
+                    "the one cargo builds from the frozen commit); unset OAL_BIN" >&2
+                exit 2
+            }
+        done
+    fi
     PROGRAM_MISSION_BIN=$(dirname "$OAL_BIN")/oal-mission
+    [[ -z $given || $PROGRAM_SPLIT == eval ]] && program_native
+    return 0
+}
+
+# Builds the native module oal_engine (crates/oal-py) from this tree as a private wheel and puts
+# it first on PYTHONPATH, as check.sh does, so D and F run (and the freeze record hashes, as
+# native_module) the engine of this build rather than whatever the interpreter has installed.
+# Called by program_build whenever it builds the binaries (always for eval). The unpacked module
+# goes to CARGO_TARGET_DIR/program-pyext/<sha256 prefix of the module's files>/, so concurrent
+# runners share it and never replace a module another runner has loaded. maturin is taken from
+# PATH or from beside the interpreter.
+program_native() {
+    local maturin wheels tmp sha
+    maturin=$(command -v maturin || true)
+    [[ -n $maturin ]] || maturin=$(dirname "$PROGRAM_PY")/maturin
+    [[ -x $maturin ]] || { echo "maturin not found (PATH or beside $PROGRAM_PY): cannot build oal_engine" >&2; exit 2; }
+    program_cargo_env
+    wheels=$CARGO_TARGET_DIR/program-wheels.$$
+    tmp=$CARGO_TARGET_DIR/program-pyext/tmp.$$
+    rm -rf "$wheels" "$tmp"
+    (cd "$PROGRAM_ROOT" && "$maturin" build --release --quiet \
+        --manifest-path crates/oal-py/Cargo.toml -o "$wheels") >&2
+    "$PROGRAM_PY" -m zipfile -e "$(ls "$wheels"/*.whl | head -n 1)" "$tmp"
+    rm -rf "$wheels"
+    sha=$("$PROGRAM_PY" - "$tmp" <<'PY'
+import hashlib, pathlib, sys
+# The module's own files only: the wheel's metadata carries a fresh SBOM serial number per build.
+pkg = pathlib.Path(sys.argv[1]) / "oal_engine"
+h = hashlib.sha256()
+for p in sorted(pkg.rglob("*")):
+    if p.is_file() and "__pycache__" not in p.parts:
+        h.update(str(p.relative_to(pkg)).encode() + b"\0" + p.read_bytes())
+print(h.hexdigest()[:16])
+PY
+)
+    if [[ -d $CARGO_TARGET_DIR/program-pyext/$sha ]]; then
+        rm -rf "$tmp"
+    else
+        mv -T "$tmp" "$CARGO_TARGET_DIR/program-pyext/$sha" 2>/dev/null || rm -rf "$tmp"
+    fi
+    export PYTHONPATH="$CARGO_TARGET_DIR/program-pyext/$sha${PYTHONPATH:+:$PYTHONPATH}"
+}
+
+# program_same_binary A B: succeeds when both files exist and have the same SHA-256.
+program_same_binary() {
+    [[ -f $1 && -f $2 ]] || return 1
+    "$PROGRAM_PY" - "$1" "$2" <<'PY'
+import hashlib, sys
+a, b = (hashlib.sha256(open(p, "rb").read()).hexdigest() for p in sys.argv[1:3])
+sys.exit(0 if a == b else 1)
+PY
 }
 
 # The frozen strongest rule R* (the `rstar` spec of experiments/program/frozen/rstar.json,

@@ -125,7 +125,7 @@ fn every_row_carries_the_run_fingerprint_and_a_resume_refuses_another_run() {
         assert_eq!(fp, &run["fingerprint"]);
         for k in [
             "revision",
-            "binary_digest",
+            "binary_sha256",
             "config_digest",
             "schema_digest",
             "policy_digest",

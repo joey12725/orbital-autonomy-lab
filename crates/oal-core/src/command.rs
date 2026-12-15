@@ -16,8 +16,17 @@
 //!   instant the command arrived, against the state at that phase, and executes only if every
 //!   check passes. A rejection changes nothing on the spacecraft.
 //! - `Completed` means the effect was applied. `Verified` means a later independent health
-//!   measurement ([`crate::protect::HealthSample`]) showed the commanded configuration. Nothing
-//!   else marks a command verified, on the spacecraft or on the ground.
+//!   measurement ([`crate::protect::HealthSample`]) showed the commanded configuration *and its
+//!   effect*: the mode, generation and payload cell the command installed, a worker that passed
+//!   the measurement, and the payload running at the compute scale the configuration allows.
+//!   Nothing else marks a command verified, on the spacecraft or on the ground.
+//! - A measurement that shows the commanded configuration but contradicts its effect (a worker
+//!   still stalled, a payload that does not run at the commanded scale) is a failed
+//!   verification: the command stays `Completed`, the failure is logged as a failed
+//!   `Measurement` of the command, and the node raises a review request
+//!   ([`crate::protect::ReviewReason::Unverified`]) once per command. A later measurement that
+//!   does show the effect still verifies it. A measurement whose configuration differs (a later
+//!   latched transition superseded the command) neither verifies nor fails it.
 //!
 //! Ground's own record of a command ([`crate::operator::GroundCommand`]) changes only through its
 //! own sends and through status reports that actually arrive.
@@ -29,7 +38,7 @@ use crate::ledger::{Outcome, Record, RecordKind, Subject};
 use crate::message::Payload;
 use crate::protect::{HealthSample, PayloadCell, ProcPhase};
 use crate::scenario::NodeKind;
-use oal_contract::{AssetId, Mode, Time};
+use oal_contract::{AssetId, Mode, Time, PPM};
 use serde::{Deserialize, Serialize};
 
 /// The immutable, ground-assigned command ID.
@@ -156,12 +165,28 @@ pub struct CommandSpec {
     pub authority: Authority,
 }
 
-/// The configuration a completed command should have produced.
+/// The configuration a completed command should have produced, and its measurable effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Expected {
     pub mode: Mode,
     pub config_gen: u32,
     pub payload: PayloadCell,
+    /// The compute scale the commanded configuration allows, parts per million: full scale
+    /// for a return to full load, the controller's limit for the limited configuration.
+    #[serde(default)]
+    pub scale_ppm: u32,
+}
+
+impl Expected {
+    /// The sample shows the configuration the command installed.
+    pub fn configured(&self, s: &HealthSample) -> bool {
+        self.mode == s.mode && self.config_gen == s.config_gen && self.payload == s.payload
+    }
+
+    /// The sample shows the command's effect: a healthy worker running at the commanded scale.
+    pub fn effective(&self, s: &HealthSample) -> bool {
+        s.worker_ok && s.payload_scale_ppm == self.scale_ppm
+    }
 }
 
 /// A command as its target recorded it.
@@ -179,6 +204,9 @@ pub struct SatCommand {
     /// Later arrivals of the same command ID.
     pub duplicates: u32,
     pub expected: Option<Expected>,
+    /// When a measurement first showed the commanded configuration without its effect.
+    #[serde(default)]
+    pub verify_failed: Option<Time>,
 }
 
 /// One command's state in a status report.
@@ -278,6 +306,7 @@ impl Kernel {
                 transitions: vec![(CmdState::Received, now)],
                 duplicates: 0,
                 expected: None,
+                verify_failed: None,
             },
         );
         ops.next_apply += 1;
@@ -347,6 +376,7 @@ impl Kernel {
                     mode: Mode::Nominal,
                     config_gen: self.w.nodes[n].ops.config_gen,
                     payload: PayloadCell::Serving,
+                    scale_ppm: PPM,
                 }
             }
             CommandAction::EnterLimited => {
@@ -357,6 +387,7 @@ impl Kernel {
                     mode: Mode::Limited,
                     config_gen: self.w.nodes[n].ops.config_gen,
                     payload: PayloadCell::Limited { ppm },
+                    scale_ppm: ppm.min(PPM),
                 }
             }
         };
@@ -365,26 +396,46 @@ impl Kernel {
         }
         self.command_transition(n, id, CmdState::Completed);
         self.change_dirty = true;
+        // Work already on the worker is now expected to progress: if the worker is still
+        // stalled, the watchdog must see it.
+        self.stall_watch(n);
     }
 
-    /// Marks completed commands verified when an independent sample taken at or after their
-    /// completion shows the commanded configuration.
+    /// Checks completed commands against an independent sample taken at or after their
+    /// completion. A sample that shows the commanded configuration and its effect verifies the
+    /// command. One that shows the configuration but contradicts the effect is a failed
+    /// verification: the command stays completed, a failed measurement of it is logged and,
+    /// the first time, a review is requested.
     pub(crate) fn verify_commands(&mut self, n: NodeIx, s: &HealthSample) {
-        let ids: Vec<CommandId> = self.w.nodes[n]
-            .ops
-            .commands
-            .iter()
-            .filter(|(_, c)| {
-                c.state == CmdState::Completed
-                    && c.at <= s.at
-                    && c.expected.is_some_and(|e| {
-                        e.mode == s.mode && e.config_gen == s.config_gen && e.payload == s.payload
-                    })
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
+        let mut verified = Vec::new();
+        let mut failed = Vec::new();
+        for (id, c) in self.w.nodes[n].ops.commands.iter() {
+            let Some(e) = c.expected else { continue };
+            if c.state != CmdState::Completed || c.at > s.at || !e.configured(s) {
+                continue;
+            }
+            if e.effective(s) {
+                verified.push(*id);
+            } else {
+                failed.push((*id, c.verify_failed.is_none()));
+            }
+        }
+        for id in verified {
             self.command_transition_sampled(n, id, CmdState::Verified, Some(s.at));
+        }
+        for (id, first) in failed {
+            if let Some(c) = self.w.nodes[n].ops.commands.get_mut(&id) {
+                c.verify_failed.get_or_insert(s.at);
+            }
+            let mut rec = self.command_record(n, RecordKind::Measurement, id);
+            rec.sampled = Some(s.at);
+            rec.outcome = Outcome::Failed;
+            let seq = self.log(rec);
+            if first {
+                let prev = self.cause.replace(seq);
+                self.raise_unverified_review(n);
+                self.cause = prev;
+            }
         }
     }
 
@@ -434,6 +485,7 @@ impl Kernel {
                     status_received: None,
                     sends: 0,
                     duplicates_reported: 0,
+                    accounting: crate::operator::Accounting::Open,
                 });
         entry.sends += 1;
         let msg = entry.msg.clone();

@@ -104,6 +104,8 @@ API=(python3 "$HERE/lambda_api.py" --api-base "$API_BASE" --auth "$API_AUTH"
 "${API[@]}" check-base >/dev/null || { log "refusing API base $API_BASE (https only; a rehearsal needs a loopback host)"; exit 2; }
 
 log "1/8 verify frozen manifest"
+# A real launch also re-reads Experiment F's freeze record of the dataset and refuses any corpus
+# that is not production, full tier and frozen with every rental condition true (freeze.py).
 python3 "$HERE/freeze.py" verify --manifest "$MANIFEST" "${FZ_FLAGS[@]}"
 cp "$MANIFEST" "$RUN_DIR/manifest.json"
 

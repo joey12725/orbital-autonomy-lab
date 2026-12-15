@@ -9,7 +9,7 @@ use crate::cycle::CycleCheck;
 use crate::event::{Phase, Queue};
 use crate::ids::{AttemptId, NodeIx};
 use crate::kernel::{Cursor, Kernel, Stats};
-use crate::ledger::{Capture, Digest, Ledger, Record, RecordKind, Sink, Subject};
+use crate::ledger::{Capture, Digest, Fold, Ledger, Record, RecordKind, Retention, Sink, Subject};
 use crate::scenario::{ContactSource, NodeKind, Scenario};
 use crate::timers::TimerKind;
 use crate::world::{Credit, World};
@@ -135,6 +135,7 @@ impl Engine {
             cycle: CycleCheck::default(),
             overflow,
             future_salt: 0,
+            settle_set: crate::kernel::SettleSet::default(),
         };
         k.ledger.set_sink(None, capture);
         Ok(Engine { k, started: false })
@@ -158,6 +159,25 @@ impl Engine {
         self.k.ledger.set_sink(Some(sink), capture);
     }
 
+    /// Chooses which records the ledger keeps from now on. The digest, the sink and every fold
+    /// still see every record; see [`Retention`]. Set it before the first `advance` so the
+    /// ledger's contents follow one rule. A snapshot carries it.
+    pub fn set_retention(&mut self, retention: Retention) {
+        self.k.ledger.set_retention(retention);
+    }
+
+    /// Registers a streaming accumulator that sees every record from now on, and returns its
+    /// index for [`Engine::fold`]. Forks (`clone`) copy it with its state; a serialized
+    /// snapshot does not carry it.
+    pub fn add_fold(&mut self, fold: Box<dyn Fold>) -> usize {
+        self.k.ledger.add_fold(fold)
+    }
+
+    /// The fold registered at `index`, if it has type `T`.
+    pub fn fold<T: Fold>(&self, index: usize) -> Option<&T> {
+        self.k.ledger.fold(index)?.as_any().downcast_ref()
+    }
+
     fn start(&mut self) -> Result<(), EngineError> {
         self.started = true;
         let k = &mut self.k;
@@ -179,6 +199,7 @@ impl Engine {
         for n in 0..k.w.nodes.len() {
             k.loads_changed(n);
         }
+        k.provision_epoch_adverts();
         for l in 0..k.w.links.len() {
             if let Some(w) = k.w.links[l].windows.first() {
                 let at = w.start.max(Time::ZERO);

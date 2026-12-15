@@ -238,12 +238,14 @@ dependencies = [
  "oal-scenario",
  "rayon",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "oal-cli"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fleet-sample",
  "oal-contract",
  "oal-core",

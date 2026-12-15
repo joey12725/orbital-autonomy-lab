@@ -82,9 +82,14 @@ pub struct Diagnostics {
     /// Value of J accepted on time, wherever and whenever computed.
     pub on_time_value: u64,
     pub on_time_share: f64,
+    /// The funnel of [`crate::Summary`]: finished inside the cut, staged by the cut end,
+    /// staged by the deadline, accepted (the split value), and accepted but staged only after
+    /// the cut end.
     pub value_finished: u64,
     pub value_staged: u64,
+    pub value_staged_by_deadline: u64,
     pub value_accepted: u64,
+    pub value_accepted_staged_after_cut: u64,
     /// Island completions from J during the cut, by role.
     pub finished_by_role: BTreeMap<String, usize>,
     /// First ground credit at or after the cut end, seconds after it.
@@ -99,8 +104,13 @@ pub struct Diagnostics {
     pub expired_compute_s: f64,
     /// Duplicates plus expired work.
     pub wasted_compute_s: f64,
-    /// Bytes of interrupted transfers that restarted from their first byte.
+    /// Bytes already sent of transfers whose partial progress was thrown away, so that any
+    /// later send starts again from the first byte: transfers interrupted without resume, and
+    /// partly sent messages withdrawn from their link (`withdrawn_partial_bytes`).
     pub discarded_partial_bytes: u64,
+    /// The part of `discarded_partial_bytes` from partly sent messages withdrawn from their
+    /// link, for example a result moved to a different next hop (`MsgWithdrawn`).
+    pub withdrawn_partial_bytes: u64,
     /// Bytes of messages lost in transit.
     pub lost_bytes: u64,
     pub control_bytes: u64,
@@ -227,11 +237,16 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
             expired += d;
         }
     }
+    let withdrawn_partial_bytes: u64 = ledger
+        .of_kind(RecordKind::MsgWithdrawn)
+        .map(|r| r.bytes)
+        .sum();
     let discarded_partial_bytes: u64 = ledger
         .of_kind(RecordKind::TxInterrupted)
         .filter(|r| r.outcome == Outcome::Restarted)
         .map(|r| r.bytes)
-        .sum();
+        .sum::<u64>()
+        + withdrawn_partial_bytes;
     let lost_bytes: u64 = ledger.of_kind(RecordKind::MsgLost).map(|r| r.bytes).sum();
 
     // Throttle time: island node-seconds below nominal speed, from scale changes.
@@ -301,7 +316,7 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         .count() as u64;
 
     let st = e.stats();
-    let on_time_value = base.value_accepted;
+    let on_time_value = base.value_on_time;
     let other_on_time = credits
         .values()
         .filter(|c| c.on_time && !cohort.contains_key(&c.job))
@@ -320,7 +335,9 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         },
         value_finished: base.value_finished,
         value_staged: base.value_staged,
+        value_staged_by_deadline: base.value_staged_by_deadline,
         value_accepted: base.value_accepted,
+        value_accepted_staged_after_cut: base.value_accepted_staged_after_cut,
         finished_by_role: base.finished_by_role,
         time_to_first_receipt_s: base.time_to_first_receipt_s,
         time_to_90pct_s,
@@ -329,6 +346,7 @@ pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
         expired_compute_s: expired,
         wasted_compute_s: dup + expired,
         discarded_partial_bytes,
+        withdrawn_partial_bytes,
         lost_bytes,
         control_bytes: base.control_bytes,
         bulk_bytes: base.bulk_bytes,
@@ -375,18 +393,17 @@ struct Derating {
 /// Island node-seconds at an energy reserve (any power latch holding the payload off) and
 /// below nominal speed with no power or thermal latch holding, to `end`.
 fn split_derating(ledger: &oal_core::Ledger, island: &BTreeSet<AssetId>, end: Time) -> (f64, f64) {
-    use RecordKind::*;
     let mut recs: Vec<&oal_core::ledger::Record> = [
-        ScaleChanged,
-        PayloadShed,
-        PayloadRestored,
-        BusSafeEntered,
-        BusSafeCleared,
-        DischargeCapped,
-        ThermalThrottled,
-        ThermalRecovered,
-        ThermalTripped,
-        ThermalTripCleared,
+        RecordKind::ScaleChanged,
+        RecordKind::PayloadShed,
+        RecordKind::PayloadRestored,
+        RecordKind::BusSafeEntered,
+        RecordKind::BusSafeCleared,
+        RecordKind::DischargeCapped,
+        RecordKind::ThermalThrottled,
+        RecordKind::ThermalRecovered,
+        RecordKind::ThermalTripped,
+        RecordKind::ThermalTripCleared,
     ]
     .into_iter()
     .flat_map(|k| ledger.of_kind(k))
@@ -417,16 +434,16 @@ fn split_derating(ledger: &oal_core::Ledger, island: &BTreeSet<AssetId>, end: Ti
         close(d, r.time);
         d.since = r.time;
         match r.kind {
-            ScaleChanged => d.scale = r.bytes.min(u32::MAX as u64) as u32,
-            PayloadShed => d.shed = true,
-            PayloadRestored => d.shed = false,
-            BusSafeEntered => d.bus_safe = true,
-            BusSafeCleared => d.bus_safe = false,
-            DischargeCapped => d.cap = r.bytes >= 1,
-            ThermalThrottled => d.hot = true,
-            ThermalRecovered => d.hot = false,
-            ThermalTripped => d.tripped = true,
-            ThermalTripCleared => d.tripped = false,
+            RecordKind::ScaleChanged => d.scale = r.bytes.min(u32::MAX as u64) as u32,
+            RecordKind::PayloadShed => d.shed = true,
+            RecordKind::PayloadRestored => d.shed = false,
+            RecordKind::BusSafeEntered => d.bus_safe = true,
+            RecordKind::BusSafeCleared => d.bus_safe = false,
+            RecordKind::DischargeCapped => d.cap = r.bytes >= 1,
+            RecordKind::ThermalThrottled => d.hot = true,
+            RecordKind::ThermalRecovered => d.hot = false,
+            RecordKind::ThermalTripped => d.tripped = true,
+            RecordKind::ThermalTripCleared => d.tripped = false,
             _ => {}
         }
     }

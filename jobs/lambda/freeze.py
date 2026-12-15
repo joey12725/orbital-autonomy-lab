@@ -7,10 +7,24 @@
 The manifest pins everything the job depends on: the git revision (and that
 the tree is clean), the lockfiles, the training config (file and canonical
 hashes, and whether the model is pinned), the dataset (dataset, split, report
-and per-file hashes) and a hash over the job code itself. `verify` recomputes
-each one and fails on any difference. On the instance there is no git
-checkout; the shipped tree carries a REVISION file written by launch.sh from
-`git archive`, and the code hash stands in for the git status check.
+and per-file hashes), Experiment F's freeze record for that dataset and a hash
+over the job code itself. `verify` recomputes each one and fails on any
+difference. On the instance there is no git checkout; the shipped tree carries
+a REVISION file written by launch.sh from `git archive`, and the code hash
+stands in for the git status check.
+
+The training corpus is Experiment F's frozen corpus: the dataset directory is
+`RUN/assembly-a/qwen` and its freeze record `RUN/freeze.json` (or the record
+named by `write --f-freeze`). A real manifest needs that record to say profile
+production, tier full, status frozen, a clean tree, every rental condition
+true and the corpus gates passed, with dataset, split and file hashes equal to
+the dataset's (ruling: "Require production status, all ten checks, matching
+build and hashes ... A successful reassembly of a development manifest cannot
+pass"). `write` refuses anything else; `verify` re-reads the record, checks its
+hash against the manifest and applies the same rules; on the instance it
+applies them to the summary the manifest recorded. The record's own `rental`
+decision stays `no-go` until the GPU host clears its `unverified` items, so it
+is recorded, not required.
 
 The config is checked with the trainer's own rules (`oal.qwen.config.validate`,
 standard library only, loaded from this tree): for a real manifest with
@@ -18,8 +32,10 @@ standard library only, loaded from this tree): for a real manifest with
 and not a branch or tag, and for a rehearsal with `for_launch=False`. A
 config the trainer would refuse is refused here, before any instance exists.
 
-A manifest written with `--rehearsal` may come from a dirty tree and an
-unpinned config. Preflight refuses it for a real launch.
+A manifest written with `--rehearsal` may come from a dirty tree, an unpinned
+config and a development corpus (or one with no F freeze record); it records
+what the corpus is and stays a rehearsal. Preflight and launch.sh refuse it for
+a real launch.
 """
 
 from __future__ import annotations
@@ -34,7 +50,19 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-SCHEMA = "oal.lambda.freeze/1"
+SCHEMA = "oal.lambda.freeze/2"
+# Experiment F's freeze record (oal.program.f_audit.FREEZE_SCHEMA; a test pins the two together,
+# as this module is standard library only and cannot import it).
+F_FREEZE_SCHEMA = "oal.f.freeze/2"
+# The machine-checked rental conditions f_audit.rental_conditions writes; each must be true.
+F_RENTAL_CONDITIONS = (
+    "production_status_frozen",
+    "all_ten_leakage_checks_pass",
+    "regeneration_1pct_passed",
+    "stochastic_probe_passed",
+    "double_assembly_identical",
+    "corpus_gates_pass",
+)
 LOCKFILES = ("python/uv.lock", "Cargo.lock", "jobs/lambda/requirements-gpu.txt")
 CODE_ROOTS = ("python/oal/qwen", "python/oal/__init__.py", "python/pyproject.toml", "jobs/lambda")
 CODE_EXCLUDE_PARTS = {"__pycache__", "frozen", "runs", ".pytest_cache"}
@@ -166,6 +194,90 @@ def dataset_entry(data: Path, root: Path) -> dict:
     }
 
 
+def default_f_freeze(data: Path) -> Path:
+    """Where Experiment F keeps the freeze record of a dataset it assembled:
+    RUN/assembly-a/qwen -> RUN/freeze.json."""
+    return data.resolve().parent.parent / "freeze.json"
+
+
+def f_freeze_summary(record: dict) -> dict:
+    """The fields of an F freeze record a launch depends on."""
+    rental = record.get("rental") or {}
+    hashes = record.get("hashes") or {}
+    git = record.get("git") or {}
+    return {
+        "schema": record.get("schema"),
+        "profile": record.get("profile"),
+        "tier": record.get("tier"),
+        "status": record.get("status"),
+        "git_revision": git.get("revision"),
+        "git_clean": git.get("clean"),
+        "rental_conditions": rental.get("conditions"),
+        "corpus_gates_pass": (rental.get("corpus_gates") or {}).get("pass"),
+        "rental_decision": rental.get("decision"),
+        "rental_unverified": rental.get("unverified"),
+        "dataset_sha256": hashes.get("dataset_sha256"),
+        "split_sha256": hashes.get("split_sha256"),
+        "qwen_files": hashes.get("qwen_files"),
+    }
+
+
+def f_freeze_problems(summary: dict | None, dataset: dict) -> list[str]:
+    """Why this F freeze record cannot back a rental of this dataset. Empty means it can."""
+    if not isinstance(summary, dict):
+        missing = "no Experiment F freeze record for this dataset"
+        return [f"{missing} (a rental trains only on F's frozen production corpus)"]
+    problems = []
+    if summary.get("schema") != F_FREEZE_SCHEMA:
+        problems.append(f"F freeze schema {summary.get('schema')!r} is not {F_FREEZE_SCHEMA}")
+    for key, want in (("profile", "production"), ("tier", "full"), ("status", "frozen")):
+        if summary.get(key) != want:
+            problems.append(f"F freeze {key} is {summary.get(key)!r}, not {want!r}")
+    if summary.get("git_clean") is not True:
+        problems.append("F freeze was not taken from a clean tree")
+    conds = summary.get("rental_conditions")
+    conds = conds if isinstance(conds, dict) else {}
+    unmet = [k for k in F_RENTAL_CONDITIONS if conds.get(k) is not True]
+    unmet += sorted(k for k, v in conds.items() if k not in F_RENTAL_CONDITIONS and v is not True)
+    if unmet:
+        problems.append(f"F freeze rental conditions not true: {', '.join(unmet)}")
+    if summary.get("corpus_gates_pass") is not True:
+        problems.append("F freeze corpus gates did not pass")
+    for key, ds_key in (
+        ("dataset_sha256", "dataset_sha256"),
+        ("split_sha256", "split_sha256"),
+        ("qwen_files", "files"),
+    ):
+        if summary.get(key) != dataset[ds_key]:
+            problems.append(f"F freeze {key} does not match the dataset")
+    return problems
+
+
+def f_freeze_entry(path: Path | None, dataset: dict, root: Path) -> dict:
+    """The manifest's record of the dataset's F freeze: where, its hash, its summary and
+    whether it backs a rental."""
+    summary, digest, problems = None, None, []
+    if path is not None and path.is_file():
+        digest = file_sha256(path)
+        try:
+            record = json.loads(path.read_text())
+        except ValueError as exc:
+            problems.append(f"F freeze record {path} unreadable: {exc}")
+        else:
+            if isinstance(record, dict):
+                summary = f_freeze_summary(record)
+            else:
+                problems.append(f"F freeze record {path} is not a JSON object")
+    problems = problems or f_freeze_problems(summary, dataset)
+    return {
+        "path": _rel(path, root) if path is not None else None,
+        "sha256": digest,
+        "summary": summary,
+        "rental_corpus": not problems,
+        "problems": problems,
+    }
+
+
 def _rel(path: Path, root: Path) -> str:
     path = path.resolve()
     try:
@@ -174,7 +286,9 @@ def _rel(path: Path, root: Path) -> str:
         return str(path)
 
 
-def write(config: Path, data: Path, out: Path, *, rehearsal: bool) -> dict:
+def write(
+    config: Path, data: Path, out: Path, *, rehearsal: bool, f_freeze: Path | None = None
+) -> dict:
     git = git_state()
     if git["dirty"] and not rehearsal:
         raise FreezeError(
@@ -190,6 +304,13 @@ def write(config: Path, data: Path, out: Path, *, rehearsal: bool) -> dict:
     errors = config_problems(json.loads(config.read_text()), for_launch=not rehearsal)
     if errors:
         raise FreezeError(f"{config} fails the trainer's validation:\n  " + "\n  ".join(errors))
+    dataset = dataset_entry(data, REPO)
+    corpus = f_freeze_entry(f_freeze or default_f_freeze(data), dataset, REPO)
+    if corpus["problems"] and not rehearsal:
+        raise FreezeError(
+            f"{data} is not a rental corpus (use --rehearsal for a mock run):\n  "
+            + "\n  ".join(corpus["problems"])
+        )
     manifest = {
         "schema": SCHEMA,
         "created_unix": round(time.time(), 3),
@@ -197,7 +318,8 @@ def write(config: Path, data: Path, out: Path, *, rehearsal: bool) -> dict:
         "git": git,
         "lockfiles": lockfile_hashes(REPO),
         "config": cfg,
-        "dataset": dataset_entry(data, REPO),
+        "dataset": dataset,
+        "f_freeze": corpus,
         "code": code_hash(REPO),
     }
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +377,7 @@ def verify(
     except (OSError, ValueError) as exc:
         problems.append(f"config unreadable: {exc}")
     data_path = data or root / m["dataset"]["path"]
+    ds = None
     try:
         ds = dataset_entry(data_path, root)
         for key in ("report_sha256", "dataset_sha256", "split_sha256", "files"):
@@ -262,6 +385,33 @@ def verify(
                 problems.append(f"dataset {key} differs")
     except (OSError, ValueError, FreezeError) as exc:
         problems.append(f"dataset: {exc}")
+    if not m["rehearsal"]:
+        problems += corpus_problems(m, root, ds, on_instance=on_instance)
+    return problems
+
+
+def corpus_problems(m: dict, root: Path, dataset: dict | None, *, on_instance: bool) -> list[str]:
+    """A real manifest's dataset must be backed by an F freeze record that allows a rental.
+    At the desk the record is re-read (and must be the one the manifest hashed); on the
+    instance, where it is not shipped, the rules are applied to the summary the manifest
+    recorded."""
+    rec = m.get("f_freeze")
+    if not isinstance(rec, dict):
+        return ["manifest records no Experiment F freeze"]
+    dataset = dataset or m["dataset"]
+    if on_instance:
+        return f_freeze_problems(rec.get("summary"), dataset)
+    path = rec.get("path")
+    if path is None:
+        return f_freeze_problems(None, dataset)
+    path = Path(path) if Path(path).is_absolute() else root / path
+    try:
+        live = f_freeze_entry(path, dataset, root)
+    except (OSError, ValueError) as exc:
+        return [f"F freeze unreadable: {exc}"]
+    problems = list(live["problems"])
+    if live["sha256"] != rec.get("sha256"):
+        problems.append("F freeze record differs from the one the manifest was written with")
     return problems
 
 
@@ -273,6 +423,11 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--data", required=True)
     w.add_argument("--out", required=True)
     w.add_argument("--rehearsal", action="store_true")
+    w.add_argument(
+        "--f-freeze",
+        default=None,
+        help="Experiment F's freeze.json for the dataset (default: two levels above --data)",
+    )
     v = sub.add_parser("verify")
     v.add_argument("--manifest", required=True)
     v.add_argument("--config", default=None)
@@ -283,11 +438,18 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         if args.cmd == "write":
-            m = write(Path(args.config), Path(args.data), Path(args.out), rehearsal=args.rehearsal)
+            m = write(
+                Path(args.config),
+                Path(args.data),
+                Path(args.out),
+                rehearsal=args.rehearsal,
+                f_freeze=Path(args.f_freeze) if args.f_freeze else None,
+            )
             print(json.dumps({"written": args.out, "revision": m["git"]["revision"],
                               "config": m["config"]["canonical_sha256"],
                               "dataset": m["dataset"]["dataset_sha256"],
                               "split": m["dataset"]["split_sha256"],
+                              "rental_corpus": m["f_freeze"]["rental_corpus"],
                               "rehearsal": m["rehearsal"]}, indent=2))  # fmt: skip
             return 0
         problems = verify(

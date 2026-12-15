@@ -12,7 +12,7 @@ parent disturbances drawn independently of policy actions.
 - `ManifestSource` turns (family, regime, parent seed) into the generated manifest through
   `oal episode`, the same generator `oal sweep` uses, with an optional disk cache keyed by the
   binary's hash and background prefetching.
-- `MixtureEnv` presents one single-slot native `oal_engine.BatchEnv` per parent as one batched
+- `MixtureEnv` presents one native `oal_engine.BatchEnv` with one manifest per slot as one batched
   environment with the `oal.env.BatchEnv` contract (rows sorted by slot, `keys[:, 0]` the slot,
   `last_applied`, outcomes only after an episode ends). Each parent's engine is seeded with the
   parent seed, exactly as `oal sweep` runs it, so a rule policy reproduces the sweep's digest.
@@ -34,7 +34,7 @@ from typing import Any
 
 import numpy as np
 
-from oal.env import BLOCKS, OBS_DTYPES, DecisionBatch, obs_shapes
+from oal.env import DecisionBatch, obs_shapes
 
 REPO = Path(__file__).resolve().parents[3]
 FAMILIES_DIR = REPO / "scenarios" / "families" / "prereg-a"
@@ -90,6 +90,12 @@ class ManifestSource:
     subprocess at a time. With `cache_dir`, manifests are also kept on disk under a directory
     named by the binary's and the families' hashes, so a manifest from another build is never
     reused. `wait_s` accumulates the time callers spent blocked on generation.
+
+    `generator="native"` (the default when the native module has it) generates in process
+    through `oal_engine.SplitFamilies`, which prints exactly the text `oal episode` prints
+    (`test_native_generator_matches_oal_episode`) without a subprocess per parent;
+    `generator="oal"` runs the binary. The binary is required either way: its hash keys the
+    cache and the run fingerprints.
     """
 
     def __init__(
@@ -98,6 +104,7 @@ class ManifestSource:
         families_dir: str | Path = FAMILIES_DIR,
         workers: int = 1,
         cache_dir: str | Path | None = None,
+        generator: str = "native",
     ):
         b = Path(oal_bin) if oal_bin is not None else find_oal_bin()
         if b is None or not b.is_file():
@@ -107,7 +114,10 @@ class ManifestSource:
             )
         self.oal_bin = b
         self.families_dir = Path(families_dir)
-        self.binary_sha256 = file_sha256(b)
+        # The build identity every runner uses (oal.program.freeze.binary_sha256).
+        from oal.program.freeze import binary_sha256
+
+        self.binary_sha256 = binary_sha256(b)
         fam = hashlib.sha256()
         for p in sorted(self.families_dir.glob("*.toml")):
             fam.update(p.name.encode() + b"\0" + p.read_bytes())
@@ -118,6 +128,17 @@ class ManifestSource:
                 Path(cache_dir) / f"{self.binary_sha256[:16]}-{self.families_sha256[:16]}"
             )
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if generator not in ("native", "oal"):
+            raise ValueError(f"generator must be 'native' or 'oal', got {generator!r}")
+        self._native = None
+        if generator == "native":
+            try:
+                import oal_engine
+            except ImportError:
+                oal_engine = None
+            if oal_engine is not None and hasattr(oal_engine, "SplitFamilies"):
+                self._native = oal_engine.SplitFamilies(str(self.families_dir))
+        self.generator = "native" if self._native is not None else "oal"
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
         self._futures: dict[tuple[str, str, int], Future] = {}
         self.wait_s = 0.0
@@ -134,6 +155,14 @@ class ManifestSource:
         if p is not None and p.is_file():
             return p.read_text()
         f, r, s = key
+        if self._native is not None:
+            text = self._native.manifest(f, r, int(s))
+            self.generated += 1
+            if p is not None:
+                tmp = p.with_suffix(f".{os.getpid()}.tmp")
+                tmp.write_text(text)
+                tmp.replace(p)
+            return text
         res = subprocess.run(
             [
                 str(self.oal_bin),
@@ -191,6 +220,12 @@ class MixtureEnv:
     same submit path. `controlled=[]` runs every episode wholly inside Rust, so `reset`
     returns an empty batch with every outcome ready. Slot i's episode is the parent
     `seeds[i]` under its keyed condition (`assign`). Each engine is seeded with the parent seed.
+
+    A wave is one native `oal_engine.BatchEnv` holding one manifest per slot, so a step is one
+    native call for every slot (validated whole before any slot advances, GIL released,
+    `step_workers` threads). Slot i runs exactly as the single slot of
+    `BatchEnv(manifest_i, 1)` would; `test_mixture_slots_match_single_slot_engines` checks
+    the scenario and chain digests per slot against that path.
     """
 
     is_mock = False
@@ -214,17 +249,13 @@ class MixtureEnv:
         self.controlled = controlled
         self.rule = rule
         self.conditions = tuple(conditions)
-        self._envs: list[Any] = [None] * self.num_episodes
-        self._rows = np.zeros(self.num_episodes, np.int64)
+        self.step_workers = max(1, int(step_workers))
+        self._env: Any = None
+        self._n_rows = 0
         self._seeds = np.zeros(self.num_episodes, np.uint64)
         self._labels: list[tuple[str, str]] = [("", "")] * self.num_episodes
         # Asset IDs of the roles in each slot's parent, from the generator's header.
         self.role_assets: list[dict[str, int]] = [{} for _ in range(self.num_episodes)]
-        self._reported = np.zeros(self.num_episodes, bool)
-        self._last_applied = np.zeros(0, np.int16)
-        self._step_pool = (
-            ThreadPoolExecutor(max_workers=int(step_workers)) if step_workers > 1 else None
-        )
         self.shapes = obs_shapes(oal_engine.shapes())
         self.feature_names = oal_engine.feature_names()
         self.schema_digest = str(oal_engine.schema_digest())
@@ -243,19 +274,28 @@ class MixtureEnv:
 
     @property
     def done(self) -> np.ndarray:
-        return np.array([e is None or bool(np.asarray(e.done).all()) for e in self._envs], bool)
+        if self._env is None:
+            return np.ones(self.num_episodes, bool)
+        return np.asarray(self._env.done, bool)
 
     @property
     def last_applied(self) -> np.ndarray:
-        return self._last_applied.copy()
+        if self._env is None:
+            return np.zeros(0, np.int16)
+        return np.asarray(self._env.last_applied, np.int16)
 
-    def _make(self, text: str):
+    @property
+    def physics_digests(self) -> list[str]:
+        """The physics digest of each slot's manifest in the current wave."""
+        return [] if self._env is None else list(self._env.physics_digests)
+
+    def _make(self, texts: list[str]):
         overrides = {"policy.default": self.rule} if self.rule else None
         controlled = self.controlled if isinstance(self.controlled, str) else list(self.controlled)
-        kwargs: dict[str, Any] = {"controlled": controlled, "workers": 1}
+        kwargs: dict[str, Any] = {"controlled": controlled, "workers": self.step_workers}
         if overrides:
             kwargs["overrides"] = overrides
-        return self._mod.BatchEnv(text, 1, **kwargs)
+        return self._mod.BatchEnv(list(texts), len(texts), **kwargs)
 
     def reset(self, seeds) -> DecisionBatch:
         seeds = np.asarray(seeds, np.uint64)
@@ -268,137 +308,67 @@ class MixtureEnv:
         w0 = self.source.wait_s
         texts = self.source.get_many(keys)
         self.timing["generate_wait"] += self.source.wait_s - w0
-        batches = []
-        for i, (text, s) in enumerate(zip(texts, seeds)):
-            t0 = time.perf_counter()
-            env = self._make(text)
-            self.timing["construct"] += time.perf_counter() - t0
-            t0 = time.perf_counter()
-            b = env.reset(np.array([s], np.uint64))
-            self.timing["engine"] += time.perf_counter() - t0
-            self._envs[i] = env
-            batches.append(b)
+        t0 = time.perf_counter()
+        self._env = None
+        env = self._make(texts)
+        self.timing["construct"] += time.perf_counter() - t0
+        t0 = time.perf_counter()
+        b = env.reset(seeds)
+        self.timing["engine"] += time.perf_counter() - t0
+        self._env = env
         self._seeds = seeds.copy()
         self._labels = specs
         self.role_assets = [manifest_roles(t).get("assets", {}) for t in texts]
-        self._reported[:] = False
-        self._last_applied = np.zeros(0, np.int16)
-        return self._concat(batches)
+        return self._emit(b)
 
     def step(self, choices) -> DecisionBatch:
         choices = np.asarray(choices, np.int16)
-        if choices.shape != (int(self._rows.sum()),):
-            raise ValueError(f"step needs {int(self._rows.sum())} choices, got {choices.shape[0]}")
-        starts = np.concatenate([[0], np.cumsum(self._rows)])
-        active = [i for i in range(self.num_episodes) if self._rows[i] > 0]
-        # Validate every slot's choices before any engine advances, as the native env does.
-        for i in active:
-            c = choices[starts[i] : starts[i + 1]].astype(np.int64)
-            valid = self._valid[starts[i] : starts[i + 1]]
-            bad = (c < -1) | (c >= valid.shape[1])
-            pick = np.flatnonzero((c >= 0) & ~bad)
-            bad[pick] |= ~valid[pick, c[pick]]
-            if bad.any():
-                raise ValueError(f"invalid choice for slot {i}: {c[bad].tolist()}")
-
-        def run(i):
-            return self._envs[i].step(choices[starts[i] : starts[i + 1]])
-
+        if choices.shape != (self._n_rows,):
+            raise ValueError(f"step needs {self._n_rows} choices, got {choices.shape[0]}")
         t0 = time.perf_counter()
-        if self._step_pool is not None and len(active) > 1:
-            stepped = dict(zip(active, self._step_pool.map(run, active)))
-        else:
-            stepped = {i: run(i) for i in active}
+        b = self._env.step(choices)
         self.timing["engine"] += time.perf_counter() - t0
-        self._last_applied = (
-            np.concatenate([np.asarray(self._envs[i].last_applied, np.int16) for i in active])
-            if active
-            else np.zeros(0, np.int16)
-        )
-        batches = [
-            stepped[i] if i in stepped else _EmptyRows(self.shapes)
-            for i in range(self.num_episodes)
-        ]
-        return self._concat(batches)
+        return self._emit(b)
 
-    def _concat(self, batches) -> DecisionBatch:
-        parts = []
-        for i, b in enumerate(batches):
-            d = DecisionBatch.coerce(b)
-            self._rows[i] = len(d)
-            if len(d):
-                keys = d.keys.copy()
-                keys[:, 0] = i
-                d = DecisionBatch(
-                    keys=keys,
-                    self_job=d.self_job,
-                    peers=d.peers,
-                    history=d.history,
-                    candidates=d.candidates,
-                    valid=d.valid,
-                    time_us=d.time_us,
-                )
-                parts.append(d)
-        if not parts:
-            out = DecisionBatch.empty(self.shapes)
-        else:
-            out = DecisionBatch(
-                **{k: np.concatenate([getattr(p, k) for p in parts]) for k in BLOCKS},
-                time_us=np.concatenate([p.time_us for p in parts]),
-            )
-        self._valid = out.valid
+    def _emit(self, b) -> DecisionBatch:
+        out = DecisionBatch.coerce(b)
+        self._n_rows = len(out)
         return out
 
     def outcomes(self) -> dict[str, Any]:
         """Rows for episodes that ended since the last call, with the slot as `episode` and
         the parent's condition (`family`, `regime`, `condition`) attached."""
+        if self._env is None:
+            return {}
+        out = dict(self._env.outcomes())
+        if not out or len(out["episode"]) == 0:
+            return {}
         rows: list[dict[str, Any]] = []
-        for i, env in enumerate(self._envs):
-            if env is None or self._reported[i] or not bool(np.asarray(env.done).all()):
-                continue
-            out = dict(env.outcomes())
-            if not out or len(out["episode"]) == 0:
-                continue
-            self._reported[i] = True
-            row = {k: v[0] for k, v in out.items()}
+        for j, slot in enumerate(np.asarray(out["episode"]).tolist()):
+            i = int(slot)
+            row = {k: v[j] for k, v in out.items()}
             row["episode"] = i
             row["seed"] = int(self._seeds[i])
             f, r = self._labels[i]
             row["family"], row["regime"] = f, r
             row["condition"] = condition_label(f, r)
             rows.append(row)
-        if not rows:
-            return {}
         return {k: [r[k] for r in rows] for k in rows[0]}
 
     def rule_choices(self, name: str | None = None) -> np.ndarray:
         """What a rule policy chooses on each row of the current batch."""
-        parts = [
-            np.asarray(self._envs[i].rule_choices(name), np.int16)
-            for i in range(self.num_episodes)
-            if self._rows[i] > 0
-        ]
-        return np.concatenate(parts) if parts else np.zeros(0, np.int16)
+        if self._env is None:
+            return np.zeros(0, np.int16)
+        return np.asarray(self._env.rule_choices(name), np.int16)
 
     def records_json(self, rows=None) -> list[str]:
-        out: list[str] = []
-        for i in range(self.num_episodes):
-            if self._rows[i] > 0:
-                out.extend(self._envs[i].records_json(None))
+        if self._env is None:
+            return []
+        out = list(self._env.records_json(None))
         return out if rows is None else [out[int(r)] for r in rows]
 
     def close(self) -> None:
-        if self._step_pool is not None:
-            self._step_pool.shutdown(wait=False)
-
-
-class _EmptyRows:
-    """Zero rows in the layout, for a slot that has ended."""
-
-    def __init__(self, shapes):
-        for k in BLOCKS:
-            setattr(self, k, np.zeros((0, *shapes[k]), OBS_DTYPES[k]))
-        self.time_us = np.zeros(0, np.int64)
+        self._env = None
 
 
 def manifest_roles(text: str) -> dict[str, Any]:

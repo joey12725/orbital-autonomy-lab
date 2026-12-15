@@ -18,6 +18,15 @@ Prerequisites are in the [README quick start](README.md#quick-start): Rust 1.85 
 
 In a second checkout that has no `python/.venv`, point the gate at an existing interpreter with `OAL_PYTHON=/path/to/python ./check.sh`. The header of `check.sh` explains what it then builds and where.
 
+The gate and the experiment runners build the same way: `program_cargo_env` in [experiments/program/common.sh](experiments/program/common.sh) sets RUSTFLAGS and CFLAGS (path remapping of the checkout, the target directory and the cargo home) for every cargo and maturin step. A build is identified by the SHA-256 of its binaries and of the native extension, and with those flags the same commit gives the same bytes wherever it is checked out. To build the release binaries by hand the same way:
+
+```sh
+source experiments/program/common.sh && program_cargo_env
+cargo build --release -p oal-cli --bins
+```
+
+A plain `cargo build` works too, but its binaries carry the checkout's path and are not the ones a frozen file pins. Shipped code must not compile a build path in (`env!("CARGO_MANIFEST_DIR")`, `file!()` of an absolute path): the binaries find `scenarios/` and `experiments/` at run time (`oal_scenario::repo_dir`, `OAL_REPO`). Tests may use `CARGO_MANIFEST_DIR`.
+
 ## What a change must keep
 
 The engine's contracts are in [crates/README.md](crates/README.md). Read "Time, identity and randomness", "Event order", "The decision boundary" and "Invariants the suite enforces" before changing anything under `crates/`. In short:

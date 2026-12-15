@@ -22,8 +22,6 @@ from oal.ranker.demonstrations import (
     validate_fork,
 )
 
-DATA = Path(__file__).parent / "data" / "f_judgment"
-
 
 def cand(i, share, receipt=(0, 0, 0, 0), trouble=(0, 0, 0, 0), violation=(0, 0, 0, 0), b=0):
     c = {
@@ -187,39 +185,89 @@ def test_the_hardware_family_is_a3_with_only_the_declared_hardware_shift():
     assert fleet["population"] == 2000 and [t["name"] for t in fleet["types"]] == ["compute"]
 
 
-def _judgment_config(tmp_path: Path) -> Path:
+def _config_variant(tmp_path: Path, name: str, old: str, new: str) -> Path:
     text = F.CONFIG.read_text()
-    text = text.replace(
-        'families_glob = "scenarios/families/prereg-c*.toml"',
-        f'families_glob = "{DATA}/prereg-c*.toml"',
-    )
-    text = text.replace(
-        'rstar_age_file = "frozen/rstar_age.json"', f'rstar_age_file = "{DATA}/rstar_age.json"'
-    )
-    p = tmp_path / "f_corpus.toml"
-    p.write_text(text)
+    assert text.count(old) == 1, old
+    p = tmp_path / name
+    p.write_text(text.replace(old, new))
     return p
 
 
+# Experiment C's eight cells and their section 4 weights (accurate fresh 0.225, inaccurate
+# fresh 0.025, stale 0.125), in the generator's canonical order.
+SECTION_4_CELLS = [
+    ("age2-adv_empty-act_empty", 0.225),
+    ("age2-adv_empty-act_busy", 0.025),
+    ("age2-adv_busy-act_empty", 0.025),
+    ("age2-adv_busy-act_busy", 0.225),
+    ("age90-adv_empty-act_empty", 0.125),
+    ("age90-adv_empty-act_busy", 0.125),
+    ("age90-adv_busy-act_empty", 0.125),
+    ("age90-adv_busy-act_busy", 0.125),
+]
+
+
 def test_the_judgment_stratum_waits_for_its_family_and_rule(tmp_path):
+    """Unavailable while no family file matches or R*_age is not frozen; with Experiment C's
+    family and the frozen R*_age in the tree it is available, decided by R*_age."""
+    glob = 'families_glob = "scenarios/families/prereg-c*.toml"'
+    p = _config_variant(tmp_path, "a.toml", glob, glob.replace("prereg-c", "no-such-family"))
+    j = F.stratum(F.load_config(p), "judgment")
+    assert not j["_available"] and "no-such-family" in j["_reason"]
+    age = 'rstar_age_file = "frozen/rstar_age.json"'
+    p = _config_variant(tmp_path, "b.toml", age, 'rstar_age_file = "frozen/nope.json"')
+    j = F.stratum(F.load_config(p), "judgment")
+    assert not j["_available"] and "R*_age" in j["_reason"]
     cfg = F.load_config()
     j = F.stratum(cfg, "judgment")
-    assert not j["_available"] and "prereg-c" in j["_reason"]
-    # Family present, R*_age missing: still unavailable.
-    text = _judgment_config(tmp_path).read_text().replace(f"{DATA}/rstar_age.json", "nope.json")
-    (tmp_path / "g.toml").write_text(text)
-    j = F.stratum(F.load_config(tmp_path / "g.toml"), "judgment")
-    assert not j["_available"] and "R*_age" in j["_reason"]
-    cfg = F.load_config(_judgment_config(tmp_path))
-    j = F.stratum(cfg, "judgment")
-    assert j["_available"] and j["_rule"] == "greedy_pull"
-    assert [f["name"] for f in j["_families"]] == ["prereg_c_standin"]
+    frozen = json.loads((F.PROGRAM / "frozen/rstar_age.json").read_text())["rstar_age"]
+    assert j["_available"] and j["_rule"] == frozen
+    assert [f["name"] for f in j["_families"]] == ["prereg-c-judgment"]
     a = next(
         F.assign(cfg, str(p))
         for p in range(1000, 2000)
         if F.assign(cfg, str(p)).stratum == "judgment"
     )
-    assert a.available and a.family == "prereg_c_standin" and a.split == split_of(a.parent)
+    assert a.available and a.family == "prereg-c-judgment" and a.split == split_of(a.parent)
+    assert a.regime in dict(SECTION_4_CELLS)
+
+
+def test_the_judgment_regimes_are_the_eight_cells_with_the_section_4_weights():
+    """The judgment mixture is the protocol's (section 4), not a regime table: one of the eight
+    matched cells, a keyed draw of the parent with the cell weights."""
+    cfg = F.load_config()
+    j = F.stratum(cfg, "judgment")
+    doc = tomllib.loads(Path(j["_families"][0]["file"]).read_text())
+    assert F.is_judgment(doc) and "regimes" not in doc
+    cells = F.judgment_cells(doc)
+    assert [c for c, _ in cells] == [c for c, _ in SECTION_4_CELLS]
+    assert [w for _, w in cells] == pytest.approx([w for _, w in SECTION_4_CELLS], abs=1e-12)
+    # The frozen R*_age refit scored exactly these cells.
+    refit = json.loads((F.PROGRAM / "frozen/rstar_age.json").read_text())
+    grid = next(iter(refit["comparison"]["grid"].values()))
+    assert set(grid["per_cell_mean"]) == set(dict(cells))
+    seen, n = Counter(), 0
+    for p in range(40000):
+        a = F.assign(cfg, f"x{p}")
+        if a.stratum == "judgment":
+            assert a.regime == F.assign(cfg, f"x{p}", {}).regime  # keyed on the parent only
+            seen[a.regime] += 1
+            n += 1
+    for cell, w in SECTION_4_CELLS:
+        assert abs(seen[cell] / n - w) < 0.012, (cell, seen[cell] / n)
+
+
+def test_the_judgment_stratum_refuses_a_binary_built_for_another_rstar():
+    """oal-judgment's construction and continuations are built for one R*; the corpus run
+    refuses rather than label with another."""
+    _need_native()
+    if not F.judgment_binary(F.oal_binary()).exists():
+        pytest.skip("oal-judgment not built")
+    cfg = F.load_config()
+    F.check_judgment_binary(cfg, F.oal_binary())
+    cfg["_rules"] = cfg["_rules"] | {"rstar": "greedy_pull"}
+    with pytest.raises(SystemExit, match="judgment"):
+        F.check_judgment_binary(cfg, F.oal_binary())
 
 
 # ----------------------------------------------------------------------------
@@ -268,7 +316,15 @@ def test_small_native_corpus_run(corpus):
     assert max(per_parent.values()) <= 4
     idx = [e["index"] for e in ledger if e["kind"] == "parent"]
     assert idx == sorted(idx) and len(idx) == info["parents_considered"]
-    assert info["shortfall"]["train/judgment"]["accepted"] == 0  # an unavailable stratum
+    # Experiment C's family is in the tree: the judgment stratum takes one row per parent, at
+    # E's focal decision.
+    assert info["strata"]["judgment"]["available"]
+    judgment = [r for r in rows if r["family"] == "prereg-c-judgment"]
+    assert judgment and all(per_parent[r["parent"]] == 1 for r in judgment)
+    assert all(r["local"]["trigger"] == "release" for r in judgment)
+    assert all(r["fork"]["audit"]["role"] == "E" for r in judgment)
+    train = sum(r["fork"]["audit"]["split"] == "train" for r in judgment)
+    assert info["shortfall"]["train/judgment"]["accepted"] == train
 
 
 def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
@@ -321,7 +377,7 @@ def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(cor
     rows = f_score.load_rows(out)
     test = [r for r in rows if r.split == "test"]
     assert test
-    oracle = {r.example_id: [r.target] for r in rows}
+    oracle = {r.example_id: {0: r.target} for r in rows}
     a = f_score.score_answers(out, oracle, "oracle", cfg)
     b = f_score.score_answers(out, oracle, "oracle", cfg)
     assert a["decisive_test_advantage"] == b["decisive_test_advantage"]
@@ -330,8 +386,8 @@ def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(cor
     assert t["share_regret"] <= a["table"]["test"]["all"]["rule"]["share_regret"] + 1e-12
     assert not any("missing" in x or "regret is higher" in x for x in a["reasons"])
     broken = dict(oracle)
-    broken[test[0].example_id] = [None]
-    broken[test[-1].example_id] = [max(test[-1].menu) + 7]
+    broken[test[0].example_id] = {0: None}
+    broken[test[-1].example_id] = {0: max(test[-1].menu) + 7}
     c = f_score.score_answers(out, broken, "broken", cfg)
     assert not c["better_than_rule_on_decisive_offline_test_choices"]
     assert any("missing or invalid" in x for x in c["reasons"])
@@ -400,12 +456,21 @@ def test_check_2_follows_individual_continuations_and_check_9_weights(corpus):
     assert checks[9] == "fail" and checks[4] == "fail"
 
 
-def test_the_judgment_path_with_a_stand_in_family(tmp_path):
-    """The builder takes a judgment family and R*_age the moment they exist: one focal decision
-    per parent, of the focal role, decided by R*_age in behaviour and as r, R* elsewhere."""
+def test_the_judgment_stratum_labels_experiment_cs_focal_decision(tmp_path):
+    """One decision per judgment parent: E's decision on the focal job at its release (T =
+    decision_s), on the four-way menu, decided by R*_age in behaviour and as r, R* elsewhere.
+    Its fork-v1 continuations score what oal-judgment scores for the same parent and cell."""
+    import subprocess
+
     _need_native()
-    cfg = F.load_config(_judgment_config(tmp_path))
-    parents = [p for p in range(1000, 1060) if F.assign(cfg, str(p)).stratum == "judgment"][:3]
+    jb = F.judgment_binary(F.oal_binary())
+    if not jb.exists():
+        pytest.skip("oal-judgment not built")
+    cfg = F.load_config()
+    st = F.stratum(cfg, "judgment")
+    family = st["_families"][0]["file"]
+    fam = tomllib.loads(Path(family).read_text())
+    parents = [p for p in range(1000, 1100) if F.assign(cfg, str(p)).stratum == "judgment"][:3]
     assert parents
     tasks = []
     for p in parents:
@@ -427,17 +492,30 @@ def test_the_judgment_path_with_a_stand_in_family(tmp_path):
             }
             | F.stratum_task(cfg, a)
         )
-    rows = [r for t in tasks for r in F._process_parent(t)["rows"]]
-    assert rows
+    (tmp_path / "items").write_text("".join(f"{t['seed']} {t['regime']}\n" for t in tasks))
+    cmd = [str(jb), "rows", "--rstar", cfg["_rules"]["rstar"], "--items", str(tmp_path / "items")]
+    cmd += ["--salts", "1,2,3,4", "--rule", st["_rule"], "--family", family]
+    subprocess.run([*cmd, "--out", str(tmp_path / "rows.jsonl")], check=True, capture_output=True)
+    native = {
+        int(j["parent"]): j
+        for j in map(json.loads, (tmp_path / "rows.jsonl").read_text().splitlines())
+    }
     for t in tasks:
-        assert sum(r["row"]["parent"] == t["parent"] for r in rows) <= 1  # one focal decision
-    for r in rows:
-        fork = r["row"]["fork"]
-        assert fork["focal_rule"] == "rstar_age" and fork["focal_rule_spec"] == "greedy_pull"
-        assert (
-            fork["rule"] == cfg["_rules"]["rstar"]
-            and fork["continuation"] == f"rule/{fork['rule']}"
-        )
-        assert fork["audit"]["role"] == "E" and r["row"]["local"]["trigger"] != "advert"
-        assert r["status"] in ("ok", "oversize", "not_applied")
-    assert {r["row"]["family"] for r in rows} == {"prereg_c_standin"}
+        res = F._process_parent(t)
+        assert res["status"] == "processed" and len(res["rows"]) == 1, res.get("reason")
+        row = res["rows"][0]["row"]
+        fork, local = row["fork"], row["local"]
+        assert row["family"] == "prereg-c-judgment" and row["regime"] == t["regime"]
+        assert fork["audit"]["role"] == "E" and local["trigger"] == "release"
+        assert local["now"] == fam["timeline"]["decision_s"] * 1_000_000
+        menu = [c["action"] for c in local["candidates"]]
+        assert menu[0] == "run_local" and menu[-1] == "defer" and len(menu) == 4
+        assert fork["focal_rule"] == "rstar_age" and fork["focal_rule_spec"] == st["_rule"]
+        assert fork["rule"] == cfg["_rules"]["rstar"]
+        assert fork["continuation"] == f"rule/{fork['rule']}"
+        j = native[t["seed"]]
+        assert j["cell"] == t["regime"] and j["focal"]["time_us"] == local["now"]
+        assert fork["rule_action"] == j["rules"][st["_rule"]]
+        for c in fork["candidates"]:
+            outs = sorted(j["outcomes"][str(c["id"])], key=lambda o: o["salt"])
+            assert c["share"] == pytest.approx([o["share"] for o in outs], abs=1e-12), c["id"]

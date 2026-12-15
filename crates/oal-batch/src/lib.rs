@@ -18,6 +18,7 @@
 //! has advanced; [`BatchEnv::reset_episodes`] reuses the slot. No known input makes the engine
 //! panic; the isolation is defence in depth.
 
+pub mod generate;
 pub mod layout;
 pub mod outcome;
 
@@ -103,6 +104,39 @@ struct Shared {
 }
 
 impl Shared {
+    /// Checks that every listed role exists and every rule policy the manifest names is known.
+    fn new(loaded: Loaded, controlled: Controlled) -> Result<Shared, BatchError> {
+        let roles: BTreeMap<AssetId, String> = loaded
+            .scenario
+            .nodes
+            .iter()
+            .map(|n| (n.asset, n.role.clone()))
+            .collect();
+        if let Controlled::Roles(set) = &controlled {
+            let known: BTreeSet<&String> = roles.values().collect();
+            let unknown: Vec<&String> = set.iter().filter(|r| !known.contains(r)).collect();
+            if !unknown.is_empty() {
+                return Err(BatchError::Invalid(format!(
+                    "unknown roles {unknown:?}; the manifest has {known:?}"
+                )));
+            }
+        }
+        for role in roles.values() {
+            let name = loaded.policy.for_role(role);
+            if oal_policy::by_name(name).is_none() {
+                return Err(BatchError::Invalid(format!(
+                    "rule policy `{name}` for role {role} is not one of {:?}",
+                    oal_policy::NAMES
+                )));
+            }
+        }
+        Ok(Shared {
+            loaded,
+            controlled,
+            roles,
+        })
+    }
+
     fn is_controlled(&self, node: AssetId) -> bool {
         match &self.controlled {
             Controlled::All => true,
@@ -212,7 +246,7 @@ impl Slot {
         self.advance(sh)?;
         let e = self.engine.as_ref().expect("engine present");
         let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
-        for r in &e.ledger().records()[mark..] {
+        for r in e.ledger().records().slice(mark..) {
             if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
                 (r.kind, r.subject, r.actor)
             {
@@ -268,14 +302,30 @@ fn guarded<F: FnOnce() -> Result<(), String>>(f: F) -> Result<(), String> {
     }
 }
 
-/// A batch of independent episodes of one manifest.
+/// The manifest facts of slot `i`: one entry serves every slot, or there is one per slot.
+fn shared_of(shared: &[Shared], i: usize) -> &Shared {
+    if shared.len() == 1 {
+        &shared[0]
+    } else {
+        &shared[i]
+    }
+}
+
+/// A batch of independent episodes of one manifest, or of one manifest per slot
+/// ([`BatchEnv::new_mixed`]).
 pub struct BatchEnv {
-    shared: Shared,
+    /// One entry that serves every slot, or exactly one entry per slot.
+    shared: Vec<Shared>,
     slots: Vec<Slot>,
     pool: rayon::ThreadPool,
     /// Rows changed since the last batch was emitted (after `restore`); `step` refuses.
     stale: bool,
     last_applied: Vec<i16>,
+    /// The last blob `restore` parsed and the engine it gave, untouched since. Invariant:
+    /// `Engine::restore` is a pure function of the blob's bytes and a clone of an engine
+    /// continues exactly as the original, so restoring the same bytes again may clone this
+    /// engine instead of parsing (a fork loop restores one blob into many slots).
+    restored: Option<(Vec<u8>, Engine)>,
 }
 
 impl BatchEnv {
@@ -286,6 +336,29 @@ impl BatchEnv {
         controlled: Controlled,
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
+        Self::check_count(num_episodes)?;
+        let shared = vec![Shared::new(loaded, controlled)?];
+        Self::with_shared(shared, num_episodes, workers)
+    }
+
+    /// One slot per manifest: slot `i` runs `loaded[i]`. Every slot behaves exactly as the
+    /// single slot of `BatchEnv::new(loaded[i], 1, ..)` reset with the same seed, except that
+    /// its decision keys and outcome carry episode `i` (as any slot `i` of `new` does).
+    pub fn new_mixed(
+        loaded: Vec<Loaded>,
+        controlled: Controlled,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
+        let n = loaded.len();
+        Self::check_count(n)?;
+        let shared = loaded
+            .into_iter()
+            .map(|l| Shared::new(l, controlled.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::with_shared(shared, n, workers)
+    }
+
+    fn check_count(num_episodes: usize) -> Result<(), BatchError> {
         if num_episodes == 0 {
             return Err(BatchError::Invalid("num_episodes must be positive".into()));
         }
@@ -294,45 +367,26 @@ impl BatchEnv {
                 "num_episodes must fit in 32 bits".into(),
             ));
         }
-        let roles: BTreeMap<AssetId, String> = loaded
-            .scenario
-            .nodes
-            .iter()
-            .map(|n| (n.asset, n.role.clone()))
-            .collect();
-        if let Controlled::Roles(set) = &controlled {
-            let known: BTreeSet<&String> = roles.values().collect();
-            let unknown: Vec<&String> = set.iter().filter(|r| !known.contains(r)).collect();
-            if !unknown.is_empty() {
-                return Err(BatchError::Invalid(format!(
-                    "unknown roles {unknown:?}; the manifest has {known:?}"
-                )));
-            }
-        }
-        for role in roles.values() {
-            let name = loaded.policy.for_role(role);
-            if oal_policy::by_name(name).is_none() {
-                return Err(BatchError::Invalid(format!(
-                    "rule policy `{name}` for role {role} is not one of {:?}",
-                    oal_policy::NAMES
-                )));
-            }
-        }
+        Ok(())
+    }
+
+    fn with_shared(
+        shared: Vec<Shared>,
+        num_episodes: usize,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|i| format!("oal-batch-{i}"))
             .build()
             .map_err(|e| BatchError::Invalid(e.to_string()))?;
         Ok(BatchEnv {
-            shared: Shared {
-                loaded,
-                controlled,
-                roles,
-            },
+            shared,
             slots: (0..num_episodes).map(|_| Slot::default()).collect(),
             pool,
             stale: false,
             last_applied: Vec::new(),
+            restored: None,
         })
     }
 
@@ -345,9 +399,14 @@ impl BatchEnv {
         self.pool.current_num_threads()
     }
 
-    /// The resolved manifest.
+    /// The resolved manifest (slot 0's when each slot has its own: see [`BatchEnv::loaded_of`]).
     pub fn loaded(&self) -> &Loaded {
-        &self.shared.loaded
+        &self.shared[0].loaded
+    }
+
+    /// The resolved manifest of one slot.
+    pub fn loaded_of(&self, episode: usize) -> Option<&Loaded> {
+        (episode < self.slots.len()).then(|| &shared_of(&self.shared, episode).loaded)
     }
 
     /// Per slot: no engine yet, ended, or failed.
@@ -437,6 +496,7 @@ impl BatchEnv {
                 .filter_map(|(i, slot)| {
                     let seed = *plan.get(&i)?;
                     *slot = Slot::default();
+                    let sh = shared_of(sh, i);
                     let r = guarded(|| {
                         let mut e = Engine::new(&sh.loaded.scenario, seed, Capture::Off)
                             .map_err(|x| x.to_string())?;
@@ -542,7 +602,7 @@ impl BatchEnv {
                         return None;
                     }
                     let n = slot.rows.len();
-                    guarded(|| slot.step(ch, sh)).err().map(|m| {
+                    guarded(|| slot.step(ch, shared_of(sh, i))).err().map(|m| {
                         slot.fail(m.clone(), n);
                         (i, m)
                     })
@@ -606,11 +666,12 @@ impl BatchEnv {
         Ok(self
             .slots
             .iter()
-            .flat_map(Slot::requests)
-            .map(|r| {
+            .enumerate()
+            .flat_map(|(i, s)| s.requests().map(move |r| (i, r)))
+            .map(|(i, r)| {
                 let mut p = match name {
                     Some(n) => oal_policy::by_name(n).expect("checked"),
-                    None => self.shared.rule_for(r.key.node),
+                    None => shared_of(&self.shared, i).rule_for(r.key.node),
                 };
                 p.decide(&r.record).candidate.map_or(ABSTAIN, i16::from)
             })
@@ -632,8 +693,15 @@ impl BatchEnv {
     /// changes, so call [`BatchEnv::observe`] before the next `step`.
     pub fn restore(&mut self, episode: usize, blob: &[u8]) -> Result<(), BatchError> {
         self.check_slot(episode)?;
-        let mut e = Engine::restore(&Snapshot(blob.to_vec()))
-            .map_err(|x| BatchError::Invalid(x.to_string()))?;
+        let mut e = match &self.restored {
+            Some((bytes, cached)) if bytes.as_slice() == blob => cached.clone(),
+            _ => {
+                let snap = Snapshot(blob.to_vec());
+                let e = Engine::restore(&snap).map_err(|x| BatchError::Invalid(x.to_string()))?;
+                self.restored = Some((snap.0, e.clone()));
+                e
+            }
+        };
         e.set_episode(episode as u32);
         let reported = e.is_terminal();
         let slot = &mut self.slots[episode];
@@ -643,7 +711,7 @@ impl BatchEnv {
             ..Slot::default()
         };
         self.stale = true;
-        let sh = &self.shared;
+        let sh = shared_of(&self.shared, episode);
         if let Err(m) = guarded(|| slot.advance(sh).map(|_| ())) {
             slot.fail(m.clone(), 0);
             return Err(BatchError::Episodes(vec![(episode, m)]));
@@ -655,5 +723,75 @@ impl BatchEnv {
     pub fn reseed_future(&mut self, episode: usize, salt: u64) -> Result<(), BatchError> {
         self.engine_mut(episode)?.reseed_future(salt);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layout::KEY_WIDTH;
+
+    fn load(name: &str) -> Loaded {
+        let p = oal_scenario::scenarios_dir().join(name);
+        load_manifest::<&str>(p.to_str().expect("utf-8 path"), &[]).expect("manifest loads")
+    }
+
+    /// Runs every slot to its end and returns the outcomes. Each row's choice depends on the
+    /// row alone (the manifest rule's choice, or an abstention on odd sequence numbers), so
+    /// a slot gets the same choices in any batch.
+    fn run(env: &mut BatchEnv, seeds: &[u64]) -> Vec<EpisodeOutcome> {
+        let mut b = env.reset(seeds).expect("reset");
+        while b.rows > 0 {
+            let rule = env.rule_choices(None).expect("rule");
+            let choices: Vec<i16> = (0..b.rows)
+                .map(|j| {
+                    let seq = b.keys[j * KEY_WIDTH + 2];
+                    if seq % 2 == 1 {
+                        ABSTAIN
+                    } else {
+                        rule[j]
+                    }
+                })
+                .collect();
+            b = env.step(&choices).expect("step");
+        }
+        env.outcomes()
+    }
+
+    #[test]
+    fn a_mixed_slot_runs_as_the_single_slot_of_its_own_manifest() {
+        let names = [
+            "split24.toml",
+            "job42.toml",
+            "split24.toml",
+            "eclipse-reserve.toml",
+        ];
+        let seeds = [3u64, 5, 7, 11];
+        for controlled in [Controlled::All, Controlled::Roles(BTreeSet::new())] {
+            let loaded: Vec<Loaded> = names.iter().map(|n| load(n)).collect();
+            let mut mixed = BatchEnv::new_mixed(loaded, controlled.clone(), 2).expect("mixed");
+            let got = run(&mut mixed, &seeds);
+            assert_eq!(got.len(), names.len());
+            for (i, (n, s)) in names.iter().zip(seeds).enumerate() {
+                let one_loaded = load(n);
+                assert_eq!(
+                    mixed.loaded_of(i).expect("slot").digests.physics,
+                    one_loaded.digests.physics
+                );
+                let mut one = BatchEnv::new(one_loaded, 1, controlled.clone(), 1).expect("one");
+                let want = run(&mut one, &[s]);
+                assert_eq!(got[i].episode, i);
+                assert_eq!(got[i].seed, s);
+                assert_eq!(got[i].digest, want[0].digest, "{n} seed {s}");
+                assert_eq!(got[i].decisions, want[0].decisions);
+                assert_eq!(got[i].split_share.to_bits(), want[0].split_share.to_bits());
+            }
+        }
+        assert!(mixed_refuses_unknown_roles());
+    }
+
+    fn mixed_refuses_unknown_roles() -> bool {
+        let set: BTreeSet<String> = ["no-such-role".to_string()].into();
+        BatchEnv::new_mixed(vec![load("split24.toml")], Controlled::Roles(set), 1).is_err()
     }
 }

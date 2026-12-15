@@ -29,6 +29,7 @@ use std::process::ExitCode;
 
 mod gaps;
 mod parents;
+mod provenance;
 mod scale;
 mod sweep;
 

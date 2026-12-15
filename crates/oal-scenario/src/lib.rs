@@ -34,6 +34,7 @@ pub mod energy;
 pub mod families;
 pub mod geometry;
 pub mod incident_gen;
+pub mod judgment_gen;
 pub mod knowledge;
 pub mod mission_gen;
 mod ops;
@@ -483,6 +484,9 @@ struct ScenarioBlock {
     jobs: Vec<JobGroup>,
     #[serde(default)]
     forecasts: Vec<ForecastBlock>,
+    /// Adverts held at the epoch, sampled at `sampled_s` (zero or negative).
+    #[serde(default)]
+    epoch_adverts: Vec<EpochAdvertBlock>,
     #[serde(default)]
     private: PrivateBlock,
     #[serde(default)]
@@ -580,6 +584,14 @@ struct ForecastBlock {
     rate: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EpochAdvertBlock {
+    sender: String,
+    to: String,
+    sampled_s: Secs,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrivateBlock {
@@ -616,6 +628,9 @@ struct InjectionBlock {
     attempt_ordinal: Option<u16>,
     #[serde(default)]
     nth: u32,
+    /// For a receipt: `input` or `result`, the custody it acknowledges. Named, it covers every
+    /// attempt and occurrence (see `oal_core::MsgIdent::custody`).
+    custody: Option<String>,
     effect: String,
     delay_s: Option<Secs>,
     probability_ppm: Option<u32>,
@@ -919,6 +934,13 @@ fn build(
             rate: f.rate,
         });
     }
+    for a in &sb.epoch_adverts {
+        sc.epoch_adverts.push(oal_core::EpochAdvert {
+            sender: role(&a.sender)?,
+            to: role(&a.to)?,
+            sampled: a.sampled_s.time(),
+        });
+    }
     let d = ProtocolParams::default();
     let p = &sb.protocol;
     sc.protocol = ProtocolParams {
@@ -996,6 +1018,12 @@ fn build(
                 ))
             }
         };
+        let custody = match i.custody.as_deref() {
+            None => None,
+            Some("input") => Some(oal_core::message::CustodyKind::Input),
+            Some("result") => Some(oal_core::message::CustodyKind::Result),
+            Some(x) => return Err(format!("injection custody `{x}` is not input or result")),
+        };
         private.injections.push(Injection {
             sender: role(&i.sender)?,
             ident: MsgIdent {
@@ -1004,6 +1032,7 @@ fn build(
                 job: i.job.map(JobId),
                 attempt,
                 nth: i.nth,
+                custody,
             },
             effect,
             probability_ppm: i.probability_ppm.unwrap_or(PPM),
@@ -1040,14 +1069,77 @@ fn build(
     Ok(sc)
 }
 
-/// The repository's `scenarios/` directory.
+/// The repository checkout whose `scenarios/` and `experiments/` files this process reads,
+/// found at run time so that no build path is compiled into a binary: a build is identified by
+/// the SHA-256 of its bytes, which must not depend on where the checkout is (docs/amendments.md,
+/// amendment 1). `OAL_REPO` when set (the experiment runners and the Python package set it to
+/// their own checkout); otherwise the nearest ancestor of the current directory, then of the
+/// running executable, that holds `scenarios/` beside a `Cargo.toml`; otherwise the current
+/// directory.
+pub fn repo_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    find_repo(
+        std::env::var_os("OAL_REPO"),
+        &[std::env::current_dir().ok(), exe_dir],
+    )
+}
+
+/// [`repo_dir`] given the `OAL_REPO` value and the directories to search up from.
+fn find_repo(given: Option<std::ffi::OsString>, starts: &[Option<PathBuf>]) -> PathBuf {
+    if let Some(d) = given.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    starts
+        .iter()
+        .flatten()
+        .find_map(|start| {
+            start
+                .ancestors()
+                .find(|d| d.join("Cargo.toml").is_file() && d.join("scenarios").is_dir())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The repository's `scenarios/` directory (of [`repo_dir`]).
 pub fn scenarios_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios")
+    repo_dir().join("scenarios")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checkout is found at run time: `OAL_REPO` first, then the nearest ancestor of each
+    /// start directory in turn that holds `scenarios/` beside a `Cargo.toml` (a crate directory
+    /// without `scenarios/` is passed over), then the current directory.
+    #[test]
+    fn the_checkout_is_found_at_run_time_not_compiled_in() {
+        let base = std::env::temp_dir().join(format!("oal-find-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("a");
+        let crate_dir = a.join("crates").join("x");
+        std::fs::create_dir_all(a.join("scenarios")).unwrap();
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(a.join("Cargo.toml"), "").unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
+        // No checkout above it. Not under the temporary directory: the gate's default is inside
+        // the checkout's own target/, where the search rightly finds the checkout.
+        let b = PathBuf::from("/oal-no-such-directory/elsewhere/deeper");
+        let some = |p: &Path| Some(p.to_path_buf());
+        assert_eq!(find_repo(None, &[some(&crate_dir.join("src"))]), a);
+        assert_eq!(find_repo(None, &[some(&b), some(&crate_dir)]), a);
+        assert_eq!(find_repo(None, &[some(&b), None]), PathBuf::from("."));
+        let given = Some(std::ffi::OsString::from("/given/checkout"));
+        assert_eq!(
+            find_repo(given, &[some(&crate_dir)]),
+            PathBuf::from("/given/checkout")
+        );
+        assert_eq!(find_repo(Some(Default::default()), &[some(&crate_dir)]), a);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn expressions_evaluate() {

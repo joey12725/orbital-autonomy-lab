@@ -57,7 +57,7 @@ impl EpisodeOutcome {
             episode,
             seed: e.seed(),
             split_share: s.split_share,
-            on_time_share: share(s.value_accepted),
+            on_time_share: share(s.value_on_time),
             offered_value: s.cohort_value as f64,
             decisions: st.decisions,
             fallbacks: st.fallbacks,

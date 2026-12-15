@@ -546,8 +546,102 @@ pub fn span_seconds(spans: &[(Time, Option<Time>)], from: Time, to: Time, end: T
     interval_s(spans, from, to, end)
 }
 
-/// Runs one arm from time zero to the horizon with one policy per node made by `factory`.
-pub fn run_arm<F>(sc: &Scenario, plan: &Plan, seed: u64, mut factory: F) -> Result<ArmRun, String>
+/// Which records an arm's engine keeps once they are chained. Neither changes the run, its
+/// digest, the record count or any number [`run_arm_with`] returns; only what
+/// `Engine::ledger().records()` holds afterwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArmLedger {
+    /// Only [`SCORED_KINDS`] (and the kernel's own kinds); what the arm's scorers take from
+    /// any other record is folded as the record goes by. A full arm then holds tens of MiB
+    /// of records instead of gigabytes.
+    #[default]
+    Lean,
+    /// Every record, for a caller that reads or exports the whole ledger afterwards.
+    Full,
+}
+
+/// Every record kind the arm's scorers read back from the ledger after the run:
+/// [`run_arm_with`]'s own ledger pass, [`frozen_split`], [`crate::summarize`] (with
+/// `frozen_cohort` and its work table) and [`diagnose`] (with its derating split). The
+/// returner's `TxFinished` bytes, a third of all records, are folded instead ([`ReturnBytes`]).
+/// A kind added to any of those readers must be added here. The unit test
+/// `every_kind_a_scorer_names_is_kept_by_the_lean_ledger` refuses a kind named in their source
+/// and missing here; the conformance tests `lean_and_full_arms_score_identically` (a whole arm)
+/// and `every_scored_kind_is_read_the_same_from_a_lean_ledger` (fixtures that produce every
+/// kind listed) compare the two retentions.
+pub const SCORED_KINDS: [RecordKind; 27] = [
+    RecordKind::JobReleased,
+    RecordKind::InputCommitted,
+    RecordKind::CustodyReleased,
+    RecordKind::WorkStarted,
+    RecordKind::WorkFinished,
+    RecordKind::ResultStaged,
+    RecordKind::ResultForwarded,
+    RecordKind::ResultRetransmitted,
+    RecordKind::ResultReceived,
+    RecordKind::AttemptAborted,
+    RecordKind::PayloadShed,
+    RecordKind::PayloadRestored,
+    RecordKind::BusSafeEntered,
+    RecordKind::BusSafeCleared,
+    RecordKind::DischargeCapped,
+    RecordKind::BatteryEmpty,
+    RecordKind::ThermalThrottled,
+    RecordKind::ThermalRecovered,
+    RecordKind::ThermalTripped,
+    RecordKind::ThermalTripCleared,
+    RecordKind::ScaleChanged,
+    RecordKind::StorageOverflow,
+    RecordKind::TxInterrupted,
+    RecordKind::MsgWithdrawn,
+    RecordKind::MsgLost,
+    RecordKind::GroundReceived,
+    RecordKind::ResultDiscarded,
+];
+
+/// Bytes the returner finished transmitting to the return station, summed as records go by.
+#[derive(Clone)]
+struct ReturnBytes {
+    returner: AssetId,
+    station: AssetId,
+    bytes: u64,
+}
+
+impl oal_core::Fold for ReturnBytes {
+    fn record(&mut self, r: &oal_core::Record) {
+        if r.kind == RecordKind::TxFinished
+            && r.actor == Some(self.returner)
+            && r.peer == Some(self.station)
+        {
+            self.bytes += r.bytes;
+        }
+    }
+    fn clone_box(&self) -> Box<dyn oal_core::Fold> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Runs one arm from time zero to the horizon with one policy per node made by `factory`,
+/// keeping a lean ledger ([`ArmLedger::Lean`]).
+pub fn run_arm<F>(sc: &Scenario, plan: &Plan, seed: u64, factory: F) -> Result<ArmRun, String>
+where
+    F: FnMut(&NodeInfo) -> Box<dyn Policy>,
+{
+    run_arm_with(sc, plan, seed, ArmLedger::Lean, factory).map(|(run, _)| run)
+}
+
+/// Runs one arm as [`run_arm`] with the chosen ledger retention, and returns the finished
+/// engine beside the outcome (for a caller that reads or exports its ledger).
+pub fn run_arm_with<F>(
+    sc: &Scenario,
+    plan: &Plan,
+    seed: u64,
+    ledger: ArmLedger,
+    mut factory: F,
+) -> Result<(ArmRun, Engine), String>
 where
     F: FnMut(&NodeInfo) -> Box<dyn Policy>,
 {
@@ -565,6 +659,16 @@ where
         .collect();
     let boundary_set: BTreeSet<Time> = plan.boundaries.iter().copied().collect();
     let mut e = Engine::new(sc, seed, Capture::Off).map_err(|e| e.to_string())?;
+    if ledger == ArmLedger::Lean {
+        e.set_retention(oal_core::Retention::Kinds(SCORED_KINDS.into()));
+    }
+    // Under either retention the returner's transmissions are summed by the fold, so both
+    // read the same number the same way.
+    let return_fold = e.add_fold(Box::new(ReturnBytes {
+        returner: plan.returner,
+        station: plan.return_station,
+        bytes: 0,
+    }));
     let mut policies: BTreeMap<AssetId, Box<dyn Policy>> = BTreeMap::new();
     let mut obs = Observed::default();
     let mut next_tick = 0usize;
@@ -775,14 +879,10 @@ where
             {
                 returner_bytes += r.bytes;
             }
-            RecordKind::TxFinished
-                if actor == Some(plan.returner) && r.peer == Some(plan.return_station) =>
-            {
-                return_bytes += r.bytes;
-            }
             _ => {}
         }
     }
+    return_bytes += e.fold::<ReturnBytes>(return_fold).map_or(0, |f| f.bytes);
     let end = e.now().max(plan.horizon);
     let credit_at: BTreeMap<JobId, (Time, bool)> =
         e.credits().map(|c| (c.job, (c.at, c.on_time))).collect();
@@ -935,10 +1035,11 @@ where
     let split_scorer = summarize(&e);
     let diagnostics = diagnose(&e, &obs);
     let st = e.stats();
-    Ok(ArmRun {
+    let run = ArmRun {
         digest: e.digest().to_string(),
         events: st.events,
-        records: e.ledger().len() as u64,
+        // Every record chained, whatever the ledger kept.
+        records: e.ledger().appended(),
         decisions: st.decisions,
         score,
         split_scorer,
@@ -949,7 +1050,8 @@ where
         trajectory,
         island_at_cut: at_cut.unwrap_or_default(),
         island_at_cut_end: at_cut_end.unwrap_or_default(),
-    })
+    };
+    Ok((run, e))
 }
 
 /// BLAKE3 of `bytes`, for run fingerprints (binary, frozen-rule record, schema).
@@ -968,6 +1070,67 @@ pub fn kinds(sc: &Scenario, plan: &Plan) -> Vec<NodeKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code of a scorer source file, without its tests and comments.
+    fn scorer_code(text: &str) -> String {
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        code.lines()
+            .map(|l| l.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every record kind named in the code of the arm's scorers ([`run_arm_with`]'s own pass
+    /// and [`frozen_split`] here, `summarize` and `frozen_cohort` in `lib.rs`, `diagnose` and its
+    /// derating split in `diagnostics.rs`) is kept by the lean ledger, or is the one folded
+    /// kind ([`ReturnBytes`]). Two kinds `summarize` reads were once missing, so a lean arm
+    /// reported a retransmitted result as staged late with an unchanged digest
+    /// (exact equivalence: docs/amendments.md, deviation entry 2). Kinds must be named in full
+    /// (`RecordKind::X`) for this to see them.
+    #[test]
+    fn every_kind_a_scorer_names_is_kept_by_the_lean_ledger() {
+        let sources = [
+            ("mission.rs", include_str!("mission.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("diagnostics.rs", include_str!("diagnostics.rs")),
+        ];
+        let kept: BTreeSet<String> = SCORED_KINDS
+            .iter()
+            .chain(&[RecordKind::TxFinished])
+            .map(|k| format!("{k:?}"))
+            .collect();
+        let mut named = BTreeSet::new();
+        for (file, text) in sources {
+            let code = scorer_code(text);
+            for bad in ["RecordKind::*", "RecordKind::{", "RecordKind as"] {
+                assert!(
+                    !code.contains(bad),
+                    "{file}: `{bad}` hides which kinds a scorer reads; name each as RecordKind::X"
+                );
+            }
+            for (i, _) in code.match_indices("RecordKind::") {
+                let name: String = code[i + "RecordKind::".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(!name.is_empty(), "{file}: a bare RecordKind:: at byte {i}");
+                named.insert((name, file));
+            }
+        }
+        let missing: Vec<_> = named.iter().filter(|(n, _)| !kept.contains(n)).collect();
+        assert!(
+            missing.is_empty(),
+            "kinds a scorer reads that the lean ledger drops: {missing:?}"
+        );
+        // Not vacuous: the scan sees the kinds the scorers are known to read.
+        for k in [
+            "ResultRetransmitted",
+            "ResultReceived",
+            "ThermalTripCleared",
+        ] {
+            assert!(named.iter().any(|(n, _)| n == k), "{k} not seen");
+        }
+    }
 
     fn tol() -> Tolerances {
         Tolerances {

@@ -58,6 +58,7 @@ fn drop_msg(sc: &mut Scenario, from: u32, to: u32, kind: MsgKind, a: AttemptId) 
             job: Some(a.job),
             attempt: Some((a.issuer, a.ordinal)),
             nth: 0,
+            custody: None,
         },
         effect: InjectionEffect::Drop,
         probability_ppm: 1_000_000,

@@ -7,6 +7,7 @@
 use oal_contract::{Action, Choice, LocalRecord, Policy};
 
 pub mod ablation;
+pub mod age;
 pub mod held;
 pub mod incident;
 pub mod rules;
@@ -41,6 +42,8 @@ pub fn by_name(raw: &str) -> Option<Box<dyn Policy>> {
         }
         // `incident@placement`: an incident rule with placement held (see [`held`]).
         _ if raw.contains('@') => held::by_name(raw),
+        // The age-tuned strongest rule of Experiment C (see [`age`]).
+        _ if age::is_spec(&name) => age::by_spec(raw).or_else(|_| age::by_spec(&name)).ok(),
         // The spec is parsed as given first, so a knob value keeps its sign.
         _ => rules::by_spec(raw).or_else(|_| rules::by_spec(&name)).ok(),
     }

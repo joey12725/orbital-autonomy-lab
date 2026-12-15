@@ -11,6 +11,12 @@ protocol number lives in one place and the checked-in files can be verified agai
 
 The evaluation variants under ``eval/`` are the development manifests plus the test-only
 combined configuration (``combined = "quarter"``). Every number is synthetic.
+
+The exploratory forecast sensitivity (protocol amendment 3, deviation entry 12) is rendered
+into ``scenarios/families/explore-forecast/``: the same development families restricted to the
+nine ample conditions, once with the return forecast shifted by a per-parent equiprobable
+-20%, 0 or +20% of the cut length (opening and closing together), and once with that forecast
+omitted. Neither is a registered result; ``run_a.sh explore-forecast`` runs them.
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 FAMILY_DIR = REPO / "scenarios" / "families" / "prereg-a"
+EXPLORE_DIR = REPO / "scenarios" / "families" / "explore-forecast"
 
 # (minutes, seconds)
 CUTS = ((2, 120), (10, 600), (30, 1800))
@@ -192,23 +199,83 @@ def render(split: str) -> dict[str, str]:
     return out
 
 
-def stale_files(root: Path = FAMILY_DIR) -> list[str]:
+# Exploratory forecast variants: name suffix -> (what it does, the one added base setting).
+EXPLORE = {
+    "shift": (
+        (
+            "The return forecast (the direct contact, or the relay's gateway in A3) is shifted,\n"
+            "# opening and closing together, by -20%, 0 or +20% of the cut length: one\n"
+            "# equiprobable draw per parent, shared by every condition. Its duration and rate\n"
+            "# are unchanged."
+        ),
+        "forecast_shift_ppm = { choice = [-200000, 0, 200000] }\n",
+    ),
+    "omit": (
+        (
+            "The return forecast is omitted, and with it every ground ETA derived from it. A\n"
+            "# node routes to ground only along a forecast contact or an advertised ETA, so a\n"
+            "# live return contact goes unused: this variant measures a routing limitation, not\n"
+            "# robustness to a missing forecast."
+        ),
+        "forecast_omit = true\n",
+    ),
+}
+
+
+def render_explore() -> dict[str, str]:
+    """File name -> manifest text of the exploratory forecast families (nine ample conditions
+    per variant, the same parents as development)."""
+    out = {}
+    for fname, (name, desc, head, base) in FAMILIES.items():
+        for variant, (what, setting) in EXPLORE.items():
+            ename = f"explore_{variant}_{name.removeprefix('prereg_')}"
+            text = (
+                f"# EXPLORATORY (protocol OAL-CPU-01 amendment 3, deviation entry 12). Not a\n"
+                f"# registered family and never part of a confirmatory result.\n"
+                f"# Family ../prereg-a/{fname}.toml on its nine ample conditions.\n# {what}\n"
+                "# Rendered by python/oal/program/a_families.py; edit that table, not this file.\n"
+                "# All numbers are synthetic.\n"
+            )
+            text += (
+                f'\n[family]\nversion = 1\nname = "{ename}"\n'
+                f'description = "Exploratory forecast {variant}: {desc}"\n'
+                'generator = "split"\nsuccess_floor = 0.5\n\n[base]\n'
+            )
+            text += base
+            text += "# Exploratory forecast treatment.\n" + setting
+            for i, (minutes, secs) in enumerate(CUTS):
+                label, settings = RETURNS[0]
+                p = "0.333334" if i == len(CUTS) - 1 else "0.333333"
+                extra = (
+                    f", temp_headroom_mk = {A3_HEADROOM[minutes]}" if name == "prereg_a3" else ""
+                )
+                jobs = batch_size(minutes)
+                text += (
+                    f'\n[[regimes]]\nlabel = "c{minutes:02d}_{label}"\nprobability = {p}\n'
+                    f"set = {{ outage_s = {secs}, jobs_min = {jobs}, jobs_max = {jobs}, "
+                    f"{settings}{extra} }}\n"
+                )
+            out[f"{ename}.toml"] = text
+    return out
+
+
+def _all(root: Path, explore_root: Path) -> list[tuple[Path, str]]:
+    files = [(root / rel, text) for split in ("dev", "eval") for rel, text in render(split).items()]
+    files += [(explore_root / rel, text) for rel, text in render_explore().items()]
+    return files
+
+
+def stale_files(root: Path = FAMILY_DIR, explore_root: Path = EXPLORE_DIR) -> list[str]:
     """Rendered files that are missing or differ on disk."""
-    bad = []
-    for split in ("dev", "eval"):
-        for rel, text in render(split).items():
-            p = root / rel
-            if not p.exists() or p.read_text() != text:
-                bad.append(rel)
-    return bad
+    return [
+        str(p) for p, text in _all(root, explore_root) if not p.exists() or p.read_text() != text
+    ]
 
 
-def write(root: Path = FAMILY_DIR) -> None:
-    for split in ("dev", "eval"):
-        for rel, text in render(split).items():
-            p = root / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
+def write(root: Path = FAMILY_DIR, explore_root: Path = EXPLORE_DIR) -> None:
+    for p, text in _all(root, explore_root):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -222,7 +289,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     bad = stale_files()
     for b in bad:
-        print(f"stale: {FAMILY_DIR / b}", file=sys.stderr)
+        print(f"stale: {b}", file=sys.stderr)
     return 1 if bad else 0
 
 

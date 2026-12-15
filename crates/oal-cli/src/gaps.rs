@@ -1,27 +1,32 @@
 //! `oal gaps`: the Experiment B sweep (protocol OAL-CPU-01, section 3).
 //!
 //! ```text
-//! oal gaps run --seeds dev|eval|dev:N|S[,S...] [--families DIR] [--placement SPEC]
+//! oal gaps run --seeds dev|eval|dev:N|S[,S...] [--families DIR]
+//!              (--rstar experiments/program/frozen/rstar.json | --placement SPEC)
 //!              [--placement-source TEXT] [--workers N] --out rows.jsonl [--confirm-held-out]
 //! oal gaps episode --family NAME --relay reserved|shared --mode fixed|next_return
-//!              --gap MIN --seed S [--policy RULE]
+//!              --gap MIN --seed S (--rstar FILE | --placement SPEC) [--policy RULE]
 //! oal gaps capacity [--families DIR]
 //! ```
 //!
 //! A **unit** is one `(workload family, relay regime, parent seed)`. For each unit the sweep
 //! builds the 12 episodes of that regime (two deadline modes by six gaps) from the parent's
-//! draws and runs the four incident rules on each, with worker placement held at `--placement`
-//! (default `greedy_pull`). Each run is its own engine; nothing is shared between runs. One JSON
+//! draws and runs the four incident rules on each, with worker placement held at the frozen
+//! strongest rule `R*`. `--rstar` reads its full specification from the `rstar` key Experiment A
+//! writes (schema `oal.program.a.rstar/1`), which must name one of that file's contenders.
+//! There is no default placement: a development run may name one with `--placement` instead,
+//! and a held-out run refuses to start without `--rstar`. Each run is its own engine; nothing is shared between runs. One JSON
 //! row per run, 48 per unit, with the report's gap columns and every success component. Units
 //! run on `--workers` threads in fixed chunks and rows are written in unit order, so the file is
 //! identical for any worker count. A rerun skips rows already written and repairs a final line
 //! cut short by an interrupted write.
 //!
-//! Held-out parents (`eval`) are refused unless `--confirm-held-out` is given: the scored run
-//! happens once, on a frozen commit (`experiments/program/run_b.sh eval`).
+//! Held-out parents (`eval`) are refused unless `--confirm-held-out` and `--rstar` are given: the
+//! scored run happens once, on a frozen commit (`experiments/program/run_b.sh eval`).
 //!
 //! Every outcome is simulated; the run manifest's throughput block is measured on the host.
 
+use crate::provenance::{self, Build};
 use oal_core::{Capture, Engine};
 use oal_eval::endurance::{self, Endurance, EnduranceSpec};
 use oal_policy::held::{self, INCIDENT_RULES};
@@ -41,21 +46,61 @@ use std::time::Instant;
 pub const COMMAND: &str = "gaps";
 
 const USAGE: &str = "usage: oal gaps run --seeds dev|eval|dev:N|S[,S...] [--families DIR] \
-[--placement SPEC] [--placement-source TEXT] [--workers N] --out rows.jsonl [--confirm-held-out]\n       \
-oal gaps episode --family NAME --relay R --mode M --gap MIN --seed S [--policy RULE]\n       \
+(--rstar FILE | --placement SPEC) [--placement-source TEXT] [--workers N] --out rows.jsonl \
+[--confirm-held-out]\n       \
+oal gaps episode --family NAME --relay R --mode M --gap MIN --seed S \
+(--rstar FILE | --placement SPEC) [--policy RULE]\n       \
 oal gaps capacity [--families DIR]";
 
 /// Units per parallel chunk. Fixed, so output order never depends on the worker count.
 const CHUNK: usize = 16;
 
-/// The default placement rule when no frozen `R*` is supplied.
-pub const DEFAULT_PLACEMENT: &str = "greedy_pull";
+/// The schema of the frozen `R*` file Experiment A writes.
+pub const RSTAR_SCHEMA: &str = "oal.program.a.rstar/1";
+
+/// Reads the full specification of the frozen strongest rule from the `rstar` key of `path`.
+/// The file must carry [`RSTAR_SCHEMA`], the key must name one of the file's `contenders` by its
+/// full `spec`, and the specification must parse as a placement rule. Nothing is defaulted.
+pub fn read_rstar(path: &Path) -> Result<String, String> {
+    let at = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{at}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{at}: {e}"))?;
+    if v.get("schema").and_then(serde_json::Value::as_str) != Some(RSTAR_SCHEMA) {
+        return Err(format!("{at}: expected schema {RSTAR_SCHEMA}"));
+    }
+    let spec = v
+        .get("rstar")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{at}: no `rstar` specification"))?;
+    let contenders: Vec<&str> = v
+        .get("contenders")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.get("spec").and_then(serde_json::Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !contenders.contains(&spec) {
+        return Err(format!(
+            "{at}: `rstar` = `{spec}` is not the full specification of any contender ({contenders:?})"
+        ));
+    }
+    oal_policy::by_name(spec)
+        .ok_or_else(|| format!("{at}: `rstar` = `{spec}` is not a known placement rule"))?;
+    Ok(spec.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Opts {
     pub families: PathBuf,
+    /// The placement rule every node runs under the incident rule. Empty until `--rstar` or
+    /// `--placement` sets it; a sweep refuses to start without one.
     pub placement: String,
     pub placement_source: String,
+    /// The frozen `R*` file the placement was read from, if any.
+    pub rstar: Option<PathBuf>,
     pub seeds: Vec<u64>,
     pub workers: usize,
     pub out: PathBuf,
@@ -66,8 +111,9 @@ impl Default for Opts {
     fn default() -> Self {
         Opts {
             families: families_dir(),
-            placement: DEFAULT_PLACEMENT.into(),
-            placement_source: "default (no frozen R*)".into(),
+            placement: String::new(),
+            placement_source: String::new(),
+            rstar: None,
             seeds: incident_gen::seeds(SeedSet::Dev, 30),
             workers: 1,
             out: PathBuf::from("b_rows.jsonl"),
@@ -115,6 +161,7 @@ fn parse_opts(mut it: impl Iterator<Item = String>) -> Result<Opts, String> {
             "--families" => o.families = PathBuf::from(val("--families")?),
             "--placement" => o.placement = val("--placement")?,
             "--placement-source" => o.placement_source = val("--placement-source")?,
+            "--rstar" => o.rstar = Some(PathBuf::from(val("--rstar")?)),
             "--seeds" => o.seeds = parse_seeds(&val("--seeds")?)?,
             "--workers" => {
                 o.workers = val("--workers")?
@@ -126,12 +173,27 @@ fn parse_opts(mut it: impl Iterator<Item = String>) -> Result<Opts, String> {
             s => return Err(format!("unknown option `{s}`\n{USAGE}")),
         }
     }
+    if let Some(path) = &o.rstar {
+        if !o.placement.is_empty() {
+            return Err("give either --rstar or --placement, not both".into());
+        }
+        o.placement = read_rstar(path)?;
+        if o.placement_source.is_empty() {
+            o.placement_source = format!("frozen R* from {}", path.display());
+        }
+    }
     check(&o)?;
     o.workers = o.workers.max(1);
     Ok(o)
 }
 
 fn check(o: &Opts) -> Result<(), String> {
+    if o.placement.is_empty() {
+        return Err(format!(
+            "no placement rule: give --rstar experiments/program/frozen/rstar.json (or, for a \
+             development run only, --placement SPEC)\n{USAGE}"
+        ));
+    }
     oal_policy::by_name(&o.placement)
         .ok_or_else(|| format!("unknown placement rule `{}`", o.placement))?;
     if o.seeds.is_empty() {
@@ -155,6 +217,17 @@ fn check(o: &Opts) -> Result<(), String> {
                  (use experiments/program/run_b.sh eval on a frozen commit)"
             ));
         }
+    }
+    let held_out = o
+        .seeds
+        .iter()
+        .any(|s| SeedSet::of(*s) == Some(SeedSet::Eval));
+    if (held_out || o.confirm_held_out) && o.rstar.is_none() {
+        return Err(
+            "an evaluation run holds placement at the frozen R*: give --rstar \
+             experiments/program/frozen/rstar.json (--placement is for development only)"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -227,8 +300,29 @@ pub fn run_episode(ep: &IncidentEpisode, policy: &str) -> Result<Run, String> {
     })
 }
 
+/// The row schema tag; the schema digest adds the column names.
+pub const ROW_SCHEMA: &str = "oal.gaps.row/1";
+
+/// The run fingerprint of a row (see [`crate::provenance`]): the build, the row schema, the
+/// family digest, the incident rule and the canonical placement spec, and both revisions.
+fn row_fingerprint(b: &Build, family_digest: &str, rule: &str, placement: &str) -> String {
+    let placement =
+        oal_policy::Spec::parse(placement).map_or(placement.to_string(), |s| s.canonical());
+    provenance::fingerprint(
+        b,
+        &provenance::schema_digest(ROW_SCHEMA, &Row::default()),
+        &[
+            ("family_digest", family_digest),
+            ("incident_rule", rule),
+            ("placement", &placement),
+            ("generator_revision", GENERATOR_REVISION),
+            ("rules_revision", oal_policy::rules::RULES_REVISION),
+        ],
+    )
+}
+
 /// One JSON line of the Experiment B table. Column names follow `python/oal/report/load.py`.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Row {
     // Identity (report columns).
     pub policy: String,
@@ -272,7 +366,10 @@ pub struct Row {
     pub isolation_violations: u64,
     pub required_reviews: u64,
     pub missed_reviews: u64,
+    /// Distinct incidents that requested review.
     pub review_requests: u64,
+    /// Every review request, repeats included.
+    pub review_request_count: u64,
     pub interventions: u64,
     pub unresolved: usize,
     pub unresolved_items: usize,
@@ -309,6 +406,8 @@ pub struct Row {
     pub arrivals_digest: String,
     pub faults_digest: String,
     pub capacity_digest: String,
+    /// Binds the row to the build and inputs that wrote it (see [`crate::provenance`]).
+    pub run_fingerprint: String,
 }
 
 fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, r: &Run) -> Row {
@@ -369,6 +468,7 @@ fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, 
         required_reviews: e.required_reviews,
         missed_reviews: e.missed_reviews,
         review_requests: e.review_requests,
+        review_request_count: e.review_request_count,
         interventions: e.interventions,
         unresolved: e.unresolved_incidents,
         unresolved_items: e.unresolved_items,
@@ -402,6 +502,7 @@ fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, 
         arrivals_digest: ep.exo.arrivals.to_string(),
         faults_digest: ep.exo.faults.to_string(),
         capacity_digest: ep.exo.capacity.to_string(),
+        run_fingerprint: String::new(),
     }
 }
 
@@ -465,8 +566,12 @@ fn key_of(fam: &IncidentFamily, cell: &Cell, seed: u64, rule: &str) -> Key {
     )
 }
 
-/// Rows already present. A final line cut short by an interrupted write is removed.
-fn existing(path: &Path) -> Result<BTreeSet<Key>, String> {
+/// Rows already present. A final line cut short by an interrupted write is removed. `check`
+/// sees every row with its line number and refuses the file by returning an error.
+fn existing(
+    path: &Path,
+    check: impl Fn(usize, &serde_json::Value) -> Result<(), String>,
+) -> Result<BTreeSet<Key>, String> {
     let mut out = BTreeSet::new();
     let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) else {
         return Ok(out);
@@ -481,9 +586,13 @@ fn existing(path: &Path) -> Result<BTreeSet<Key>, String> {
         f.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
         text.truncate(keep);
     }
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
         let v: serde_json::Value = serde_json::from_str(line)
             .map_err(|e| format!("{}: unreadable row: {e}", path.display()))?;
+        check(n + 1, &v)?;
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         out.insert((
             s("incident_rule"),
@@ -505,14 +614,32 @@ pub struct Report {
     pub rows_skipped: usize,
     pub runs: u64,
     pub errors: Vec<serde_json::Value>,
+    /// The build and row schema every row of this run is bound to.
+    pub provenance: serde_json::Value,
 }
 
-/// Runs the sweep, appending rows to `o.out`.
+/// Runs the sweep, appending rows to `o.out`. Refuses an output holding any row this build
+/// would not have written with these families and this placement.
 pub fn sweep(o: &Opts) -> Result<Report, String> {
+    sweep_as(o, &Build::current())
+}
+
+fn sweep_as(o: &Opts, build: &Build) -> Result<Report, String> {
     check(o)?;
     let fams = load_families(&o.families)?;
     let all = units(&fams, &o.seeds);
-    let have = existing(&o.out)?;
+    let digest_of = |name: &str| {
+        fams.iter()
+            .find(|f| f.family.name == name)
+            .map(|f| f.digest.clone())
+            .ok_or_else(|| format!("family `{name}` is not in this run's family set"))
+    };
+    let have = existing(&o.out, |n, v| {
+        let s = |k: &str| v[k].as_str().unwrap_or_default();
+        let want = digest_of(s("scenario_family"))
+            .map(|d| row_fingerprint(build, &d, s("incident_rule"), s("placement")));
+        provenance::check_row(&o.out, n, v, want, build)
+    })?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(o.workers)
         .build()
@@ -528,6 +655,11 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
     let mut rep = Report {
         units: all.len(),
         rows_skipped: have.len(),
+        provenance: serde_json::json!({
+            "build": build.json(),
+            "row_schema": ROW_SCHEMA,
+            "row_schema_digest": provenance::schema_digest(ROW_SCHEMA, &Row::default()),
+        }),
         ..Report::default()
     };
     for chunk in all.chunks(CHUNK) {
@@ -542,7 +674,13 @@ pub fn sweep(o: &Opts) -> Result<Report, String> {
             match r {
                 UnitResult::Rows { rows, runs } => {
                     rep.runs += runs;
-                    for row in rows {
+                    for mut row in rows {
+                        row.run_fingerprint = row_fingerprint(
+                            build,
+                            &row.family_digest,
+                            &row.incident_rule,
+                            &row.placement,
+                        );
                         serde_json::to_writer(&mut buf, &row).map_err(|e| e.to_string())?;
                         buf.push(b'\n');
                         rep.rows_written += 1;
@@ -593,6 +731,7 @@ fn host_threads() -> usize {
 pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
     let o = parse_opts(args)?;
     let fams = load_families(&o.families)?;
+    let start = provenance::utc_now();
     let t0 = Instant::now();
     let c0 = cpu_seconds();
     let rep = sweep(&o)?;
@@ -617,6 +756,9 @@ pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
     let this = serde_json::json!({
+        "start_utc": start,
+        "stop_utc": provenance::utc_now(),
+        "provenance": rep.provenance,
         "wall_s": wall,
         "process_cpu_s": cpu,
         "episodes": rep.runs,
@@ -652,7 +794,11 @@ pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
         })).collect::<Vec<_>>(),
         "capacity": capacity_json(&fams),
         "incident_rules": INCIDENT_RULES,
-        "placement": { "spec": o.placement, "source": o.placement_source },
+        "placement": {
+            "spec": o.placement,
+            "source": o.placement_source,
+            "rstar_file": o.rstar.as_ref().map(|p| p.display().to_string()),
+        },
         "deadline_modes": DeadlineMode::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
         "gaps_min": incident_gen::GAPS_MIN,
         "seeds": { "splits": splits, "count": o.seeds.len(), "list": o.seeds },
@@ -698,6 +844,7 @@ pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
 fn cli_episode(mut it: impl Iterator<Item = String>) -> Result<String, String> {
     let (mut family, mut relay, mut mode, mut gap, mut seed, mut policy) =
         (None, Relay::Reserved, DeadlineMode::Fixed, 240, None, None);
+    let (mut placement, mut rstar) = (None, None);
     let mut dir = families_dir();
     while let Some(x) = it.next() {
         let mut val = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -712,10 +859,24 @@ fn cli_episode(mut it: impl Iterator<Item = String>) -> Result<String, String> {
             "--gap" => gap = val("--gap")?.parse().map_err(|e| format!("--gap: {e}"))?,
             "--seed" => seed = Some(val("--seed")?.parse::<u64>().map_err(|e| e.to_string())?),
             "--policy" => policy = Some(val("--policy")?),
+            "--placement" => placement = Some(val("--placement")?),
+            "--rstar" => rstar = Some(PathBuf::from(val("--rstar")?)),
             "--families" => dir = PathBuf::from(val("--families")?),
             s => return Err(format!("unknown option `{s}`\n{USAGE}")),
         }
     }
+    let placement = match (placement, rstar) {
+        (Some(p), None) => {
+            oal_policy::by_name(&p).ok_or_else(|| format!("unknown placement rule `{p}`"))?;
+            p
+        }
+        (None, Some(path)) => read_rstar(&path)?,
+        _ => {
+            return Err(format!(
+                "give exactly one of --rstar FILE or --placement SPEC\n{USAGE}"
+            ))
+        }
+    };
     let fams = load_families(&dir)?;
     let f = match family {
         Some(n) => fams
@@ -731,10 +892,7 @@ fn cli_episode(mut it: impl Iterator<Item = String>) -> Result<String, String> {
         mode,
         gap_min: gap,
     };
-    let name = held::name(
-        policy.as_deref().unwrap_or("query_deadline"),
-        DEFAULT_PLACEMENT,
-    );
+    let name = held::name(policy.as_deref().unwrap_or("query_deadline"), &placement);
     let ep = generate(f, &parent, &cell, &name).map_err(|r| r.to_string())?;
     let mut blocks = ep.manifest.blocks.clone();
     if let Some(p) = blocks
@@ -793,6 +951,8 @@ mod tests {
             seeds: incident_gen::seeds(SeedSet::Dev, 2),
             workers,
             out: dir.join(format!("w{workers}.jsonl")),
+            placement: "greedy_pull".into(),
+            placement_source: "test".into(),
             ..Opts::default()
         }
     }
@@ -806,16 +966,133 @@ mod tests {
         );
         assert_eq!(parse_seeds("dev:2..4").unwrap(), vec![200_002, 200_003]);
         assert_eq!(parse_seeds("eval").unwrap().len(), 640);
-        let e = parse_opts(["--seeds", "eval:2"].map(String::from).into_iter()).unwrap_err();
+        let d = scratch("held-out");
+        let frozen = rstar_file(&d, "f.json", RSTAR_SCHEMA, Some("edf_pull"));
+        let e = parse(&["--seeds", "eval:2", "--rstar", &frozen]).unwrap_err();
         assert!(e.contains("held-out"), "{e}");
-        assert!(parse_opts(
-            ["--seeds", "eval:2", "--confirm-held-out"]
-                .map(String::from)
-                .into_iter()
-        )
-        .is_ok());
-        assert!(parse_opts(["--seeds", "5"].map(String::from).into_iter()).is_err());
-        assert!(parse_opts(["--placement", "oracle"].map(String::from).into_iter()).is_err());
+        let o = parse(&[
+            "--seeds",
+            "eval:2",
+            "--confirm-held-out",
+            "--rstar",
+            &frozen,
+        ])
+        .unwrap();
+        assert_eq!(o.placement, "edf_pull");
+        assert!(parse(&["--seeds", "5", "--placement", "greedy_pull"]).is_err());
+        assert!(parse(&["--placement", "oracle"]).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn parse(args: &[&str]) -> Result<Opts, String> {
+        parse_opts(args.iter().map(|a| a.to_string()))
+    }
+
+    /// Writes a frozen-`R*` file with the six contenders Experiment A selects among.
+    fn rstar_file(dir: &Path, name: &str, schema: &str, rstar: Option<&str>) -> String {
+        let specs = [
+            "local_only",
+            "static_split",
+            "greedy_pull",
+            "edf_pull",
+            "earliest_delivery",
+            "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]",
+        ];
+        let mut v = serde_json::json!({
+            "schema": schema,
+            "contenders": specs.iter().map(|s| serde_json::json!({ "name": s, "spec": s }))
+                .collect::<Vec<_>>(),
+        });
+        if let Some(r) = rstar {
+            v["rstar"] = serde_json::Value::String(r.into());
+        }
+        let p = dir.join(name);
+        std::fs::write(&p, v.to_string()).unwrap();
+        p.display().to_string()
+    }
+
+    #[test]
+    fn the_placement_is_the_full_frozen_rstar_specification_and_never_a_default() {
+        let d = scratch("rstar");
+        let full = "resource_aware[soc_guard=0.1,soc_pen=240,temp_guard=5000,temp_pen=240]";
+        let f = rstar_file(&d, "full.json", RSTAR_SCHEMA, Some(full));
+        let o = parse(&["--seeds", "dev:1", "--rstar", &f]).unwrap();
+        assert_eq!(
+            o.placement, full,
+            "the full specification, brackets included"
+        );
+        assert_eq!(o.rstar.as_deref(), Some(Path::new(&f)));
+        assert!(
+            o.placement_source.contains("frozen R*"),
+            "{}",
+            o.placement_source
+        );
+        // No placement given: refused, never greedy_pull.
+        let e = parse(&["--seeds", "dev:1"]).unwrap_err();
+        assert!(e.contains("no placement rule"), "{e}");
+        assert!(Opts::default().placement.is_empty());
+        // A held-out run needs the frozen file; a named placement is development only.
+        let e = parse(&[
+            "--seeds",
+            "eval:1",
+            "--confirm-held-out",
+            "--placement",
+            "edf_pull",
+        ])
+        .unwrap_err();
+        assert!(e.contains("--rstar"), "{e}");
+        let e = parse(&[
+            "--seeds",
+            "dev:1",
+            "--confirm-held-out",
+            "--placement",
+            "edf_pull",
+        ])
+        .unwrap_err();
+        assert!(e.contains("--rstar"), "{e}");
+        // Both at once is ambiguous.
+        let e = parse(&["--seeds", "dev:1", "--rstar", &f, "--placement", "edf_pull"]).unwrap_err();
+        assert!(e.contains("not both"), "{e}");
+        // A file without the key, with the wrong schema, naming only a family name rather than a
+        // contender's full specification, or naming no contender at all is refused.
+        for (name, schema, rstar, want) in [
+            ("nokey.json", RSTAR_SCHEMA, None, "no `rstar`"),
+            ("empty.json", RSTAR_SCHEMA, Some(" "), "no `rstar`"),
+            (
+                "schema.json",
+                "oal.program.a.rstar/0",
+                Some("edf_pull"),
+                "schema",
+            ),
+            (
+                "short.json",
+                RSTAR_SCHEMA,
+                Some("resource_aware"),
+                "not the full",
+            ),
+            ("other.json", RSTAR_SCHEMA, Some("oracle"), "not the full"),
+        ] {
+            let f = rstar_file(&d, name, schema, rstar);
+            let e = parse(&["--seeds", "dev:1", "--rstar", &f]).unwrap_err();
+            assert!(e.contains(want), "{name}: {e}");
+        }
+        let e = parse(&[
+            "--seeds",
+            "dev:1",
+            "--rstar",
+            &d.join("missing.json").display().to_string(),
+        ])
+        .unwrap_err();
+        assert!(e.contains("missing.json"), "{e}");
+        // The episode printer takes the same choice and has no default either.
+        let e = cli_episode(["--gap", "0"].map(String::from).into_iter()).unwrap_err();
+        assert!(e.contains("--rstar"), "{e}");
+        // The repository's frozen file is one the launcher accepts.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../experiments/program/frozen/rstar.json");
+        let spec = read_rstar(&repo).unwrap();
+        assert!(oal_policy::by_name(&spec).is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -865,6 +1142,23 @@ mod tests {
         let again = sweep(&one).unwrap();
         assert_eq!(again.rows_written, 1);
         assert_eq!(std::fs::read_to_string(&one.out).unwrap(), a);
+        // Another build, or a row without a fingerprint, is refused and nothing is written.
+        let mut other = Build::current();
+        other.binary_sha256 = "f".repeat(64);
+        let e = sweep_as(&one, &other).unwrap_err();
+        assert!(e.contains("Refusing to resume"), "{e}");
+        let stripped: String = a
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                assert_eq!(v["run_fingerprint"].as_str().unwrap().len(), 64);
+                v.as_object_mut().unwrap().remove("run_fingerprint");
+                format!("{v}\n")
+            })
+            .collect();
+        std::fs::write(&one.out, &stripped).unwrap();
+        assert!(sweep(&one).unwrap_err().contains("no run fingerprint"));
+        assert_eq!(std::fs::read_to_string(&one.out).unwrap(), stripped);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

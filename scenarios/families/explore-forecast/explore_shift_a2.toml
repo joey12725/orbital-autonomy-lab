@@ -1,12 +1,17 @@
-# TEST FIXTURE ONLY: a stand-in for Experiment C's controlled judgment family
-# (scenarios/families/prereg-c*.toml, built on another branch). It is the A2 design renamed, so
-# python/tests/test_f_corpus.py can prove the F builder accepts a judgment family and an R*_age
-# file the moment they exist. Never a source of corpus rows.
+# EXPLORATORY (protocol OAL-CPU-01 amendment 3, deviation entry 12). Not a
+# registered family and never part of a confirmatory result.
+# Family ../prereg-a/prereg-a2.toml on its nine ample conditions.
+# The return forecast (the direct contact, or the relay's gateway in A3) is shifted,
+# opening and closing together, by -20%, 0 or +20% of the cut length: one
+# equiprobable draw per parent, shared by every condition. Its duration and rate
+# are unchanged.
+# Rendered by python/oal/program/a_families.py; edit that table, not this file.
+# All numbers are synthetic.
 
 [family]
 version = 1
-name = "prereg_c_standin"
-description = "Stand-in for Experiment C's controlled family (tests only): the A2 design."
+name = "explore_shift_a2"
+description = "Exploratory forecast shift: A2 communication uncertainty: asymmetric links, stale adverts, lost receipts, a peer link down for the middle third of the cut."
 generator = "split"
 success_floor = 0.5
 
@@ -42,63 +47,20 @@ island_rate_back = { min = 200000, max = 2000000 }
 # In half of parents one peer link goes down for the middle third of the cut (a private fault
 # at one endpoint) and rejoins afterwards.
 interrupt = { p = 0.5 }
+# Exploratory forecast treatment.
+forecast_shift_ppm = { choice = [-200000, 0, 200000] }
 
 [[regimes]]
 label = "c02_ample"
-probability = 0.083333
+probability = 0.333333
 set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "cut" }
 
 [[regimes]]
-label = "c02_scarce"
-probability = 0.083333
-set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 500000, cut = "cut" }
-
-[[regimes]]
-label = "c02_impossible"
-probability = 0.083333
-set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "impossible" }
-
-[[regimes]]
-label = "c02_uncut"
-probability = 0.083333
-set = { outage_s = 120, jobs_min = 6, jobs_max = 6, return_capacity_ppm = 1250000, cut = "uncut" }
-
-[[regimes]]
 label = "c10_ample"
-probability = 0.083333
+probability = 0.333333
 set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "cut" }
 
 [[regimes]]
-label = "c10_scarce"
-probability = 0.083333
-set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 500000, cut = "cut" }
-
-[[regimes]]
-label = "c10_impossible"
-probability = 0.083333
-set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "impossible" }
-
-[[regimes]]
-label = "c10_uncut"
-probability = 0.083333
-set = { outage_s = 600, jobs_min = 24, jobs_max = 24, return_capacity_ppm = 1250000, cut = "uncut" }
-
-[[regimes]]
 label = "c30_ample"
-probability = 0.083333
+probability = 0.333334
 set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "cut" }
-
-[[regimes]]
-label = "c30_scarce"
-probability = 0.083333
-set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 500000, cut = "cut" }
-
-[[regimes]]
-label = "c30_impossible"
-probability = 0.083333
-set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "impossible" }
-
-[[regimes]]
-label = "c30_uncut"
-probability = 0.083337
-set = { outage_s = 1800, jobs_min = 72, jobs_max = 72, return_capacity_ppm = 1250000, cut = "uncut" }

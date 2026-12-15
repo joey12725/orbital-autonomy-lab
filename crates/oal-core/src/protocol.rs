@@ -172,12 +172,15 @@ pub struct Staged {
     pub refused: Option<(NodeIx, Time)>,
 }
 
-/// Key for occurrence counting of message identities.
+/// Key for occurrence counting of message identities: kind, recipient, job, attempt and, for
+/// a receipt, the custody it acknowledges. A receipt is also counted under its key with no
+/// attempt, for injections that cover every attempt.
 pub type IdentKey = (
     crate::message::MsgKind,
     AssetId,
     Option<JobId>,
     Option<(AssetId, u16)>,
+    Option<crate::message::CustodyKind>,
 );
 
 /// A node's protocol state.
@@ -203,8 +206,20 @@ pub struct Proto {
     /// Per job: the retry-deadline time currently armed and its timer.
     #[serde(default)]
     pub retry_armed: crate::ids::SortedMap<JobId, (Time, u32)>,
+    /// Per job: when its retry deadline last fired. A deadline that lands on the current
+    /// instant is armed for that instant once, never again for the same time.
+    #[serde(default)]
+    pub retry_fired: crate::ids::SortedMap<JobId, Time>,
     /// Per peer alias: the advert-expiry timer currently armed and when it fires.
     pub advert_timers: Vec<Option<(Time, u32)>>,
+    /// The smallest input this node has been offered as a worker. While its free storage
+    /// cannot take that much it would deny every offer, so it advertises no spare slots.
+    #[serde(default)]
+    pub smallest_input: Option<u64>,
+    /// Per peer alias: offers to that peer are held until this time, and the timer that sends
+    /// them then. Set when the peer denied an offer while advertising spare slots.
+    #[serde(default)]
+    pub offer_backoff: Vec<Option<(Time, u32)>>,
 }
 
 impl Proto {
@@ -213,6 +228,7 @@ impl Proto {
             outbox: vec![VecDeque::new(); peers],
             last_advert: vec![None; peers],
             advert_timers: vec![None; peers],
+            offer_backoff: vec![None; peers],
             ..Proto::default()
         }
     }
@@ -232,6 +248,19 @@ pub enum CustodyState {
     /// A node discarded a copy, logged with a reason, and another copy of the job's result is
     /// held, in flight or at ground.
     Dropped,
+}
+
+/// `base` as sent to the peer at `alias` by a node whose route is `route`: with poisoned
+/// reverse, a node whose route goes through that peer tells it no route.
+fn poisoned_for(base: &AdvertMsg, route: Route, alias: u8) -> AdvertMsg {
+    let mut adv = base.clone();
+    if let Route::Peer { alias: via, .. } = route {
+        if via.0 == alias {
+            adv.ground_eta = None;
+            adv.ground_hops = 0;
+        }
+    }
+    adv
 }
 
 /// The attempts a node issued for one job, by a range query on the attempt key (job first), so
@@ -323,7 +352,27 @@ impl Kernel {
             .saturating_sub(node.storage_used + node.proto.reserved_bytes)
     }
 
+    /// True while the node's free storage cannot take the smallest input it has been offered,
+    /// so that it would deny any offer.
+    fn short_of_storage(&self, n: NodeIx) -> bool {
+        self.w.nodes[n]
+            .proto
+            .smallest_input
+            .is_some_and(|b| self.storage_free(n) < b)
+    }
+
+    /// Spare slots as advertised: none while the node is short of storage, because it would
+    /// deny an offer whatever its free workers and buffer slots.
+    fn advertised_spare(&self, n: NodeIx) -> u8 {
+        if self.short_of_storage(n) {
+            0
+        } else {
+            self.spare_slots(n)
+        }
+    }
+
     fn take_storage(&mut self, n: NodeIx, bytes: u64) {
+        let short = self.short_of_storage(n);
         let node = &mut self.w.nodes[n];
         node.storage_used += bytes;
         if node.storage_used > node.storage_cap {
@@ -332,11 +381,18 @@ impl Kernel {
             rec.bytes = node.storage_used - node.storage_cap;
             self.log(rec);
         }
+        if self.short_of_storage(n) != short {
+            self.advert_dirty.insert(n);
+        }
     }
 
     fn free_storage(&mut self, n: NodeIx, bytes: u64) {
+        let short = self.short_of_storage(n);
         let node = &mut self.w.nodes[n];
         node.storage_used = node.storage_used.saturating_sub(bytes);
+        if self.short_of_storage(n) != short {
+            self.advert_dirty.insert(n);
+        }
     }
 
     /// A job is open when its holder still has the input, no result exists, and every attempt
@@ -406,9 +462,14 @@ impl Kernel {
 
     /// The node's current advertisement.
     pub(crate) fn current_advert(&self, n: NodeIx) -> AdvertMsg {
+        self.advert_with_route(n, self.route(n).0)
+    }
+
+    /// The node's current advertisement, given its current route `route`.
+    fn advert_with_route(&self, n: NodeIx, route: Route) -> AdvertMsg {
         let now = self.now();
         let node = &self.w.nodes[n];
-        let (eta, hops) = match self.route(n).0 {
+        let (eta, hops) = match route {
             Route::Local { eta } => (Some(eta), 0),
             Route::Peer { eta, hops, .. } => (Some(eta), hops),
             Route::Unknown => (None, 0),
@@ -417,7 +478,7 @@ impl Kernel {
             sampled: now,
             expires: now.saturating_add(self.sc.protocol.advert_ttl),
             workers: node.compute.workers.len() as u8,
-            spare_slots: self.spare_slots(n),
+            spare_slots: self.advertised_spare(n),
             queue: node.compute.queue.len().min(u16::MAX as usize) as u16,
             reserved: node.proto.reserved,
             backlog: node.compute.backlog(now),
@@ -663,9 +724,20 @@ impl Kernel {
         self.cause = prev;
     }
 
-    /// Sends offers for outbox jobs while the peer's advert shows unclaimed free slots.
+    /// Sends offers for outbox jobs while the peer's advert shows unclaimed free slots and the
+    /// node is not backing off from the peer after a denial.
     pub(crate) fn pump_outbox(&mut self, n: NodeIx, alias: u8) {
         let now = self.now();
+        let backing_off = self.w.nodes[n]
+            .proto
+            .offer_backoff
+            .get(alias as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|(until, _)| now < until);
+        if backing_off {
+            return;
+        }
         loop {
             let node = &self.w.nodes[n];
             if node
@@ -768,8 +840,18 @@ impl Kernel {
                 }
             }
             Payload::Deny { attempt, advert } => {
+                let denied = self.stage(n, attempt) == Some(Stage::Offered);
+                // A worker that denies while advertising spare slots lacks something its advert
+                // does not show, its storage: hold further offers to it for a while, as a
+                // sender does after a refusal of custody. Otherwise, with no link or decision
+                // delay, the same offer and denial would repeat at one instant without end.
+                if denied && advert.spare_slots > 0 {
+                    if let Some(al) = alias {
+                        self.back_off_offers(n, al);
+                    }
+                }
                 self.take_advert(n, alias, advert);
-                if self.stage(n, attempt) == Some(Stage::Offered) {
+                if denied {
                     self.cancel_offer_timer(n, attempt);
                     self.set_stage(n, attempt, Stage::Denied, true);
                     self.local_event(n, LocalEventKind::Denied, alias, Some(attempt.job));
@@ -852,14 +934,7 @@ impl Kernel {
     /// The advert as sent to peer `alias`: with poisoned reverse, a node whose route goes
     /// through that peer tells it no route.
     fn advert_to(&self, n: NodeIx, alias: u8, base: &AdvertMsg) -> AdvertMsg {
-        let mut adv = base.clone();
-        if let Route::Peer { alias: via, .. } = self.route(n).0 {
-            if via.0 == alias {
-                adv.ground_eta = None;
-                adv.ground_hops = 0;
-            }
-        }
-        adv
+        poisoned_for(base, self.route(n).0, alias)
     }
 
     /// The current advert for `to`, recorded as last sent because it travels in a reply.
@@ -882,7 +957,8 @@ impl Kernel {
             .know
             .valid_advert(al, now)
             .is_none_or(|(old, _)| !old.same_content(&adv));
-        let before = self.route(n).0;
+        // The route before the advert is needed only when the advert changes something.
+        let before = changed.then(|| self.route(n).0);
         self.observe(
             n,
             Obs::Advert {
@@ -901,7 +977,7 @@ impl Kernel {
             self.local_event(n, LocalEventKind::Advert, Some(al), None);
             self.trigger(n, Trigger::Advert);
             self.rearm_retry_deadlines(n);
-            if self.route(n).0 != before {
+            if Some(self.route(n).0) != before {
                 // The route this node advertises changed: tell the neighbours, and move any
                 // result that is waiting or not yet on the air.
                 self.advert_dirty.insert(n);
@@ -913,7 +989,7 @@ impl Kernel {
 
     /// Moves the advert-expiry timer for `alias` to `at`, the first instant the advert no
     /// longer counts.
-    fn arm_advert_expiry(&mut self, n: NodeIx, al: u8, at: Time) {
+    pub(crate) fn arm_advert_expiry(&mut self, n: NodeIx, al: u8, at: Time) {
         let armed = self.w.nodes[n]
             .proto
             .advert_timers
@@ -932,7 +1008,33 @@ impl Kernel {
         }
     }
 
+    /// Holds offers to the peer at `al` for `receipt_timeout`; the outbox is pumped again when
+    /// the back-off ends.
+    fn back_off_offers(&mut self, n: NodeIx, al: u8) {
+        let until = self.now().saturating_add(self.sc.protocol.receipt_timeout);
+        let p = &mut self.w.nodes[n].proto;
+        if p.offer_backoff.len() <= al as usize {
+            p.offer_backoff.resize(al as usize + 1, None);
+        }
+        if let Some((_, id)) = p.offer_backoff[al as usize].take() {
+            self.cancel_timer(n, id);
+        }
+        let id = self.set_timer(n, until, TimerKind::OfferBackoff { alias: al });
+        self.w.nodes[n].proto.offer_backoff[al as usize] = Some((until, id));
+    }
+
     fn on_offer(&mut self, n: NodeIx, from: NodeIx, a: AttemptId, job: JobMsg) {
+        // The smallest input offered so far sets when this node counts as short of storage;
+        // a change is advertised to every neighbour.
+        let short = self.short_of_storage(n);
+        let p = &mut self.w.nodes[n].proto;
+        p.smallest_input = Some(
+            p.smallest_input
+                .map_or(job.input_bytes, |b| b.min(job.input_bytes)),
+        );
+        if self.short_of_storage(n) != short {
+            self.advert_dirty.insert(n);
+        }
         let known = self.w.nodes[n]
             .proto
             .inbound
@@ -1093,6 +1195,26 @@ impl Kernel {
                 self.release_input_if_unneeded(n, a.job);
                 self.cause = prev;
             }
+            Custody::Result(a, _) if self.w.nodes[from].kind == NodeKind::Ground => {
+                // A ground station never gives a result back, so its receipt proves the job's
+                // result reached ground whatever transfer it names. A receipt that can only
+                // cross after the custody timer has fired (a return plan with no uplink slot
+                // after its result slot, or a late receipt) names a stale transfer; if it
+                // released nothing, the node would send the credited result again at every
+                // contact. The job is marked delivered, so no later path sends any copy of it
+                // again, and the copy held here is released now, a queued resend withdrawn,
+                // unless it is on the air; that one is released when its custody timer fires
+                // (see `route_result`) or its own receipt arrives.
+                self.w.nodes[n].proto.delivered.insert(a.job);
+                let held = results_of(&self.w.nodes[n].proto, a.job)
+                    .next()
+                    .map(|s| s.attempt);
+                if let Some(h) = held {
+                    if self.recall(n, h) {
+                        self.release_copy(n, h, Some(from), h != a);
+                    }
+                }
+            }
             Custody::Result(a, transfer) => {
                 // Only the receipt for the transfer now outstanding to that node releases the
                 // copy. A late receipt for an earlier transfer, for example one sent before the
@@ -1100,35 +1222,35 @@ impl Kernel {
                 let current = self.w.nodes[n].proto.results.get(&a).is_some_and(|s| {
                     s.transfer == transfer && s.state == StagedState::Sent { to: from }
                 });
-                // A ground station never gives a result back, so its receipt for any transfer
-                // of this attempt proves the result reached ground. Without this, a receipt that
-                // can only cross after the custody timer has fired (a return plan with no uplink
-                // slot after the result slot) names a stale transfer at every contact, and the
-                // node resends the result forever. The copy is released unless it is on the air.
-                let stale_ground = !current
-                    && self.w.nodes[from].kind == NodeKind::Ground
-                    && self.w.nodes[n].proto.results.contains_key(&a)
-                    && self.recall(n, a);
-                if !current && !stale_ground {
-                    return;
+                if current {
+                    self.release_copy(n, a, Some(from), false);
                 }
-                let s = self.w.nodes[n].proto.results.remove(&a).expect("checked");
-                if let Some(t) = s.timer {
-                    self.cancel_timer(n, t);
-                }
-                if self.w.nodes[from].kind == NodeKind::Ground {
-                    self.w.nodes[n].proto.delivered.insert(a.job);
-                }
-                self.free_storage(n, s.bytes);
-                let mut rec = Record::new(RecordKind::CustodyReleased, Subject::Attempt(a));
-                rec.actor = Some(self.asset(n));
-                rec.peer = Some(self.asset(from));
-                rec.delta.storage = -(s.bytes as i64);
-                rec.observers = vec![self.asset(n)];
-                self.log(rec);
-                self.advert_dirty.insert(n);
             }
         }
+    }
+
+    /// Ends this node's custody of its copy of a result and frees its storage. `by` is the node
+    /// whose receipt released it, if any. A copy released without ground having received that
+    /// very attempt (`discarded`) is also logged as discarded: the census then counts it as
+    /// dropped, covered by the copy ground acknowledged.
+    fn release_copy(&mut self, n: NodeIx, a: AttemptId, by: Option<NodeIx>, discarded: bool) {
+        let Some(s) = self.w.nodes[n].proto.results.remove(&a) else {
+            return;
+        };
+        if let Some(t) = s.timer {
+            self.cancel_timer(n, t);
+        }
+        if discarded {
+            self.discard_copy(n, a);
+        }
+        self.free_storage(n, s.bytes);
+        let mut rec = Record::new(RecordKind::CustodyReleased, Subject::Attempt(a));
+        rec.actor = Some(self.asset(n));
+        rec.peer = by.map(|x| self.asset(x));
+        rec.delta.storage = -(s.bytes as i64);
+        rec.observers = vec![self.asset(n)];
+        self.log(rec);
+        self.advert_dirty.insert(n);
     }
 
     /// Drops the holder's recoverable copy once no attempt still needs it.
@@ -1225,10 +1347,15 @@ impl Kernel {
         match mine {
             Some((held, state)) => {
                 self.discard_copy(n, a);
-                // The sender held the job's result, so this node's own transfer toward it is
-                // moot: take the copy back and route it afresh. A receipt for that transfer
-                // arriving later releases nothing.
-                if matches!(state, StagedState::Queued { to } | StagedState::Sent { to } if to == from)
+                // This node acknowledged the incoming copy because it holds its own, so its own
+                // copy must not be released on the strength of an outstanding transfer: the
+                // copy that just came back may be that very transfer, returned round a loop
+                // (to the sender, or through other nodes), and the next hop's receipt for it
+                // would then release the last copy. Take the copy back whatever hop it was
+                // queued or sent to and route it afresh; a receipt for the forgotten transfer
+                // releases nothing. A copy on the air stays as it is: its hop takes custody
+                // of it, or acknowledges it only while holding the job's result itself.
+                if matches!(state, StagedState::Queued { .. } | StagedState::Sent { .. })
                     && self.recall(n, held)
                 {
                     self.route_result(n, held);
@@ -1545,6 +1672,11 @@ impl Kernel {
         if s.state != StagedState::Waiting {
             return;
         }
+        if self.w.nodes[n].proto.delivered.contains(&a.job) {
+            // Ground has acknowledged the job's result to this node: the copy goes nowhere.
+            self.release_copy(n, a, None, true);
+            return;
+        }
         let now = self.now();
         let avoid = s.refused.filter(|(_, until)| now < *until).map(|(x, _)| x);
         let Some(to) = self.next_hop(n, avoid) else {
@@ -1630,8 +1762,12 @@ impl Kernel {
         true
     }
 
-    /// Routes every waiting result, and moves every result queued for a next hop that is no
-    /// longer the route, unless it is already on the air.
+    /// Routes every waiting result, and moves every result queued for a next hop when a
+    /// different next hop is now the route, unless it is already on the air. A result whose
+    /// hop is only unusable for now (its link is down, or no route is known at all) stays
+    /// queued there: a resumable transfer keeps the bytes it already sent and finishes when
+    /// the link returns. Moving it would throw those bytes away and, on a hop whose contacts
+    /// are all shorter than the transfer, keep it from ever crossing.
     fn revisit_results(&mut self, n: NodeIx) {
         let ids: Vec<AttemptId> = self.w.nodes[n].proto.results.keys().copied().collect();
         let now = self.now();
@@ -1643,7 +1779,8 @@ impl Kernel {
                 StagedState::Waiting => self.route_result(n, a),
                 StagedState::Queued { to } => {
                     let avoid = s.refused.filter(|(_, until)| now < *until).map(|(x, _)| x);
-                    if self.next_hop(n, avoid) != Some(to) && self.recall(n, a) {
+                    let moved = self.next_hop(n, avoid).is_some_and(|x| x != to);
+                    if moved && self.recall(n, a) {
                         self.route_result(n, a);
                     }
                 }
@@ -1806,6 +1943,8 @@ impl Kernel {
                 if !self.is_open(n, job) {
                     return;
                 }
+                let now = self.now();
+                self.w.nodes[n].proto.retry_fired.insert(job, now);
                 let mut rec = Record::new(RecordKind::RetryDeadline, Subject::Job(job));
                 rec.actor = Some(self.asset(n));
                 rec.observers = vec![self.asset(n)];
@@ -1814,9 +1953,12 @@ impl Kernel {
                 self.trigger(n, Trigger::RetryDeadline);
             }
             TimerKind::AdvertRefresh => {
-                let base = self.current_advert(n);
+                // As in `flush_adverts`: one route and one advert body for every peer.
+                let route = self.route(n).0;
+                let base = self.advert_with_route(n, route);
                 for (al, peer) in self.up_peers(n) {
-                    let adv = self.advert_to(n, al, &base);
+                    debug_assert!(self.route(n).0 == route);
+                    let adv = poisoned_for(&base, route, al);
                     self.w.nodes[n].proto.last_advert[al as usize] = Some(adv.clone());
                     self.send(n, peer, Payload::Advert(adv), 0);
                 }
@@ -1921,6 +2063,12 @@ impl Kernel {
                 self.revisit_results(n);
                 self.rearm_retry_deadlines(n);
             }
+            TimerKind::OfferBackoff { alias } => {
+                if let Some(slot) = self.w.nodes[n].proto.offer_backoff.get_mut(alias as usize) {
+                    *slot = None;
+                }
+                self.pump_outbox(n, alias);
+            }
             TimerKind::Custom(_) | TimerKind::Ops(_) => {}
         }
     }
@@ -1937,36 +2085,47 @@ impl Kernel {
     /// Sets the last-feasible-retry timer for a job from the node's own forecast and estimates,
     /// `retry_margin` before the latest feasible start. An armed timer is moved when the
     /// estimate changes, so the deadline always reflects the node's latest knowledge (for
-    /// example a capacity advertisement that arrives after the receipt timeout).
+    /// example a capacity advertisement that arrives after the receipt timeout). When the node
+    /// now knows no peer that could still take the job in time, or the deadline is already
+    /// past, an armed timer is cancelled: it would announce a retry the node's own estimate
+    /// says cannot succeed. A deadline that lands exactly on the current instant is due, not
+    /// past: it fires at this instant, once (`retry_fired`), so a re-evaluation at the same
+    /// instant cannot fire it again.
     fn arm_retry_deadline(&mut self, n: NodeIx, job: JobId) {
-        let Some((rec, _)) = self.local_record(n, job, Trigger::ReceiptTimeout) else {
-            return;
-        };
-        let Some(latest) = oal_contract::estimate::last_feasible_start(&rec) else {
-            return;
-        };
-        let Some(at) = latest.checked_sub(self.sc.protocol.retry_margin) else {
-            return;
-        };
+        let at = self
+            .local_record(n, job, Trigger::ReceiptTimeout)
+            .and_then(|(rec, _)| oal_contract::estimate::last_feasible_start(&rec))
+            .and_then(|latest| latest.checked_sub(self.sc.protocol.retry_margin));
         let armed = self.w.nodes[n].proto.retry_armed.get(&job).copied();
-        if armed.is_some_and(|(t, _)| t == at) || at <= self.now() {
+        if armed.is_some_and(|(t, _)| Some(t) == at) {
             return;
         }
         if let Some((_, id)) = armed {
             self.cancel_timer(n, id);
+            self.w.nodes[n].proto.retry_armed.remove(&job);
         }
+        let now = self.now();
+        let fired = self.w.nodes[n].proto.retry_fired.get(&job).copied();
+        let Some(at) = at.filter(|t| *t > now || (*t == now && fired != Some(now))) else {
+            return;
+        };
         let id = self.set_timer(n, at, TimerKind::RetryDeadline { job });
         self.w.nodes[n].proto.retry_armed.insert(job, (at, id));
     }
 
-    /// Re-arms the retry deadline of every open job with an attempt whose receipt is overdue.
+    /// Re-arms the retry deadline of every open job with an attempt whose receipt is overdue,
+    /// and re-evaluates every armed deadline of a job that is still open. An attempt that turns
+    /// from overdue to denied leaves its job open with the timer armed; without the second set
+    /// that timer would keep its old time and fire even after the node's own estimate had
+    /// become infeasible.
     fn rearm_retry_deadlines(&mut self, n: NodeIx) {
-        let jobs: Vec<JobId> = self.w.nodes[n]
-            .proto
+        let proto = &self.w.nodes[n].proto;
+        let jobs: Vec<JobId> = proto
             .out
             .values()
             .filter(|o| o.stage == Stage::Unknown)
             .map(|o| o.id.job)
+            .chain(proto.retry_armed.keys().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -1983,9 +2142,16 @@ impl Kernel {
             if self.w.nodes[n].kind == NodeKind::Ground {
                 continue;
             }
-            let base = self.current_advert(n);
+            // The route is computed once per node. Sending an advert, and whatever else the
+            // send starts on that link direction (queued messages whose last byte leaves at
+            // once), schedules arrivals and changes timers, stages and local history, but no
+            // forecast, sensed peer link or held advert of `n`, which are all the route reads.
+            // Debug builds recompute it for every peer.
+            let route = self.route(n).0;
+            let base = self.advert_with_route(n, route);
             for (al, peer) in self.up_peers(n) {
-                let adv = self.advert_to(n, al, &base);
+                debug_assert!(self.route(n).0 == route);
+                let adv = poisoned_for(&base, route, al);
                 let same = self.w.nodes[n].proto.last_advert[al as usize]
                     .as_ref()
                     .is_some_and(|l| l.same_content(&adv));

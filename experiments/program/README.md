@@ -19,6 +19,7 @@ One runner per experiment, all with the same arguments, environment and output l
 ```sh
 experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
 experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
+experiments/program/run_c.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment C, section 4 (development or pilot)
 experiments/program/run_e.sh dev|eval [--workers N] [--parents N] [--arms SEL] [--max-rss-gb G]   # Experiment E
 experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment F, section 7
 ```
@@ -29,31 +30,50 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
   (`crates/oal-scenario/src/seed_registry.rs`).
-- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json` (its `rstar`
-  spec), written by `run_a.sh dev`. They refuse to start without it.
-- Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b`, `e` or `f`), git-ignored through
+- B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json`, written by
+  `run_a.sh dev`. Its `rstar` key is the full spec, the rule and every parameter as the
+  engine ran it (`rstar_as_run` is the same rule as spelled in `a_policies.toml`). They refuse
+  to start without it.
+- Output goes to `runs/program/<letter>/<dev|eval>/` (`a` to `f`), git-ignored through
   the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
-  already written.
+  already written. A resume refuses any existing row whose run fingerprint differs from the
+  one this build would write (another binary, family version, policy spelling, rules
+  revision or row schema), and each run manifest keeps one
+  entry per invocation with its start and stop times (see `crates/README.md`, "Runner
+  provenance").
 
 Environment variables, the same for every runner:
 
 - `OAL_PYTHON` sets the interpreter (with numpy). The default is `python/.venv/bin/python` of
   this checkout or, in a git worktree that has none, of the main checkout; the runner stops if
   it is missing.
-- `OAL_BIN` sets a prebuilt `oal` binary; `oal-mission` is taken from the same directory. By
-  default the runner builds both with `cargo build --release -p oal-cli` into
-  `CARGO_TARGET_DIR` (default `target/`).
+- `OAL_BIN` sets a prebuilt `oal` binary; `oal-mission` and `oal-judgment` are taken from the
+  same directory. By default the runner builds all three with `cargo build --release -p oal-cli` into
+  `CARGO_TARGET_DIR` (default `target/`), and the native module `oal_engine` (which D and F run
+  and the freeze record hashes) as a private wheel put first on `PYTHONPATH` (`program_native`;
+  `maturin` from `PATH` or beside the interpreter). A development run given `OAL_BIN` uses the
+  environment's `oal_engine` as it is; `eval` always builds both.
+  Both builds go through `program_cargo_env` (the same one `check.sh` uses): `--release` with
+  RUSTFLAGS and CFLAGS that remap the checkout, the target directory and the cargo home to
+  fixed names, and no path compiled into any binary (the binaries find `scenarios/` and
+  `experiments/` at run time, from `OAL_REPO`, which the runners and the `oal` Python package
+  set to their own checkout). The same commit then builds byte-identical binaries and native extension in any
+  checkout, so the SHA-256 pinned in a committed frozen file (C's `rstar_age.json`) matches a
+  fresh clone. The freeze record names the scheme (`build_scheme`); an evaluation freeze
+  refuses binaries built any other way.
 - `OAL_RUNS` moves the output root (default `runs/` of this checkout).
 - `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not frozen.
 
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
-seeds, written to `runs/program/a/smoke/`), `--dry-run` (print the plan, run nothing) and
-`--refreeze` (replace a different frozen R*). A partial `--parents` run of A never freezes.
+seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
+(print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
+`--parents` run of A never freezes.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
 | `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
+| `run_c.sh` | `judgment_dev`, `judgment_eval`; private demonstrations from `integration` (dev) or `demonstrations` (eval, `demo_seeds`) | `rstar_age_rows.jsonl` (dev), `demo_rows.jsonl`, `models/`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
 | `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `audit/`, `assembly-a/`, `freeze.json`, `dryrun.json`, `wall.json` |
 
@@ -77,20 +97,34 @@ Every mode runs these steps, in order:
    every drawn value, the exogenous digests and the physics digest. It runs no engine.
 4. `oal sweep` runs every policy on all 36 conditions of every parent, plus the uncut twin
    and the controls. The sweep is resumable: rerun the same command after an interruption
-   and the rows already written are skipped.
+   and the rows already written are skipped. Every row carries `binary_sha256`, the SHA-256
+   of the `oal` binary that wrote it: the build's identity, the same digest the program
+   freeze record holds (`binaries_sha256.oal`). With `--freeze` (the runner passes the
+   program freeze record) the sweep refuses to write unless the record holds its digest;
+   held-out parents need an evaluation record. `eval` builds `oal` from the clean tree and
+   accepts a prebuilt `OAL_BIN` only when it is byte-identical to that build.
 5. In `dev` mode only, `python -m oal.program.a_rules tune` evaluates the nine-point
    resource-aware grid and selects R*. It writes `frozen/rstar.json` with the whole grid.
    If a different frozen choice already exists, it refuses (exit 3) unless `--refreeze` is
    given.
+   The frozen file also carries the development sizing (`sample_size`, section 2, "Held-out
+   sample size") with each decision's underpowered flag, declared before any held-out parent
+   is opened.
 6. `python -m oal.program.a_rules analyse` produces Table A1, Figures A1-A3, the four-part
-   rule, the role frequencies, the cost and the sample-size check.
-7. The script writes `freeze.json`, which records:
-   - the git revision and whether the tree was clean
-   - lock-file hashes
-   - the binary hash
-   - family, policy, registry, R*, parents and rows hashes
-   - the machine and worker count
-   - start and stop times
+   rule, the role frequencies, the cost and the sample-size check. It evaluates every gate of
+   A's verdict boundary (`docs/amendments.md`, "Conditions for not-available verdicts") and
+   writes each result to `analysis/summary.json` (`gates`): the complete matrix, the complete
+   development matrix behind the frozen choice, G1 matched draws (one exogenous digest per
+   unit across the six policies) and distinct parents, the impossible floor (split share
+   exactly 0), the frozen choice against the rows' rules revision and canonical specs, one
+   build held by the freeze record (and, for eval, a clean evaluation freeze bound to the run
+   directory), the frozen family files of the split, and the underpowered declaration. A
+   held-out run with a failed gate is `invalid` and one with a gate it could not evaluate is
+   `not confirmatory`; neither prints a verdict. A confirmatory verdict states the
+   underpowered declaration.
+7. The run is bound to the program's one freeze record (`program_freeze`,
+   `runs/program/freeze.json` or `freeze-dev.json`, and `freeze-binding.json` in the run
+   directory): git revision, clean tree, lock-file and binary hashes, frozen files, machine.
 8. It records one success trace and one failure trace for R* and both controls.
 
 Outputs go to `runs/program/a/<mode>/`:
@@ -102,6 +136,32 @@ Outputs go to `runs/program/a/<mode>/`:
 - `traces/`
 - `analysis/`, which contains `table_a1.{md,csv}`, `table_a1_aggregate.md`, `fig_a*.svg`,
   `summary.json` and `a_report.html`
+
+Figure A2 is the funnel of protocol amendment 5, one figure per stage: finished inside the
+cut, staged by the cut end, staged by the deadline and accepted (the split value), each a
+share of the cohort's full value and linked by attempt, plus all on-time value as a separate
+figure that is not a funnel stage. `summary.json` holds `funnel_check`: whether accepted lies
+within staged within finished for every rule, family, regime and parent, and every row where
+an accepted result was first staged only after the cut end. Table A1 carries the stage shares.
+
+### Exploratory forecast sensitivity
+
+```sh
+experiments/program/run_a.sh explore-forecast --workers 8
+```
+
+Protocol amendment 3 (deviation entry 12), exploratory only. The frozen six policies run on
+the 30 development parents and the nine ample conditions of
+`scenarios/families/explore-forecast/`: the A families with the return forecast (the direct
+contact, or the relay's gateway in A3) shifted, opening and closing together, by -20%, 0 or
++20% of the cut length in one equiprobable draw per parent, and the same families with that
+forecast omitted. Realized links, deadlines and other forecasts are unchanged; the sweep's
+uncut twin, whose return is open from the epoch, keeps the exact forecast. Without its
+forecast a live return contact is not used (a node routes to ground only along a forecast or an
+advertised ETA), so the omit variant measures that routing limitation. Output goes to
+`runs/program/a-explore/`: the sweep rows, `parents.jsonl`, and `analysis/rows_exploratory.jsonl`
+(every row labelled `study_status = "exploratory"`) with `analysis/explore_summary.json`
+(descriptive means per variant, policy and drawn shift). Nothing is tuned or frozen.
 
 ## Inputs
 
@@ -116,7 +176,7 @@ Outputs go to `runs/program/a/<mode>/`:
 The family files are kept in a subdirectory so that the top-level conformance tests and the
 default `oal sweep` family set are unchanged.
 
-### Policy mapping (rule registry revision `rules/1`)
+### Policy mapping (rule registry revision `rules/2`)
 
 | Protocol | Spec |
 | --- | --- |
@@ -227,6 +287,61 @@ out of the inference.
 scorer `crates/oal-eval/src/endurance.rs`. Its success definition scores all offered value
 (condition 1), not the split cohort.
 
+## Experiment C (judgment about stale messages): development and pilot
+
+`run_c.sh dev [--parents N] [--demo-parents N] [--train-seeds a,b,c] [--epochs E]` refits
+R*_age on the 128 `judgment_dev` parents x 8 cells and rewrites `frozen/rstar_age.json` (with
+R*, the family digest and the `oal-judgment` binary's sha256), builds a private demonstration
+set (1,000 `integration` parents by default and at most, one judgment focal decision each, four
+salts), trains the three information treatments x seeds 2101-2103 (60 epochs), picks one
+threshold triple per treatment on the validation parents, and evaluates 15 policies on the
+first N development parents (all 128 by default). A development run never draws from the
+`demonstrations` stream, whose parents are Experiment F's production corpus.
+`run_c.sh eval [--tier 1024|512|256]` does the same on `judgment_eval` from a clean committed
+tree, with the registered seeds and 60 epochs, and takes its demonstration parents from F's
+frozen corpus (the train and dev partitions in its `parents.json`, checked against the hash
+its freeze record holds).
+
+In both modes C's partition is F's own assignment (`f_corpus.assign`, a held-out family
+taking the whole parent): rankers train on F-train parents, thresholds are chosen on F-dev
+parents, and a parent F assigns to its test split or its hardware holdout is never generated
+by C (section 7 keeps both offline test partitions sealed from training and threshold
+fitting). Calibration is therefore reported on the validation parents.
+Before it generates anything the evaluation run refuses:
+
+- a program freeze record (`program_freeze`, as for every runner) that is not an evaluation
+  freeze, is not frozen, or does not hold this `oal-judgment`'s sha256;
+- an absent or unsealed Experiment F corpus: `runs/program/f/eval/freeze.json` must be the
+  production profile at status `frozen`, with the judgment stratum available, sealed
+  partitions and a clean tree (the run plan runs F before C);
+- a stale `rstar_age.json` (another R*, family digest or binary: rerun `dev` and commit).
+
+Both modes read R* from `frozen/rstar.json` without a default, pass it to `oal-judgment` as
+`--rstar`, and refuse any R* but `edf_pull`, the rule C's construction runs in every
+continuation and builds R*_age on. Code: `python/oal/program/c_judgment.py`,
+`crates/oal-cli/src/bin/oal-judgment.rs`, `crates/oal-scenario/src/judgment_gen.rs`,
+`crates/oal-policy/src/age.rs`.
+
+**What the verdict can be.** Development output is "development only". Every evaluation
+output is a **pilot** (`study_status = "pilot"` on every policy row, table and the report):
+section 4 trains the rankers on identical 3,584 decisions of the frozen, audited Experiment F
+corpus with a judgment stratum, and C still trains on its own private set (F ruling 6,
+deviation log entries 54-55); tiers 512 and 256 are pilots in any case. The verdict therefore
+names its blockers and never states "evidence for useful judgment", "no evidence for useful
+judgment" or a ruled-out five-point advantage as a result; those readings become reachable
+only when `verdict()` is given the provenance of that F corpus. The models and thresholds are
+fitted inside the run that scores them, before any evaluation row exists; `manifest.json`
+records their hashes, the binary, the family digest, the frozen rule files, the program freeze
+binding and the F corpus record. A rerun resumes stage by stage: rows `oal-judgment` already
+wrote for the same binary, family, R*, items, salts and rules are read back, and each ranker
+already trained on the same demonstrations, partition, configuration, seed and torch version is
+loaded rather than trained again (a `.key` file beside each output holds the SHA-256 of those
+inputs and is written only once the output is complete). Once evaluation rows exist, a held-out
+rerun whose demonstrations, models or thresholds differ from those its manifest recorded
+before them is refused. In the report, `CStudy` shows development rows as
+*development only* (qualified pilot), an evaluation pilot or a stale analysis as *incomplete*,
+and *complete* only for a full-tier evaluation run that is not a pilot.
+
 ## Experiment E (battery storage and thermal limits on the 96-node parent)
 
 `run_e.sh` runs `oal-mission run` over every parent's twelve arms with placement held at R*,
@@ -246,7 +361,9 @@ still pending at the cut start and less jobs released exactly at the cut end
   analysis reads `runs/program/e/dev/` of the same build for eligibility.
 - **Tiers.** `--arms all|e1|E1-nominal-1.00,E1-nominal-1.25`: the drop order's tiers, the only
   selections a scored run accepts. The three-contrast correction (98.33%) is kept in every tier.
-- **Memory.** An E1 arm holds about 2.4 GiB at peak. `oal-mission` runs the heaviest arm alone,
+- **Memory.** Arms keep a lean ledger by default: an E1 arm peaked at 118 MiB, measured alone in
+  a two-parent development run of this build (`per_arm_peak_mib` of `batches.jsonl`);
+  `oal-mission run --full-ledger` keeps every record, about 2.4 GiB. `oal-mission` runs the heaviest arm alone,
   measures its peak and admits at most `budget / peak` arms at once (`--max-rss-gb`, never more
   than the memory available at start less 5 GiB for the host).
 - **Provenance.** Every row carries the run fingerprint; a resume refuses a row of another run.
@@ -263,7 +380,9 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
 (baselines and answer scoring), `python/oal/ranker/demonstrations.py` (the teacher).
 
 - `dev` uses the `integration` namespace and the development profile, so its freeze is always
-  `development`. `eval` uses the `demonstrations` namespace and the production profile, from a
+  `development`. The freeze records the build (`binaries_sha256` of `oal`, `oal-mission` and
+  `oal-judgment`) and the program freeze record it was bound to; a production corpus is frozen
+  only under an evaluation program freeze that holds this build. `eval` uses the `demonstrations` namespace and the production profile, from a
   clean tree only. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
@@ -285,19 +404,28 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
   The ranker is unweighted.
 - `python -m oal.program.f_score baselines DIR` gives the four baselines (majority type, always
   `run_local`, r, exact uniform expectation): strict, set, share regret and receipt regret, on
-  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME` scores a model with
-  parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best baseline.
+  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME --seeds S1,S2,S3` scores a
+  model with parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best
+  baseline. Answers are keyed by example ID and training seed; an absent (row, seed) answer is a
+  missing primary prediction and withholds the verdict. On a production corpus both subcommands
+  print the sealed table, so both refuse without `--unseal`, which is logged in
+  `sealed/unsealed.jsonl`.
 - The hardware holdout family is `scenarios/families/prereg-f/f-hardware.toml` on the
-  `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training). The
-  judgment stratum reads `scenarios/families/prereg-c*.toml` when Experiment C writes it, and
-  until then records a shortfall.
+  `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training).
+- The judgment stratum is Experiment C's construction: `oal-judgment manifest` builds each
+  parent from `scenarios/families/prereg-c-judgment.toml` in one of C's eight cells, drawn by a
+  keyed pick with the section 4 weights (0.225 for each accurate fresh cell, 0.025 for each
+  inaccurate fresh cell, 0.125 for each stale cell). Its focal decision is C's: worker E's
+  decision on job 1 at its release (`focal` in `f_corpus.toml`). R*_age drives that decision
+  and gives r; the forks continue with R*. F refuses an `oal-judgment` that does not accept the
+  frozen R* (`oal-judgment identity`).
 
 Implementation departures W1-W12 (deviation entries 58-69) and their status:
 
 | W | Entry | Now |
 | --- | --- | --- |
 | W1 | 58 | Restated: the families and R* come from the engine. R* is read from `frozen/rstar.json` with no default. The production corpus is refrozen on the final revision. |
-| W2 | 59 | Partly fixed: the hardware holdout is built. Judgment (needs C's family and R*_age) and check 8 stay absent, so the freeze stays at `development` (ruling 6). |
+| W2 | 59 | Partly fixed: the hardware holdout and the judgment stratum are built. Check 8 (a freshness-redacted view) is still not applicable, so even a production corpus stays at `development` (ruling 6). |
 | W3 | 60 | Kept: development uses integration seeds; `eval` uses the `demonstrations` stream. |
 | W4 | 61 | Kept: salts exactly [1,2,3,4]; salt 0 is tested separately as the identity (`test_f_g4.py`). |
 | W5 | 62 | Kept (entry 62, A†): island roles D/E/F with at least two valid actions; judgment focal only. |
@@ -324,10 +452,18 @@ learner decides for the island workers D, E and F; every other node runs R*.
 | `harness` | trainer 3999, integration parents | `runs/program/d/dev/harness/` and `report/` (harness check) |
 | `pilot [--tier full\|3101-3102\|3101] [--cap-min 60]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
 
-The pilot runs R* on the 256 RL-evaluation parents, the checkpoint restart check, then one
-three-method block per trainer seed. Each run checkpoints every 50 waves and resumes on rerun
-after its fingerprint is checked. A run still training at the cap is checkpointed, marked
-incomplete and never evaluated on the 256 parents.
+The pilot runs the checkpoint restart check, R* on the 256 RL-evaluation parents, then one
+three-method block per trainer seed. A restart check that is not equivalent blocks the pilot
+(exit 3) before R* or any registered trainer seed touches the 256 parents. R* rows, the plan
+and the restart check carry the build (commit, native module, `oal` binary, families) and are
+reused only from the same build, recomputed otherwise. Each run checkpoints every 50 waves and
+resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
+decisions and refuses any other budget. A run still training at the cap is checkpointed,
+marked incomplete and never evaluated on the 256 parents. `oal.program.d_rl` prints the
+section 5 caption and the pilot evidence label only for a complete matrix whose restart check
+is present and equivalent, whose tree was clean and whose runs are all pilot-mode runs at the
+registered budget; otherwise the output is labelled a harness check and says why. It refuses
+mixed provenance across the plan, the R* rows, the restart check and the runs.
 
 ## The whole program and the evidence report
 
@@ -347,16 +483,25 @@ python -m oal.program.report --runs runs/program --out runs/program/report.html 
    `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
    policy and family files, the protocol hash, the analysis-code hash and the machine. The
    evaluation freeze refuses a dirty tree, and refuses to resume against a different
-   fingerprint (amendment 1). `OAL_DECISION_RECORD` adds the decision record's hash.
+   fingerprint (amendment 1). `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
+   (and the run's binding) then says `frozen: false`, also when only a resume was dirty, and the
+   report gives no confirmatory verdict from it. `OAL_DECISION_RECORD` adds the decision
+   record's hash.
 2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
    and Python tests that demonstrate each) write `gates.json`. Always for `eval`; `--gates` for
    `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**.
 3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
    scored row; an evaluation plan is never re-planned once held-out rows exist.
-4. A, then B, E, F, C, then D. An absent runner (`run_<x>.sh`) is skipped with the reason.
-   Without `--budget-minutes` each runs at its full tier, one after another. With it they run
-   concurrently, an experiment starting once its threads fit within `--workers`, each under
-   `timeout` at the end of its window. A and B are protected: at their cap
+4. A, then B, F, E, C, then D (the plan's `order`; amendment 8 runs F early). An absent runner
+   (`run_<x>.sh`) is skipped with the reason. Without `--budget-minutes` each runs at its full
+   tier, one after another. With it they run concurrently: an experiment starts once its
+   planned start offset has passed and its threads fit within `--workers`, and runs under
+   `timeout` until the end of its window (start + cap). Offsets count from the run's first
+   start, kept in `start[-dev].json`, so a resumed run keeps its original windows (a dev run
+   restarts the clock with `--fresh`, without a budget or once its whole budget has passed); a
+   kept evaluation plan's budget and threads win over the command line. An experiment the plan
+   does not run is recorded as skipped at once. D's pilot gets what is left of its window, less
+   3 minutes, as `--cap-min`, so it checkpoints at its cap and stops. A and B are protected: at their cap
    `python -m oal.program.plan archive` keeps complete consecutive 64-parent blocks
    (`archive.json`, `rows.archived.jsonl`). Finished steps are skipped on a rerun (`--fresh`
    reruns them); every runner resumes its own work. Step times go to `timings[-dev].json`.
@@ -372,14 +517,16 @@ seconds per unit x units / threads x 1.2) fits its cap; nothing held-out is read
 | Exp | Tiers, in drop order | Passed to the runner as |
 | --- | --- | --- |
 | E | 64 x 12 arms; 64 x six E1 arms; 64 x E1 nominal 1.00 and 1.25; omit | `OAL_E_ARMS` (reduced tiers call `oal-mission run --arms` directly, because `run_e.sh` always runs every arm) |
-| D | trainer blocks 3101-3103; 3101-3102; 3101; checkpoint and stop | `OAL_D_SEEDS` |
+| D | trainer blocks 3101-3103; 3101-3102; 3101; 3101 checkpointed at the cap and stopped (an incomplete pilot), never omitted | `OAL_D_SEEDS` |
 | C | 1,024; 512; 256 consecutive parents from 310000, x 8 cells x 15 runs; omit | `OAL_C_PARENTS` |
-| F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128 | `OAL_F_QUOTAS` |
+| F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128; below quarter, harness only (no production corpus) | `OAL_F_QUOTAS` |
 
 E workers are also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) /
 the measured peak RSS per concurrent arm (the `VmHWM` of each `oal-mission` batch over its
-workers), at most 8. A budgeted experiment with no measured development cost is omitted, never
-guessed; A and B run regardless. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
+workers: `per_arm_peak_mib` of `batches.jsonl`, the solo peak of one arm), at most 8. A
+budgeted experiment with no measured development cost is omitted, never guessed; so is a
+budgeted E with no measured peak RSS; A and B run regardless. Cold-start arms not measured in
+development are priced as E1 arms. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
 thread variables are set to the planned values for every runner.
 
 **The report** (`python/oal/program/report.py`) is one self-contained HTML file: no script, no
@@ -395,7 +542,13 @@ everything not run. The loader refuses any run directory holding a row or run ma
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
 **not run**; development seeds only are **development only**; missing assigned rows, a stale
-analysis, or a run commit that differs from the freeze are **incomplete**. Only **complete**
+analysis, or a run commit that differs from the freeze are **incomplete**. An evaluation
+freeze that is not frozen, a run directory that records no commit or was bound by an unfrozen
+invocation, and a summary or analysis that does not record the sha256 of the rows it was
+computed from, the freeze fingerprint of its run and the freeze's analysis code digest
+(`oal.program.freeze.analysis_binding`, written by `a_rules`, `b_gaps` and `e_mission`), or
+records other ones, are **incomplete** (`unverified` or `stale`), never a result. The header
+says whether the freeze is frozen, its mode, work-tree state, fingerprint and resumes. Only **complete**
 shows a confirmatory verdict; every other state shows *not available* for every decision.
 
 ### The study interface (`python/oal/program/__init__.py`)
@@ -410,10 +563,9 @@ Each experiment is asked, by run directory (`runs/program/<x>/<dev|eval>`), for:
 | `limits()` | the protocol's "Cannot establish" text |
 | `cost(run_dir)` (optional) | measured development cost for the plan and the engineering section |
 
-A, B, D, E and F are adapted by shims in `report.py` (`AStudy`, `BStudy`, `DStudy`,
+A to F are adapted by shims in `report.py` (`AStudy`, `BStudy`, `CStudy`, `DStudy`,
 `EStudy`, `FStudy`) that call their modules' own functions and constants (`a_rules`,
-`b_gaps`, `d_rl.load`/`completeness`, `e_mission.provenance_problems`/`diagnostics_table`,
-`f_audit`'s freeze record) over the files their runners write. C is imported as
-`oal.program.c_judgment` when it exists and implements the interface; until then it is
-reported as not run. A runner that wants a budgeted tier writes its measured development cost
+`b_gaps`, the `analysis.json` and `manifest.json` that `c_judgment` writes, `d_rl.load`/`completeness`,
+`e_mission.provenance_problems`/`diagnostics_table`, `f_audit`'s freeze record) over the
+files their runners write. A runner that wants a budgeted tier writes its measured development cost
 to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit.
