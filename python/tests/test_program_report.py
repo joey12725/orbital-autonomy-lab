@@ -256,8 +256,8 @@ def _c_fixture(d: Path, study_status: str, parents: int) -> dict:
         ),
         "policies": {"rstar_age": {"weighted_mean": 0.5, "uniform_mean": 0.5}},
         "contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "lower": 0.5, "upper": 1.5}},
-        "evidence_rule": {"c1_reading": FIXTURE},
-        "verdict": "no evidence for useful judgment (fixture)",
+        "exclusion_rule": {"c1_reading": FIXTURE},
+        "verdict": "five-point gain not excluded",
         "eval_rows_sha256": rp.sha256_file(d / "eval_rows.jsonl"),
         "projection": {
             "cpu_s_per_episode": 0.001,
@@ -291,7 +291,7 @@ def test_c_is_development_or_a_pilot_until_trained_on_the_frozen_f_corpus(tmp_pa
     assert "stale" in st.status(tmp_path / "eval").qualifiers
     _c_fixture(tmp_path / "eval", "scored", 1024)
     assert st.status(tmp_path / "eval").state == "complete"
-    assert st.claims(tmp_path / "eval")[0].outcome.startswith("no evidence")
+    assert st.claims(tmp_path / "eval")[0].outcome == "five-point gain not excluded"
 
 
 def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):

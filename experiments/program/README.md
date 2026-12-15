@@ -19,7 +19,7 @@ One runner per experiment, all with the same arguments, environment and output l
 ```sh
 experiments/program/run_a.sh dev|eval [--workers N] [--parents N]   # Experiment A, section 2
 experiments/program/run_b.sh dev|eval [--workers N] [--parents N]   # Experiment B, section 3
-experiments/program/run_c.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment C, section 4 (development or pilot)
+experiments/program/run_c.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment C, section 4 (exclusion of a five-point gain)
 experiments/program/run_e.sh dev|eval [--workers N] [--parents N] [--arms SEL] [--max-rss-gb G]   # Experiment E
 experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   # Experiment F, section 7
 ```
@@ -73,7 +73,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 | --- | --- | --- |
 | `run_a.sh` | `split_dev`, `split_eval` (smoke: `integration`) | `rows.jsonl`, `rows.jsonl.run.json`, `parents.jsonl`, `rstar.json` (dev), `freeze.json`, `traces/`, `analysis/` |
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
-| `run_c.sh` | `judgment_dev`, `judgment_eval`; private demonstrations from `integration` (dev) or `demonstrations` (eval, `demo_seeds`) | `rstar_age_rows.jsonl` (dev), `demo_rows.jsonl`, `models/`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
+| `run_c.sh` | `judgment_dev`, `judgment_eval`; fitting inputs from F's exports (eval, dev `--f-corpus`) or private `integration` demonstrations (dev pilot) | `rstar_age_rows.jsonl`, `demo_rows.jsonl` (dev pilot), `models/`, `check8_learner.json`, `learner_lock.json`, `fit_cost.json`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
 | `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json` |
 
@@ -287,61 +287,81 @@ out of the inference.
 scorer `crates/oal-eval/src/endurance.rs`. Its success definition scores all offered value
 (condition 1), not the split cohort.
 
-## Experiment C (judgment about stale messages): development and pilot
+## Experiment C (the stale-advertisement judgment family): exclusion of a five-point gain
 
-`run_c.sh dev [--parents N] [--demo-parents N] [--train-seeds a,b,c] [--epochs E]` refits
-R*_age on the 128 `judgment_dev` parents x 8 cells and rewrites `frozen/rstar_age.json` (with
-R*, the family digest and the `oal-judgment` binary's sha256), builds a private demonstration
-set (1,000 `integration` parents by default and at most, one judgment focal decision each, four
-salts), trains the three information treatments x seeds 2101-2103 (60 epochs), picks one
-threshold triple per treatment on the validation parents, and evaluates 15 policies on the
-first N development parents (all 128 by default). A development run never draws from the
-`demonstrations` stream, whose parents are Experiment F's production corpus.
-`run_c.sh eval [--tier 1024|512|256]` does the same on `judgment_eval` from a clean committed
-tree, with the registered seeds and 60 epochs, and takes its demonstration parents from F's
-frozen corpus (the train and dev partitions in its `parents.json`, checked against the hash
-its freeze record holds).
+Rulings A and D of `docs/amendments-before-freeze.md` (entries 76-80, 83, 86-92, 101). The
+study asks whether a five-point weighted gain of the full-view ranker over R*_age at the
+matched focal decision can be **excluded**. A scored run reads exactly "five-point gain
+excluded" or "five-point gain not excluded"; development and pilot runs give no verdict.
 
-In both modes C's partition is F's own assignment (`f_corpus.assign`, a held-out family
-taking the whole parent): rankers train on F-train parents, thresholds are chosen on F-dev
-parents, and a parent F assigns to its test split or its hardware holdout is never generated
-by C (section 7 keeps both offline test partitions sealed from training and threshold
-fitting). Calibration is therefore reported on the validation parents.
-Before it generates anything the evaluation run refuses:
+`run_c.sh eval [--tier 1024|512|256]` runs from a clean committed tree with the registered
+seeds and 60 epochs:
 
-- a program freeze record (`program_freeze`, as for every runner) that is not an evaluation
-  freeze, is not frozen, or does not hold this `oal-judgment`'s sha256;
-- an absent or unsealed Experiment F corpus: `runs/program/f/eval/freeze.json` must be schema
-  `oal.f.freeze/3`, the production profile at status `frozen`, with the judgment stratum
-  available, all ten leakage checks passed (check 8 included), a sealed commitment and a clean
-  tree (the run plan runs F before C);
-- a stale `rstar_age.json` (another R*, family digest or binary: rerun `dev` and commit).
+1. replays the R*_age development rows (128 `judgment_dev` parents x 8 cells, salt 0) and
+   refuses a `frozen/rstar_age.json` they do not reproduce byte for byte, or one refitted with
+   another R*, family digest or binary;
+2. opens F's frozen corpus only through `f_export.open_split` (`python/oal/program/c_corpus.py`):
+   the `exports/train` and `exports/dev` directories of `runs/program/f/eval`, production
+   profile, full tier, 3,584 and 768 decisions of all four ordinary strata. No private
+   demonstration is generated and nothing is split automatically. Each row is joined by
+   example id and native decision key, its menu verified (record, valid mask, forked
+   candidates), its three views built with `oal_engine.project_record` and
+   `oal_engine.record_tensors`, its targets the same four-fork means for all views, its
+   fallback the age rule (judgment stratum) or the base rule (other strata) on the view's
+   projected record, equal on the full view to the rule action F stored;
+3. trains 3 views x seeds 2101-2103 x 3 members (27 members), 60 epochs, uniform decision
+   bootstraps and an unweighted loss; preprocessing is the contract's fixed scales, nothing is
+   estimated from data;
+4. scores the 18 threshold triples per view on the development decisions (equal decision
+   means over four forks and three seeds) and selects among the triples with zero violations:
+   highest mean share, lowest fallback rate, then smallest `std_max`, `margin_min`,
+   `trouble_max`. An empty eligible grid blocks C (`blocked.json`, no evaluation);
+5. runs the learner pass of check 8 on the development pairs (`check8_learner.json`, schema
+   `oal.program.c.check8_learner/1`): age, advertised-load and actual-load pairs compared
+   through tensors, preprocessed features, every member's predictions, locked decisions and
+   forced fallback, the full view registering every manipulation and a leaky input caught on
+   every age pair. It does not replace F's check 8, which the freeze record must hold;
+6. writes `learner_lock.json` (schema `oal.program.c.learner_lock/1`, `python/oal/program/
+   c_lock.py`): model files and weights, preprocessing, thresholds and selection tables,
+   training and development ids and decision keys, F's freeze, commitment and export manifests,
+   rules and build, each hashed, and `lock_sha256` over the whole. It is written once; a rerun
+   resumes from it and refuses a changed lock, model, source or build. Evaluation rows are
+   generated only after it verifies and are keyed to its hash;
+7. evaluates the six rules (R*_age in R*'s slot) and 9 learned policies on every parent x 8
+   cells, plain R* reported outside the 15, and analyses the five contrasts with two-sided 99%
+   paired-parent intervals. The gain is excluded only when the upper endpoint of weighted full
+   minus R*_age is strictly below +5 points and coverage of every parent, cell, policy and seed
+   is exact, both ablations are valid, the comparator is age-capable and the lock verified; a
+   contrast whose policies had an invalid simulation is void. Containment in [-2, +2] is
+   reported only when the whole interval fits. `counts` keeps policy outcomes (122,880 at the
+   full tier) apart from physical runs.
+
+`python -m oal.program.c_judgment contender DIR` prints C's entry for F's model lock
+(`f_seal lock`) from an intact learner lock: checkpoints, preprocessing, thresholds, decoding,
+scoring and the declared seeds. C's lock alone does not open F while another contender is
+pending.
+
+`run_c.sh dev [--parents N] [--f-corpus DIR]` refits R*_age on the 128 development parents and
+rewrites `frozen/rstar_age.json`, then either rehearses the evaluation path above on a
+development F corpus (`--f-corpus runs/program/f/dev`, study status *development*) or, without
+one, keeps the development **pilot** path: a private demonstration set of `integration` parents
+(`--demo-parents N`, at most 1,000), one judgment focal decision each with four salts,
+partitioned by F's assignment so no parent F seals is generated, labelled *pilot* on every
+row, table and report. Both development paths fit, check and lock exactly as above.
 
 Both modes read R* from `frozen/rstar.json` without a default, pass it to `oal-judgment` as
-`--rstar`, and refuse any R* but `edf_pull`, the rule C's construction runs in every
-continuation and builds R*_age on. Code: `python/oal/program/c_judgment.py`,
+`--rstar`, and refuse any R* but `edf_pull`. The evaluation run also refuses, before anything is
+generated, a program freeze record that is not an evaluation freeze holding this
+`oal-judgment`'s sha256. Code: `python/oal/program/c_judgment.py`, `c_corpus.py`, `c_lock.py`,
 `crates/oal-cli/src/bin/oal-judgment.rs`, `crates/oal-scenario/src/judgment_gen.rs`,
 `crates/oal-policy/src/age.rs`.
 
-**What the verdict can be.** Development output is "development only". Every evaluation
-output is a **pilot** (`study_status = "pilot"` on every policy row, table and the report):
-section 4 trains the rankers on identical 3,584 decisions of the frozen, audited Experiment F
-corpus with a judgment stratum, and C still trains on its own private set (F ruling 6,
-deviation log entries 54-55); tiers 512 and 256 are pilots in any case. The verdict therefore
-names its blockers and never states "evidence for useful judgment", "no evidence for useful
-judgment" or a ruled-out five-point advantage as a result; those readings become reachable
-only when `verdict()` is given the provenance of that F corpus. The models and thresholds are
-fitted inside the run that scores them, before any evaluation row exists; `manifest.json`
-records their hashes, the binary, the family digest, the frozen rule files, the program freeze
-binding and the F corpus record. A rerun resumes stage by stage: rows `oal-judgment` already
-wrote for the same binary, family, R*, items, salts and rules are read back, and each ranker
-already trained on the same demonstrations, partition, configuration, seed and torch version is
-loaded rather than trained again (a `.key` file beside each output holds the SHA-256 of those
-inputs and is written only once the output is complete). Once evaluation rows exist, a held-out
-rerun whose demonstrations, models or thresholds differ from those its manifest recorded
-before them is refused. In the report, `CStudy` shows development rows as
-*development only* (qualified pilot), an evaluation pilot or a stale analysis as *incomplete*,
-and *complete* only for a full-tier evaluation run that is not a pilot.
+The cost projection (`analysis.json` `projection`, ruling G) keeps the fixed serial part (fit at
+3,584 decisions x 60 epochs x 9 models, selection at 768 decisions, the learner check and the
+analysis) apart from the parallel episode runs, never divides it by threads and never scales it
+by evaluation parents; F's labelling is charged to F. In the report, `CStudy` shows development
+rows as *development* (a pilot flagged), an evaluation pilot or a stale analysis as
+*incomplete*, and *complete* only for a scored full-tier run.
 
 ## Experiment E (battery storage and thermal limits on the 96-node parent)
 

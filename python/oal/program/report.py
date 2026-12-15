@@ -306,13 +306,13 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "c": (
         (
-            "Useful judgment (section 4)",
+            "Exclusion of the five-point gain (section 4, ruling D)",
             (
-                "All of: contrast 1 (full ranker − R*age) meets the 5-point improvement rule; "
-                "contrasts 2 (full − no freshness) and 3 (full − no neighbour messages) have lower "
-                "bounds above zero; contrast 4 (stale misleading cells) and contrast 5 (difference "
-                "in advantage, stale misleading − fresh accurate) are positive with lower bounds "
-                "above zero; no hard violations. 99% simultaneous paired intervals per contrast."
+                "Exclude the registered gain only if the two-sided 99% paired upper endpoint of "
+                "weighted full ranker minus R*age is strictly below +5 points, with exact "
+                "coverage of every parent, cell, policy and training seed, both valid ablations "
+                "and an age-capable comparator; otherwise \"five-point gain not excluded\", even "
+                "on a large positive estimate. All five contrasts and diagnostics are published."
             ),
         ),
     ),
@@ -1058,10 +1058,11 @@ class EStudy(_Base):
 
 class CStudy(_Base):
     """Experiment C from ``run_c.sh`` output: ``analysis.json``, ``manifest.json`` and
-    ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. Every C run is a pilot
-    until the rankers are trained on the frozen, audited Experiment F corpus with a judgment
-    stratum (F ruling 6, deviation entries 54-55): the analysis records ``study_status``, and a
-    pilot is never complete."""
+    ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. A held-out run is scored
+    only when its rankers were trained on F's frozen production full corpus and locked before
+    evaluation (ruling A); its only verdicts are "five-point gain excluded" and "five-point gain
+    not excluded" (ruling D). The analysis records ``study_status``, and a pilot is never
+    complete."""
 
     letter = "c"
 
@@ -1144,8 +1145,9 @@ class CStudy(_Base):
                             for k, v in con.items()
                         ],
                     ),
-                    "Experiment C contrasts, weighted cells, 99% paired bootstrap intervals over "
-                    f"parents. Reading of contrast 1: {(a.get('evidence_rule') or {}).get('c1_reading', '')}.",
+                    "Experiment C contrasts, weighted cells, two-sided 99% paired bootstrap "
+                    "intervals over parents. Contrast 1: "
+                    f"{(a.get('exclusion_rule') or {}).get('c1_reading', '')}.",
                     ev,
                     st,
                 )
@@ -1180,8 +1182,9 @@ class CStudy(_Base):
         return {
             "seconds_per_unit": float(p["episode_runs_per_eval_parent"]) * cpu / (8 * 15),
             "fixed_cpu_s": float(p["episode_runs_fixed"]) * cpu,
-            "fixed_serial_s": float(p.get("training_s_full_serial") or 0.0)
-            + float(p.get("python_s_full") or 0.0),
+            "fixed_serial_s": float(p["fixed_serial_s"])
+            if p.get("fixed_serial_s") is not None
+            else float(p.get("training_s_full_serial") or 0.0) + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
             "threads": 6,
             "label": "measured (development), projected to the full run",

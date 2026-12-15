@@ -108,6 +108,27 @@ def test_threshold_choice_follows_the_ruling_order():
     ]
     got = c.choose_threshold(table)
     assert (got["std_max"], got["margin_min"], got["trouble_max"]) == (0.025, 0.0, 1.0)
+    assert len(c.GRID) == 18 and len(set(c.GRID)) == 18
+
+
+def test_an_empty_eligible_grid_blocks_c():
+    """Ruling A: among triples with zero violations only; when none is free of violations C is
+    blocked, never resolved by taking the least-violating triple."""
+    table = [
+        {
+            "std_max": s,
+            "margin_min": m,
+            "trouble_max": t,
+            "mean_share": 0.9,
+            "violations": 1,
+            "fallback_rate": 0.0,
+        }
+        for s, m, t in c.GRID
+    ]
+    with pytest.raises(c.Blocked, match="empty eligible grid"):
+        c.choose_threshold(table)
+    table[7]["violations"] = 0
+    assert c.choose_threshold(table) is table[7]
 
 
 def _tab(parents, gain_stale):
@@ -132,85 +153,113 @@ def test_contrasts_average_the_two_mismatch_directions_and_weight_cells():
     )
 
 
-def test_verdicts_refuse_development_and_reduced_tiers():
-    parents = list(range(40))
-    rng = np.random.default_rng(0)
-    tab = _tab(parents, 0.3)
-    for p in parents:  # a little noise so intervals have width
-        for cell in c.STALE_MISLEADING:
-            tab["ranker_full"][p][cell] += rng.normal(0, 0.01)
-    tab["ranker_no_fresh"] = tab["ranker_full"]  # freshness removal costs nothing here
-    ci = c.intervals(c.contrast_values(tab, parents, "rstar_age"), resamples=2000)
-    ev = c.evidence(ci, hard=0)
-    assert ev["parts"]["c1_five_point_rule"] and ev["parts"]["c4_positive_lower_above_zero"]
-    assert ev["parts"]["c3_lower_above_zero"]
-    assert not ev["parts"]["c2_lower_above_zero"]
-    assert not ev["useful_judgment"]
-    ok = {"a": True}
-    f = _f_corpus()
-    assert c.verdict("dev", 1024, ev, ok, f).startswith("development only")
-    assert c.verdict("eval", 256, ev, ok, f).startswith("pilot")
-    assert c.verdict("eval", 1024, ev, {"a": False}, f).startswith("no mechanism verdict")
-    assert c.verdict("eval", 1024, ev, ok, f).startswith("beneficial overall")
+def _ci(est, lo, hi):
+    return {"estimate": est, "lower": lo, "upper": hi}
+
+
+ALL_MET = {
+    "exact_coverage": True,
+    "no_fresh_valid": True,
+    "no_msgs_valid": True,
+    "record_blind_to_actual_load": True,
+    "age_capable_comparator": True,
+    "learner_lock_verified": True,
+}
+NO_VOID = dict.fromkeys(c.CONTRAST_POLICIES, False)
 
 
 def _f_corpus(**over):
-    """A training-corpus provenance that meets section 4 (a fixture: no such corpus exists)."""
+    """A training-corpus provenance that meets ruling A (a fixture: no such corpus exists)."""
     d = {
         "source": c.F_CORPUS_SOURCE,
         "f_corpus_manifest_sha256": "ab" * 32,
         "f_production": True,
+        "f_tier": "full",
         "f_audited": True,
         "f_judgment_stratum": True,
         "training_decisions": c.REGISTERED_TRAINING_DECISIONS,
+        "validation_decisions": c.REGISTERED_VALIDATION_DECISIONS,
+        "strata": ["A1", "A2", "A3", "judgment"],
+        "learner_lock_sha256": "cd" * 32,
     }
     return d | over
 
 
-def _strong_evidence():
-    names = sorted(
-        (
-            "c1_full_minus_rule_weighted",
-            "c2_full_minus_no_fresh_weighted",
-            "c3_full_minus_no_msgs_weighted",
-            "c4_full_minus_rule_stale_misleading",
-            "c5_advantage_stale_misleading_minus_fresh_accurate",
-        )
+def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requirement():
+    """The only verdicts are "five-point gain excluded" and "five-point gain not excluded". The
+    gain is excluded only when the upper endpoint of weighted full minus R*age is strictly
+    below +5 with every requirement met and contrast 1 not void; a large positive estimate, an
+    upper endpoint at exactly +5, any unmet requirement or a void contrast 1 read "not
+    excluded"."""
+    others = {k: _ci(0.5, -1.0, 2.0) for k in c.CONTRAST_POLICIES if k != c.C1}
+    assert c.VERDICTS == ("five-point gain excluded", "five-point gain not excluded")
+    ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.99), **others}, ALL_MET, NO_VOID)
+    assert ex["reading"] == c.EXCLUDED and ex["c1_upper_strictly_below_five"]
+    for ci1 in (_ci(1.0, -2.0, 5.0), _ci(8.0, 6.0, 10.0), _ci(3.0, 1.5, 5.01)):
+        assert c.exclusion({c.C1: ci1, **others}, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED
+    for k in ALL_MET:
+        ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET | {k: False}, NO_VOID)
+        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"] == [k], k
+    ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID | {c.C1: True})
+    assert ex["reading"] == c.NOT_EXCLUDED
+    # A void contrast other than 1 is published as void but does not decide the reading.
+    ex = c.exclusion(
+        {c.C1: _ci(1.0, -2.0, 4.0), **others},
+        ALL_MET,
+        NO_VOID | {"c2_full_minus_no_fresh_weighted": True},
     )
-    return c.evidence({k: {"estimate": 6.0, "lower": 1.0, "upper": 11.0} for k in names}, 0)
-
-
-def test_a_full_tier_without_the_frozen_f_corpus_is_a_pilot_not_a_verdict():
-    """judgment-1: F ruling 6 and deviation 54 make C a pilot unless its rankers were trained
-    on the frozen, audited F corpus with a judgment stratum, whatever the number of parents."""
-    ev = _strong_evidence()
-    assert ev["useful_judgment"]
-    ok = {"a": True}
-    private = c.private_corpus(4096, {"train": 2887, "dev": 603, "test": 606})
-    for corpus in (private, None, {}):
-        v = c.verdict("eval", c.FULL_EVAL_PARENTS, ev, ok, corpus)
-        assert v.startswith("pilot") and "no confirmatory verdict" in v, v
-    assert "Experiment F corpus" in c.verdict("eval", 1024, ev, ok, private)
+    assert ex["reading"] == c.EXCLUDED and ex["void"]["c2_full_minus_no_fresh_weighted"]
+    assert c.exclusion(others, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED  # no contrast 1
+    # The verdict: development and pilot runs have none; a scored run has one of the two.
+    ok = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID)
+    assert c.verdict("dev", 1024, ok, _f_corpus()).startswith("no verdict")
+    assert c.verdict("eval", 512, ok, _f_corpus()).startswith("no verdict: pilot")
+    private = c.private_corpus(100, {"train": 70, "dev": 15})
+    assert c.verdict("eval", 1024, ok, private).startswith("no verdict: pilot")
     for over in (
         {"f_production": False},
+        {"f_tier": "half"},
         {"f_audited": False},
         {"f_judgment_stratum": False},
         {"f_corpus_manifest_sha256": None},
-        {"training_decisions": 2887},
+        {"training_decisions": 1792},
+        {"validation_decisions": 384},
+        {"strata": ["A1", "A2", "judgment"]},
+        {"learner_lock_sha256": None},
     ):
-        assert c.verdict("eval", 1024, ev, ok, _f_corpus(**over)).startswith("pilot"), over
-    assert c.verdict("eval", 1024, ev, ok, _f_corpus()).startswith("evidence for useful")
-    # The study status of every row and table follows the same rule.
+        assert c.verdict("eval", 1024, ok, _f_corpus(**over)).startswith("no verdict"), over
+    assert c.verdict("eval", 1024, ok, _f_corpus()) == c.EXCLUDED
+    bad = c.exclusion({c.C1: _ci(1.0, -2.0, 6.0), **others}, ALL_MET, NO_VOID)
+    assert c.verdict("eval", 1024, bad, _f_corpus()) == c.NOT_EXCLUDED
+    assert c.verdict("eval", 1024, {"reading": "anything else"}, _f_corpus()) == c.NOT_EXCLUDED
     for split, n in (("dev", 128), ("eval", 1024), ("eval", 256)):
         assert c.study_status(split, n, private) == "pilot"
-    assert c.study_status("dev", 128, _f_corpus()) == "development"
+    assert c.study_status("dev", 128, _f_corpus(f_production=False)) == "development"
     assert c.study_status("eval", 512, _f_corpus()) == "pilot"
     assert c.study_status("eval", 1024, _f_corpus()) == "scored"
 
 
-def _synthetic_run(n_parents=12):
-    """Synthetic eval rows and policy rows (fixtures; no result): the ranker gains in stale
-    misleading cells."""
+def test_containment_within_two_points_is_described_only_when_the_whole_interval_fits():
+    ci = {
+        c.C1: _ci(0.2, -1.9, 2.0),
+        "c2_full_minus_no_fresh_weighted": _ci(0.0, -2.01, 1.0),
+        "c3_full_minus_no_msgs_weighted": _ci(0.0, -1.0, 2.01),
+    }
+    ex = c.exclusion(ci, ALL_MET, NO_VOID)
+    assert ex["within_two_points"] == {
+        c.C1: True,
+        "c2_full_minus_no_fresh_weighted": False,
+        "c3_full_minus_no_msgs_weighted": False,
+    }
+    assert "within [-2, +2]" in ex["c1_reading"]
+    ex = c.exclusion({c.C1: _ci(0.2, -2.5, 1.0)}, ALL_MET, NO_VOID)
+    assert "[-2, +2]" not in ex["c1_reading"]
+
+
+def _synthetic_run(n_parents=12, seeds=c.TRAIN_SEEDS):
+    """Synthetic eval rows and policy rows covering every parent, cell, counted policy and seed
+    and the plain R* reference (fixtures; no result): the ranker gains in stale misleading
+    cells."""
     menu = ["run_local", "offer:D", "offer:F", "defer"]
     rules = {c.age_spec(b): (1 if b else 2) for b in c.AGE_GRID_MILLI}
     rules |= {"edf_pull": 2, "local_only": 0, "greedy_pull": 1}
@@ -227,18 +276,19 @@ def _synthetic_run(n_parents=12):
                 "no_msgs": f"{age}",
             }
             rows.append(r)
-            for name in ("rstar_age", "local_only"):
+            for name in (*c.RULE_POLICIES, c.REFERENCE_POLICY):
                 prows.append(c._policy_row(r, name, None, None, r["rules"][c.age_spec(500)]))
             for t in c.TREATMENTS:
-                for seed in (2101, 2102):
+                for seed in seeds:
                     pick = 1 + int(rng.random() < 0.5)
                     prows.append(c._policy_row(r, f"ranker_{t}", t, seed, pick))
     return rows, prows
 
 
-def _synthetic_analysis(split="eval", corpus=None):
-    rows, prows = _synthetic_run()
-    corpus = corpus or c.private_corpus(4096, {"train": 2887, "dev": 603, "test": 606})
+def _synthetic_analysis(split="eval", corpus=None, prows=None, lock_verified=True):
+    rows, prows0 = _synthetic_run()
+    prows = prows0 if prows is None else prows
+    corpus = corpus or c.private_corpus(1000, {"train": 700, "dev": 150})
     th = {
         t: {
             "std_max": 0.025,
@@ -251,15 +301,27 @@ def _synthetic_analysis(split="eval", corpus=None):
         for t in c.TREATMENTS
     }
     extra = {"rstar_age": c.age_comparison(rows, "edf_pull")}
+    extra["rstar_age"]["age_capable"] = True
     return c.analyse(
-        rows, prows, split, "rstar_age", {}, th, [], {"decisions": 0}, {"threads": 1}, extra, corpus
+        rows,
+        prows,
+        split,
+        "rstar_age",
+        {},
+        th,
+        None,
+        {"decisions": 0},
+        {"threads": 1, "evaluation": {"episode_runs": 384}},
+        extra,
+        corpus,
+        lock_verified=lock_verified,
     )
 
 
 def test_every_table_reads_pilot_and_the_report_says_what_the_rankers_were_trained_on():
-    """judgment-1 and judgment-2: the analysis and report.md label every table pilot, describe
-    the private demonstration set as such (never as the protocol's demonstrations) and say the
-    scored run trains its own models and thresholds."""
+    """A development pilot on private demonstrations: the analysis and report.md label every
+    table pilot, describe the private set as such and say what ruling A requires instead; no
+    verdict is drawn on any split."""
     for split in ("eval", "dev"):
         a = _synthetic_analysis(split)
         assert a["study_status"] == "pilot"
@@ -275,28 +337,92 @@ def test_every_table_reads_pilot_and_the_report_says_what_the_rankers_were_train
         ):
             assert a[name] and all(v["study_status"] == "pilot" for v in a[name].values()), name
         assert a["headroom"]["study_status"] == "pilot"
+        assert a["verdict"].startswith("no verdict")
         text = c.render(a)
         assert "protocol's demonstrations" not in text and "protocol run" not in text
         assert "study_status: **pilot**" in text
-        assert "private Experiment C demonstration set" in text
-        assert "3,584" in text and "F ruling 6" in text
-        assert "trained and chosen inside this run" in text and "manifest.json" in text
-        assert "pilot reading, not a confirmatory result" in text
+        assert "private Experiment C demonstration set" in text and "development pilot" in text
+        assert "3,584" in text and "768" in text and "learner_lock.json" in text
+        assert "pilot estimate; no verdict" in text
         table_rows = [
             ln
             for ln in text.splitlines()
             if ln.startswith("| ") and not ln.startswith(("| Contrast |", "| Policy |", "| Spec |"))
         ]
         assert table_rows and all(ln.endswith("| pilot |") for ln in table_rows)
-    assert _synthetic_analysis("eval")["verdict"].startswith("pilot: rankers not trained")
 
 
-def test_the_eval_guard_does_not_call_the_private_set_the_protocols():
+def test_the_rendered_report_and_analysis_carry_no_affirmative_or_causal_wording():
+    from test_c_fit import FORBIDDEN
+
+    for split, corpus in (("eval", _f_corpus()), ("dev", None)):
+        a = _synthetic_analysis(split, corpus)
+        for text in (c.render(a).lower(), json.dumps(a, default=c._json_default).lower()):
+            assert not [w for w in FORBIDDEN if w in text]
+        assert a["verdict"] in c.VERDICTS or a["verdict"].startswith("no verdict")
+
+
+def test_policy_outcomes_are_counted_apart_from_physical_runs_and_plain_rstar_is_outside():
+    a = _synthetic_analysis("eval", _f_corpus())
+    assert a["coverage"]["exact"] and a["coverage"]["counted_policies"] == 15
+    assert (
+        a["counts"]["policy_outcomes"] == a["counts"]["registered_policy_outcomes"] == 12 * 8 * 15
+    )
+    assert a["counts"]["reference_outcomes"] == 12 * 8
+    assert a["counts"]["physical_runs"] == 384
+    assert c.REFERENCE_POLICY in a["policies"]
+    text = c.render(a)
+    assert "plain R*, reference outside the 15" in text
+
+
+def test_exclusion_needs_exact_coverage_and_an_invalid_simulation_voids_its_contrast():
+    """Every parent, cell, policy and training seed exactly once; a missing or duplicated
+    policy outcome or a missing seed withholds even an exclusion, and a hard violation in a
+    compared policy voids that contrast."""
+    _rows, prows = _synthetic_run()
+    full = _synthetic_analysis("eval", _f_corpus(), prows)
+    assert full["exclusion_rule"]["requirements"]["exact_coverage"]
+    cases = {
+        "missing": [p for i, p in enumerate(prows) if i != 5],
+        "duplicate": [*prows, prows[3]],
+        "seed": [p for p in prows if p.seed != 2103],
+        "reference": [p for p in prows if p.policy != c.REFERENCE_POLICY],
+    }
+    for name, pr in cases.items():
+        a = _synthetic_analysis("eval", _f_corpus(), pr)
+        if name == "reference":
+            assert not a["coverage"]["reference_rstar_complete"]
+            continue
+        assert not a["exclusion_rule"]["requirements"]["exact_coverage"], name
+        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED, name
+        assert a["verdict"] in (c.NOT_EXCLUDED,) or a["verdict"].startswith("no verdict"), name
+    bad = [
+        c.replace(p, hard_violations=1) if p.policy == "ranker_full" and p.parent == 300003 else p
+        for p in prows
+    ]
+    a = _synthetic_analysis("eval", _f_corpus(), bad)
+    assert a["exclusion_rule"]["void"][c.C1] and a["hard_violations_by_policy"]["ranker_full"]
+    assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+    bad = [
+        c.replace(p, hard_violations=1)
+        if p.policy == "ranker_no_msgs" and p.parent == 300003
+        else p
+        for p in prows
+    ]
+    void = _synthetic_analysis("eval", _f_corpus(), bad)["exclusion_rule"]["void"]
+    assert void == NO_VOID | {"c3_full_minus_no_msgs_weighted": True}
+    a = _synthetic_analysis("eval", _f_corpus(), prows, lock_verified=False)
+    assert a["exclusion_rule"]["unmet"] == ["learner_lock_verified"]
+
+
+def test_the_eval_guard_refuses_private_demonstrations():
     with pytest.raises(SystemExit) as e:
         c.main(["run", "--split", "eval", "--out", "x", "--bin", "x", "--demo-parents", "64"])
     msg = str(e.value)
     assert "protocol's demonstrations" not in msg
-    assert "private demonstration set" in msg and "pilot" in msg
+    assert "no private demonstration set" in msg and "ruling A" in msg
+    with pytest.raises(c.Refused, match="ruling A"):
+        c.demonstration_parents("eval", None)
 
 
 def _identity(**over):
@@ -328,31 +454,63 @@ def test_frozen_rstar_age_records_family_and_binary_and_eval_refuses_a_stale_one
     assert c.load_frozen_age(path)["rstar_age"] == comp["selected"]  # development reads it
 
 
-def test_the_run_manifest_hashes_the_models_and_the_thresholds(tmp_path):
-    """judgment-2: manifest.json records every model file's and the threshold triples' hashes,
-    written before evaluation, and the training corpus."""
+def test_the_run_manifest_records_the_learner_lock(tmp_path):
+    """manifest.json names the learner lock (file hash and lock hash), the locked models,
+    thresholds, selection tables and preprocessing, the binary and the frozen rules."""
+    from oal.program import c_lock
+
     (tmp_path / "models").mkdir()
-    files = {}
+    models = {}
     for t in c.TREATMENTS:
         f = tmp_path / "models" / f"ranker_{t}_s2101.pt"
         f.write_bytes(t.encode())
-        files[f"ranker_{t}_s2101"] = f
-    (tmp_path / "demo_rows.jsonl").write_text("{}\n")
-    th = {t: {"std_max": 0.025, "margin_min": 0.0, "trouble_max": 0.1} for t in c.TREATMENTS}
-    corpus = c.private_corpus(64, {"train": 40, "dev": 12, "test": 12})
+        models[f"ranker_{t}_s2101"] = {
+            "path": f"models/{f.name}",
+            "sha256": c.file_sha256(f),
+            "treatment": t,
+            "seed": 2101,
+        }
+    lock = _lock(models)
+    c_lock.write(tmp_path, lock)
+    corpus = c.private_corpus(64, {"train": 40, "dev": 12})
     age = {"rstar_age": "edf_pull_age[b=0.5]", "family_digest": "f" * 64, "binary": {}}
-    m = c.run_manifest("dev", "pilot", _identity(), age, corpus, tmp_path, files, th, {})
+    m = c.run_manifest("dev", "pilot", _identity(), age, corpus, tmp_path, lock)
     assert m["schema"] == c.MANIFEST_SCHEMA and m["study_status"] == "pilot"
-    assert m["trained_in_run"] and m["fitted_before_evaluation"]
-    assert m["training_corpus"]["source"] == c.PRIVATE_SOURCE
-    for k, f in files.items():
-        assert m["models"][k]["sha256"] == c.file_sha256(f)
-    assert m["thresholds_sha256"] == c.thresholds_sha256(th)
-    th2 = th | {"full": th["full"] | {"std_max": 0.05}}
-    assert c.thresholds_sha256(th2) != m["thresholds_sha256"]
+    assert m["learner_lock"]["lock_sha256"] == lock["lock_sha256"]
+    assert m["learner_lock"]["sha256"] == c.file_sha256(tmp_path / "learner_lock.json")
+    for k, v in models.items():
+        assert m["models"][k]["sha256"] == v["sha256"]
+    assert m["thresholds_sha256"] == lock["thresholds_sha256"]
     assert m["binary"]["sha256"] == "b" * 64 and m["frozen_rstar"]["rstar"] == "edf_pull"
-    c.write_manifest(tmp_path, m)
-    assert (tmp_path / "manifest.json").is_file()
+
+
+def _lock(models=None, **over):
+    from oal.program import c_lock
+
+    th = {t: {"std_max": 0.025, "margin_min": 0.0, "trouble_max": 0.1} for t in c.TREATMENTS}
+    kw = {
+        "profile": "dev",
+        "source": {"source": c.PRIVATE_SOURCE, "demo_rows_sha256": "a" * 64},
+        "training": {"train": {"decisions": 40}, "dev": {"decisions": 12}},
+        "rules": {"rstar": "edf_pull", "rstar_age": "edf_pull_age[b=0.5]"},
+        "build": {"oal_judgment_sha256": "b" * 64},
+        "learner": {"seeds": [2101], "epochs": 60},
+        "preprocessing": {"scheme": "fixture"},
+        "models": models
+        or {
+            "ranker_full_s2101": {
+                "path": "m.pt",
+                "sha256": "c" * 64,
+                "treatment": "full",
+                "seed": 2101,
+            }
+        },
+        "thresholds": th,
+        "tables": {t: [] for t in c.TREATMENTS},
+        "selection_rule": c.SELECTION_RULE,
+        "check8": {"status": "pass"},
+    }
+    return c_lock.build(**(kw | over))
 
 
 def test_a_frozen_rstar_other_than_the_constructions_is_refused(tmp_path, monkeypatch):
@@ -479,7 +637,7 @@ def test_a_development_run_draws_its_demonstrations_from_the_integration_namespa
     assert c.demonstration_parents("dev", 64)[0] == list(range(1000, 1064))
     with pytest.raises(c.Refused, match="integration"):
         c.demonstration_parents("dev", 1001)
-    stream = {int(x) for x in demo_seeds(range(c.DEFAULT_DEMO_PARENTS))}
+    stream = {int(x) for x in demo_seeds(range(4096))}
     assert not stream & set(ps)
 
 
@@ -504,6 +662,7 @@ def _f_freeze(**over) -> dict:
     ("over", "why"),
     [
         ({"profile": "development"}, "development corpus"),
+        ({"tier": "half"}, "not full"),
         ({"status": "development"}, "not frozen"),
         ({"status": "not_frozen", "reasons": ["a leakage check failed"]}, "leakage"),
         ({"strata": {"judgment": {"available": False}}}, "no judgment stratum"),
@@ -583,7 +742,9 @@ def test_c_never_trains_or_validates_on_a_parent_f_seals():
     from oal.program import f_corpus as F
 
     cfg = F.load_config()
-    for split in ("dev", "eval"):
+    with pytest.raises(c.Refused, match="ruling A"):
+        c.demonstration_partition("eval", None)
+    for split in ("dev",):
         cands, _ = c.demonstration_parents(split, None)
         parts, source = c.demonstration_partition(split, None)
         assert "F's assignment" in source
@@ -636,6 +797,8 @@ def test_the_run_generates_only_fs_train_and_dev_parents(tmp_path, monkeypatch):
         f_corpus=None,
         demo_parents=200,
         frozen_age=str(tmp_path / "age.json"),
+        train_seeds="2101",
+        epochs=1,
     )
     with pytest.raises(Stop):
         c.run(args)
@@ -645,24 +808,6 @@ def test_the_run_generates_only_fs_train_and_dev_parents(tmp_path, monkeypatch):
     for p in got:
         a = F.assign(cfg, str(p))
         assert a.kind == "ordinary" and a.split in ("train", "dev"), (p, a)
-
-
-def test_with_fs_frozen_corpus_its_train_and_dev_partitions_are_the_source(tmp_path):
-    """Once F's corpus is frozen and sealed, C reads F's train and dev partitions from its
-    parents.json, refusing a file that is not the one F's freeze record hashes."""
-    f = tmp_path / "f"
-    f.mkdir()
-    doc = {"splits": {"train": [5, 3], "dev": [7], "test": [9], "holdout-hardware": [11]}}
-    (f / "parents.json").write_text(json.dumps(doc))
-    freeze = _f_freeze(inputs={"parents_sha256": c.file_sha256(f / "parents.json")})
-    (f / "freeze.json").write_text(json.dumps(freeze))
-    rec = c.f_corpus_record(f)
-    assert rec["problems"] == []
-    parts, source = c.demonstration_partition("eval", None, rec)
-    assert parts == {"train": [5, 3], "dev": [7], c.SEALED: []} and "frozen" in source
-    (f / "parents.json").write_text(json.dumps({"splits": {"train": [9]}}))
-    with pytest.raises(c.Refused, match="parents_sha256"):
-        c.demonstration_partition("eval", None, rec)
 
 
 # ----- resuming a run ---------------------------------------------------------------------------
@@ -735,13 +880,13 @@ def test_a_rerun_loads_the_rankers_it_already_trained(tmp_path):
             inputs,
             RankerConfig(epochs=2, threads=1),
             seeds,
-            train=train,
+            train_fn=train,
             save=save,
             load=load,
             dataset=lambda rows, t: rows,
         )
 
-    first = {"demo_rows_sha256": "a" * 64, "train_parents": [1]}
+    first = {"source": "a" * 64, "training": {"decisions": 1}}
     models, files, per = fit(first)
     assert len(trained) == 6 and not any(m["resumed"] for m in per)
     walls = [m["wall_s"] for m in per]
@@ -750,21 +895,7 @@ def test_a_rerun_loads_the_rankers_it_already_trained(tmp_path):
     assert again == models and files2 == files
     # The cost projection keeps the measured training time, not the time to load.
     assert [m["wall_s"] for m in per] == walls
-    fit({**first, "train_parents": [1, 2]})
+    fit({**first, "training": {"decisions": 2}})
     assert len(trained) == 12
-    fit({**first, "train_parents": [1, 2]}, seeds=(2101, 2103))
+    fit({**first, "training": {"decisions": 2}}, seeds=(2101, 2103))
     assert len(trained) == 15
-
-
-def test_a_held_out_rerun_never_refits_after_its_evaluation(tmp_path):
-    """The manifest fixes the demonstrations, models and thresholds before any evaluation row
-    exists. A rerun whose fit differs from the recorded one once evaluation rows exist is
-    named, and a held-out run refuses it."""
-    m = {"demo_rows_sha256": "a", "models": {"x": {"sha256": "b"}}, "thresholds": {"full": 1}}
-    assert c.refitted_after_evaluation(tmp_path, m) == []
-    c.write_manifest(tmp_path, m)
-    assert c.refitted_after_evaluation(tmp_path, {**m, "models": {}}) == []
-    (tmp_path / "eval_rows.jsonl").write_text("{}\n")
-    assert c.refitted_after_evaluation(tmp_path, m) == []
-    assert c.refitted_after_evaluation(tmp_path, {**m, "models": {}}) == ["models"]
-    assert c.refitted_after_evaluation(tmp_path, {**m, "thresholds": {"full": 2}}) == ["thresholds"]
