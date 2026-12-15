@@ -377,8 +377,18 @@ impl BatchEnv {
         controlled: Controlled,
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
+        Self::new_arc(Arc::new(loaded), num_episodes, controlled, workers)
+    }
+
+    /// Like [`BatchEnv::new`], sharing a pre-resolved [`Arc<Loaded>`] without copying.
+    pub fn new_arc(
+        loaded: Arc<Loaded>,
+        num_episodes: usize,
+        controlled: Controlled,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
         Self::check_count(num_episodes)?;
-        let shared = vec![Shared::new(Arc::new(loaded), controlled)?];
+        let shared = vec![Shared::new(loaded, controlled)?];
         Self::with_shared(shared, num_episodes, workers)
     }
 

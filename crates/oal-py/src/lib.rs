@@ -319,6 +319,14 @@ impl PyBatchEnv {
             let loaded =
                 oal_batch::load_manifest(one.to_str()?, &sets).map_err(PyValueError::new_err)?;
             BatchEnv::new(loaded, num_episodes, controlled, workers).map_err(to_py)?
+        } else if let Ok(ep) = manifest.extract::<PyRef<'_, PySplitEpisode>>() {
+            BatchEnv::new_arc(
+                Arc::clone(&ep.inner.loaded),
+                num_episodes,
+                controlled,
+                workers,
+            )
+            .map_err(to_py)?
         } else if let Ok(eps) = extract_episodes(manifest) {
             if eps.len() != num_episodes {
                 return Err(PyValueError::new_err(format!(
@@ -667,6 +675,24 @@ impl PySplitEpisode {
         }
         Ok(d)
     }
+
+    #[getter]
+    fn all_assets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (role, &asset) in &self.inner.all_assets {
+            d.set_item(role, asset)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn text(&self) -> Option<&str> {
+        self.inner.text.as_deref()
+    }
+
+    fn focal_job(&self, job_id: u64) -> PyResult<(String, i64, u32)> {
+        self.inner.focal_job(job_id).map_err(PyValueError::new_err)
+    }
 }
 
 fn extract_episodes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Arc<oal_batch::Loaded>>> {
@@ -721,6 +747,64 @@ impl PySplitFamilies {
             .map_err(PyRuntimeError::new_err)?;
         Ok(PySplitEpisode { inner })
     }
+
+    /// A pre-resolved `SplitEpisode` with exact manifest text attached (for hashing/provenance).
+    #[pyo3(signature = (family, regime, seed, overrides = None))]
+    fn episode_with_text(
+        &self,
+        py: Python<'_>,
+        family: &str,
+        regime: &str,
+        seed: u64,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PySplitEpisode> {
+        let sets = overrides_of(overrides)?;
+        let inner = py
+            .detach(|| self.inner.episode_with_text(family, regime, seed, &sets))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PySplitEpisode { inner })
+    }
+}
+
+/// Experiment C's judgment family loaded once, generating cells in process identically to
+/// `oal-judgment manifest`.
+#[pyclass(module = "oal_engine", name = "JudgmentFamily", frozen)]
+struct PyJudgmentFamily {
+    inner: oal_batch::generate::JudgmentFamilies,
+}
+
+#[pymethods]
+impl PyJudgmentFamily {
+    #[new]
+    fn new(py: Python<'_>, family_path: &str) -> PyResult<Self> {
+        let p = std::path::PathBuf::from(family_path);
+        let inner = py
+            .detach(|| oal_batch::generate::JudgmentFamilies::load(&p))
+            .map_err(PyValueError::new_err)?;
+        Ok(PyJudgmentFamily { inner })
+    }
+
+    /// The generated manifest text of one cell (identical to `oal-judgment manifest`).
+    fn manifest(&self, py: Python<'_>, cell: &str, parent: u64) -> PyResult<String> {
+        py.detach(|| self.inner.manifest_text(cell, parent))
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// A pre-resolved `SplitEpisode` with exact manifest text attached.
+    #[pyo3(signature = (cell, parent, overrides = None))]
+    fn episode_with_text(
+        &self,
+        py: Python<'_>,
+        cell: &str,
+        parent: u64,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PySplitEpisode> {
+        let sets = overrides_of(overrides)?;
+        let inner = py
+            .detach(|| self.inner.episode_with_text(cell, parent, &sets))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PySplitEpisode { inner })
+    }
 }
 
 /// Rule policy names a manifest may give.
@@ -760,6 +844,7 @@ fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBatch>()?;
     m.add_class::<PySplitFamilies>()?;
     m.add_class::<PySplitEpisode>()?;
+    m.add_class::<PyJudgmentFamily>()?;
     m.add_function(wrap_pyfunction!(rule_policies, m)?)?;
     m.add_function(wrap_pyfunction!(feature_names, m)?)?;
     m.add_function(wrap_pyfunction!(shapes, m)?)?;

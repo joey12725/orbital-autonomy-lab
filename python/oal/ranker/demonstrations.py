@@ -456,7 +456,6 @@ def fork_continuations(
             env.restore(j, focals[fi].blob)
             env.reseed_future(j, int(s))
     batch = DecisionBatch.coerce(env.observe())
-    records = env.records_json()
     override: dict[int, int] = {}
     focal_row: dict[int, int] = {}
     for r in range(len(batch)):
@@ -470,11 +469,13 @@ def fork_continuations(
             override[r] = c
     if len(focal_row) != len(plan):
         raise RuntimeError("restored forks do not expose the sampled decision")
+    row_list = list(focal_row.values())
+    rec_list = env.records_json(row_list)
     seen: dict[int, tuple[str, str]] = {}
     identical = dict.fromkeys(range(len(focals)), True)
-    for j, r in focal_row.items():
+    for (j, r), rec_str in zip(focal_row.items(), rec_list, strict=True):
         fi = plan[j][0]
-        sig = (records[r], tensor_row_sha256(batch, r))
+        sig = (rec_str, tensor_row_sha256(batch, r))
         if fi in seen and seen[fi] != sig:
             identical[fi] = False
         seen.setdefault(fi, sig)

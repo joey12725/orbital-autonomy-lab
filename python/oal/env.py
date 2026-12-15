@@ -451,7 +451,8 @@ def make_env(
         kwargs: dict[str, Any] = {"controlled": controlled, "workers": workers}
         if overrides:
             kwargs["overrides"] = dict(overrides)
-        inner = oal_engine.BatchEnv(str(manifest), num_episodes, **kwargs)
+        source = manifest if type(manifest).__module__ == "oal_engine" else str(manifest)
+        inner = oal_engine.BatchEnv(source, num_episodes, **kwargs)
         return NativeEnv(inner)
     from oal.mock_env import MockConfig, MockSplitEnv
 
