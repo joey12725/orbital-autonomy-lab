@@ -17,7 +17,9 @@
 # on the frozen, audited Experiment F corpus with a judgment stratum that section 4 requires
 # (F ruling 6, deviation log entries 54-55). An eval tier below 1,024 parents is a pilot for
 # that reason too. The models and thresholds are fitted inside the run that scores them;
-# manifest.json records their hashes. A dev run draws its private demonstrations from the
+# manifest.json records their hashes. A rerun resumes: it reads back rows and loads rankers it
+# already produced from the same inputs, and a held-out rerun refuses to refit models or
+# thresholds once its evaluation rows exist. A dev run draws its private demonstrations from the
 # integration namespace (1000-1999, at most 1,000 parents), never from the shared
 # demonstrations stream, whose parents are F's production corpus. Either way C takes its
 # partition from F's own assignment: it trains on F-train parents, chooses thresholds on F-dev

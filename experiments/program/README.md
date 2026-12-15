@@ -332,7 +332,13 @@ judgment" or a ruled-out five-point advantage as a result; those readings become
 only when `verdict()` is given the provenance of that F corpus. The models and thresholds are
 fitted inside the run that scores them, before any evaluation row exists; `manifest.json`
 records their hashes, the binary, the family digest, the frozen rule files, the program freeze
-binding and the F corpus record. In the report, `CStudy` shows development rows as
+binding and the F corpus record. A rerun resumes stage by stage: rows `oal-judgment` already
+wrote for the same binary, family, R*, items, salts and rules are read back, and each ranker
+already trained on the same demonstrations, partition, configuration, seed and torch version is
+loaded rather than trained again (a `.key` file beside each output holds the SHA-256 of those
+inputs and is written only once the output is complete). Once evaluation rows exist, a held-out
+rerun whose demonstrations, models or thresholds differ from those its manifest recorded
+before them is refused. In the report, `CStudy` shows development rows as
 *development only* (qualified pilot), an evaluation pilot or a stale analysis as *incomplete*,
 and *complete* only for a full-tier evaluation run that is not a pilot.
 

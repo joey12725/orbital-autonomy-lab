@@ -229,6 +229,39 @@ def age_spec(b_milli: int) -> str:
     return f"edf_pull_age[b={whole}.{f'{frac:03d}'.rstrip('0')}]"
 
 
+def stage_key(inputs: Mapping[str, Any]) -> str:
+    """The SHA-256 of a stage's inputs (canonical JSON): what a resumed stage must match."""
+    return hashlib.sha256(
+        json.dumps(inputs, sort_keys=True, default=_json_default).encode()
+    ).hexdigest()
+
+
+def _key_file(path: Path) -> Path:
+    return Path(str(path) + ".key")
+
+
+def stage_done(path: Path, key: str) -> bool:
+    """Whether ``path`` is the finished output of a stage with this key. The key file is written
+    only after the output is complete and removed before a stage starts again, so an output
+    left by an interrupted stage, or by a stage with other inputs, is never reused."""
+    k = _key_file(path)
+    return Path(path).is_file() and k.is_file() and k.read_text().split("\n")[0] == key
+
+
+def stage_record(path: Path) -> dict:
+    """What a finished stage recorded beside its key (its measured wall time, for one)."""
+    lines = _key_file(path).read_text().split("\n")
+    return json.loads(lines[1]) if len(lines) > 1 and lines[1].strip() else {}
+
+
+def _start_stage(path: Path) -> None:
+    _key_file(path).unlink(missing_ok=True)
+
+
+def _finish_stage(path: Path, key: str, record: Mapping | None = None) -> None:
+    _key_file(path).write_text(key + "\n" + json.dumps(dict(record or {}), sort_keys=True) + "\n")
+
+
 def run_rows(
     binary: Path,
     items: Sequence[tuple[int, str]],
@@ -239,11 +272,38 @@ def run_rows(
     rstar: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Runs ``oal-judgment rows`` with the frozen ``R*`` (``--rstar``) and loads its output and
-    measured cost."""
+    measured cost.
+
+    A rerun resumes: rows already written by this binary (its SHA-256) for the same family,
+    R*, items, salts and rules are read back instead of generated again (``stats["resumed"]``).
+    The rows do not depend on the thread count. Anything else runs the binary afresh."""
     rstar = rstar if rstar is not None else load_frozen_rstar()["rstar"]
+    rules = list(rules or rule_specs())
     out.parent.mkdir(parents=True, exist_ok=True)
+    items_text = "".join(f"{p} {c}\n" for p, c in items)
+    key = stage_key(
+        {
+            "stage": "oal-judgment rows",
+            "binary_sha256": programfreeze.binary_sha256(binary),
+            "family_sha256": file_sha256(FAMILY),
+            "rstar": rstar,
+            "items_sha256": hashlib.sha256(items_text.encode()).hexdigest(),
+            "salts": [int(x) for x in salts],
+            "rules": rules,
+        }
+    )
+    stats_path = Path(str(out) + ".stats.json")
+    if stage_done(out, key) and stats_path.is_file():
+        rows = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
+        stats = json.loads(stats_path.read_text())
+        if stats.get("rstar") != rstar:
+            raise RuntimeError(f"{out}: rows of R* {stats.get('rstar')!r}, not {rstar!r}")
+        stats["process_wall_s"] = 0.0
+        stats["resumed"] = True
+        return rows, stats
+    _start_stage(out)
     items_path = out.with_suffix(".items")
-    items_path.write_text("".join(f"{p} {c}\n" for p, c in items))
+    items_path.write_text(items_text)
     cmd = [
         str(binary),
         "rows",
@@ -260,17 +320,86 @@ def run_rows(
         "--out",
         str(out),
     ]
-    for r in rules or rule_specs():
+    for r in rules:
         cmd += ["--rule", r]
     t0 = time.perf_counter()
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     wall = time.perf_counter() - t0
     rows = [json.loads(line) for line in out.read_text().splitlines() if line.strip()]
-    stats = json.loads(Path(str(out) + ".stats.json").read_text())
+    stats = json.loads(stats_path.read_text())
     if stats.get("rstar") != rstar:
         raise RuntimeError(f"{binary} ran R* {stats.get('rstar')!r}, not the frozen {rstar!r}")
+    _finish_stage(out, key)
     stats["process_wall_s"] = wall
+    stats["resumed"] = False
     return rows, stats
+
+
+def fit_rankers(
+    out: Path,
+    train_rows: Sequence[Mapping],
+    inputs: Mapping[str, Any],
+    cfg,
+    seeds_: Sequence[int],
+    train=None,
+    save=None,
+    load=None,
+    dataset=None,
+) -> tuple[dict[str, dict[int, Any]], dict[str, Path], list[dict]]:
+    """Trains one ranker per treatment and training seed on ``train_rows`` and saves each to
+    ``out/models``. A rerun resumes: a model already saved for the same inputs (``inputs``: the
+    demonstration rows and partition it was trained on; with the treatment, the seed, the
+    configuration and the torch version) is loaded instead of trained again."""
+    import torch
+
+    from oal.ranker.model import load_ranker, save_ranker, train_ranker
+
+    train = train or train_ranker
+    save = save or save_ranker
+    load = load or (lambda path: load_ranker(path).ensemble)
+    models: dict[str, dict[int, Any]] = {t: {} for t in TREATMENTS}
+    files: dict[str, Path] = {}
+    per_model = []
+    for t in TREATMENTS:
+        ds = None
+        for s in seeds_:
+            m0 = time.perf_counter()
+            path = out / "models" / f"ranker_{t}_s{s}.pt"
+            key = stage_key(
+                {
+                    **inputs,
+                    "stage": "ranker",
+                    "treatment": t,
+                    "seed": int(s),
+                    "config": asdict(cfg),
+                    "torch": torch.__version__,
+                }
+            )
+            resumed = stage_done(path, key)
+            if resumed:
+                ens = load(path)
+                # The training time measured when the model was trained: the cost projection
+                # stays a measurement of training, not of loading.
+                wall = float(stage_record(path).get("wall_s", time.perf_counter() - m0))
+            else:
+                _start_stage(path)
+                ds = ds if ds is not None else (dataset or demo_dataset)(train_rows, t)
+                ens, _hist = train(ds, cfg, s)
+                wall = time.perf_counter() - m0
+                save(path, ens, cfg, {"treatment": t, "seed": s})
+                _finish_stage(path, key, {"wall_s": wall})
+            per_model.append(
+                {
+                    "treatment": t,
+                    "seed": s,
+                    "wall_s": wall,
+                    "decisions": len(train_rows),
+                    "resumed": resumed,
+                }
+            )
+            files[f"ranker_{t}_s{s}"] = path
+            models[t][s] = ens
+    return models, files, per_model
 
 
 def binary_identity(binary: Path, rstar: str) -> dict:
@@ -1431,7 +1560,7 @@ def _split_parents(split: str, n: int | None) -> list[int]:
 def run(args) -> dict:
     import torch
 
-    from oal.ranker.model import RankerConfig, save_ranker, train_ranker
+    from oal.ranker.model import RankerConfig
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1517,30 +1646,20 @@ def run(args) -> dict:
             "k_effective = 1 on every demonstration: the four-continuation design fails"
         )
 
-    # 3. Training.
+    # 3. Training (a rerun loads the models it already trained on the same demonstrations).
     t0 = time.perf_counter()
     cfg = RankerConfig(epochs=int(args.epochs), threads=min(threads, 8))
     seeds_ = [int(s) for s in str(args.train_seeds).split(",")]
-    models: dict[str, dict[int, Any]] = {t: {} for t in TREATMENTS}
-    model_files: dict[str, Path] = {}
-    per_model = []
-    for t in TREATMENTS:
-        ds = demo_dataset(parts["train"], t)
-        for s in seeds_:
-            m0 = time.perf_counter()
-            ens, _hist = train_ranker(ds, cfg, s)
-            per_model.append(
-                {
-                    "treatment": t,
-                    "seed": s,
-                    "wall_s": time.perf_counter() - m0,
-                    "decisions": len(ds),
-                }
-            )
-            path = out / "models" / f"ranker_{t}_s{s}.pt"
-            save_ranker(path, ens, cfg, {"treatment": t, "seed": s})
-            model_files[f"ranker_{t}_s{s}"] = path
-            models[t][s] = ens
+    models, model_files, per_model = fit_rankers(
+        out,
+        parts["train"],
+        {
+            "demo_rows_sha256": file_sha256(out / "demo_rows.jsonl"),
+            "train_parents": sorted(demo_plan["train"]),
+        },
+        cfg,
+        seeds_,
+    )
     timings["training"] = {
         "stage_wall_s": time.perf_counter() - t0,
         "models": per_model,
@@ -1582,6 +1701,12 @@ def run(args) -> dict:
         "problems": freeze_problems,
     }
     manifest["f_corpus"] = f_corpus
+    refit = refitted_after_evaluation(out, manifest)
+    if refit and args.split == "eval":
+        raise Refused(
+            f"{out}: evaluation rows exist, and the {', '.join(refit)} fitted now differ from "
+            "those recorded before them; a held-out run never refits after its evaluation"
+        )
     write_manifest(out, manifest)
 
     # 5. Evaluation.
@@ -1745,6 +1870,18 @@ def run_manifest(
             json.dumps(tables, sort_keys=True, default=_json_default).encode()
         ).hexdigest(),
     }
+
+
+def refitted_after_evaluation(out: Path, manifest: Mapping) -> list[str]:
+    """What of the pre-evaluation manifest (demonstrations, models, thresholds) differs from
+    the one a previous invocation recorded before its evaluation rows; empty when no
+    evaluation rows exist yet. A resumed run reloads its models, so nothing differs."""
+    old = Path(out) / "manifest.json"
+    if not (Path(out) / "eval_rows.jsonl").is_file() or not old.is_file():
+        return []
+    prev = json.loads(old.read_text())
+    now = json.loads(json.dumps(manifest, default=_json_default))
+    return [k for k in ("demo_rows_sha256", "models", "thresholds") if prev.get(k) != now.get(k)]
 
 
 def write_manifest(out: Path, manifest: Mapping) -> Path:

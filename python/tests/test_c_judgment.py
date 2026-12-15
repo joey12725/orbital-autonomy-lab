@@ -650,3 +650,108 @@ def test_with_fs_frozen_corpus_its_train_and_dev_partitions_are_the_source(tmp_p
     (f / "parents.json").write_text(json.dumps({"splits": {"train": [9]}}))
     with pytest.raises(c.Refused, match="parents_sha256"):
         c.demonstration_partition("eval", None, rec)
+
+
+# ----- resuming a run ---------------------------------------------------------------------------
+
+
+def _fake_judgment(path: Path, log: Path) -> Path:
+    """A stand-in `oal-judgment rows`: writes one row per item and the stats, and logs the call."""
+    path.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$*" >>"{log}"\n'
+        "while [[ $# -gt 0 ]]; do case $1 in --out) out=$2; shift 2 ;; --rstar) r=$2; shift 2 ;;"
+        " --items) items=$2; shift 2 ;; *) shift ;; esac; done\n"
+        'while read -r p c; do echo "{\\"parent\\": $p, \\"cell\\": \\"$c\\"}"; done <"$items" >"$out"\n'
+        'echo "{\\"rstar\\": \\"$r\\", \\"rows\\": 1}" >"$out.stats.json"\n'
+    )
+    path.chmod(0o755)
+    return path
+
+
+def test_a_rerun_reads_back_the_rows_it_already_generated(tmp_path):
+    """C resumes like every runner: rows this binary already wrote for the same items, salts,
+    rules and R* are read back, not generated again; any change, or an output an interrupted
+    stage left without its key, runs the binary afresh."""
+    log = tmp_path / "calls"
+    b = _fake_judgment(tmp_path / "oal-judgment", log)
+    out = tmp_path / "run" / "demo_rows.jsonl"
+    items = [(1000, "all"), (1001, "all")]
+
+    def calls() -> int:
+        return len(log.read_text().splitlines()) if log.is_file() else 0
+
+    rows, st = c.run_rows(b, items, c.DEMO_SALTS, 2, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 1 and st["resumed"] is False and len(rows) == 2
+    again, st = c.run_rows(b, items, c.DEMO_SALTS, 8, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 1 and st["resumed"] is True and again == rows
+    c.run_rows(b, items, [0], 2, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 2
+    c.run_rows(b, items[:1], [0], 2, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 3
+    Path(str(out) + ".key").unlink()  # an interrupted stage: output without its key
+    c.run_rows(b, items[:1], [0], 2, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 4
+    b.write_text(b.read_text() + "# another build\n")
+    c.run_rows(b, items[:1], [0], 2, out, ["local_only"], rstar="edf_pull")
+    assert calls() == 5
+
+
+def test_a_rerun_loads_the_rankers_it_already_trained(tmp_path):
+    """Training is C's costliest stage. A rerun loads each ranker it already trained on the same
+    demonstrations (rows and partition), configuration and seed instead of training it again."""
+    from oal.ranker.model import RankerConfig
+
+    trained = []
+
+    def train(ds, cfg, seed):
+        trained.append(seed)
+        return {"seed": seed}, []
+
+    def save(path, ens, cfg, meta):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(ens))
+
+    def load(path):
+        return json.loads(path.read_text())
+
+    def fit(inputs, seeds=(2101, 2102)):
+        return c.fit_rankers(
+            tmp_path,
+            [{"parent": 1}],
+            inputs,
+            RankerConfig(epochs=2, threads=1),
+            seeds,
+            train=train,
+            save=save,
+            load=load,
+            dataset=lambda rows, t: rows,
+        )
+
+    first = {"demo_rows_sha256": "a" * 64, "train_parents": [1]}
+    models, files, per = fit(first)
+    assert len(trained) == 6 and not any(m["resumed"] for m in per)
+    walls = [m["wall_s"] for m in per]
+    again, files2, per = fit(first)
+    assert len(trained) == 6 and all(m["resumed"] for m in per)
+    assert again == models and files2 == files
+    # The cost projection keeps the measured training time, not the time to load.
+    assert [m["wall_s"] for m in per] == walls
+    fit({**first, "train_parents": [1, 2]})
+    assert len(trained) == 12
+    fit({**first, "train_parents": [1, 2]}, seeds=(2101, 2103))
+    assert len(trained) == 15
+
+
+def test_a_held_out_rerun_never_refits_after_its_evaluation(tmp_path):
+    """The manifest fixes the demonstrations, models and thresholds before any evaluation row
+    exists. A rerun whose fit differs from the recorded one once evaluation rows exist is
+    named, and a held-out run refuses it."""
+    m = {"demo_rows_sha256": "a", "models": {"x": {"sha256": "b"}}, "thresholds": {"full": 1}}
+    assert c.refitted_after_evaluation(tmp_path, m) == []
+    c.write_manifest(tmp_path, m)
+    assert c.refitted_after_evaluation(tmp_path, {**m, "models": {}}) == []
+    (tmp_path / "eval_rows.jsonl").write_text("{}\n")
+    assert c.refitted_after_evaluation(tmp_path, m) == []
+    assert c.refitted_after_evaluation(tmp_path, {**m, "models": {}}) == ["models"]
+    assert c.refitted_after_evaluation(tmp_path, {**m, "thresholds": {"full": 2}}) == ["thresholds"]
