@@ -146,6 +146,44 @@ program_build() {
         done
     fi
     PROGRAM_MISSION_BIN=$(dirname "$OAL_BIN")/oal-mission
+    [[ -z $given || $PROGRAM_SPLIT == eval ]] && program_native
+    return 0
+}
+
+# Builds the native module oal_engine (crates/oal-py) from this tree as a private wheel and puts
+# it first on PYTHONPATH, as check.sh does, so D and F run (and the freeze record hashes, as
+# native_module) the engine of this build rather than whatever the interpreter has installed.
+# Called by program_build whenever it builds the binaries (always for eval). The unpacked module
+# goes to CARGO_TARGET_DIR/program-pyext/<sha256 prefix>/, so concurrent runners share it and
+# never replace a module another runner has loaded. maturin is taken from PATH or from beside
+# the interpreter.
+program_native() {
+    local maturin wheels tmp sha
+    maturin=$(command -v maturin || true)
+    [[ -n $maturin ]] || maturin=$(dirname "$PROGRAM_PY")/maturin
+    [[ -x $maturin ]] || { echo "maturin not found (PATH or beside $PROGRAM_PY): cannot build oal_engine" >&2; exit 2; }
+    wheels=$CARGO_TARGET_DIR/program-wheels.$$
+    tmp=$CARGO_TARGET_DIR/program-pyext/tmp.$$
+    rm -rf "$wheels" "$tmp"
+    (cd "$PROGRAM_ROOT" && "$maturin" build --release --quiet \
+        --manifest-path crates/oal-py/Cargo.toml -o "$wheels") >&2
+    "$PROGRAM_PY" -m zipfile -e "$(ls "$wheels"/*.whl | head -n 1)" "$tmp"
+    rm -rf "$wheels"
+    sha=$("$PROGRAM_PY" - "$tmp" <<'PY'
+import hashlib, pathlib, sys
+h = hashlib.sha256()
+for p in sorted(pathlib.Path(sys.argv[1]).rglob("*")):
+    if p.is_file():
+        h.update(str(p.relative_to(sys.argv[1])).encode() + b"\0" + p.read_bytes())
+print(h.hexdigest()[:16])
+PY
+)
+    if [[ -d $CARGO_TARGET_DIR/program-pyext/$sha ]]; then
+        rm -rf "$tmp"
+    else
+        mv -T "$tmp" "$CARGO_TARGET_DIR/program-pyext/$sha" 2>/dev/null || rm -rf "$tmp"
+    fi
+    export PYTHONPATH="$CARGO_TARGET_DIR/program-pyext/$sha${PYTHONPATH:+:$PYTHONPATH}"
 }
 
 # program_same_binary A B: succeeds when both files exist and have the same SHA-256.

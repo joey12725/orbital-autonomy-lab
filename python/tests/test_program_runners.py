@@ -179,9 +179,21 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "done\n"
     )
     cargo.chmod(0o755)
+    # A stand-in maturin: `build ... -o DIR` writes a wheel holding an oal_engine module that
+    # names the build it stands for.
+    maturin = fake / "maturin"
+    maturin.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'BUILT = \"this tree\"\\n')\n"
+    )
+    maturin.chmod(0o755)
     script = (
         f'source "{PROGRAM / "common.sh"}"; PROGRAM_SPLIT="$1"; PROGRAM_PY="$2"; '
-        'program_build; echo "$OAL_BIN"'
+        'program_build; echo "$OAL_BIN"; echo "PYTHONPATH=${PYTHONPATH:-}" >&2'
     )
     env = {
         **_HOST_ENV,
@@ -190,6 +202,7 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "CARGO_TARGET_DIR": str(tmp_path / "target"),
     }
     env.pop("OAL_BIN", None)
+    env.pop("PYTHONPATH", None)
     if given is not None:
         env["OAL_BIN"] = str(given / "oal")
     return subprocess.run(
@@ -227,3 +240,25 @@ def test_a_held_out_run_accepts_a_prebuilt_binary_only_if_it_is_this_trees_build
     assert r.returncode == 0 and r.stdout.strip() == str(other / "oal"), r.stderr
     r = _build(tmp_path, "eval", None)
     assert r.returncode == 0 and r.stdout.strip() == str(built / "oal"), r.stderr
+
+
+def test_a_built_run_puts_this_trees_native_module_first(tmp_path):
+    """D and F run the native module oal_engine and the freeze record hashes it, so whenever the
+    binaries are built (always for eval) the module is built too, from the same tree, as a
+    private wheel first on PYTHONPATH: never the interpreter's installed copy. A development
+    run given OAL_BIN takes the environment as it is."""
+    other = tmp_path / "other"
+    other.mkdir()
+    for b in ("oal", "oal-mission", "oal-judgment"):
+        (other / b).write_text(f"built {b}")
+    for split, given in (("eval", None), ("eval", other), ("dev", None)):
+        r = _build(tmp_path, split, given)
+        assert r.returncode == 0, r.stderr
+        path = r.stderr.strip().splitlines()[-1].removeprefix("PYTHONPATH=").split(":")
+        first = Path(path[0])
+        assert first.parent == tmp_path / "target" / "program-pyext", path
+        assert (first / "oal_engine" / "__init__.py").read_text() == 'BUILT = "this tree"\n'
+    # The unpacked module is content-addressed: rebuilding the same wheel reuses it.
+    assert len(list((tmp_path / "target" / "program-pyext").iterdir())) == 1
+    r = _build(tmp_path, "dev", other)
+    assert r.returncode == 0 and r.stderr.strip().splitlines()[-1] == "PYTHONPATH=", r.stderr
