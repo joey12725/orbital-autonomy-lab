@@ -371,10 +371,18 @@ learner decides for the island workers D, E and F; every other node runs R*.
 | `harness` | trainer 3999, integration parents | `runs/program/d/dev/harness/` and `report/` (harness check) |
 | `pilot [--tier full\|3101-3102\|3101] [--cap-min 60]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
 
-The pilot runs R* on the 256 RL-evaluation parents, the checkpoint restart check, then one
-three-method block per trainer seed. Each run checkpoints every 50 waves and resumes on rerun
-after its fingerprint is checked. A run still training at the cap is checkpointed, marked
-incomplete and never evaluated on the 256 parents.
+The pilot runs the checkpoint restart check, R* on the 256 RL-evaluation parents, then one
+three-method block per trainer seed. A restart check that is not equivalent blocks the pilot
+(exit 3) before R* or any registered trainer seed touches the 256 parents. R* rows, the plan
+and the restart check carry the build (commit, native module, `oal` binary, families) and are
+reused only from the same build, recomputed otherwise. Each run checkpoints every 50 waves and
+resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
+decisions and refuses any other budget. A run still training at the cap is checkpointed,
+marked incomplete and never evaluated on the 256 parents. `oal.program.d_rl` prints the
+section 5 caption and the pilot evidence label only for a complete matrix whose restart check
+is present and equivalent, whose tree was clean and whose runs are all pilot-mode runs at the
+registered budget; otherwise the output is labelled a harness check and says why. It refuses
+mixed provenance across the plan, the R* rows, the restart check and the runs.
 
 ## The whole program and the evidence report
 

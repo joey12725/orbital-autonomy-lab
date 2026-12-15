@@ -18,8 +18,14 @@ Every row carries ``study_status = "pilot"`` and an ``evidence`` label. The outp
 orders the methods: they appear in the protocol's listed order whatever their numbers, and
 `order_methods` refuses. The mandatory caption is printed verbatim only when it is accurate
 (all nine runs complete through the first complete wave at or past one million submitted
-decisions, with initial, final and R* evaluations on the identical 256 parents); otherwise an
-accurate caption says what was run.
+decisions, with initial, final and R* evaluations on the identical 256 parents, the
+checkpoint restart check present and equivalent, a clean work tree and every run a
+pilot-mode run at the registered budget); otherwise an accurate caption says what was run.
+A directory that misses one of the last four conditions is a harness check (D row: "restart
+mismatch ... shortened training ... are harness checks"), and its evidence label and caption
+say so and why. The plan, every R* row, the restart check and every run must carry the same
+build (commit, native module, `oal` binary, families; ``oal.rl.pilot.BUILD_KEYS``) and R*;
+mixed or missing provenance is refused (amendment 1).
 
     python -m oal.program.d_rl RUN_DIR [--out RUN_DIR/report] [--resamples 50000]
 """
@@ -42,6 +48,14 @@ BUDGET = 1_000_000
 EVAL_PARENTS = 256
 RESAMPLES = 50_000
 BOOT_SEED = 20261214
+# The build fields every artifact of one pilot must share (oal.rl.pilot.BUILD_KEYS).
+BUILD_KEYS = (
+    "git_commit",
+    "oal_engine_sha256",
+    "schema_digest",
+    "oal_bin_sha256",
+    "families_sha256",
+)
 CAPTION = (
     "Native-engine RL pilot. Three trainer seeds per method, one million submitted decisions "
     "per run, no native-engine hyperparameter search. Intervals describe evaluation-scenario "
@@ -132,22 +146,83 @@ def check_inputs(data: dict) -> list[str]:
             want = [x.get("condition") for x in data["rstar"]]
             if got and conds != want:
                 raise AnalysisRefused(f"{key} {tag}: parent conditions differ from R*'s")
-    commits = {
-        (r["config"] or {}).get("fingerprint", {}).get("git_commit")
-        for r in data["runs"].values()
-        if r["config"]
-    }
-    modules = {
-        (r["config"] or {}).get("fingerprint", {}).get("oal_engine_sha256")
-        for r in data["runs"].values()
-        if r["config"]
-    }
-    if len(commits) > 1 or len(modules) > 1:
-        msg = f"mixed provenance: commits {sorted(map(str, commits))}, modules {len(modules)}"
+    problems = provenance_problems(data)
+    if problems:
+        msg = "mixed provenance: " + "; ".join(problems)
         if plan.get("tier") != "harness":
             raise AnalysisRefused(msg)
         notes.append(msg)
     return notes
+
+
+def _build(record: dict | None) -> tuple | None:
+    if not record:
+        return None
+    return tuple(record.get(k) for k in BUILD_KEYS)
+
+
+def provenance_problems(data: dict) -> list[str]:
+    """Every source must carry the plan's build (BUILD_KEYS) and R* (amendment 1: only rows
+    bound to the frozen inputs are usable): the plan itself, every R* row, the restart check
+    and every run's fingerprint. Returns what differs or is missing."""
+    plan = data["plan"]
+    want = _build(plan)
+    out = []
+    if want is None or None in want:
+        missing = [k for k in BUILD_KEYS if plan.get(k) is None]
+        out.append(f"plan.json carries no build fingerprint ({', '.join(missing)})")
+    bad = [r.get("seed") for r in data["rstar"] if _build(r) != want]
+    if bad:
+        out.append(f"{len(bad)} R* rows from another or an unrecorded build")
+    if any(r.get("rule") != plan.get("rstar") for r in data["rstar"]):
+        out.append("R* rows evaluated another rule than the plan's R*")
+    rc = data.get("restart")
+    if rc is not None:
+        if _build(rc.get("build")) != want:
+            out.append("restart check from another or an unrecorded build")
+        if rc.get("rstar") != plan.get("rstar"):
+            out.append("restart check ran another R* than the plan's")
+    for key, r in sorted(data["runs"].items()):
+        if not r.get("config"):
+            continue
+        fp = r["config"].get("fingerprint") or {}
+        if _build(fp) != want:
+            out.append(f"run {key[0]}-{key[1]} from another or an unrecorded build")
+        if fp.get("uncontrolled_rule") != plan.get("rstar"):
+            out.append(f"run {key[0]}-{key[1]} ran another R* than the plan's")
+    return out
+
+
+def harness_reasons(data: dict) -> list[str]:
+    """Why a directory is a harness check and not pilot evidence (D row: 'Substitute families,
+    shortened training, restart mismatch or unfinished waves are harness checks'; unfinished
+    waves leave a run incomplete, which `completeness` reports). Empty for pilot evidence."""
+    plan = data["plan"]
+    if plan.get("tier") == "harness":
+        return ["integration parents, unregistered trainer seed"]
+    out = []
+    rc = data.get("restart")
+    if rc is None:
+        out.append("checkpoint restart check missing")
+    elif rc.get("equivalent") is not True:
+        out.append("checkpoint restart check failed")
+    configs = [r["config"] for r in data["runs"].values() if r.get("config")]
+    if plan.get("git_dirty") is not False or any(c.get("git_dirty") is not False for c in configs):
+        out.append("not run from a clean work tree")
+    modes, budgets = set(), set()
+    for r in data["runs"].values():
+        if r.get("config"):
+            fp = r["config"].get("fingerprint") or {}
+            modes.add(fp.get("mode"))
+            budgets.add(fp.get("budget"))
+        if r.get("summary"):
+            modes.add(r["summary"].get("mode"))
+            budgets.add(r["summary"].get("budget_transitions"))
+    if modes - {"pilot"}:
+        out.append("runs not in pilot mode")
+    if int(plan.get("budget", 0) or 0) != BUDGET or budgets - {BUDGET}:
+        out.append("shortened training")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------
@@ -159,17 +234,17 @@ def _labels(evidence: str) -> dict[str, str]:
     return {"study_status": STUDY_STATUS, "evidence": evidence}
 
 
-def evidence_of(plan: dict) -> str:
-    return (
-        "simulated (native-engine RL pilot)"
-        if plan.get("tier") != "harness"
-        else ("harness check (integration parents, unregistered trainer seed)")
-    )
+def evidence_of(data: dict) -> str:
+    """'simulated (native-engine RL pilot)' only when `harness_reasons` finds nothing."""
+    reasons = harness_reasons(data)
+    if reasons:
+        return f"harness check ({'; '.join(reasons)})"
+    return "simulated (native-engine RL pilot)"
 
 
 def run_rows(data: dict) -> list[dict]:
     out = []
-    ev = evidence_of(data["plan"])
+    ev = evidence_of(data)
     for algo in METHODS:
         for seed in data["plan"]["trainer_seeds"]:
             r = data["runs"][(algo, int(seed))]
@@ -225,7 +300,7 @@ def eval_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
     from oal.stats.paired import paired_difference
     from oal.stats.tails import worst_tail
 
-    ev = evidence_of(data["plan"])
+    ev = evidence_of(data)
     rstar = np.array([r["split_share"] for r in data["rstar"]], float)
     out = []
     rt = worst_tail(rstar, 0.05)
@@ -316,7 +391,7 @@ def seed_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
     protocol section 1.4 step 1). Descriptive."""
     from oal.stats.paired import paired_difference
 
-    ev = evidence_of(data["plan"])
+    ev = evidence_of(data)
     rstar = np.array([r["split_share"] for r in data["rstar"]], float)
     out = []
     for algo in METHODS:
@@ -356,7 +431,10 @@ def seed_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
 
 
 def completeness(data: dict) -> dict[str, Any]:
+    """`full_pilot` (the registered caption) needs the full design, all nine runs complete and
+    no harness reason; `harness_check` lists the harness reasons."""
     plan = data["plan"]
+    reasons = harness_reasons(data)
     runs = data["runs"]
     n_rstar = len(data["rstar"])
     done = []
@@ -378,7 +456,8 @@ def completeness(data: dict) -> dict[str, Any]:
     return {
         "runs_planned": len(runs),
         "runs_complete": int(sum(done)),
-        "full_pilot": bool(full_design and all(done) and len(runs) == 9),
+        "full_pilot": bool(full_design and all(done) and len(runs) == 9 and not reasons),
+        "harness_check": reasons,
         "tier": plan.get("tier"),
         "eval_parents": n_rstar,
     }
@@ -389,7 +468,10 @@ def figure_caption(state: dict) -> str:
     only when accurate'), else an accurate one."""
     if state["full_pilot"]:
         return CAPTION
-    kind = "harness check" if state["tier"] == "harness" else "incomplete pilot"
+    if state.get("harness_check"):
+        kind = f"harness check ({'; '.join(state['harness_check'])}), not pilot evidence"
+    else:
+        kind = "incomplete pilot"
     return (
         f"Native-engine RL {kind}. {state['runs_complete']} of {state['runs_planned']} planned "
         f"runs complete (tier {state['tier']}); the registered design is three trainer seeds "
@@ -606,7 +688,7 @@ def analyze(root: Path, out: Path | None = None, resamples: int = RESAMPLES) -> 
     state = completeness(data)
     caption = figure_caption(state)
     report = {
-        **_labels(evidence_of(data["plan"])),
+        **_labels(evidence_of(data)),
         "protocol": "OAL-CPU-01",
         "experiment": "D",
         "state": state,
