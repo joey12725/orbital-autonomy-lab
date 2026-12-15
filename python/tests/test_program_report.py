@@ -225,19 +225,71 @@ def test_external_fragments_are_refused():
 
 
 def test_every_present_experiment_module_is_adapted_by_a_shim_over_its_real_functions():
-    """A, B, D, E and F are in one tree: each is read through a shim over its own module;
-    C (not merged yet) is not run with the reason."""
+    """A to F are in one tree: each is read through a shim over its own module's outputs."""
     kinds = {x: type(rp.study_for(x)).__name__ for x in rp.LETTERS}
     assert kinds == {
         "a": "AStudy",
         "b": "BStudy",
-        "c": "AbsentStudy",
+        "c": "CStudy",
         "d": "DStudy",
         "e": "EStudy",
         "f": "FStudy",
     }
     c = rp.study_for("c").status(Path("/nonexistent/c/eval"))
-    assert c.state == "not_run" and "c_judgment" in c.reason
+    assert c.state == "not_run" and c.reason == "no rows"
+
+
+def _c_fixture(d: Path, study_status: str, parents: int) -> dict:
+    """A C run directory as c_judgment writes it (synthetic: every number is a fixture)."""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "eval_rows.jsonl").write_text(json.dumps({"parent": 300000, "evidence": FIXTURE}) + "\n")
+    a = {
+        "schema": "oal.program.c/1",
+        "split": d.name,
+        "label": FIXTURE,
+        "parents": parents,
+        "study_status": study_status,
+        "corpus_blockers": (
+            ["rankers not trained on the frozen, audited Experiment F corpus"]
+            if study_status == "pilot"
+            else []
+        ),
+        "policies": {"rstar_age": {"weighted_mean": 0.5, "uniform_mean": 0.5}},
+        "contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "lower": 0.5, "upper": 1.5}},
+        "evidence_rule": {"c1_reading": FIXTURE},
+        "verdict": "no evidence for useful judgment (fixture)",
+        "eval_rows_sha256": rp.sha256_file(d / "eval_rows.jsonl"),
+        "projection": {
+            "cpu_s_per_episode": 0.001,
+            "episode_runs_full": 102400,
+            "training_s_full_serial": 300.0,
+        },
+    }
+    (d / "analysis.json").write_text(json.dumps(a))
+    return a
+
+
+def test_c_is_development_or_a_pilot_until_trained_on_the_frozen_f_corpus(tmp_path):
+    """C's shim reads c_judgment's analysis: development parents are development only; a
+    held-out pilot is incomplete with no verdict; an analysis that does not match its rows is
+    stale; only a scored full run is complete."""
+    st = rp.CStudy("")
+    dev = st.status(tmp_path / "dev")
+    assert dev.state == "not_run"
+    _c_fixture(tmp_path / "dev", "pilot", 128)
+    dev = st.status(tmp_path / "dev")
+    assert dev.state == "development" and "pilot" in dev.qualifiers
+    assert st.cost(tmp_path / "dev")["seconds_per_unit"] > 0
+    assert st.tables(tmp_path / "dev")[0].evidence == "pilot"
+    _c_fixture(tmp_path / "eval", "pilot", 1024)
+    ev = st.status(tmp_path / "eval")
+    assert ev.state == "incomplete" and "pilot" in ev.qualifiers and "F corpus" in ev.reason
+    assert {c.outcome for c in st.claims(tmp_path / "eval")} == {rp.NOT_AVAILABLE}
+    (tmp_path / "eval" / "eval_rows.jsonl").write_text("{}\n")
+    assert "stale" in st.status(tmp_path / "eval").qualifiers
+    _c_fixture(tmp_path / "eval", "scored", 1024)
+    assert st.status(tmp_path / "eval").state == "complete"
+    assert st.claims(tmp_path / "eval")[0].outcome.startswith("no evidence")
 
 
 def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):
@@ -298,7 +350,7 @@ REV = "c" * 40
 FP = "f" * 64
 # The binary hashes freeze.sh records (fixtures). The `oal` hash is the build the synthetic A
 # rows carry (test_program_a.BUILD), so the one_build gate finds it held by the record.
-PRODUCTION_BINARIES = {"oal": "b" * 64, "oal-mission": "d" * 64}
+PRODUCTION_BINARIES = {"oal": "b" * 64, "oal-mission": "d" * 64, "oal-judgment": "e" * 64}
 GATES_ALL = ("G0", "G1", "G2", "G3", "G4", "G5", "G6")
 
 

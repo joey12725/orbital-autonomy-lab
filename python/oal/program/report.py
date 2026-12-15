@@ -9,11 +9,9 @@ development run), the run plan (``plan.json`` / ``plan-dev.json``), the gate rec
 HTML file with no network reference and no external asset.
 
 Each experiment is asked for the study interface of :mod:`oal.program` (status, tables,
-figures, claims, limits). A, B, D, E and F analyse their runs under other names;
-:class:`AStudy`, :class:`BStudy`, :class:`DStudy`, :class:`EStudy` and :class:`FStudy` are
-shims that call their modules' own functions over the outputs the runners write. C is
-imported as ``oal.program.c_judgment`` when it exists and implements the interface;
-otherwise it is reported as not run, with the reason.
+figures, claims, limits). Every experiment analyses its runs under its own names;
+:class:`AStudy`, :class:`BStudy`, :class:`CStudy`, :class:`DStudy`, :class:`EStudy` and
+:class:`FStudy` are shims that read their modules' outputs as the runners write them.
 
 Statuses follow the protocol's not-available table (decision record, "Conditions for
 not-available verdicts") literally: an absent runner or an unmet entry gate means **not
@@ -1058,6 +1056,129 @@ class EStudy(_Base):
         }
 
 
+class CStudy(_Base):
+    """Experiment C from ``run_c.sh`` output: ``analysis.json``, ``manifest.json`` and
+    ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. Every C run is a pilot
+    until the rankers are trained on the frozen, audited Experiment F corpus with a judgment
+    stratum (F ruling 6, deviation entries 54-55): the analysis records ``study_status``, and a
+    pilot is never complete."""
+
+    letter = "c"
+
+    @staticmethod
+    def _analysis(run_dir: Path) -> dict | None:
+        a = _json(run_dir / "analysis.json")
+        return a if a and a.get("schema") == "oal.program.c/1" else None
+
+    def status(self, run_dir: Path) -> Status:
+        rows = run_dir / "eval_rows.jsonl"
+        a = self._analysis(run_dir)
+        if a is None:
+            if not rows.exists():
+                return Status("not_run", {}, "no rows")
+            return Status("incomplete", {}, "rows present but no analysis written (c_judgment)")
+        planned = 128 if run_dir.name == "dev" else 1024
+        counts = {"parents_planned": planned, "parents_present": int(a.get("parents") or 0)}
+        if not rows.exists() or a.get("eval_rows_sha256") != sha256_file(rows):
+            return Status(
+                "incomplete", counts, "the analysis does not match eval_rows.jsonl", ("stale",)
+            )
+        pilot = a.get("study_status") == "pilot"
+        why = "; ".join(a.get("corpus_blockers") or []) or str(a.get("verdict", ""))
+        if run_dir.name == "dev":
+            return Status(
+                "development",
+                counts,
+                "judgment development parents only" + (f"; pilot: {why}" if pilot else ""),
+                ("pilot",) if pilot else (),
+            )
+        if pilot:
+            return Status("incomplete", counts, f"pilot: {why}", ("pilot",))
+        if counts["parents_present"] < planned:
+            return Status("incomplete", counts, "fewer parents than the full tier", ("pilot",))
+        return Status("complete", counts, "scored")
+
+    @staticmethod
+    def _evidence(a: Mapping) -> str:
+        return "pilot" if a.get("study_status") == "pilot" else "simulated"
+
+    def tables(self, run_dir: Path) -> list[Fragment]:
+        a = self._analysis(run_dir)
+        if not a:
+            return []
+        st = self.status(run_dir).state
+        ev = self._evidence(a)
+        pol = a.get("policies") or {}
+        rows = sorted(pol.items(), key=lambda kv: -float(kv[1].get("weighted_mean") or 0))
+        out = [
+            Fragment(
+                "table",
+                _table(
+                    ["policy", "weighted mean split share", "uniform-cell mean"],
+                    [
+                        [p, f"{v.get('weighted_mean', 0):.4f}", f"{v.get('uniform_mean', 0):.4f}"]
+                        for p, v in rows
+                    ],
+                ),
+                "Experiment C: weighted (section 4 cell weights) and uniform-cell mean split "
+                f"share per policy, {a.get('parents')} parents x 8 cells ({a.get('label')}).",
+                ev,
+                st,
+            )
+        ]
+        con = a.get("contrasts") or {}
+        if con:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        ["contrast", "estimate (points)", "99% lower", "99% upper", "n"],
+                        [
+                            [
+                                k,
+                                f"{v.get('estimate', 0):+.2f}",
+                                f"{v.get('lower', 0):+.2f}",
+                                f"{v.get('upper', 0):+.2f}",
+                                str(v.get("n", "")),
+                            ]
+                            for k, v in con.items()
+                        ],
+                    ),
+                    "Experiment C contrasts, weighted cells, 99% paired bootstrap intervals over "
+                    f"parents. Reading of contrast 1: {(a.get('evidence_rule') or {}).get('c1_reading', '')}.",
+                    ev,
+                    st,
+                )
+            )
+        return out
+
+    def figures(self, run_dir: Path) -> list[Fragment]:
+        return []
+
+    def claims(self, run_dir: Path) -> list[Claim]:
+        st = self.status(run_dir)
+        if st.state != "complete":
+            return not_available("c", st)
+        a = self._analysis(run_dir) or {}
+        d, r = DECISIONS["c"][0]
+        return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state)]
+
+    def cost(self, run_dir: Path) -> dict | None:
+        """CPU seconds per policy-episode of the full run (the plan's unit, 1,024 x 8 x 15),
+        from the development run's measured episode and training costs."""
+        p = (self._analysis(run_dir) or {}).get("projection") or {}
+        if not p.get("cpu_s_per_episode") or not p.get("episode_runs_full"):
+            return None
+        cpu = float(p["cpu_s_per_episode"]) * float(p["episode_runs_full"])
+        cpu += float(p.get("training_s_full_serial") or 0.0)
+        return {
+            "seconds_per_unit": cpu / (1024 * 8 * 15),
+            "unit": "episode",
+            "threads": 6,
+            "label": "measured (development), projected to the full run",
+        }
+
+
 class DStudy(_Base):
     """Experiment D from ``run_d.sh`` output, through :mod:`oal.program.d_rl`: the pilot is
     ``d/eval/pilot/``; development holds the harness check ``d/dev/harness/`` and the
@@ -1330,6 +1451,8 @@ def study_for(letter: str, protocol_text: str | None = None) -> Study:
         return BStudy(protocol_text)
     if letter == "e":
         return EStudy(protocol_text)
+    if letter == "c":
+        return CStudy(protocol_text)
     if letter == "d":
         return DStudy(protocol_text)
     if letter == "f":
@@ -1431,8 +1554,8 @@ def _gate_ok(
 def freeze_problem(freeze: Mapping) -> str | None:
     """Why the program freeze cannot carry a confirmatory verdict: not an evaluation freeze, not
     frozen (a dirty tree under ``OAL_ALLOW_DIRTY=1``, at the freeze or at any resume), not a
-    production freeze (no hash of the native module or of the ``oal`` and ``oal-mission``
-    binaries the runners used, as ``freeze.sh`` and every runner record them) or no
+    production freeze (no hash of the native module or of the ``oal``, ``oal-mission`` and
+    ``oal-judgment`` binaries the runners used, as ``freeze.sh`` and every runner record them) or no
     fingerprint. None when it can."""
     if freeze.get("mode") != "eval":
         return f"the freeze is not an evaluation freeze (mode {freeze.get('mode')})"
@@ -1457,7 +1580,9 @@ def freeze_problem(freeze: Mapping) -> str | None:
     return None
 
 
-PRODUCTION_BINARIES = ("oal", "oal-mission")  # hashed by freeze.sh and program_freeze
+# Hashed by freeze.sh and program_freeze: every binary of the build identity
+# (oal.program.freeze.BINARIES), so C's oal-judgment is held as A's oal is.
+PRODUCTION_BINARIES = ("oal", "oal-mission", "oal-judgment")
 
 
 def collect(

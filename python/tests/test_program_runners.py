@@ -167,14 +167,15 @@ def test_the_freeze_binding_refuses_another_build_for_eval_and_rebinds_dev(tmp_p
 
 
 def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.CompletedProcess:
-    """``program_build`` with a stand-in ``cargo`` that writes fixed ``oal`` and
-    ``oal-mission`` files into ``CARGO_TARGET_DIR/release`` (nothing is compiled)."""
+    """``program_build`` with a stand-in ``cargo`` that writes fixed ``oal``, ``oal-mission``
+    and ``oal-judgment`` files into ``CARGO_TARGET_DIR/release`` (nothing is compiled)."""
     fake = tmp_path / "fakebin"
     fake.mkdir(exist_ok=True)
     cargo = fake / "cargo"
     cargo.write_text(
         '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
-        'for b in oal oal-mission; do printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
+        "for b in oal oal-mission oal-judgment; do "
+        'printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
         "done\n"
     )
     cargo.chmod(0o755)
@@ -206,14 +207,15 @@ def test_a_held_out_run_accepts_a_prebuilt_binary_only_if_it_is_this_trees_build
     built = tmp_path / "target" / "release"
     other = tmp_path / "other"
     other.mkdir()
-    for b in ("oal", "oal-mission"):
+    for b in ("oal", "oal-mission", "oal-judgment"):
         (other / b).write_text(f"built {b}")
     # Byte-identical prebuilt binaries are accepted (the run uses this tree's identical build).
     r = _build(tmp_path, "eval", other)
     assert r.returncode == 0, r.stderr
     assert r.stdout.strip() == str(built / "oal")
-    # A prebuilt oal (or oal-mission) that differs from this tree's build is refused.
-    for b in ("oal", "oal-mission"):
+    # A prebuilt oal (or oal-mission, or oal-judgment) that differs from this tree's build is
+    # refused.
+    for b in ("oal", "oal-mission", "oal-judgment"):
         (other / b).write_text("built from another tree")
         r = _build(tmp_path, "eval", other)
         assert r.returncode == 2, r.stderr

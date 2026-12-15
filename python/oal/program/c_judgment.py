@@ -74,6 +74,7 @@ from typing import Any
 
 import numpy as np
 
+from oal.program import freeze as programfreeze
 from oal.program import seeds as registry
 from oal.ranker.calibration import calibration_report
 from oal.ranker.demonstrations import DemoDataset
@@ -105,6 +106,12 @@ DEMO_SALTS = (1, 2, 3, 4)
 FULL_EVAL_PARENTS = 1024
 TIERS = (1024, 512, 256)
 DEFAULT_DEMO_PARENTS = 4096
+# Where a development run's private demonstrations come from: the integration namespace, the
+# development source F's development profile uses too. Never the shared `demonstrations`
+# stream: its parents are F's production corpus, test and hardware holdout included.
+DEV_DEMO_NAMESPACE = "integration"
+# Experiment F's corpus freeze (python/oal/program/f_audit.py FREEZE_SCHEMA).
+F_FREEZE_SCHEMA = "oal.f.freeze/2"
 # The rule oal-judgment runs everywhere but the focal choice, and the base R*age extends
 # (oal_scenario::judgment_gen::RSTAR, oal_policy::age::BASE).
 AGE_BASE = "edf_pull"
@@ -273,11 +280,97 @@ def binary_identity(binary: Path, rstar: str) -> dict:
     ident = json.loads(r.stdout)
     if ident.get("rstar") != rstar or ident.get("rstar_age_base") != rstar:
         raise Refused(f"{binary}: R* {ident.get('rstar')!r} is not the frozen {rstar!r}")
-    return {"sha256": file_sha256(binary), "family_sha256": file_sha256(FAMILY), **ident}
+    return {
+        "sha256": programfreeze.binary_sha256(binary),
+        "family_sha256": file_sha256(FAMILY),
+        **ident,
+    }
 
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def demonstration_parents(split: str, n: int | None) -> tuple[list[int], str]:
+    """The private demonstration parents and their source. Development: the first ``n`` of the
+    integration namespace (all of it by default), so a development run never generates a
+    parent of F's production stream (its test and hardware holdout included). Evaluation:
+    ``demo_seeds(0:n)`` of the shared demonstrations stream (``n`` = 4,096)."""
+    if split == "dev":
+        ps = [int(x) for x in registry.expand(registry.load(), DEV_DEMO_NAMESPACE)]
+        if n is not None and n > len(ps):
+            raise Refused(
+                f"--demo-parents {n}: a development run draws its demonstrations from the "
+                f"{len(ps)} parents of the {DEV_DEMO_NAMESPACE} namespace"
+            )
+        return ps[: n or len(ps)], f"{DEV_DEMO_NAMESPACE} namespace"
+    from oal.env import demo_seeds
+
+    n = DEFAULT_DEMO_PARENTS if n is None else n
+    return [int(x) for x in demo_seeds(range(int(n)))], f"demo_seeds(0:{n})"
+
+
+def f_corpus_problems(doc: Mapping | None) -> list[str]:
+    """Why an Experiment F corpus freeze is not the sealed, audited production corpus the
+    protocol's C run requires (amendments, conditions for not-available verdicts: "full
+    audited F corpus, sealed partitions"; run plan: "seal corpus before C"). Empty when it
+    is."""
+    if doc is None:
+        return ["no Experiment F corpus freeze (run_f.sh eval writes runs/program/f/eval)"]
+    out = []
+    if doc.get("schema") != F_FREEZE_SCHEMA:
+        out.append(f"schema {doc.get('schema')!r}, not {F_FREEZE_SCHEMA}")
+    if doc.get("profile") != "production":
+        out.append(f"profile {doc.get('profile')!r}, not production (a development corpus)")
+    if doc.get("status") != "frozen":
+        reasons = "; ".join(doc.get("reasons") or [])
+        out.append(
+            f"status {doc.get('status')!r}, not frozen" + (f" ({reasons})" if reasons else "")
+        )
+    if not (doc.get("strata") or {}).get("judgment", {}).get("available"):
+        out.append("no judgment stratum")
+    if not ((doc.get("hashes") or {}).get("baselines_sealed") or {}).get("sha256"):
+        out.append("partitions not sealed (no sealed baseline table)")
+    if not (doc.get("git") or {}).get("clean"):
+        out.append("frozen from a dirty work tree")
+    return out
+
+
+def f_corpus_record(run_dir: Path | None) -> dict:
+    """What a C run records about Experiment F's corpus: its freeze file's hash, profile, tier,
+    status and what keeps it from being the corpus the protocol requires."""
+    if run_dir is None:
+        return {"path": None, "problems": f_corpus_problems(None)}
+    path = Path(run_dir) / "freeze.json"
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        doc = None
+    return {
+        "path": str(path),
+        "freeze_sha256": file_sha256(path) if doc is not None else None,
+        "profile": (doc or {}).get("profile"),
+        "tier": (doc or {}).get("tier"),
+        "status": (doc or {}).get("status"),
+        "problems": f_corpus_problems(doc),
+    }
+
+
+def program_freeze_problems(record: Mapping | None, identity: Mapping, split: str) -> list[str]:
+    """The program freeze record (oal.program.freeze, the one record of every runner) must hold
+    this oal-judgment binary; a held-out run needs an evaluation freeze of a clean tree."""
+    if record is None:
+        return ["no program freeze record (run_c.sh binds the run with program_freeze)"]
+    out = []
+    held = (record.get("binaries_sha256") or {}).get("oal-judgment")
+    if held != identity.get("sha256"):
+        out.append(
+            f"the program freeze record holds oal-judgment {str(held)[:16]}, not this binary "
+            f"{str(identity.get('sha256'))[:16]}"
+        )
+    if split == "eval" and (record.get("mode") != "eval" or record.get("frozen") is not True):
+        out.append("a held-out run needs an evaluation freeze of a clean tree")
+    return out
 
 
 # ----- outcome lookup ---------------------------------------------------------------------
@@ -773,17 +866,20 @@ def evidence(ci: Mapping[str, Mapping], hard: int) -> dict:
     return {"parts": parts, "useful_judgment": all(parts.values()), "c1_reading": c1_reading}
 
 
-def private_corpus(demo_parents: int, split_sizes: Mapping[str, int]) -> dict:
+def private_corpus(
+    demo_parents: int, split_sizes: Mapping[str, int], demo_source: str = "demo_seeds"
+) -> dict:
     """Provenance of the training corpus this module builds itself (stage 2): a private
     demonstration set, not the frozen Experiment F corpus."""
     return {
         "source": PRIVATE_SOURCE,
         "description": (
             f"private Experiment C demonstration set: {demo_parents} demonstration parents "
-            "(demo_seeds), one judgment focal decision each, cell drawn with the section 4 "
+            f"({demo_source}), one judgment focal decision each, cell drawn with the section 4 "
             "weights; no ordinary strata; generated and trained inside this run"
         ),
         "demo_parents": int(demo_parents),
+        "demo_source": demo_source,
         "decisions": {k: int(v) for k, v in split_sizes.items()},
         "training_decisions": int(split_sizes.get("train", 0)),
         "registered_training_decisions": REGISTERED_TRAINING_DECISIONS,
@@ -1116,7 +1212,8 @@ def corpus_text(a: Mapping) -> str:
         d = c.get("decisions", {})
         what = (
             f"a private Experiment C demonstration set built by this run: {c['demo_parents']} "
-            "demonstration parents (demo_seeds), one judgment focal decision each, "
+            f"demonstration parents ({c.get('demo_source', 'demo_seeds')}), one judgment focal "
+            "decision each, "
             f"{d.get('train', 0)} training / {d.get('dev', 0)} validation / {d.get('test', 0)} "
             "test decisions, no ordinary strata"
         )
@@ -1275,6 +1372,20 @@ def run(args) -> dict:
     rstar = frozen["rstar"]
     ident = binary_identity(binary, rstar)
     eval_parents = _split_parents(args.split, args.parents)
+    # The one program freeze record must hold this binary (eval: an evaluation freeze).
+    program_record = json.loads(Path(args.freeze).read_text()) if args.freeze else None
+    freeze_problems = program_freeze_problems(program_record, ident, args.split)
+    if args.split == "eval" and freeze_problems:
+        raise Refused("; ".join(freeze_problems))
+    # The protocol's C run reads Experiment F's sealed, audited production corpus; a held-out
+    # run refuses to start without one (an unsealed or development corpus included).
+    f_corpus = f_corpus_record(Path(args.f_corpus) if args.f_corpus else None)
+    if args.split == "eval" and f_corpus["problems"]:
+        raise Refused(
+            "the held-out run needs Experiment F's sealed production corpus: "
+            + "; ".join(f_corpus["problems"])
+        )
+    demo_parents, demo_source = demonstration_parents(args.split, args.demo_parents)
 
     # 1. R*age on all 128 development parents.
     t0 = time.perf_counter()
@@ -1301,9 +1412,6 @@ def run(args) -> dict:
 
     # 2. Demonstrations.
     t0 = time.perf_counter()
-    from oal.env import demo_seeds
-
-    demo_parents = [int(x) for x in demo_seeds(range(int(args.demo_parents)))]
     items = [(p, demo_cell(p)) for p in demo_parents]
     demo_rows, st = run_rows(
         binary,
@@ -1370,7 +1478,7 @@ def run(args) -> dict:
     timings["thresholds"] = {"stage_wall_s": time.perf_counter() - t0}
 
     # The fitted models and thresholds are recorded before any evaluation row exists.
-    corpus = private_corpus(len(demo_parents), {k: len(v) for k, v in parts.items()})
+    corpus = private_corpus(len(demo_parents), {k: len(v) for k, v in parts.items()}, demo_source)
     status = study_status(args.split, len(eval_parents), corpus)
     manifest = run_manifest(
         args.split,
@@ -1383,6 +1491,13 @@ def run(args) -> dict:
         thresholds,
         tables,
     )
+    manifest["program_freeze"] = {
+        "path": args.freeze,
+        "fingerprint": (program_record or {}).get("fingerprint"),
+        "mode": (program_record or {}).get("mode"),
+        "problems": freeze_problems,
+    }
+    manifest["f_corpus"] = f_corpus
     write_manifest(out, manifest)
 
     # 5. Evaluation.
@@ -1460,7 +1575,7 @@ def run(args) -> dict:
         raise RuntimeError(f"study_status {a['study_status']} != {status}")
     a["timings_measured"]["analysis_wall_s"] = time.perf_counter() - t0
     a["projection"] = project_cost(
-        a["timings_measured"], len(eval_parents), int(args.demo_parents), len(seeds_)
+        a["timings_measured"], len(eval_parents), len(demo_parents), len(seeds_)
     )
     (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(render(a))
@@ -1617,17 +1732,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument(
         "--parents", type=int, default=None, help="evaluation parents (dev: first N; eval: a tier)"
     )
-    r.add_argument("--demo-parents", type=int, default=DEFAULT_DEMO_PARENTS)
+    r.add_argument(
+        "--demo-parents",
+        type=int,
+        default=None,
+        help=f"dev: first N of the {DEV_DEMO_NAMESPACE} namespace (default all); "
+        f"eval: {DEFAULT_DEMO_PARENTS}",
+    )
     r.add_argument("--train-seeds", default=",".join(str(s) for s in TRAIN_SEEDS))
     r.add_argument("--epochs", type=int, default=60)
     r.add_argument("--frozen-age", default=str(FROZEN_AGE))
     r.add_argument("--scored", action="store_true", help="held-out evaluation (run_c.sh eval)")
+    r.add_argument("--freeze", help="the program freeze record (run_c.sh: PROGRAM_FREEZE_RECORD)")
+    r.add_argument("--f-corpus", help="Experiment F's corpus directory (eval: required, sealed)")
     args = ap.parse_args(argv)
     # The registered training seeds and epochs, and the default size of the private
     # demonstration set. That set is not the registered training data (the frozen F corpus), so
     # even these settings give a pilot (see the module docstring).
     fixed_settings = (
-        args.demo_parents == DEFAULT_DEMO_PARENTS
+        args.demo_parents in (None, DEFAULT_DEMO_PARENTS)
         and args.epochs == 60
         and args.train_seeds == ",".join(map(str, TRAIN_SEEDS))
     )

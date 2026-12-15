@@ -114,7 +114,10 @@ class ManifestSource:
             )
         self.oal_bin = b
         self.families_dir = Path(families_dir)
-        self.binary_sha256 = file_sha256(b)
+        # The build identity every runner uses (oal.program.freeze.binary_sha256).
+        from oal.program.freeze import binary_sha256
+
+        self.binary_sha256 = binary_sha256(b)
         fam = hashlib.sha256()
         for p in sorted(self.families_dir.glob("*.toml")):
             fam.update(p.name.encode() + b"\0" + p.read_bytes())

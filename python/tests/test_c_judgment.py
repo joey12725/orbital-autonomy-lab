@@ -6,6 +6,7 @@ otherwise."""
 
 from __future__ import annotations
 
+import json
 import os
 from collections import Counter
 from pathlib import Path
@@ -373,6 +374,8 @@ def test_a_frozen_rstar_other_than_the_constructions_is_refused(tmp_path, monkey
 
 def _binary() -> Path | None:
     cands = [os.environ.get("OAL_JUDGMENT_BIN")]
+    if os.environ.get("OAL_BIN"):  # check.sh: oal-judgment is built beside oal
+        cands.append(str(Path(os.environ["OAL_BIN"]).parent / "oal-judgment"))
     if os.environ.get("CARGO_TARGET_DIR"):
         cands.append(str(Path(os.environ["CARGO_TARGET_DIR"]) / "release" / "oal-judgment"))
     cands.append(str(REPO / "target" / "release" / "oal-judgment"))
@@ -461,3 +464,99 @@ def test_the_binary_reports_its_identity_and_refuses_another_rstar(tmp_path, nat
     with pytest.raises(subprocess.CalledProcessError):
         c.run_rows(b, [(300000, "all")], [0], 1, out, rstar="earliest_delivery")
     assert not out.exists()
+
+
+# ----- the corpus C trains on, the program freeze record, development seeds --------------------
+
+
+def test_a_development_run_draws_its_demonstrations_from_the_integration_namespace():
+    """Development never generates a parent of F's production stream (its test and hardware
+    holdout included): the private demonstrations come from the integration namespace."""
+    from oal.env import demo_seeds
+
+    ps, source = c.demonstration_parents("dev", None)
+    assert ps == list(range(1000, 2000)) and "integration" in source
+    assert c.demonstration_parents("dev", 64)[0] == list(range(1000, 1064))
+    with pytest.raises(c.Refused, match="integration"):
+        c.demonstration_parents("dev", 1001)
+    stream = {int(x) for x in demo_seeds(range(c.DEFAULT_DEMO_PARENTS))}
+    assert not stream & set(ps)
+
+
+def _f_freeze(**over) -> dict:
+    doc = {
+        "schema": c.F_FREEZE_SCHEMA,
+        "profile": "production",
+        "tier": "full",
+        "status": "frozen",
+        "reasons": [],
+        "strata": {"judgment": {"available": True}},
+        "hashes": {"baselines_sealed": {"sha256": "ab" * 32}},
+        "git": {"revision": "c" * 40, "clean": True},
+    }
+    for k, v in over.items():
+        doc[k] = v
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("over", "why"),
+    [
+        ({"profile": "development"}, "development corpus"),
+        ({"status": "development"}, "not frozen"),
+        ({"status": "not_frozen", "reasons": ["a leakage check failed"]}, "leakage"),
+        ({"strata": {"judgment": {"available": False}}}, "no judgment stratum"),
+        ({"hashes": {}}, "not sealed"),
+        ({"git": {"clean": False}}, "dirty"),
+        ({"schema": "oal.f.freeze/1"}, "schema"),
+    ],
+)
+def test_the_held_out_run_needs_fs_sealed_production_corpus(over, why):
+    assert c.f_corpus_problems(_f_freeze()) == []
+    probs = c.f_corpus_problems(_f_freeze(**over))
+    assert probs and any(why in p for p in probs), probs
+    assert c.f_corpus_problems(None)
+
+
+def test_the_program_freeze_record_must_hold_this_oal_judgment():
+    ident = {"sha256": "a" * 64}
+    rec = {"mode": "eval", "frozen": True, "binaries_sha256": {"oal-judgment": "a" * 64}}
+    assert c.program_freeze_problems(rec, ident, "eval") == []
+    assert c.program_freeze_problems(None, ident, "dev")
+    other = {**rec, "binaries_sha256": {"oal-judgment": "b" * 64}}
+    assert "not this binary" in c.program_freeze_problems(other, ident, "eval")[0]
+    dev = {**rec, "mode": "dev", "frozen": False}
+    assert c.program_freeze_problems(dev, ident, "dev") == []
+    assert "evaluation freeze" in c.program_freeze_problems(dev, ident, "eval")[0]
+
+
+def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path):
+    """C refuses by itself, before it builds or scores anything: the program freeze record holds
+    this binary, but F's corpus is missing, or development, or unsealed."""
+    from oal.program import freeze as fz
+
+    b = _binary()
+    if b is None:
+        pytest.skip("oal-judgment is not built")
+    rec = {"mode": "eval", "frozen": True, "binaries_sha256": {"oal-judgment": fz.binary_sha256(b)}}
+    (tmp_path / "freeze.json").write_text(json.dumps(rec))
+    base = ["run", "--split", "eval", "--scored", "--bin", str(b), "--threads", "1"]
+    base += ["--freeze", str(tmp_path / "freeze.json"), "--out", str(tmp_path / "out")]
+    with pytest.raises(SystemExit, match="sealed production corpus: no Experiment F"):
+        c.main(base)
+    f = tmp_path / "f"
+    f.mkdir()
+    (f / "freeze.json").write_text(
+        json.dumps(_f_freeze(profile="development", status="development"))
+    )
+    with pytest.raises(SystemExit, match="development corpus"):
+        c.main([*base, "--f-corpus", str(f)])
+    (f / "freeze.json").write_text(json.dumps(_f_freeze(hashes={})))
+    with pytest.raises(SystemExit, match="not sealed"):
+        c.main([*base, "--f-corpus", str(f)])
+    # Another build's record is refused first.
+    rec["binaries_sha256"]["oal-judgment"] = "0" * 64
+    (tmp_path / "freeze.json").write_text(json.dumps(rec))
+    with pytest.raises(SystemExit, match="not this binary"):
+        c.main([*base, "--f-corpus", str(f)])
+    assert not (tmp_path / "out" / "eval_rows.jsonl").exists()

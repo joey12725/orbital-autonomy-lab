@@ -48,12 +48,22 @@ ANALYSIS_CODE = (
 FROZEN_FILES = (
     "experiments/program/seeds.toml",
     "experiments/program/a_policies.toml",
+    "experiments/program/f_corpus.toml",
     "experiments/program/frozen",
     "scenarios/families/prereg-a",
     "scenarios/families/prereg-b-light.toml",
     "scenarios/families/prereg-b-heavy.toml",
+    "scenarios/families/prereg-c-judgment.toml",
+    "scenarios/families/prereg-f",
     "scenarios/mission-e.toml",
 )
+# The build identity of every runner, A to F: the SHA-256 of the bytes of each of these
+# binaries, all built by `cargo build --release -p oal-cli --bins` into one directory.
+# `oal` writes the same digest into every sweep row (binary_sha256) and refuses to run unless
+# the record holds it (`oal sweep --freeze`; crates/oal-cli/src/provenance.rs); C's analysis,
+# F's corpus freeze and D's pilot build fields compare against it through `binary_sha256`.
+# One definition, here.
+BINARIES = ("oal", "oal-mission", "oal-judgment")
 
 
 class FreezeError(RuntimeError):
@@ -66,6 +76,17 @@ def _sha(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def binary_sha256(path: Path | str) -> str:
+    """The build identity of one binary: the SHA-256 of its bytes."""
+    return _sha(Path(path))
+
+
+def build_identity(oal_bin: Path | str) -> dict[str, str]:
+    """``{name: binary_sha256}`` of every :data:`BINARIES` member present beside ``oal_bin``."""
+    d = Path(oal_bin).parent
+    return {name: binary_sha256(d / name) for name in BINARIES if (d / name).exists()}
 
 
 def tree_hash(root: Path, rel: str) -> dict[str, str]:
@@ -176,15 +197,8 @@ def build_record(
     frozen: dict[str, str] = {}
     for rel in FROZEN_FILES:
         frozen.update(tree_hash(root, rel))
-    # The build identity: the SHA-256 of each binary's bytes. `oal` writes the same digest into
-    # every sweep row (binary_sha256) and refuses to run unless this record holds it
-    # (`oal sweep --freeze`; crates/oal-cli/src/provenance.rs). One definition, here and there.
-    binaries = {}
-    if oal_bin is not None:
-        for name in ("oal", "oal-mission"):
-            p = Path(oal_bin).parent / name
-            if p.exists():
-                binaries[name] = _sha(p)
+    # The build identity (BINARIES, binary_sha256).
+    binaries = build_identity(oal_bin) if oal_bin is not None else {}
     inputs = {
         "git_revision": git(root, "rev-parse", "HEAD"),
         "cargo_lock_sha256": _sha(root / "Cargo.lock"),

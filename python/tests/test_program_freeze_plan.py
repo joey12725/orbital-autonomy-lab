@@ -404,3 +404,27 @@ def test_run_all_resume_keeps_the_original_windows(tmp_path):
     assert "resuming" not in r.stderr
     assert sorted(x.split()[0] for x in (runs / "launched").read_text().splitlines()) == ["a", "b"]
     assert json.loads(start.read_text())["t0_epoch"] > old
+
+
+def test_one_build_identity_for_every_runner(tmp_path, native):
+    """The record holds the SHA-256 of every binary of the build (oal, oal-mission and C's
+    oal-judgment), by the one definition D's pilot and C's analysis use too, and the frozen
+    files include C's family and F's corpus configuration."""
+    import hashlib
+
+    from oal.program import freeze as fz
+    from oal.rl import mixture
+
+    root = _repo(tmp_path)
+    d = tmp_path / "bin"
+    d.mkdir()
+    for name in fz.BINARIES:
+        (d / name).write_bytes(f"bytes of {name}".encode())
+    rec = fz.build_record("dev", root=root, oal_bin=d / "oal")
+    want = {n: hashlib.sha256(f"bytes of {n}".encode()).hexdigest() for n in fz.BINARIES}
+    assert rec["binaries_sha256"] == want == fz.build_identity(d / "oal")
+    assert set(fz.BINARIES) == {"oal", "oal-mission", "oal-judgment"}
+    src = mixture.ManifestSource.__init__.__code__.co_names
+    assert "binary_sha256" in src  # D's build field is this definition, not its own
+    for rel in ("scenarios/families/prereg-c-judgment.toml", "experiments/program/f_corpus.toml"):
+        assert any(rel == f or rel.startswith(f + "/") for f in fz.FROZEN_FILES), rel

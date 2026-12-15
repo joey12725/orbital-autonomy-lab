@@ -1,4 +1,4 @@
-# Shared by run_a.sh, run_b.sh, run_e.sh and run_f.sh: one argument convention, one environment
+# Shared by run_a.sh to run_f.sh: one argument convention, one environment
 # and one output layout for every experiment runner of protocol OAL-CPU-01. Sourced, not
 # executed.
 #
@@ -12,12 +12,12 @@
 #   OAL_PYTHON        interpreter with numpy (default: python/.venv/bin/python of this checkout;
 #                     in a git worktree without one, the main checkout's python/.venv. Python
 #                     always runs from this checkout's python/, so `oal` imports from here)
-#   OAL_BIN           the `oal` binary; `oal-mission` is taken from the same directory
+#   OAL_BIN           the `oal` binary; `oal-mission` and `oal-judgment` are taken from the same directory
 #                     (default: cargo build --release -p oal-cli into CARGO_TARGET_DIR)
 #   CARGO_TARGET_DIR  build directory when OAL_BIN is unset (default: target/ of this checkout)
 #   OAL_RUNS          root of all run outputs (default: runs/ of this checkout, git-ignored)
 #
-# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a, b, e or f).
+# Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a to f).
 #
 # The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
 # the one recorded. Every runner checks the one program freeze record (program_freeze) before it
@@ -137,7 +137,7 @@ program_build() {
     fi
     if [[ -n $given && $given != "$OAL_BIN" ]]; then
         local name
-        for name in oal oal-mission; do
+        for name in oal oal-mission oal-judgment; do
             program_same_binary "$(dirname "$given")/$name" "$(dirname "$OAL_BIN")/$name" || {
                 echo "eval: OAL_BIN $given is not the build of this tree ($name differs from" \
                     "the one cargo builds from the frozen commit); unset OAL_BIN" >&2

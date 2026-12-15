@@ -205,6 +205,7 @@ launch() {
         local extra=()
         [[ $x == a || $x == b ]] && extra=("${PARENTS[@]+"${PARENTS[@]}"}")
         [[ $x == f && $MODE == eval ]] && extra=(--tier "$tier")
+        [[ $x == c && $MODE == eval ]] && extra=(--tier "$OAL_C_PARENTS")
         [[ $x == d ]] && extra=("${dcap[@]+"${dcap[@]}"}")
         cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads" "${extra[@]+"${extra[@]}"}") ;;
     e)
