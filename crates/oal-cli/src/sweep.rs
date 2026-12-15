@@ -30,6 +30,7 @@ use oal_eval::{diagnose, feasibility_bound, run_observed, Bound, Diagnostics, Pa
 use oal_policy::rules::{Spec, RULES_REVISION};
 use oal_scenario::families::{self, split_of, Family, Split};
 use oal_scenario::split_gen::Episode;
+use oal_scenario::Digests;
 use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -417,6 +418,7 @@ pub fn run_unit(
         }
     }
     let mut rows = Vec::new();
+    let mut manifest = ep.manifest.clone();
     for p in policies {
         if skip.contains(p) {
             continue;
@@ -429,11 +431,27 @@ pub fn run_unit(
             cut_runs.get("static_split").map(|r| &r.diag),
             Some(&uncut.diag),
         );
-        rows.push(row(fam, &ep, p, run, uncut, &paired, &bound));
+        let digests = policy_digests(&ep, &mut manifest, p);
+        rows.push(row(fam, &ep, p, run, uncut, &paired, &bound, &digests));
     }
     UnitResult::Rows { rows, runs, sim_s }
 }
 
+/// The manifest digests of `ep` under `policy`, as `ep.manifest_for(policy).digests()` gives
+/// them. `m` is one copy of the episode's manifest reused across the unit's policies: setting
+/// its default policy makes it equal to `manifest_for(policy)` (debug builds check this), so a
+/// row costs no deep copy of the manifest.
+fn policy_digests(ep: &Episode, m: &mut oal_scenario::Manifest, policy: &str) -> Digests {
+    m.blocks
+        .get_mut("policy")
+        .and_then(toml::Value::as_table_mut)
+        .expect("policy block")
+        .insert("default".into(), toml::Value::String(policy.into()));
+    debug_assert!(*m == ep.manifest_for(policy));
+    m.digests()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row(
     fam: &Family,
     ep: &Episode,
@@ -442,10 +460,10 @@ fn row(
     uncut: &Run,
     paired: &Paired,
     bound: &Bound,
+    digests: &Digests,
 ) -> Row {
     let d = &run.diag;
     let spec = Spec::parse(policy).expect("validated spec");
-    let digests = ep.manifest_for(policy).digests();
     let sc = &ep.loaded.scenario;
     let sats = sc.nodes.iter().filter(|n| !n.asset.is_external()).count();
     let floor = ep.success_floor_ppm as f64 / 1e6;

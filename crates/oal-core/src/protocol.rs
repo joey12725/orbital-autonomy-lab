@@ -246,6 +246,19 @@ pub enum CustodyState {
     Dropped,
 }
 
+/// `base` as sent to the peer at `alias` by a node whose route is `route`: with poisoned
+/// reverse, a node whose route goes through that peer tells it no route.
+fn poisoned_for(base: &AdvertMsg, route: Route, alias: u8) -> AdvertMsg {
+    let mut adv = base.clone();
+    if let Route::Peer { alias: via, .. } = route {
+        if via.0 == alias {
+            adv.ground_eta = None;
+            adv.ground_hops = 0;
+        }
+    }
+    adv
+}
+
 /// The attempts a node issued for one job, by a range query on the attempt key (job first), so
 /// per-job questions cost `O(log n)` rather than a scan of every attempt.
 fn attempts_of(p: &Proto, job: JobId) -> impl Iterator<Item = &OutAttempt> {
@@ -445,9 +458,14 @@ impl Kernel {
 
     /// The node's current advertisement.
     pub(crate) fn current_advert(&self, n: NodeIx) -> AdvertMsg {
+        self.advert_with_route(n, self.route(n).0)
+    }
+
+    /// The node's current advertisement, given its current route `route`.
+    fn advert_with_route(&self, n: NodeIx, route: Route) -> AdvertMsg {
         let now = self.now();
         let node = &self.w.nodes[n];
-        let (eta, hops) = match self.route(n).0 {
+        let (eta, hops) = match route {
             Route::Local { eta } => (Some(eta), 0),
             Route::Peer { eta, hops, .. } => (Some(eta), hops),
             Route::Unknown => (None, 0),
@@ -912,14 +930,7 @@ impl Kernel {
     /// The advert as sent to peer `alias`: with poisoned reverse, a node whose route goes
     /// through that peer tells it no route.
     fn advert_to(&self, n: NodeIx, alias: u8, base: &AdvertMsg) -> AdvertMsg {
-        let mut adv = base.clone();
-        if let Route::Peer { alias: via, .. } = self.route(n).0 {
-            if via.0 == alias {
-                adv.ground_eta = None;
-                adv.ground_hops = 0;
-            }
-        }
-        adv
+        poisoned_for(base, self.route(n).0, alias)
     }
 
     /// The current advert for `to`, recorded as last sent because it travels in a reply.
@@ -942,7 +953,8 @@ impl Kernel {
             .know
             .valid_advert(al, now)
             .is_none_or(|(old, _)| !old.same_content(&adv));
-        let before = self.route(n).0;
+        // The route before the advert is needed only when the advert changes something.
+        let before = changed.then(|| self.route(n).0);
         self.observe(
             n,
             Obs::Advert {
@@ -961,7 +973,7 @@ impl Kernel {
             self.local_event(n, LocalEventKind::Advert, Some(al), None);
             self.trigger(n, Trigger::Advert);
             self.rearm_retry_deadlines(n);
-            if self.route(n).0 != before {
+            if Some(self.route(n).0) != before {
                 // The route this node advertises changed: tell the neighbours, and move any
                 // result that is waiting or not yet on the air.
                 self.advert_dirty.insert(n);
@@ -1935,9 +1947,12 @@ impl Kernel {
                 self.trigger(n, Trigger::RetryDeadline);
             }
             TimerKind::AdvertRefresh => {
-                let base = self.current_advert(n);
+                // As in `flush_adverts`: one route and one advert body for every peer.
+                let route = self.route(n).0;
+                let base = self.advert_with_route(n, route);
                 for (al, peer) in self.up_peers(n) {
-                    let adv = self.advert_to(n, al, &base);
+                    debug_assert!(self.route(n).0 == route);
+                    let adv = poisoned_for(&base, route, al);
                     self.w.nodes[n].proto.last_advert[al as usize] = Some(adv.clone());
                     self.send(n, peer, Payload::Advert(adv), 0);
                 }
@@ -2112,9 +2127,16 @@ impl Kernel {
             if self.w.nodes[n].kind == NodeKind::Ground {
                 continue;
             }
-            let base = self.current_advert(n);
+            // The route is computed once per node. Sending an advert, and whatever else the
+            // send starts on that link direction (queued messages whose last byte leaves at
+            // once), schedules arrivals and changes timers, stages and local history, but no
+            // forecast, sensed peer link or held advert of `n`, which are all the route reads.
+            // Debug builds recompute it for every peer.
+            let route = self.route(n).0;
+            let base = self.advert_with_route(n, route);
             for (al, peer) in self.up_peers(n) {
-                let adv = self.advert_to(n, al, &base);
+                debug_assert!(self.route(n).0 == route);
+                let adv = poisoned_for(&base, route, al);
                 let same = self.w.nodes[n].proto.last_advert[al as usize]
                     .as_ref()
                     .is_some_and(|l| l.same_content(&adv));
