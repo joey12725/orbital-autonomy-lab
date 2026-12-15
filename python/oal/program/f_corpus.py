@@ -722,9 +722,12 @@ def _process_parent(task: dict) -> dict:
     captured: dict[tuple[int, int], dict] = {}
     b = env.reset(np.array([seed], np.uint64))
     barrier = 0
+    remaining = len(want)
+    has_run_to_end = hasattr(env, "run_to_end_with_rule")
     while len(b):
         if barrier in want:
             blob = env.snapshot(0)
+            batch_b = b if isinstance(b, DecisionBatch) else DecisionBatch.coerce(b)
             for n, s in want[barrier]:
                 (i,) = np.flatnonzero((b.keys[:, 1] == n) & (b.keys[:, 2] == s))
                 rec_json = env.records_json([int(i)])[0]
@@ -733,16 +736,22 @@ def _process_parent(task: dict) -> dict:
                     "blob": blob,
                     "record_json": rec_json,
                     "tensors": {k: np.array(getattr(b, k)[i]) for k in OBS},
-                    "tensor_sha256": tensor_row_sha256(DecisionBatch.coerce(b), int(i)),
+                    "tensor_sha256": tensor_row_sha256(batch_b, int(i)),
                     "time_us": int(b.time_us[i]),
                     "valid": [int(x) for x in np.flatnonzero(b.valid[i])],
                 }
-        ch = np.asarray(env.rule_choices(rule), np.int16).copy()
+            remaining -= 1
+            if remaining == 0 and focal_rule == rule and has_run_to_end:
+                env.run_to_end_with_rule(rule)
+                break
         if focal_rule != rule:
+            ch = np.asarray(env.rule_choices(rule), np.int16).copy()
             for i in range(len(b)):
                 key = (int(b.keys[i, 1]), int(b.keys[i, 2]))
                 if key in info:
                     ch[i] = info[key][0]
+        else:
+            ch = env.rule_choices(rule)
         b = env.step(ch)
         barrier += 1
     (replay,) = [o for o in _outcomes(env)]
