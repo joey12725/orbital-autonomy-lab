@@ -381,3 +381,92 @@ def test_resume_refuses_a_different_fingerprint(tmp_path):
         P.train_run(
             "ippo", 3999, "harness", tmp_path, 2, parents, oal_bin=OAL_BIN, log=lambda *_: None
         )
+
+
+def _single_slot(text, controlled, rule, seed):
+    """The pre-mixing path: one single-slot native engine per parent."""
+    kwargs = {"controlled": controlled, "workers": 1}
+    if rule:
+        kwargs["overrides"] = {"policy.default": rule}
+    env = oal_engine.BatchEnv(text, 1, **kwargs)
+    return env, env.reset(np.array([seed], np.uint64))
+
+
+@needs_bin
+def test_mixture_slots_match_single_slot_engines(source):
+    """A wave is one native BatchEnv with one manifest per slot. Over 208 integration parents
+    (13 waves of 16, every condition) each slot must equal the single-slot engine of its own
+    manifest: the scenario (physics) digest, the chain digest and every outcome column, with
+    the learner's roles under the rule inside Rust and with the island controlled by random
+    valid choices (same rows, keys apart from the slot, and applied actions at every step)."""
+    rule = P.rstar_spec()
+    seeds = list(range(1000, 1208))
+    for w in range(0, len(seeds), 16):
+        wave = seeds[w : w + 16]
+        env = MixtureEnv(16, source, controlled=[], rule=rule, step_workers=2)
+        assert len(env.reset(wave)) == 0
+        mixed = env.outcomes()
+        assert [int(e) for e in mixed["episode"]] == list(range(16))
+        texts = source.get_many([(*env.spec_of(s), s) for s in wave])
+        for i, (text, s) in enumerate(zip(texts, wave)):
+            one, b = _single_slot(text, [], rule, s)
+            assert len(b) == 0
+            assert env.physics_digests[i] == one.physics_digest
+            ref = one.outcomes()
+            for k, v in ref.items():
+                if k in ("episode", "seed"):  # MixtureEnv labels these itself
+                    continue
+                assert repr(mixed[k][i]) == repr(v[0]), (k, s)
+            assert str(mixed["digest"][i]) == str(ref["digest"][0])
+            assert int(mixed["seed"][i]) == int(ref["seed"][0]) == s
+
+    # Controlled island, random valid choices: step for step against the single-slot engines.
+    wave = seeds[:16]
+    env = MixtureEnv(16, source, rule=rule, step_workers=2)
+    texts = source.get_many([(*env.spec_of(s), s) for s in wave])
+    singles = [_single_slot(t, list(ISLAND), rule, s) for t, s in zip(texts, wave)]
+    refs = [one for one, _ in singles]
+    cur = [b for _, b in singles]
+    batch = env.reset(wave)
+    pol = RandomValidPolicy(11)
+    while len(batch):
+        rows = [len(b) for b in cur]
+        assert len(batch) == sum(rows)
+        start = 0
+        for i, b in enumerate(cur):
+            sl = slice(start, start + rows[i])
+            assert (batch.keys[sl, 0] == i).all()
+            assert np.array_equal(batch.keys[sl, 1:], np.asarray(b.keys)[:, 1:])
+            for k in ("self_job", "peers", "history", "candidates", "valid", "time_us"):
+                assert np.array_equal(getattr(batch, k)[sl], np.asarray(getattr(b, k))), k
+            start += rows[i]
+        choices = pol.act(batch)
+        start, applied = 0, []
+        for i, one in enumerate(refs):
+            if rows[i]:
+                cur[i] = one.step(choices[start : start + rows[i]])
+                applied.append(np.asarray(one.last_applied, np.int16))
+            start += rows[i]
+        batch = env.step(choices)
+        assert np.array_equal(env.last_applied, np.concatenate(applied))
+    out = env.outcomes()
+    for i, one in enumerate(refs):
+        assert str(out["digest"][i]) == str(one.outcomes()["digest"][0])
+
+
+@needs_bin
+def test_native_generator_matches_oal_episode():
+    """`oal_engine.SplitFamilies` prints exactly what `oal episode` prints, byte for byte, over
+    208 integration parents covering every primary condition."""
+    if not hasattr(oal_engine, "SplitFamilies"):
+        pytest.skip("the native module has no in-process generator")
+    native = ManifestSource(OAL_BIN, generator="native")
+    binary = ManifestSource(OAL_BIN, generator="oal", workers=4)
+    assert native.generator == "native" and binary.generator == "oal"
+    keys = [(*PRIMARY_CONDITIONS[condition_of(s)], s) for s in range(1000, 1208)]
+    assert {k[:2] for k in keys} == set(PRIMARY_CONDITIONS)
+    try:
+        assert native.get_many(keys) == binary.get_many(keys)
+    finally:
+        native.close()
+        binary.close()

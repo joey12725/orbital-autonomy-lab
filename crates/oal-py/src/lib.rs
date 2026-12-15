@@ -234,7 +234,9 @@ fn overrides_of(obj: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
 /// Many independent episodes of one manifest behind one decision batch.
 ///
 /// `BatchEnv(manifest, num_episodes, controlled="all", workers=0, overrides=None)`.
-/// `manifest` is a path or TOML text; `controlled` is "all" or a list of roles (an empty list
+/// `manifest` is a path or TOML text, or a list of `num_episodes` of them, one per slot (slot
+/// `i` then runs exactly as the single slot of `BatchEnv(manifest[i], 1, ...)` would, with
+/// episode `i` in its keys and outcome; `overrides` apply to every one); `controlled` is "all" or a list of roles (an empty list
 /// leaves every node to the manifest's rule policy); `workers=0` uses every logical CPU;
 /// `overrides` maps dotted manifest keys to values, for example
 /// `{"scenario.params.return_window_s": 12, "policy.default": "local_only"}`.
@@ -245,6 +247,8 @@ struct PyBatchEnv {
     num_episodes: usize,
     workers: usize,
     physics_digest: String,
+    /// Per slot when each slot has its own manifest, else one entry.
+    physics_digests: Vec<String>,
     scenario: String,
 }
 
@@ -285,24 +289,54 @@ impl PyBatchEnv {
     #[new]
     #[pyo3(signature = (manifest, num_episodes, controlled = None, workers = 0, overrides = None))]
     fn new(
-        manifest: &str,
+        py: Python<'_>,
+        manifest: &Bound<'_, PyAny>,
         num_episodes: usize,
         controlled: Option<&Bound<'_, PyAny>>,
         workers: usize,
         overrides: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let sets = overrides_of(overrides)?;
-        let loaded = oal_batch::load_manifest(manifest, &sets).map_err(PyValueError::new_err)?;
-        let physics_digest = format!("{}", loaded.digests.physics);
-        let scenario = loaded.scenario.name.clone();
-        let env = BatchEnv::new(loaded, num_episodes, controlled_of(controlled)?, workers)
-            .map_err(to_py)?;
+        let controlled = controlled_of(controlled)?;
+        let (env, digests) = if let Ok(one) = manifest.cast::<PyString>() {
+            let loaded =
+                oal_batch::load_manifest(one.to_str()?, &sets).map_err(PyValueError::new_err)?;
+            let d = vec![format!("{}", loaded.digests.physics)];
+            let env = BatchEnv::new(loaded, num_episodes, controlled, workers).map_err(to_py)?;
+            (env, d)
+        } else {
+            let texts: Vec<String> = manifest.extract().map_err(|_| {
+                PyValueError::new_err("manifest must be a path, TOML text, or a list of them")
+            })?;
+            if texts.len() != num_episodes {
+                return Err(PyValueError::new_err(format!(
+                    "{} manifests for {num_episodes} episodes",
+                    texts.len()
+                )));
+            }
+            let loaded = py
+                .detach(|| {
+                    texts
+                        .iter()
+                        .map(|t| oal_batch::load_manifest(t, &sets))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(PyValueError::new_err)?;
+            let d = loaded
+                .iter()
+                .map(|l| format!("{}", l.digests.physics))
+                .collect();
+            let env = BatchEnv::new_mixed(loaded, controlled, workers).map_err(to_py)?;
+            (env, d)
+        };
+        let scenario = env.loaded().scenario.name.clone();
         Ok(PyBatchEnv {
             workers: env.workers(),
             num_episodes,
             inner: Mutex::new(env),
             rust_ns: Mutex::new(0),
-            physics_digest,
+            physics_digest: digests[0].clone(),
+            physics_digests: digests,
             scenario,
         })
     }
@@ -436,10 +470,21 @@ impl PyBatchEnv {
         &self.scenario
     }
 
-    /// Digest of the manifest's scenario, population, fidelity and policy blocks.
+    /// Digest of the manifest's scenario, population, fidelity and policy blocks (slot 0's
+    /// when each slot has its own manifest).
     #[getter]
     fn physics_digest(&self) -> &str {
         &self.physics_digest
+    }
+
+    /// The physics digest of each slot's manifest (one entry per slot).
+    #[getter]
+    fn physics_digests(&self) -> Vec<String> {
+        if self.physics_digests.len() == self.num_episodes {
+            self.physics_digests.clone()
+        } else {
+            vec![self.physics_digest.clone(); self.num_episodes]
+        }
     }
 
     #[getter]
@@ -550,6 +595,33 @@ fn outcome_dict<'py>(py: Python<'py>, out: &[EpisodeOutcome]) -> PyResult<Bound<
     Ok(d)
 }
 
+/// The split families of one directory, loaded once, generating parents in process.
+///
+/// `SplitFamilies(families_dir).manifest(family, regime, seed)` returns exactly the text
+/// `oal episode --families DIR --family F --regime R --seed S` prints, with the GIL released.
+#[pyclass(module = "oal_engine", name = "SplitFamilies", frozen)]
+struct PySplitFamilies {
+    inner: oal_batch::generate::SplitFamilies,
+}
+
+#[pymethods]
+impl PySplitFamilies {
+    #[new]
+    fn new(py: Python<'_>, families_dir: &str) -> PyResult<Self> {
+        let dir = std::path::PathBuf::from(families_dir);
+        let inner = py
+            .detach(|| oal_batch::generate::SplitFamilies::load(&dir))
+            .map_err(PyValueError::new_err)?;
+        Ok(PySplitFamilies { inner })
+    }
+
+    /// The generated manifest text of one parent.
+    fn manifest(&self, py: Python<'_>, family: &str, regime: &str, seed: u64) -> PyResult<String> {
+        py.detach(|| self.inner.manifest_text(family, regime, seed))
+            .map_err(PyRuntimeError::new_err)
+    }
+}
+
 /// Rule policy names a manifest may give.
 #[pyfunction]
 fn rule_policies() -> Vec<&'static str> {
@@ -585,6 +657,7 @@ fn schema_digest() -> String {
 fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBatchEnv>()?;
     m.add_class::<PyBatch>()?;
+    m.add_class::<PySplitFamilies>()?;
     m.add_function(wrap_pyfunction!(rule_policies, m)?)?;
     m.add_function(wrap_pyfunction!(feature_names, m)?)?;
     m.add_function(wrap_pyfunction!(shapes, m)?)?;
