@@ -311,7 +311,7 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
                 "Exclude the registered gain only if the two-sided 99% paired upper endpoint of "
                 "weighted full ranker minus R*age is strictly below +5 points, with exact "
                 "coverage of every parent, cell, policy and training seed, both valid ablations "
-                "and an age-capable comparator; otherwise \"five-point gain not excluded\", even "
+                'and an age-capable comparator; otherwise "five-point gain not excluded", even '
                 "on a large positive estimate. All five contrasts and diagnostics are published."
             ),
         ),
@@ -1184,7 +1184,8 @@ class CStudy(_Base):
             "fixed_cpu_s": float(p["episode_runs_fixed"]) * cpu,
             "fixed_serial_s": float(p["fixed_serial_s"])
             if p.get("fixed_serial_s") is not None
-            else float(p.get("training_s_full_serial") or 0.0) + float(p.get("python_s_full") or 0.0),
+            else float(p.get("training_s_full_serial") or 0.0)
+            + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
             "threads": 6,
             "label": "measured (development), projected to the full run",
