@@ -546,8 +546,97 @@ pub fn span_seconds(spans: &[(Time, Option<Time>)], from: Time, to: Time, end: T
     interval_s(spans, from, to, end)
 }
 
-/// Runs one arm from time zero to the horizon with one policy per node made by `factory`.
-pub fn run_arm<F>(sc: &Scenario, plan: &Plan, seed: u64, mut factory: F) -> Result<ArmRun, String>
+/// Which records an arm's engine keeps once they are chained. Neither changes the run, its
+/// digest, the record count or any number [`run_arm_with`] returns; only what
+/// `Engine::ledger().records()` holds afterwards.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArmLedger {
+    /// Only [`SCORED_KINDS`] (and the kernel's own kinds); what the arm's scorers take from
+    /// any other record is folded as the record goes by. A full arm then holds tens of MiB
+    /// of records instead of gigabytes.
+    #[default]
+    Lean,
+    /// Every record, for a caller that reads or exports the whole ledger afterwards.
+    Full,
+}
+
+/// Every record kind the arm's scorers read back from the ledger after the run:
+/// [`run_arm_with`]'s own ledger pass, [`frozen_split`], [`crate::summarize`] (with
+/// `frozen_cohort` and its work table) and [`diagnose`] (with its derating split). The
+/// returner's `TxFinished` bytes, a third of all records, are folded instead ([`ReturnBytes`]).
+/// A kind added to any of those readers must be added here; the conformance test
+/// `lean_and_full_arms_score_identically` compares the two retentions on a whole arm.
+pub const SCORED_KINDS: [RecordKind; 25] = [
+    RecordKind::JobReleased,
+    RecordKind::InputCommitted,
+    RecordKind::CustodyReleased,
+    RecordKind::WorkStarted,
+    RecordKind::WorkFinished,
+    RecordKind::ResultStaged,
+    RecordKind::ResultForwarded,
+    RecordKind::AttemptAborted,
+    RecordKind::PayloadShed,
+    RecordKind::PayloadRestored,
+    RecordKind::BusSafeEntered,
+    RecordKind::BusSafeCleared,
+    RecordKind::DischargeCapped,
+    RecordKind::BatteryEmpty,
+    RecordKind::ThermalThrottled,
+    RecordKind::ThermalRecovered,
+    RecordKind::ThermalTripped,
+    RecordKind::ThermalTripCleared,
+    RecordKind::ScaleChanged,
+    RecordKind::StorageOverflow,
+    RecordKind::TxInterrupted,
+    RecordKind::MsgWithdrawn,
+    RecordKind::MsgLost,
+    RecordKind::GroundReceived,
+    RecordKind::ResultDiscarded,
+];
+
+/// Bytes the returner finished transmitting to the return station, summed as records go by.
+#[derive(Clone)]
+struct ReturnBytes {
+    returner: AssetId,
+    station: AssetId,
+    bytes: u64,
+}
+
+impl oal_core::Fold for ReturnBytes {
+    fn record(&mut self, r: &oal_core::Record) {
+        if r.kind == RecordKind::TxFinished
+            && r.actor == Some(self.returner)
+            && r.peer == Some(self.station)
+        {
+            self.bytes += r.bytes;
+        }
+    }
+    fn clone_box(&self) -> Box<dyn oal_core::Fold> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Runs one arm from time zero to the horizon with one policy per node made by `factory`,
+/// keeping a lean ledger ([`ArmLedger::Lean`]).
+pub fn run_arm<F>(sc: &Scenario, plan: &Plan, seed: u64, factory: F) -> Result<ArmRun, String>
+where
+    F: FnMut(&NodeInfo) -> Box<dyn Policy>,
+{
+    run_arm_with(sc, plan, seed, ArmLedger::Lean, factory).map(|(run, _)| run)
+}
+
+/// Runs one arm as [`run_arm`] with the chosen ledger retention, and returns the finished
+/// engine beside the outcome (for a caller that reads or exports its ledger).
+pub fn run_arm_with<F>(
+    sc: &Scenario,
+    plan: &Plan,
+    seed: u64,
+    ledger: ArmLedger,
+    mut factory: F,
+) -> Result<(ArmRun, Engine), String>
 where
     F: FnMut(&NodeInfo) -> Box<dyn Policy>,
 {
@@ -565,6 +654,16 @@ where
         .collect();
     let boundary_set: BTreeSet<Time> = plan.boundaries.iter().copied().collect();
     let mut e = Engine::new(sc, seed, Capture::Off).map_err(|e| e.to_string())?;
+    if ledger == ArmLedger::Lean {
+        e.set_retention(oal_core::Retention::Kinds(SCORED_KINDS.into()));
+    }
+    // Under either retention the returner's transmissions are summed by the fold, so both
+    // read the same number the same way.
+    let return_fold = e.add_fold(Box::new(ReturnBytes {
+        returner: plan.returner,
+        station: plan.return_station,
+        bytes: 0,
+    }));
     let mut policies: BTreeMap<AssetId, Box<dyn Policy>> = BTreeMap::new();
     let mut obs = Observed::default();
     let mut next_tick = 0usize;
@@ -775,14 +874,10 @@ where
             {
                 returner_bytes += r.bytes;
             }
-            RecordKind::TxFinished
-                if actor == Some(plan.returner) && r.peer == Some(plan.return_station) =>
-            {
-                return_bytes += r.bytes;
-            }
             _ => {}
         }
     }
+    return_bytes += e.fold::<ReturnBytes>(return_fold).map_or(0, |f| f.bytes);
     let end = e.now().max(plan.horizon);
     let credit_at: BTreeMap<JobId, (Time, bool)> =
         e.credits().map(|c| (c.job, (c.at, c.on_time))).collect();
@@ -935,10 +1030,11 @@ where
     let split_scorer = summarize(&e);
     let diagnostics = diagnose(&e, &obs);
     let st = e.stats();
-    Ok(ArmRun {
+    let run = ArmRun {
         digest: e.digest().to_string(),
         events: st.events,
-        records: e.ledger().len() as u64,
+        // Every record chained, whatever the ledger kept.
+        records: e.ledger().appended(),
         decisions: st.decisions,
         score,
         split_scorer,
@@ -949,7 +1045,8 @@ where
         trajectory,
         island_at_cut: at_cut.unwrap_or_default(),
         island_at_cut_end: at_cut_end.unwrap_or_default(),
-    })
+    };
+    Ok((run, e))
 }
 
 /// BLAKE3 of `bytes`, for run fingerprints (binary, frozen-rule record, schema).
