@@ -172,6 +172,7 @@ impl World {
                 gen: 0,
                 ch: [Channel::default(), Channel::default()],
                 seq: 0,
+                injections: Default::default(),
             });
             incident[a].push((l, b));
             incident[b].push((l, a));

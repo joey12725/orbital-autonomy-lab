@@ -93,7 +93,38 @@ pub struct Link {
     pub ch: [Channel; 2],
     /// Owner-local event counter.
     pub seq: u64,
+    /// Which of the scenario's injections can apply in each direction. Derived from the
+    /// scenario on first use and never serialized or compared.
+    #[serde(skip)]
+    pub injections: LinkInjections,
 }
+
+/// The injections that can apply to a message in one direction of a link: those whose
+/// sender is the direction's sending node and whose identity names its receiving node, in
+/// scenario order.
+#[derive(Clone, Debug)]
+pub struct DirInjections {
+    sender: AssetId,
+    to: AssetId,
+    /// The sender is the sender of some injection, so its messages count their occurrences.
+    sender_has_any: bool,
+    matching: Vec<u32>,
+}
+
+/// A lazily built index of the scenario's injections per link direction (see
+/// [`Kernel::injection_for`]). It is a function of the scenario and the link's endpoints, which
+/// never change during a run, so it is rebuilt rather than stored in a snapshot, and two links
+/// are equal whatever their caches hold.
+#[derive(Clone, Debug, Default)]
+pub struct LinkInjections(std::sync::OnceLock<std::sync::Arc<[DirInjections; 2]>>);
+
+impl PartialEq for LinkInjections {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LinkInjections {}
 
 impl Link {
     pub fn from_node(&self, d: Dir) -> NodeIx {
@@ -195,6 +226,30 @@ impl Kernel {
         k.up && k.slot_permits(d, class, self.now()) && self.radio_allows(k.from_node(d), l, class)
     }
 
+    /// The injection index of link `l` in direction `d`, built on first use.
+    fn dir_injections(&self, l: LinkIx, d: Dir) -> &DirInjections {
+        let link = &self.w.links[l];
+        let all = link.injections.0.get_or_init(|| {
+            let injections = &self.sc.private.injections;
+            let index = |sender: AssetId, to: AssetId| DirInjections {
+                sender,
+                to,
+                sender_has_any: injections.iter().any(|i| i.sender == sender),
+                matching: (0..injections.len() as u32)
+                    .filter(|&i| {
+                        let inj = &injections[i as usize];
+                        inj.sender == sender && inj.ident.to == to
+                    })
+                    .collect(),
+            };
+            std::sync::Arc::new([
+                index(link.a_asset, link.b_asset),
+                index(link.b_asset, link.a_asset),
+            ])
+        });
+        &all[d.index()]
+    }
+
     /// The link between two nodes, if any.
     pub(crate) fn link_between(&self, a: NodeIx, b: NodeIx) -> Option<LinkIx> {
         self.w.nodes[a]
@@ -222,7 +277,18 @@ impl Kernel {
             Class::Bulk => bulk_bytes,
         };
         let to_asset = self.asset(to);
+        // A scenario without injections never counts occurrences, so it needs no index.
+        let counted =
+            !self.sc.private.injections.is_empty() && self.dir_injections(l, d).sender_has_any;
         let node = &mut self.w.nodes[from];
+        debug_assert_eq!(
+            counted,
+            self.sc
+                .private
+                .injections
+                .iter()
+                .any(|i| i.sender == node.asset)
+        );
         let custody = payload.custody_kind();
         let key = (
             payload.kind(),
@@ -231,12 +297,6 @@ impl Kernel {
             payload.attempt().map(|a| (a.issuer, a.ordinal)),
             custody,
         );
-        let counted = self
-            .sc
-            .private
-            .injections
-            .iter()
-            .any(|i| i.sender == node.asset);
         let mut occurrence = |key: IdentKey| {
             if !counted {
                 return 0;
@@ -485,7 +545,7 @@ impl Kernel {
         self.protocol_on_sent(from, &msg);
         self.cause = prev;
         let delay = self.w.links[l].dirs[d.index()].delay;
-        match self.injection_for(&msg) {
+        match self.injection_for(l, d, &msg) {
             Some(InjectionEffect::Drop) => {
                 self.w.bytes.dropped += msg.bytes;
                 let mut rec = Record::new(RecordKind::MsgLost, msg_subject(&msg));
@@ -561,9 +621,33 @@ impl Kernel {
     /// receipt of that kind for its job from its sender to its recipient, and draws a coin per
     /// occurrence among them (`Message::nth_any_attempt`): the same receipt meets the same coin
     /// under every policy, whatever attempt ordinal the policy's choices gave it.
-    fn injection_for(&self, msg: &Message) -> Option<InjectionEffect> {
+    ///
+    /// Only injections whose sender and recipient are this direction's endpoints can match, so
+    /// the scan covers that subset, in scenario order, which returns the same first match as a
+    /// scan of the whole list. A message whose endpoints are not the direction's (none is, as
+    /// `send` queues each message on the link between its sender and recipient) is checked
+    /// against the whole list.
+    fn injection_for(&self, l: LinkIx, d: Dir, msg: &Message) -> Option<InjectionEffect> {
+        let all = &self.sc.private.injections;
+        if all.is_empty() {
+            return None;
+        }
+        let dir = self.dir_injections(l, d);
+        if dir.sender == msg.sender && dir.to == msg.ident.to {
+            self.injection_among(msg, dir.matching.iter().map(|&i| &all[i as usize]))
+        } else {
+            self.injection_among(msg, all.iter())
+        }
+    }
+
+    /// The first of `candidates` that applies to `msg`.
+    fn injection_among<'a>(
+        &self,
+        msg: &Message,
+        candidates: impl Iterator<Item = &'a crate::scenario::Injection>,
+    ) -> Option<InjectionEffect> {
         let m = &msg.ident;
-        for inj in &self.sc.private.injections {
+        for inj in candidates {
             let id = &inj.ident;
             if inj.sender != msg.sender || id.kind != m.kind || id.to != m.to || id.job != m.job {
                 continue;
