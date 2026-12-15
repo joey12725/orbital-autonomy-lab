@@ -594,6 +594,10 @@ def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
     assert e.status.state == "complete", e.status
     primary = e.claims[0]
     assert primary.outcome == "positive storage effect" and "n = 64" in primary.detail
+    # Ruling F: the 24-cycle block carries the transient-state warning; it is service evidence
+    # only with G5 passed (this fixture's gate record; test_program_e_mission covers a failed G5).
+    caps = " ".join(f.caption for f in rp.EStudy("").tables(ev))
+    assert "Transient-state warning" in caps and "Service evidence: G5 passed" in caps
 
     rows = (ev / "rows.jsonl").read_text()
     lines = rows.splitlines()

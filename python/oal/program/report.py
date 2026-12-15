@@ -870,12 +870,20 @@ class EStudy(_Base):
                 st,
             )
         )
+        # Ruling F: a transient-state warning on the 24-cycle block; neither block is service
+        # evidence without a passed G5.
+        se = em.service_note(a)
+        warning = str(a.get("transient_warning") or em.TRANSIENT_WARNING)
         for key, contrasts, cap in (
-            ("unconditional", em.CONFIRMATORY, str(a.get("unconditional_label", ""))),
+            (
+                "unconditional",
+                em.CONFIRMATORY,
+                f"{a.get('unconditional_label', '')}. {warning[0].upper()}{warning[1:]}. {se}",
+            ),
             (
                 "sensitivity",
                 em.SENSITIVITY,
-                "Cold-start sensitivities, never averaged into the periodic outcome.",
+                f"Cold-start sensitivities, never averaged into the periodic outcome. {se}",
             ),
         ):
             rows = []
