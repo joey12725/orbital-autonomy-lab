@@ -69,14 +69,21 @@ class Replay:
 
     def add(self, items: dict[str, np.ndarray]) -> None:
         n = len(items["action"])
-        for i in range(0, n, self.capacity):
-            chunk = {k: v[i : i + self.capacity] for k, v in items.items()}
-            m = len(chunk["action"])
-            idx = (self.ptr + np.arange(m)) % self.capacity
-            for k, v in chunk.items():
-                self.data[k][idx] = v
-            self.ptr = int((self.ptr + m) % self.capacity)
-            self.size = int(min(self.size + m, self.capacity))
+        cap = self.capacity
+        for i in range(0, n, cap):
+            end = min(i + cap, n)
+            m = end - i
+            p = self.ptr
+            if p + m <= cap:
+                for k, v in items.items():
+                    self.data[k][p : p + m] = v[i:end]
+            else:
+                first = cap - p
+                for k, v in items.items():
+                    self.data[k][p:cap] = v[i : i + first]
+                    self.data[k][: m - first] = v[i + first : end]
+            self.ptr = (p + m) % cap
+            self.size = min(self.size + m, cap)
 
     def sample(self, rng: np.random.Generator, batch: int) -> dict[str, np.ndarray]:
         idx = rng.integers(0, self.size, batch)
@@ -95,19 +102,71 @@ class Replay:
             self.data[k][: self.size] = v
 
 
+def _nstep_boot_from_obs(tr: Transitions, n: int, gamma: float):
+    """n-step returns and bootstrap observation indices directly from `tr`'s own observations
+    when `collect_episodes(..., include_next_obs=False)` was used."""
+    total = len(tr)
+    by_chain: dict[int, list[int]] = {}
+    for t, c in enumerate(tr.chain.tolist()):
+        by_chain.setdefault(c, []).append(t)
+    g = np.zeros(total, np.float64)
+    boot_obs = np.full(total, -1, np.int64)
+    disc = np.zeros(total, np.float64)
+    has_choice = tr.valid.any(axis=1).tolist()
+    done_l = tr.done.tolist()
+    rew_l = tr.reward.tolist()
+    unit_gamma = gamma == 1.0
+    for idxs in by_chain.values():
+        m = len(idxs)
+        for j, t in enumerate(idxs):
+            last = min(j + n, m) - 1
+            while last < m - 1 and not has_choice[idxs[last + 1]]:
+                last += 1
+            if unit_gamma:
+                s = 0.0
+                for k in range(j, last + 1):
+                    s += rew_l[idxs[k]]
+                g[t] = s
+                if last < m - 1 and not done_l[idxs[last]]:
+                    boot_obs[t] = idxs[last + 1]
+                    disc[t] = 1.0
+            else:
+                g[t] = sum(gamma**i * float(rew_l[idxs[j + i]]) for i in range(last - j + 1))
+                if last < m - 1 and not done_l[idxs[last]]:
+                    boot_obs[t] = idxs[last + 1]
+                    disc[t] = gamma ** (last - j + 1)
+    return g, boot_obs, disc
+
+
 def nstep_items(tr: Transitions, n: int, gamma: float) -> dict[str, np.ndarray]:
+    if len(tr.next_valid) == 0 and len(tr) > 0:
+        g, boot_obs, disc = _nstep_boot_from_obs(tr, n, gamma)
+        keep = tr.applied >= 0
+        boot_k = boot_obs[keep]
+        has_k = boot_k >= 0
+        safe_k = np.where(has_k, boot_k, 0)
+        items = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
+        for k in OBS_FIELDS:
+            b = getattr(tr, k)[safe_k].copy()
+            b[~has_k] = 0
+            items["boot_" + k] = b
+        items["action"] = tr.applied[keep].astype(np.int64)
+        items["ret"] = g[keep].astype(np.float32)
+        items["disc"] = np.where(has_k, disc[keep], 0.0).astype(np.float32)
+        return items
     g, boot, disc = nstep_targets(tr, n, gamma, extend_past_no_choice=True)
     keep = tr.applied >= 0
-    has = boot >= 0
-    safe = np.where(has, boot, 0)
+    boot_k = boot[keep]
+    has_k = boot_k >= 0
+    safe_k = np.where(has_k, boot_k, 0)
     items = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
     for k in OBS_FIELDS:
-        b = getattr(tr, "next_" + k)[safe].copy()
-        b[~has] = 0
-        items["boot_" + k] = b[keep]
+        b = getattr(tr, "next_" + k)[safe_k].copy()
+        b[~has_k] = 0
+        items["boot_" + k] = b
     items["action"] = tr.applied[keep].astype(np.int64)
     items["ret"] = g[keep].astype(np.float32)
-    items["disc"] = np.where(has, disc, 0.0)[keep].astype(np.float32)
+    items["disc"] = np.where(has_k, disc[keep], 0.0).astype(np.float32)
     return items
 
 
@@ -124,7 +183,7 @@ def double_dqn_target(online, target, boot: dict[str, torch.Tensor], ret, disc) 
     a_next = masked_argmax(q_next_online, boot["valid"])
     q_next_target, _ = target.forward_obs(boot)
     q_next = q_next_target.gather(1, a_next.clamp(min=0)[:, None]).squeeze(1)
-    q_next = torch.where(a_next >= 0, q_next, torch.zeros_like(q_next))
+    q_next = torch.where(a_next >= 0, q_next, 0.0)
     return ret + disc * q_next
 
 
@@ -136,19 +195,33 @@ class DDQNTrainer(Trainer):
         super().__init__(env_factory, config, seed)
         self.target = self.build_net()
         self.target.load_state_dict(self.net.state_dict())
-        self.replay = Replay(config.replay_capacity, obs_shapes(self.env))
+        shapes = obs_shapes(self.env)
+        self.replay = Replay(config.replay_capacity, shapes)
+        bs = config.batch_size
+        self._sample_buf: dict[str, np.ndarray] = {
+            k: np.empty((bs, *v.shape[1:]), v.dtype) for k, v in self.replay.data.items()
+        }
+        self._sample_obs = to_tensors({k: self._sample_buf[k] for k in OBS_FIELDS})
+        self._sample_boot = to_tensors({k: self._sample_buf["boot_" + k] for k in OBS_FIELDS})
+        self._sample_action = torch.from_numpy(self._sample_buf["action"])
+        self._sample_ret = torch.from_numpy(self._sample_buf["ret"])
+        self._sample_disc = torch.from_numpy(self._sample_buf["disc"])
 
     def epsilon(self) -> float:
         c = self.config
         frac = min(1.0, self.transitions / max(1, c.eps_decay_transitions))
         return c.eps_start + frac * (c.eps_end - c.eps_start)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, batch):
         eps = self.epsilon()
-        obs = to_tensors(batch.obs())
-        q, _ = self.net.forward_obs(obs)
-        greedy = masked_argmax(q, obs["valid"]).numpy()
+        sj = torch.from_numpy(batch.self_job)
+        pr = torch.from_numpy(batch.peers)
+        hi = torch.from_numpy(batch.history)
+        ca = torch.from_numpy(batch.candidates)
+        valid = torch.from_numpy(batch.valid)
+        q, _ = self.net(sj, pr, hi, ca)
+        greedy = masked_argmax(q, valid).numpy()
         explore = self.rng.random(len(batch)) < eps
         out = greedy.astype(np.int16)
         for i in np.flatnonzero(explore):
@@ -159,17 +232,17 @@ class DDQNTrainer(Trainer):
 
     def update(self) -> float:
         c = self.config
-        b = self.replay.sample(self.rng, c.batch_size)
-        obs = to_tensors({k: b[k] for k in OBS_FIELDS})
-        boot = to_tensors({k: b["boot_" + k] for k in OBS_FIELDS})
-        action = torch.from_numpy(b["action"])
-        ret = torch.from_numpy(b["ret"])
-        disc = torch.from_numpy(b["disc"])
-        q, _ = self.net.forward_obs(obs)
-        q_a = q.gather(1, action[:, None]).squeeze(1)
-        y = double_dqn_target(self.net, self.target, boot, ret, disc)
+        idx = self.rng.integers(0, self.replay.size, c.batch_size)
+        buf = self._sample_buf
+        for k, v in self.replay.data.items():
+            np.take(v, idx, axis=0, out=buf[k])
+        q, _ = self.net.forward_obs(self._sample_obs)
+        q_a = q.gather(1, self._sample_action[:, None]).squeeze(1)
+        y = double_dqn_target(
+            self.net, self.target, self._sample_boot, self._sample_ret, self._sample_disc
+        )
         loss = F.huber_loss(q_a, y, delta=c.huber_delta)
-        self.opt.zero_grad()
+        self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.net.parameters(), c.max_grad_norm)
         self.opt.step()
@@ -181,7 +254,7 @@ class DDQNTrainer(Trainer):
     def iteration(self) -> dict[str, Any]:
         c = self.config
         eps = self.epsilon()
-        ro = self.collect(self.act)
+        ro = self.collect(self.act, include_next_obs=False)
         self.replay.add(nstep_items(ro.transitions, c.n_step, c.gamma))
         losses = []
         if self.replay.size >= c.learning_starts:

@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from oal.env import OBS_FIELDS, Shapes, candidate_dim, context_dim, flat_feature_names, obs_shapes
@@ -32,14 +33,18 @@ from oal.env import OBS_FIELDS, Shapes, candidate_dim, context_dim, flat_feature
 NEG_INF = -1e9
 
 
+def _as_tensor(arr: Any, dtype: np.dtype) -> torch.Tensor:
+    if isinstance(arr, np.ndarray) and arr.dtype == dtype and arr.flags.c_contiguous:
+        return torch.from_numpy(arr)
+    return torch.from_numpy(np.ascontiguousarray(np.asarray(arr), dtype=dtype))
+
+
+_BOOL_DTYPE = np.dtype(np.bool_)
+_F32_DTYPE = np.dtype(np.float32)
+
+
 def to_tensors(obs: Mapping[str, np.ndarray]) -> dict[str, torch.Tensor]:
-    out = {}
-    for k in OBS_FIELDS:
-        a = np.asarray(obs[k])
-        out[k] = torch.from_numpy(
-            np.ascontiguousarray(a, dtype=bool if k == "valid" else np.float32)
-        )
-    return out
+    return {k: _as_tensor(obs[k], _BOOL_DTYPE if k == "valid" else _F32_DTYPE) for k in OBS_FIELDS}
 
 
 PRESENCE_FEATURE = "history.present"
@@ -85,10 +90,12 @@ class CandidateScorer(nn.Module):
                 )
             self.gru = nn.GRUCell(hist_dim, gru_hidden)
             # Saved with the weights, so a checkpoint carries the column it was trained on.
-            self.register_buffer("presence_col", torch.tensor(int(presence_col)))
+            self._presence_col = int(presence_col)
+            self.register_buffer("presence_col", torch.tensor(self._presence_col))
             ctx_in = context_dim(self.shapes, history_out=gru_hidden)
         else:
             self.gru = None
+            self._presence_col = -1
             ctx_in = context_dim(self.shapes)
         self.context = nn.Sequential(
             nn.Linear(ctx_in, hidden), nn.Tanh(), nn.Linear(hidden, hidden), nn.Tanh()
@@ -98,26 +105,50 @@ class CandidateScorer(nn.Module):
         )
         self.critic = nn.Linear(hidden, 1)
 
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+        if self.gru is not None:
+            self._presence_col = int(self.presence_col)
+
     def encode_history(self, history: torch.Tensor) -> torch.Tensor:
         if self.gru is None:
             return history.flatten(1)
+        col = self._presence_col
+        pres = history[:, :, col]
+        w_ih = self.gru.weight_ih
+        w_hh = self.gru.weight_hh
+        b_ih = self.gru.bias_ih
+        b_hh = self.gru.bias_hh
         h = history.new_zeros(history.shape[0], self.gru.hidden_size)
-        for t in range(history.shape[1]):
-            x = history[:, t]
-            col = int(self.presence_col)
-            present = x[:, col : col + 1]
-            h = present * self.gru(x, h) + (1.0 - present) * h  # absent slots leave h unchanged
+        if history.shape[1] == 0:
+            return h
+        if bool((pres == 1.0).all()):
+            for x in history.unbind(1):
+                h = torch._VF.gru_cell(x, h, w_ih, w_hh, b_ih, b_hh)
+            return h
+        for x, p in zip(history.unbind(1), pres.unbind(1)):
+            if not bool(p.any()):
+                continue
+            g = torch._VF.gru_cell(x, h, w_ih, w_hh, b_ih, b_hh)
+            if bool((p == 1.0).all()):
+                h = g
+            else:
+                p1 = p.unsqueeze(1)
+                h = p1 * g + (1.0 - p1) * h  # absent slots leave h unchanged
         return h
 
     def forward(self, self_job, peers, history, candidates):
-        ctx = self.context(
-            torch.cat([self_job, peers.flatten(1), self.encode_history(history)], dim=1)
-        )
+        c0, c2 = self.context[0], self.context[2]
+        s0, s2 = self.scorer[0], self.scorer[2]
+        cr = self.critic
+        inp = torch.cat((self_job, peers.flatten(1), self.encode_history(history)), dim=1)
+        ctx = torch.tanh(F.linear(inp, c0.weight, c0.bias))
+        ctx = torch.tanh(F.linear(ctx, c2.weight, c2.bias))
         n = candidates.shape[1]
-        pair = torch.cat([ctx.unsqueeze(1).expand(-1, n, -1), candidates], dim=2)
-        scores = self.scorer(pair).squeeze(-1)
-        value = self.critic(ctx).squeeze(-1)
-        return scores, value
+        pair = torch.cat((ctx.unsqueeze(1).expand(-1, n, -1), candidates), dim=2)
+        scores = F.linear(torch.tanh(F.linear(pair, s0.weight, s0.bias)), s2.weight, s2.bias)
+        value = F.linear(ctx, cr.weight, cr.bias)
+        return scores.squeeze(-1), value.squeeze(-1)
 
     def forward_obs(self, obs: Mapping[str, torch.Tensor]):
         return self(obs["self_job"], obs["peers"], obs["history"], obs["candidates"])
@@ -160,17 +191,17 @@ def masked(scores: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
 def masked_argmax(scores: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """Argmax over valid slots; -1 (abstain) for rows with no valid slot."""
     idx = masked(scores, valid).argmax(dim=1)
-    return torch.where(valid.any(dim=1), idx, torch.full_like(idx, -1))
+    return torch.where(valid.any(dim=1), idx, -1)
 
 
 def masked_log_softmax(scores: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     """Log-probabilities over valid slots. Rows with no valid slot are treated as
     uniform over all slots so the result stays finite; such rows abstain."""
     any_valid = valid.any(dim=1, keepdim=True)
-    v = torch.where(any_valid, valid, torch.ones_like(valid))
+    v = torch.where(any_valid, valid, True)
     return torch.log_softmax(masked(scores, v), dim=1)
 
 
 def masked_entropy(logp: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
     p = logp.exp()
-    return -(torch.where(valid, p * logp, torch.zeros_like(p))).sum(dim=1)
+    return -(torch.where(valid, p * logp, 0.0)).sum(dim=1)

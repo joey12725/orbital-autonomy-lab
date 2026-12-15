@@ -407,9 +407,36 @@ def check_judgment_binary(cfg: dict, binary: Path) -> None:
                 raise SystemExit(f"stratum {st['name']}: {out.stderr.strip()[-500:]}")
 
 
+@functools.lru_cache(maxsize=16)
+def _split_families(families_dir: str):
+    import oal_engine
+
+    if hasattr(oal_engine, "SplitFamilies"):
+        return oal_engine.SplitFamilies(families_dir)
+    return None
+
+
+@functools.lru_cache(maxsize=16)
+def _judgment_family(family_file: str):
+    import oal_engine
+
+    if hasattr(oal_engine, "JudgmentFamily"):
+        return oal_engine.JudgmentFamily(family_file)
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_native_layout() -> dict:
+    from oal.env import native_layout
+
+    return native_layout()
+
+
 def generate_manifest(binary: Path, family_file: str, family: str, regime: str, seed: int) -> str:
     """The parent's manifest: `oal episode` for the split families, `oal-judgment manifest`
-    (the regime is the cell) for Experiment C's judgment family."""
+    (the regime is the cell) for Experiment C's judgment family. The audit's selected-barrier
+    probe reads parents through these binaries and the text path, apart from the generator's
+    in-process episodes (`_generate_episode`)."""
     if is_judgment(_read_family(str(family_file), family)):
         cmd = [str(judgment_binary(binary)), "manifest", "--parent", str(seed)]
         cmd += ["--cell", regime, "--family", str(family_file)]
@@ -420,6 +447,52 @@ def generate_manifest(binary: Path, family_file: str, family: str, regime: str, 
     if out.returncode != 0:
         raise GeneratorRejected(out.stderr.strip()[-500:])
     return out.stdout
+
+
+def _generate_episode(
+    binary: Path, family_file: str, family: str, regime: str, seed: int, rule: str
+):
+    """Return `(env_source, manifest_text, assets, focal_ep)` using pre-resolved native
+    episodes when available so neither behaviour nor fork environments re-parse TOML."""
+    overrides = {"policy.default": rule}
+    if is_judgment(_read_family(str(family_file), family)):
+        jf = _judgment_family(str(family_file))
+        if jf is not None and hasattr(jf, "episode_with_text"):
+            try:
+                ep = jf.episode_with_text(regime, int(seed), overrides)
+            except RuntimeError as e:
+                raise GeneratorRejected(str(e)[-500:]) from e
+            return ep, ep.text, ep.all_assets, ep
+    else:
+        sf = _split_families(str(Path(family_file).parent))
+        if sf is not None and hasattr(sf, "episode_with_text"):
+            try:
+                ep = sf.episode_with_text(family, regime, int(seed), overrides)
+            except RuntimeError as e:
+                raise GeneratorRejected(str(e)[-500:]) from e
+            return ep, ep.text, ep.all_assets, ep
+    manifest = generate_manifest(binary, family_file, family, regime, seed)
+    return manifest, manifest, role_assets(manifest), None
+
+
+def _resolve_focal_from_ep(focal: dict | None, ep, manifest: str) -> dict | None:
+    if focal is None:
+        return None
+    if ep is not None and hasattr(ep, "focal_job"):
+        try:
+            holder, time_us, value = ep.focal_job(int(focal["job"]))
+        except ValueError as e:
+            raise GeneratorRejected(str(e)) from e
+        if holder != focal["role"]:
+            raise GeneratorRejected(f"the focal job is held by {holder}, not {focal['role']}")
+        return {
+            "role": focal["role"],
+            "job": int(focal["job"]),
+            "trigger": focal["trigger"],
+            "time_us": int(time_us),
+            "value": int(value),
+        }
+    return resolve_focal(focal, manifest)
 
 
 class GeneratorRejected(RuntimeError):
@@ -600,7 +673,7 @@ def process_parent(task: dict) -> dict:
 
 
 def _process_parent(task: dict) -> dict:
-    from oal.env import DecisionBatch, native_layout
+    from oal.env import DecisionBatch
     from oal.qwen.dataset import byte_length, validate_row
     from oal.ranker.demonstrations import (
         FORK_V1,
@@ -618,12 +691,11 @@ def _process_parent(task: dict) -> dict:
 
     t0 = time.perf_counter()
     seed, parent, rule, focal_rule = task["seed"], task["parent"], task["rule"], task["focal_rule"]
-    manifest = generate_manifest(
-        Path(task["oal_bin"]), task["family_file"], task["family"], task["regime"], seed
+    env_src, manifest, assets, ep_obj = _generate_episode(
+        Path(task["oal_bin"]), task["family_file"], task["family"], task["regime"], seed, rule
     )
-    assets = role_assets(manifest)
     asset_role = {a: r for r, a in assets.items()}
-    f = factory_for(manifest, rule, 1)
+    f = factory_for(env_src, rule, 1)
     env = f(1)
     physics = str(env.physics_digest)
     eligible, n_rows, n_barriers, beh = behaviour_pass(
@@ -634,7 +706,7 @@ def _process_parent(task: dict) -> dict:
         asset_role,
         tuple(task["decision_roles"]),
         task["min_feasible_actions"],
-        resolve_focal(task.get("focal"), manifest),
+        _resolve_focal_from_ep(task.get("focal"), ep_obj, manifest),
     )
     info = {(n, s): (r, role, nv) for _, n, s, r, role, nv in eligible}
     prio = {(n, s): keyed_u64(SELECT_SCHEME, parent, n, s) for _, n, s, *_ in eligible}
@@ -650,9 +722,12 @@ def _process_parent(task: dict) -> dict:
     captured: dict[tuple[int, int], dict] = {}
     b = env.reset(np.array([seed], np.uint64))
     barrier = 0
+    remaining = len(want)
+    has_run_to_end = hasattr(env, "run_to_end_with_rule")
     while len(b):
         if barrier in want:
             blob = env.snapshot(0)
+            batch_b = b if isinstance(b, DecisionBatch) else DecisionBatch.coerce(b)
             for n, s in want[barrier]:
                 (i,) = np.flatnonzero((b.keys[:, 1] == n) & (b.keys[:, 2] == s))
                 rec_json = env.records_json([int(i)])[0]
@@ -661,16 +736,22 @@ def _process_parent(task: dict) -> dict:
                     "blob": blob,
                     "record_json": rec_json,
                     "tensors": {k: np.array(getattr(b, k)[i]) for k in OBS},
-                    "tensor_sha256": tensor_row_sha256(DecisionBatch.coerce(b), int(i)),
+                    "tensor_sha256": tensor_row_sha256(batch_b, int(i)),
                     "time_us": int(b.time_us[i]),
                     "valid": [int(x) for x in np.flatnonzero(b.valid[i])],
                 }
-        ch = np.asarray(env.rule_choices(rule), np.int16).copy()
+            remaining -= 1
+            if remaining == 0 and focal_rule == rule and has_run_to_end:
+                env.run_to_end_with_rule(rule)
+                break
         if focal_rule != rule:
+            ch = np.asarray(env.rule_choices(rule), np.int16).copy()
             for i in range(len(b)):
                 key = (int(b.keys[i, 1]), int(b.keys[i, 2]))
                 if key in info:
                     ch[i] = info[key][0]
+        else:
+            ch = env.rule_choices(rule)
         b = env.step(ch)
         barrier += 1
     (replay,) = [o for o in _outcomes(env)]
@@ -684,13 +765,13 @@ def _process_parent(task: dict) -> dict:
     ]
     # R* explicitly decides every other simultaneous and every later choice (never abstention).
     forks = fork_continuations(
-        factory_for(manifest, rule, task["fork_workers"]),
+        factory_for(env_src, rule, task["fork_workers"]),
         focals,
         tuple(task["salts"]),
         EngineRule(rule),
     )
     t_fork = time.perf_counter() - t1
-    layout = native_layout()
+    layout = _cached_native_layout()
 
     rows = []
     for (n, s), fr in zip(keys, forks["focals"], strict=True):

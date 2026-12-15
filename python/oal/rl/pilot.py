@@ -628,6 +628,8 @@ def _child_env() -> dict[str, str]:
     env = dict(os.environ)
     for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         env[k] = str(TORCH_THREADS)
+    env.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    env.setdefault("GOMP_SPINCOUNT", "0")
     env["RAYON_NUM_THREADS"] = "1"
     return env
 

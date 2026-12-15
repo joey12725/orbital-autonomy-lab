@@ -426,14 +426,14 @@ impl Family {
         Ok(p)
     }
 
-    /// Generates one episode.
+    /// Generates one episode through the TOML text path, including its parsed [`Manifest`].
     pub fn episode(&self, regime: &str, seed: u64) -> Result<crate::split_gen::Episode, Rejected> {
         self.episode_with(regime, seed, &[])
     }
 
-    /// Generates one episode with fixed parameter overrides applied last, for example
-    /// `("cut", "uncut")` for the paired uncut run. Overrides change only the named parameters;
-    /// every other draw is unchanged.
+    /// Generates one episode through the TOML text path with fixed parameter overrides applied
+    /// last. Use [`Family::episode_direct`] / [`Family::episode_direct_with`] unless the manifest
+    /// text itself is needed.
     pub fn episode_with(
         &self,
         regime: &str,
@@ -445,6 +445,44 @@ impl Family {
             p.insert(k.to_string(), Dist::Fixed(v.clone()));
         }
         crate::split_gen::generate(self, regime, Draws::new(seed, p))
+    }
+
+    /// Generates one episode directly without rendering or parsing TOML text.
+    pub fn episode_direct(
+        &self,
+        regime: &str,
+        seed: u64,
+    ) -> Result<crate::split_gen::DirectEpisode, Rejected> {
+        self.episode_direct_with(regime, seed, &[])
+    }
+
+    /// Generates one episode directly with fixed parameter overrides applied last.
+    pub fn episode_direct_with(
+        &self,
+        regime: &str,
+        seed: u64,
+        overrides: &[(&str, Value)],
+    ) -> Result<crate::split_gen::DirectEpisode, Rejected> {
+        let mut p = self.params(regime).map_err(|reason| Rejected { reason })?;
+        for (k, v) in overrides {
+            p.insert(k.to_string(), Dist::Fixed(v.clone()));
+        }
+        crate::split_gen::generate_direct(self, regime, Draws::new(seed, p))
+    }
+
+    /// Generates only the validated [`Scenario`] directly, skipping manifest and exogenous
+    /// digests.
+    pub fn scenario_with(
+        &self,
+        regime: &str,
+        seed: u64,
+        overrides: &[(&str, Value)],
+    ) -> Result<Scenario, Rejected> {
+        let mut p = self.params(regime).map_err(|reason| Rejected { reason })?;
+        for (k, v) in overrides {
+            p.insert(k.to_string(), Dist::Fixed(v.clone()));
+        }
+        crate::split_gen::generate_scenario(self, regime, Draws::new(seed, p))
     }
 
     /// The scenarios directory families resolve fleet paths against.

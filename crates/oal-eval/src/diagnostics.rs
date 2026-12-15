@@ -164,6 +164,43 @@ fn secs(d: oal_contract::Dur) -> f64 {
     d.0 as f64 / 1e6
 }
 
+/// Record kinds read by [`diagnose`] and [`crate::summarize`] (in addition to
+/// [`oal_core::KERNEL_KINDS`], which every filtered retention keeps). Setting
+/// [`diagnostic_retention`] before running skips storing transport, decision and timer records
+/// that neither the scorer nor the invariant checks read, without changing any digest or score.
+pub const DIAGNOSTIC_KINDS: &[RecordKind] = &[
+    RecordKind::JobReleased,
+    RecordKind::InputCommitted,
+    RecordKind::CustodyReleased,
+    RecordKind::WorkStarted,
+    RecordKind::WorkFinished,
+    RecordKind::ResultStaged,
+    RecordKind::ResultForwarded,
+    RecordKind::ResultRetransmitted,
+    RecordKind::ResultReceived,
+    RecordKind::MsgWithdrawn,
+    RecordKind::TxInterrupted,
+    RecordKind::MsgLost,
+    RecordKind::ScaleChanged,
+    RecordKind::StorageOverflow,
+    RecordKind::PayloadShed,
+    RecordKind::PayloadRestored,
+    RecordKind::BusSafeEntered,
+    RecordKind::BusSafeCleared,
+    RecordKind::DischargeCapped,
+    RecordKind::ThermalThrottled,
+    RecordKind::ThermalRecovered,
+    RecordKind::ThermalTripped,
+    RecordKind::ThermalTripCleared,
+];
+
+/// A [`oal_core::Retention`] keeping only [`DIAGNOSTIC_KINDS`] (plus kernel kinds).
+pub fn diagnostic_retention() -> oal_core::Retention {
+    static R: std::sync::OnceLock<oal_core::Retention> = std::sync::OnceLock::new();
+    R.get_or_init(|| oal_core::Retention::Kinds(DIAGNOSTIC_KINDS.iter().copied().collect()))
+        .clone()
+}
+
 /// Every diagnostic of a finished episode.
 pub fn diagnose(e: &Engine, obs: &Observed) -> Diagnostics {
     let base = summarize(e);
