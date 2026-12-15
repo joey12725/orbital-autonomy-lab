@@ -691,3 +691,29 @@ fn direct_and_text_episode_paths_match_over_500_dev_parents_of_every_family() {
     let all_errs: Vec<String> = errors.into_iter().flatten().collect();
     assert!(all_errs.is_empty(), "{all_errs:#?}");
 }
+
+#[test]
+fn diagnostic_retention_matches_full_ledger_across_families() {
+    let mut fams = families();
+    fams.extend(Family::load_dir(&families_dir().join("prereg-a")).expect("prereg-a"));
+    let seed = seeds(Split::Dev, 1)[0];
+    let spec = Spec::parse("edf_pull").unwrap();
+    for f in &fams {
+        let regime = &f.regimes[0].label;
+        let Ok(ep) = f.episode_direct(regime, seed) else {
+            continue;
+        };
+        let sc = &ep.loaded.scenario;
+        let mut full = Engine::new(sc, seed, Capture::Off).unwrap();
+        let obs_full = run_observed(&mut full, |_| spec.build()).unwrap();
+        let d_full = oal_eval::diagnose(&full, &obs_full);
+
+        let mut lean = Engine::new(sc, seed, Capture::Off).unwrap();
+        lean.set_retention(oal_eval::diagnostics::diagnostic_retention());
+        let obs_lean = run_observed(&mut lean, |_| spec.build()).unwrap();
+        let d_lean = oal_eval::diagnose(&lean, &obs_lean);
+
+        assert_eq!(lean.digest(), full.digest(), "{}/{regime}", f.name);
+        assert_eq!(d_lean, d_full, "{}/{regime}", f.name);
+    }
+}

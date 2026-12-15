@@ -384,6 +384,7 @@ pub struct Run {
 /// Runs one policy spec on a scenario to the end.
 pub fn run_policy(sc: &oal_core::Scenario, spec: &Spec, seed: u64) -> Result<Run, String> {
     let mut e = Engine::new(sc, seed, Capture::Off).map_err(|e| e.to_string())?;
+    e.set_retention(oal_eval::diagnostics::diagnostic_retention());
     let obs = run_observed(&mut e, |_| spec.build()).map_err(|e| e.to_string())?;
     Ok(Run {
         diag: diagnose(&e, &obs),
