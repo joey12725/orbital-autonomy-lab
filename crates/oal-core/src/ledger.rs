@@ -1636,4 +1636,153 @@ mod tests {
         assert_eq!((back.appended(), back.records()), (1000, few.records()));
         assert_eq!(back.retention(), few.retention());
     }
+
+    /// The stack encoder in `Ledger::append` writes exactly `Record::canonical()` for every
+    /// subject, outcome, action and command state, every option set and unset, extreme field
+    /// values and 0 to 16 observers; with 17 or more `append` takes the `canonical_into` path.
+    /// The chain head is the BLAKE3 chain over the canonical bytes either way.
+    #[test]
+    fn the_stack_encoder_writes_the_canonical_bytes_of_every_variant() {
+        use crate::command::{CmdState, RejectReason};
+        use crate::protect::ProcPhase;
+        use oal_contract::PeerAlias;
+        let att = AttemptId {
+            job: JobId(u64::MAX),
+            issuer: AssetId(u32::MAX),
+            ordinal: u16::MAX,
+        };
+        let subjects = [
+            Subject::None,
+            Subject::Job(JobId(u64::MAX)),
+            Subject::Attempt(att),
+            Subject::Link(AssetId(1), AssetId(u32::MAX)),
+            Subject::Message {
+                sender: AssetId(3),
+                seq: u64::MAX,
+                kind: MsgKind::Offer,
+                class: Class::Bulk,
+                attempt: None,
+            },
+            Subject::Message {
+                sender: AssetId(u32::MAX),
+                seq: 0,
+                kind: MsgKind::Advert,
+                class: Class::Control,
+                attempt: Some(att),
+            },
+            Subject::Decision {
+                seq: u32::MAX,
+                job: JobId(1),
+            },
+            Subject::Timer { id: u32::MAX },
+            Subject::Fault { index: 2 },
+            Subject::Command { id: u64::MAX },
+            Subject::Incident {
+                node: AssetId(5),
+                ordinal: u32::MAX,
+            },
+        ];
+        let actions = [
+            Action::RunLocal,
+            Action::Offer {
+                peer: PeerAlias(u8::MAX),
+                duplicate: true,
+            },
+            Action::Offer {
+                peer: PeerAlias(0),
+                duplicate: false,
+            },
+            Action::Query { peer: PeerAlias(3) },
+            Action::Defer,
+            Action::Procedure(u16::MAX),
+        ];
+        let mut outcomes = vec![
+            Outcome::Ok,
+            Outcome::Credited,
+            Outcome::Late,
+            Outcome::Duplicate,
+            Outcome::Invalid,
+            Outcome::Kept,
+            Outcome::Restarted,
+            Outcome::Status(ReplyStatus::Completed),
+            Outcome::Passed,
+            Outcome::Failed,
+            Outcome::Rejected(RejectReason::Margin),
+            Outcome::Phase(ProcPhase::Restored),
+            Outcome::Resolved,
+            Outcome::Unresolved,
+            Outcome::Expired,
+        ];
+        for a in actions {
+            outcomes.push(Outcome::Applied(a));
+            outcomes.push(Outcome::Fallback(a, FallbackReason::TimedOut));
+            outcomes.push(Outcome::Stale(a));
+        }
+        for c in [
+            CmdState::Queued,
+            CmdState::InFlight,
+            CmdState::Received,
+            CmdState::Rejected(RejectReason::GenerationMismatch),
+            CmdState::Accepted,
+            CmdState::Started,
+            CmdState::Completed,
+            CmdState::Verified,
+            CmdState::Unresolved,
+        ] {
+            outcomes.push(Outcome::Command(c));
+        }
+        let mut ledger = Ledger::default();
+        let mut head = Digest::default();
+        let mut n = 0u64;
+        for (i, subject) in subjects.iter().enumerate() {
+            for (j, outcome) in outcomes.iter().enumerate() {
+                for observers in [0usize, 1, 15, 16, 17, 40] {
+                    let set = (i + j + observers) % 2 == 0;
+                    let mut r = Record::new(RecordKind::WorkFinished, *subject);
+                    r.time = Time(if set { i64::MIN } else { i64::MAX });
+                    r.round = u32::MAX;
+                    r.phase = Phase::Decide;
+                    r.actor = set.then_some(AssetId(u32::MAX));
+                    r.peer = (!set).then_some(AssetId(0));
+                    r.cause = set.then_some(u64::MAX);
+                    r.sampled = set.then_some(Time(i64::MIN));
+                    r.received = (!set).then_some(Time(-1));
+                    r.bytes = u64::MAX;
+                    r.delta = Delta {
+                        work: i64::MIN,
+                        storage: -1,
+                        energy_uj: i64::MAX,
+                    };
+                    r.outcome = *outcome;
+                    r.observers = (0..observers as u32)
+                        .map(|k| AssetId(u32::MAX - k))
+                        .collect();
+                    // `append` numbers the record; encode it as appended.
+                    r.seq = n;
+                    if observers <= 16 {
+                        let mut buf = StackBuf::new(&head.0);
+                        buf.write_record(&r);
+                        assert_eq!(&buf.as_slice()[..32], &head.0[..]);
+                        assert_eq!(&buf.as_slice()[32..], &r.canonical()[..], "{r:?}");
+                    }
+                    let mut chained = head.0.to_vec();
+                    chained.extend_from_slice(&r.canonical());
+                    head = Digest(*blake3::hash(&chained).as_bytes());
+                    assert_eq!(ledger.append(r), n);
+                    assert_eq!(ledger.digest(), head);
+                    n += 1;
+                }
+            }
+        }
+    }
+
+    /// Every record kind has a bit in the retention mask: the last declared kind is below 128.
+    #[test]
+    fn every_record_kind_fits_the_retention_mask() {
+        assert!((RecordKind::BulkResumed as u32) < 128);
+        let all: BTreeSet<RecordKind> = [RecordKind::EpisodeStart, RecordKind::BulkResumed].into();
+        let mask = Retention::Kinds(all).mask();
+        assert_eq!(mask & 1, 1);
+        assert_ne!(mask & (1u128 << (RecordKind::BulkResumed as u32)), 0);
+    }
 }
