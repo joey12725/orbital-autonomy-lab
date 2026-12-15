@@ -299,7 +299,7 @@ impl Episode {
     }
 }
 
-fn fleet(name: &str) -> Result<&'static fleet_sample::Fleet, String> {
+pub(crate) fn fleet(name: &str) -> Result<&'static fleet_sample::Fleet, String> {
     static F: OnceLock<std::sync::Mutex<BTreeMap<String, &'static fleet_sample::Fleet>>> =
         OnceLock::new();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -1223,13 +1223,13 @@ impl std::io::Write for HashWriter {
     }
 }
 
-fn json_digest<T: Serialize>(v: &T) -> Digest {
+pub(crate) fn json_digest<T: Serialize>(v: &T) -> Digest {
     let mut w = HashWriter::new();
     serde_json::to_writer(&mut w, v).expect("episode block serializes to JSON");
     w.finish()
 }
 
-fn physics_digest(s: Digest, p: Digest, f: Digest, o: Digest) -> Digest {
+pub(crate) fn physics_digest(s: Digest, p: Digest, f: Digest, o: Digest) -> Digest {
     let mut h = blake3::Hasher::new();
     for x in [s, p, f, o] {
         h.update(&x.0);
@@ -1272,7 +1272,7 @@ fn policy_digest(default: &str, delay_ms: i64) -> Digest {
     })
 }
 
-fn fidelity_digest() -> Digest {
+pub(crate) fn fidelity_digest() -> Digest {
     static D: OnceLock<Digest> = OnceLock::new();
     *D.get_or_init(|| {
         #[derive(Serialize)]
@@ -1291,7 +1291,7 @@ fn fidelity_digest() -> Digest {
     })
 }
 
-fn capture_digest() -> Digest {
+pub(crate) fn capture_digest() -> Digest {
     static D: OnceLock<Digest> = OnceLock::new();
     *D.get_or_init(|| {
         #[derive(Serialize)]
@@ -1306,7 +1306,7 @@ fn capture_digest() -> Digest {
     })
 }
 
-fn service_of_ms(ms: i64) -> Result<ServiceRate, String> {
+pub(crate) fn service_of_ms(ms: i64) -> Result<ServiceRate, String> {
     if ms <= 0 {
         return Err("seconds_per_job must be positive".into());
     }
