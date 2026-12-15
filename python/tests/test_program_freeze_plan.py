@@ -480,9 +480,64 @@ def test_the_evaluation_freeze_refuses_binaries_not_built_path_independently(
         fz.build_record("eval", root=root, oal_bin=bins / "oal")
     assert fz.build_record("dev", root=root, oal_bin=bins / "oal")["build_scheme"]
     monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(fz, "rust_toolchain", _pinned_toolchain)
     rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
     assert rec["frozen"] and rec["build_scheme"] == fz.BUILD_SCHEME
     assert set(rec["binaries_sha256"]) == set(fz.BINARIES)
+
+
+def _pinned_toolchain(root=None, release="1.100.0"):
+    return {
+        "pinned_channel": "1.100.0",
+        "rustc": {"version": f"rustc {release} (x)", "release": release, "host": "h"},
+    }
+
+
+def test_the_repository_pins_its_rust_toolchain():
+    """Review finding: the binary pins of the frozen files reproduce only with rustc 1.100.0,
+    and nothing pinned it. rust-toolchain.toml now does, with rustfmt and clippy, and the
+    freeze record holds `rustc -vV` as run in the checkout."""
+    import tomllib
+
+    t = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]
+    assert t["channel"] == "1.100.0"
+    assert {"rustfmt", "clippy"} <= set(t["components"])
+    assert fz.pinned_channel(REPO) == "1.100.0"
+    got = fz.rust_toolchain(REPO)
+    assert got["pinned_channel"] == "1.100.0"
+    if got["rustc"] is not None:  # rustc on PATH: rustup honours the file in the checkout
+        assert got["rustc"]["release"] == "1.100.0" and got["rustc"]["commit-hash"]
+
+
+def test_the_freeze_records_rustc_and_refuses_another_release_for_eval(
+    tmp_path, native, monkeypatch
+):
+    root = _repo(tmp_path)
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for b in fz.BINARIES:
+        (bins / b).write_text(f"built {b}")
+    monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(fz, "rust_toolchain", lambda root=None: _pinned_toolchain(root, "1.99.0"))
+    with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    monkeypatch.setattr(fz, "rust_toolchain", lambda root=None: {"pinned_channel": "1.100.0",
+                                                                  "rustc": None})
+    with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    # A development record keeps whatever it found, and every record holds it.
+    dev = fz.build_record("dev", root=root, oal_bin=bins / "oal")
+    assert dev["rust_toolchain"] == {"pinned_channel": "1.100.0", "rustc": None}
+    monkeypatch.setattr(fz, "rust_toolchain", _pinned_toolchain)
+    rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    assert rec["rust_toolchain"]["rustc"]["release"] == "1.100.0"
+    # The toolchain is part of the fingerprint: another compiler is another build.
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root=None: {**_pinned_toolchain(), "rustc": {"release": "x"}}
+    )
+    assert fz.build_record("dev", root=root, oal_bin=bins / "oal")["fingerprint"] != rec[
+        "fingerprint"
+    ]
 
 
 def test_the_plan_projects_c_as_cs_own_projection_does(tmp_path):
