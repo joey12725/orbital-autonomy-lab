@@ -58,7 +58,7 @@ W numbers follow the engineer’s list. D disclosure, R reduced scope, A pre-eva
 
 | # | Section | Registered → implementation and reason | Effect on claims | Class |
 |---|---|---|---|---|
-| 58 | §§1,7 | W1 fast-forward to `a249aa3` for families and rule. | Refreeze final revision. | D |
+| 58 | §§1,7 | W1 fast-forward to `0583628` for families and rule. | Refreeze final revision. | D |
 | 59 | §§4,7 | W2 judgment and hardware absent, check 8 unavailable. | Harness only. | R |
 | 60 | §§1,7 | W3 integration parents for pilot. | Production requires demo stream. | D |
 | 61 | §§4,7 | W4 salts 1–4 reserve zero for identity. | Four matched forks. | D |

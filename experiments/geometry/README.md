@@ -12,7 +12,7 @@ Repetition `r` uses seed `1000 + r`, from the protocol's integration and through
 
 ## Measured, this machine, this commit
 
-AMD Ryzen 9 7900X (24 hardware threads), rustc 1.100.0, release profile, commit `a8007f3`, clean tree, 2026-12-14. Load average 5.55 at the start, because other runs were sharing the machine. Each value is the median of 3 repetitions with 1 worker.
+AMD Ryzen 9 7900X (24 hardware threads), rustc 1.100.0, release profile, commit `a72727c`, clean tree, 2026-12-14. Load average 5.55 at the start, because other runs were sharing the machine. Each value is the median of 3 repetitions with 1 worker.
 
 | case | what runs | size | wall s | sim s / wall s | events / s | events | peak RSS MiB |
 |---|---|---|---|---|---|---|---|
