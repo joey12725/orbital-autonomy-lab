@@ -32,8 +32,8 @@ use oal_eval::endurance::{self, Endurance, EnduranceSpec};
 use oal_policy::held::{self, INCIDENT_RULES};
 use oal_scenario::families::families_dir;
 use oal_scenario::incident_gen::{
-    self, generate, Cell, DeadlineMode, IncidentEpisode, IncidentFamily, Parent, Relay, SeedSet,
-    GENERATOR_REVISION,
+    self, generate, generate_direct, Cell, DeadlineMode, DirectIncidentEpisode, EpisodeSpec,
+    IncidentFamily, Parent, Relay, SeedSet, GENERATOR_REVISION,
 };
 use rayon::prelude::*;
 use serde::Serialize;
@@ -269,10 +269,22 @@ pub fn units(fams: &[IncidentFamily], seeds: &[u64]) -> Vec<Unit> {
     out
 }
 
-/// The scorer's view of an episode.
-pub fn spec_of(ep: &IncidentEpisode) -> EnduranceSpec {
-    serde_json::from_value(serde_json::to_value(&ep.spec).expect("spec serializes"))
-        .expect("the generator's spec is the scorer's spec")
+fn spec_from(spec: &EpisodeSpec) -> EnduranceSpec {
+    EnduranceSpec {
+        gap_min: spec.gap_min,
+        gap_start_s: spec.gap_start_s,
+        return_s: spec.return_s,
+        return_end_s: spec.return_end_s,
+        horizon_s: spec.horizon_s,
+        success_floor_ppm: spec.success_floor_ppm,
+        offered_jobs: spec.offered_jobs.clone(),
+        job42: spec.job42,
+        affected_worker: spec.affected_worker,
+        island: spec.island.clone(),
+        stations: spec.stations.clone(),
+        ops_windows_s: spec.ops_windows_s.clone(),
+        scheduled_commands: spec.scheduled_commands.clone(),
+    }
 }
 
 /// One finished run.
@@ -284,16 +296,19 @@ pub struct Run {
     pub fallbacks: u64,
 }
 
-/// Runs one episode under `incident@placement` on every node and scores it.
-pub fn run_episode(ep: &IncidentEpisode, policy: &str) -> Result<Run, String> {
+fn run_scenario(
+    sc: &oal_core::Scenario,
+    seed: u64,
+    spec: &EpisodeSpec,
+    policy: &str,
+) -> Result<Run, String> {
     oal_policy::by_name(policy).ok_or_else(|| format!("unknown policy `{policy}`"))?;
-    let mut e = Engine::new(&ep.loaded.scenario, ep.parent.seed, Capture::Off)
-        .map_err(|e| e.to_string())?;
+    let mut e = Engine::new(sc, seed, Capture::Off).map_err(|e| e.to_string())?;
     e.run(|_| oal_policy::by_name(policy).expect("checked above"))
         .map_err(|e| e.to_string())?;
     let st = e.stats();
     Ok(Run {
-        end: endurance::score(&e, &spec_of(ep)),
+        end: endurance::score(&e, &spec_from(spec)),
         digest: e.digest().to_string(),
         decisions: st.decisions,
         fallbacks: st.fallbacks,
@@ -410,9 +425,15 @@ pub struct Row {
     pub run_fingerprint: String,
 }
 
-fn row(fam: &IncidentFamily, ep: &IncidentEpisode, rule: &str, placement: &str, r: &Run) -> Row {
+fn row(
+    fam: &IncidentFamily,
+    ep: &DirectIncidentEpisode,
+    rule: &str,
+    placement: &str,
+    r: &Run,
+) -> Row {
     let policy = held::name(rule, placement);
-    let d = ep.manifest_for(&policy).digests();
+    let d = ep.digests_for(&policy);
     let p = &ep.parent;
     let e = &r.end;
     let sats = ep
@@ -535,7 +556,7 @@ pub fn run_unit(
         if todo.is_empty() {
             continue;
         }
-        let ep = match generate(
+        let ep = match generate_direct(
             fam,
             &parent,
             &cell,
@@ -545,7 +566,12 @@ pub fn run_unit(
             Err(r) => return UnitResult::Failed(format!("{cell:?}: {}", r.reason)),
         };
         for rule in todo {
-            match run_episode(&ep, &held::name(rule, placement)) {
+            match run_scenario(
+                &ep.loaded.scenario,
+                ep.parent.seed,
+                &ep.spec,
+                &held::name(rule, placement),
+            ) {
                 Ok(r) => rows.push(row(fam, &ep, rule, placement, &r)),
                 Err(e) => return UnitResult::Failed(format!("{cell:?} {rule}: {e}")),
             }

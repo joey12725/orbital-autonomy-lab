@@ -230,8 +230,8 @@ fn family(a: &Args) {
                 continue;
             }
             for &s in &seeds {
-                if let Ok(ep) = f.episode(&r.label, s) {
-                    episodes.push((ep.loaded.scenario.clone(), s));
+                if let Ok(sc) = f.scenario_with(&r.label, s, &[]) {
+                    episodes.push((sc, s));
                 }
             }
         }
