@@ -1125,8 +1125,9 @@ mod tests {
         std::fs::create_dir_all(crate_dir.join("src")).unwrap();
         std::fs::write(a.join("Cargo.toml"), "").unwrap();
         std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
-        let b = base.join("elsewhere").join("deeper");
-        std::fs::create_dir_all(&b).unwrap();
+        // No checkout above it. Not under the temporary directory: the gate's default is inside
+        // the checkout's own target/, where the search rightly finds the checkout.
+        let b = PathBuf::from("/oal-no-such-directory/elsewhere/deeper");
         let some = |p: &Path| Some(p.to_path_buf());
         assert_eq!(find_repo(None, &[some(&crate_dir.join("src"))]), a);
         assert_eq!(find_repo(None, &[some(&b), some(&crate_dir)]), a);
