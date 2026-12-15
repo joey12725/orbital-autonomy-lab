@@ -861,6 +861,61 @@ fn schema_digest() -> String {
     layout::schema_digest()
 }
 
+fn record_of(record_json: &str) -> PyResult<oal_contract::LocalRecord> {
+    oal_contract::from_json(record_json).map_err(PyValueError::new_err)
+}
+
+/// The record a learner under `treatment` sees, as record JSON: `full` (unchanged), `no_fresh`
+/// or `no_msgs`. This is `oal_policy::ablation::project`, the one projection Experiment C's
+/// treatments use (`oal-judgment rows` applies it to the focal records, and an ablated rule spec
+/// such as `edf_pull_age[b=0.5]+no_fresh` decides on it), exposed so that Python consumers
+/// project with that function and never with a copy of it.
+#[pyfunction]
+fn project_record(record_json: &str, treatment: &str) -> PyResult<String> {
+    let r = record_of(record_json)?;
+    let p = oal_policy::ablation::project(&r, treatment).map_err(PyValueError::new_err)?;
+    Ok(oal_contract::to_json(&p))
+}
+
+/// The contract tensors of one record (`oal_contract::to_tensors`, the encoding of every batch
+/// row) as a dict of numpy arrays without the batch axis: `self_job`, `peers`, `history`,
+/// `candidates` (float32, padding included) and `valid` (bool mask).
+#[pyfunction]
+fn record_tensors<'py>(py: Python<'py>, record_json: &str) -> PyResult<Bound<'py, PyDict>> {
+    let t = oal_contract::to_tensors(&record_of(record_json)?);
+    let d = PyDict::new(py);
+    d.set_item(
+        "self_job",
+        array(py, t.self_job.to_vec(), shape_of("self_job"))?,
+    )?;
+    let flat = |rows: &[&[f32]]| {
+        rows.iter()
+            .flat_map(|r| r.iter().copied())
+            .collect::<Vec<f32>>()
+    };
+    let peers: Vec<&[f32]> = t.peers.iter().map(|r| &r[..]).collect();
+    d.set_item("peers", array(py, flat(&peers), shape_of("peers"))?)?;
+    let history: Vec<&[f32]> = t.history.iter().map(|r| &r[..]).collect();
+    d.set_item("history", array(py, flat(&history), shape_of("history"))?)?;
+    let cands: Vec<&[f32]> = t.candidates.iter().map(|r| &r[..]).collect();
+    d.set_item(
+        "candidates",
+        array(py, flat(&cands), shape_of("candidates"))?,
+    )?;
+    d.set_item("valid", array(py, t.valid.to_vec(), shape_of("valid"))?)?;
+    Ok(d)
+}
+
+/// The menu index rule `spec` chooses on a record (`oal_policy::by_name`; an ablated spec
+/// decides on the projected record), -1 when it abstains.
+#[pyfunction]
+fn rule_choice(spec: &str, record_json: &str) -> PyResult<i64> {
+    let r = record_of(record_json)?;
+    let mut p = oal_policy::by_name(spec)
+        .ok_or_else(|| PyValueError::new_err(format!("unknown rule spec `{spec}`")))?;
+    Ok(p.decide(&r).candidate.map_or(-1, i64::from))
+}
+
 #[pymodule]
 fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBatchEnv>()?;
@@ -873,6 +928,9 @@ fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(shapes, m)?)?;
     m.add_function(wrap_pyfunction!(layout_json, m)?)?;
     m.add_function(wrap_pyfunction!(schema_digest, m)?)?;
+    m.add_function(wrap_pyfunction!(project_record, m)?)?;
+    m.add_function(wrap_pyfunction!(record_tensors, m)?)?;
+    m.add_function(wrap_pyfunction!(rule_choice, m)?)?;
     m.add("OBS_SCHEMA", layout::OBS_SCHEMA)?;
     m.add("ABSTAIN", oal_batch::ABSTAIN)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

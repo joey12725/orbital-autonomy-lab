@@ -1,7 +1,7 @@
 """Experiment F scoring on a small synthetic corpus (no engine needed): answers are keyed by
 example ID and training seed, an absent (row, seed) answer is a missing primary prediction that
-blocks the verdict, and the four-baseline table stays sealed on a production corpus for every
-subcommand that prints it."""
+blocks the verdict, and the four-baseline table stays sealed for every subcommand that prints
+it, on every profile, until the model lock and a logged unsealing."""
 
 from __future__ import annotations
 
@@ -140,35 +140,98 @@ def test_test_only_answers_and_seed_gaps_are_charged_to_their_own_seed(corpus, t
     assert seeds["2"]["missing"] == 0 and seeds["2"]["set"] == pytest.approx((n - 1) / n)
 
 
-def test_production_tables_are_sealed_for_every_subcommand_that_prints_them(corpus, tmp_path):
-    """corpus-03: `score` prints all four baselines, so on a production corpus it refuses
-    without --unseal, like `baselines`, and every unsealing is logged."""
-    d, _ = corpus
-    (d / "run.json").write_text(json.dumps({"profile": "production", "tier": "full"}))
-    answers = tmp_path / "empty.jsonl"
-    answers.write_text("")
+def _freeze_and_seal(d: Path, profile: str) -> dict:
+    """A released freeze record of schema /3 over this corpus, its baseline table sealed."""
+    from oal.program import f_audit, f_seal
+
+    sealed = f_seal.write_sealed(
+        d, {"baselines": json.loads(json.dumps(f_score.baseline_table(d)))}
+    )
+    doc = {"schema": f_audit.FREEZE_SCHEMA, "profile": profile, "tier": "smoke", "sealed": sealed}
+    (d / "freeze.json").write_text(json.dumps(doc))
+    return doc
+
+
+def _contenders(model: str = "qwen3.5-0.8b", seeds=(0, 1, 2)) -> dict:
+    from oal.program import f_corpus as F
+    from oal.program import f_seal
+
+    out = {}
+    for name in f_seal.planned_contenders(F.load_config()):
+        out[name] = {"status": "withdrawn", "irrevocable": True, "reason": "not trained"}
+    out[model] = {"status": "locked", "seeds": list(seeds)} | {
+        k: {"sha256": "ab" * 32} for k in f_seal.LOCKED_FIELDS
+    }
+    return out
+
+
+@pytest.mark.parametrize("profile", ["development", "production"])
+def test_sealed_values_need_unseal_the_model_lock_and_a_logged_unsealing(corpus, tmp_path, profile):
+    """Ruling C, on every profile: `score` and `baselines` show sealed values, so both refuse
+    without --unseal and without a complete model lock; a granted unsealing is logged first,
+    scores only a locked contender with its declared seeds, refuses unknown examples, and
+    a tampered seal or a lock changed after the first unsealing is refused."""
+    from oal.program import f_seal
+
+    d, rows = corpus
+    _freeze_and_seal(d, profile)
+    model = "qwen3.5-0.8b"
+    answers = tmp_path / "a.jsonl"
+    _answers(answers, _oracle_lines(rows))
     out = tmp_path / "out.json"
-    log = d / "sealed" / "unsealed.jsonl"
-    score = ["score", str(d), str(answers), "--model", "m", "--seeds", "0,1,2", "--out", str(out)]
+    log = d / f_seal.UNSEAL_LOG
+    score = ["score", str(d), str(answers), "--model", model, "--out", str(out)]
     assert f_score.main(score) == 2
     assert f_score.main(["baselines", str(d), "--out", str(out)]) == 2
+    # --unseal alone is not enough: no lock yet.
+    assert f_score.main([*score, "--unseal"]) == 2
+    assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 2
     assert not out.exists() and not log.exists()
 
-    assert f_score.main([*score, "--unseal"]) == 0
+    lock = f_seal.write_lock(d, _contenders(model))
+    with pytest.raises(f_seal.SealError, match="written once"):
+        f_seal.write_lock(d, _contenders(model))
+    assert f_score.main([*score, "--unseal", "--seeds", "0,1"]) == 2  # not the declared set
+    assert f_score.main([*score[:4], "c_ranker", *score[5:], "--unseal"]) == 2  # withdrawn
+    assert not out.exists()
+    assert f_score.main([*score, "--unseal", "--seeds", "0,1,2"]) == 0
     doc = json.loads(out.read_text())
     assert set(f_score.BASELINES) < set(doc["table"]["test"]["decisive"])
+    assert doc["declared_seeds"] == [0, 1, 2] and len(doc["sealed_commitment"]) == 64
     (rec,) = [json.loads(x) for x in log.read_text().splitlines()]
-    assert rec["command"] == "score" and rec["model"] == "m"
+    assert rec["command"] == "score" and rec["model"] == model
     assert rec["answers_sha256"] == f_score._file_sha256(answers)
+    assert rec["lock_sha256"] == f_seal.file_sha256(lock)
     assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["sealed_commitment"] == doc["sealed_commitment"]
     assert [json.loads(x)["command"] for x in log.read_text().splitlines()] == [
         "score",
         "baselines",
     ]
-
-    # A development corpus is not sealed.
-    (d / "run.json").write_text(json.dumps({"profile": "development", "tier": "smoke"}))
-    assert f_score.main(score) == 0
+    # An answer for an example outside the corpus, or a second answer for one (example, seed),
+    # is refused before any unsealing.
+    good = answers.read_text()
+    for extra in (
+        {"example_id": "nowhere", "answer": 0, "seed": 0},
+        json.loads(good.splitlines()[0]),
+    ):
+        answers.write_text(good + json.dumps(extra) + "\n")
+        assert f_score.main([*score, "--unseal"]) == 2
+    assert len(log.read_text().splitlines()) == 2
+    # A lock edited after the first unsealing is refused, even if complete.
+    edited = json.loads(lock.read_text())
+    edited["contenders"][model]["seeds"] = [0, 1]
+    lock.write_text(json.dumps(edited))
+    assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 2
+    edited["contenders"][model]["seeds"] = [0, 1, 2]
+    lock.write_text(json.dumps(edited, indent=2, sort_keys=True) + "\n")
+    assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 0
+    # A tampered sealed document is refused.
+    sealed = d / f_seal.SEALED_FILE
+    tampered = json.loads(sealed.read_text())
+    tampered["baselines"]["tampered"] = True
+    sealed.write_text(json.dumps(tampered))
+    assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 2
 
 
 def test_the_seed_list_is_parsed_exactly():

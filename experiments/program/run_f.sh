@@ -9,10 +9,12 @@
 # Qwen fine-tuning run, and the CPU go/no-go gate for the rented-GPU run. One command: seed
 # registry check; build `oal` (unless OAL_BIN is set); generate the corpus (`f_corpus run`:
 # parents in index order, stratum, regime and split keyed on the parent before any fork,
-# fork-v1/2 labels); audit and freeze (`f_corpus audit`: ten leakage checks, regeneration of a
-# keyed sample with probes at the actual selected barriers, two assembly passes, the sealed
-# four-baseline table, the rental gates, freeze.json); `f_corpus verify`; then the weighted
-# exact-resume dry run of the LoRA pipeline on the corpus rows (`oal.qwen.dryrun --data`).
+# fork-v1/2 labels); audit and freeze (`f_corpus audit`: the ten leakage checks with check 8 on
+# native paired records, regeneration of a keyed sample with probes at the actual selected
+# barriers, two assembly passes, the train/dev exports, every value sealed under a nonce
+# commitment, the released freeze.json of schema oal.f.freeze/3); `f_corpus verify`; then the
+# weighted exact-resume dry run of the LoRA pipeline on the rental bundle (`oal.qwen.dryrun
+# --data RUN/exports/qwen`, train and dev rows only).
 #
 # dev:  development profile, parents from the integration namespace (1000-1999); tier smoke
 #       (128/32/32/16) unless --tier pilot|quarter|half|full; --parents N caps the parents.
@@ -95,7 +97,7 @@ T2=$(date +%s)
 if [[ $DRYRUN == 1 ]]; then
     rm -rf "$OUT/dryrun"
     program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
-        --data "$OUT/assembly-a/qwen" >"$OUT/dryrun.json"
+        --data "$OUT/exports/qwen" >"$OUT/dryrun.json"
     tail -n 1 "$OUT/dryrun.json" >&2
 fi
 T3=$(date +%s)

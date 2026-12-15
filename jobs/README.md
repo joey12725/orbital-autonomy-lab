@@ -27,7 +27,7 @@ Training and evaluation code is in [`python/oal/qwen`](../python/oal/qwen).
 
 Do all of this at a desk, with no instance running. Each step fails loudly if something is missing.
 
-1. **Build the dataset from engine records.** A real launch trains only on Experiment F's frozen production corpus: `experiments/program/run_f.sh eval` writes it to `runs/program/f/eval/`, and its Qwen splits are `runs/program/f/eval/assembly-a/qwen` (see [Go/no-go checklist](#gono-go-checklist)). `freeze.py write` without `--rehearsal` refuses any dataset whose F freeze record (`runs/program/f/eval/freeze.json`, or `--f-freeze PATH`) is missing or is not production, full tier and frozen from a clean tree, with every rental condition true, the corpus gates passed and dataset, split and file hashes equal to the dataset's. A development corpus, or a dataset built directly as below, can only be rehearsed. Demonstrations are JSONL rows `{"schema":1,"parent","episode","decision","local","target","teacher","weight"}` with an optional `family`. Menu ids must equal their index, as in the engine contract, so a reply is applied as the menu index it names. The language-model policy always picks an entry: rows teaching abstention (target `-1`) are rejected with their own reason. Splits are by parent seed (70/15/15 by hash), never by row. Oversized rows are rejected, not truncated, against a UTF-8 byte bound that cannot be exceeded by a byte-level tokenizer.
+1. **Build the dataset from engine records.** A real launch trains only on Experiment F's frozen production corpus: `experiments/program/run_f.sh eval` writes it to `runs/program/f/eval/`, and its rental bundle is `runs/program/f/eval/exports/qwen`, which holds the train and dev splits only (see [Go/no-go checklist](#gono-go-checklist)). `freeze.py write` without `--rehearsal` refuses any dataset whose F freeze record (`runs/program/f/eval/freeze.json`, or `--f-freeze PATH`) is missing, or fails any of these: schema `oal.f.freeze/3`; production, full tier and frozen from a clean tree; all ten leakage checks, integrity and quotas passed; a sealed commitment; every rental condition true; the corpus gates passed; and the bundle's dataset, split and file hashes equal to the dataset's. `freeze.py`, preflight and `launch.sh` refuse any dataset directory holding a test or holdout file, even for a rehearsal (ruling A of `docs/amendments-before-freeze.md`). A development corpus, or a dataset built directly as below, can only be rehearsed. Demonstrations are JSONL rows `{"schema":1,"parent","episode","decision","local","target","teacher","weight"}` with an optional `family`. Menu ids must equal their index, as in the engine contract, so a reply is applied as the menu index it names. The language-model policy always picks an entry: rows teaching abstention (target `-1`) are rejected with their own reason. Splits are by parent seed (70/15/15 by hash), never by row. Oversized rows are rejected, not truncated, against a UTF-8 byte bound that cannot be exceeded by a byte-level tokenizer.
 
    ```sh
    cd python
@@ -53,7 +53,7 @@ Do all of this at a desk, with no instance running. Each step fails loudly if so
 
    ```sh
    python3 jobs/lambda/freeze.py write --config jobs/lambda/configs/qwen3.5-4b.json \
-       --data runs/program/f/eval/assembly-a/qwen --out jobs/lambda/frozen/qwen3.5-4b.json
+       --data runs/program/f/eval/exports/qwen --out jobs/lambda/frozen/qwen3.5-4b.json
    python3 jobs/lambda/freeze.py verify --manifest jobs/lambda/frozen/qwen3.5-4b.json
    ```
 
@@ -184,7 +184,7 @@ Status words: **verified on CPU** means checked on the development machine on th
 | Model repository and 40-character revision pinned | **No-go.** `model.id` and `model.revision` are `TODO-PIN`. |
 | Checkpoint access and licence | Open. |
 | Real tokenizer: chat template, single end-of-turn token, menu outputs | Open. This needs the pinned tokenizer, which means a download. |
-| All accepted records fit tokenizer and template | Partly verified. Every accepted row's prompt plus its longest valid response is at most 3,008 UTF-8 bytes (3,072 tokens minus a 64-token template reserve). This assumes at least one byte per token, which holds for byte-level BPE. On the GPU host, `python -m oal.qwen.token_fit --config CONFIG --data runs/program/f/eval/assembly-a/qwen --out token_fit.json` checks every prompt with every valid response against the pinned tokenizer. It must pass before training. |
+| All accepted records fit tokenizer and template | Partly verified. Every accepted row's prompt plus its longest valid response is at most 3,008 UTF-8 bytes (3,072 tokens minus a 64-token template reserve). This assumes at least one byte per token, which holds for byte-level BPE. At the desk, with the pinned tokenizer files and no GPU, `python -m oal.qwen.token_fit --config CONFIG --data runs/program/f/eval/assembly-a/qwen --out token_fit.json` checks every prompt of every split with every valid response against the pinned tokenizer. Test and holdout rows never ship to the GPU host (ruling A); the bundle there is `exports/qwen`. It must pass before training. |
 | LoRA target modules present | Verified on the tiny Qwen3-architecture model only. Open for the pinned checkpoint. |
 | Locked GPU dependencies match the source lockfile | Not re-checked in Experiment F. `freeze.py` and `check_env.py` enforce it at freeze and on the instance. |
 
@@ -192,10 +192,10 @@ Status words: **verified on CPU** means checked on the development machine on th
 
 | Item | Status |
 |---|---|
-| Tiny-model CPU dry run passes | Verified on CPU, on synthetic rows (`oal.qwen.dryrun`) and on corpus rows (`oal.qwen.dryrun --data runs/program/f/dev/assembly-a/qwen`). |
+| Tiny-model CPU dry run passes | Verified on CPU, on synthetic rows (`oal.qwen.dryrun`) and on corpus rows (`oal.qwen.dryrun --data runs/program/f/dev/exports/qwen`). |
 | 20 updates equal 10 + fresh process + 10, with loss weights: examples, losses, adapter, optimizer, decoded actions | Verified on CPU, on the development corpus rows. Decisive training rows carry loss weight 3.0 and all others 1.0; the trainer normalises by summed response-token weight. |
 | Collator, response-only loss mask and evaluation parsing tests | Verified on CPU (`tests/test_qwen_train.py`, `tests/test_qwen_render.py`, `tests/test_qwen_dataset.py`). |
-| Production dataset paths consumed by the training and evaluation loaders | Verified on CPU for the corpus layout (`assembly-a/qwen/{train,dev,test}.jsonl` and `report.json`). The production corpus itself is open. |
+| Production dataset paths consumed by the training and evaluation loaders | Verified on CPU for the bundle layout (`exports/qwen/{train,dev}.jsonl` and `report.json`). Test rows are scored at the desk after the model lock (`f_score score --unseal`). The production corpus itself is open. |
 | Clean-tree production freeze and verification for each size | Open. `run_f.sh eval` refuses a dirty tree. `freeze.py write` then freezes per size. |
 
 **Rental controls**

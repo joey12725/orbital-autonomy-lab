@@ -4,9 +4,9 @@ the Experiment F rulings of 14 December 2026, "Add to §7 before the CPU gate").
 Everything here is a function of the frozen corpus (`rows.jsonl` of a run directory) and, for a
 model, of an answers file. No model is needed to compute the baseline table.
 
-    python -m oal.program.f_score baselines RUN_DIR [--out FILE] [--unseal]
-    python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME --seeds S1,S2,S3
-        [--out FILE] [--unseal]
+    python -m oal.program.f_score baselines RUN_DIR --unseal [--lock LOCK] [--out FILE]
+    python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME --unseal [--lock LOCK]
+        [--seeds S1,S2,S3] [--out FILE]
 
 Definitions (binding text in the ruling):
 
@@ -33,9 +33,17 @@ Definitions (binding text in the ruling):
   example ID and seed, the expected seeds are given (`--seeds`), and an absent answer is a
   missing prediction.
 
-The audit seals the baseline table (`sealed/baselines.json`, hash in freeze.json) and releases
-only the rental gates' pass/fail. On a production corpus both subcommands print the table, so
-both refuse without `--unseal`, and each unsealing is appended to `sealed/unsealed.jsonl`.
+The audit seals the baseline table with every other protected value (`sealed/sealed.json`,
+committed in freeze.json with a private nonce: `oal.program.f_seal`) and releases only pass or
+fail. Both subcommands show sealed values, so both refuse, on every profile, unless `--unseal`
+is given, the freeze record is schema oal.f.freeze/3, the model lock (`f_seal lock`) records
+every planned contender as locked or irrevocably withdrawn and is the lock of every earlier
+unsealing, and the sealed commitment verifies; the unsealing is logged before anything is
+computed. `score` scores only a locked contender, with the seed set its lock declares
+(`--seeds`, when given, must equal it); an answer for an unknown example, under an undeclared
+seed or twice for one (example, seed) is refused, and every absent or invalid (example, seed)
+answer is a miss that blocks primary superiority. The output carries the commitment and the
+sealed baseline values it was checked against. Nothing here refills or tunes from a gate.
 """
 
 from __future__ import annotations
@@ -45,7 +53,6 @@ import hashlib
 import json
 import math
 import sys
-import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -455,6 +462,10 @@ def score_answers(
     base = baseline_outcomes(rows, majority)
     if not all(isinstance(v, dict) for v in answers.values()):
         raise TypeError("answers must be {example_id: {seed: answer}}, as read_answers returns")
+    known = {r.example_id for r in rows}
+    unknown = sorted(set(answers) - known)
+    if unknown:
+        raise ValueError(f"answers for {len(unknown)} examples not in the corpus: {unknown[:3]}")
     present = {s for per_row in answers.values() for s in per_row}
     if seeds is None:
         seeds = tuple(sorted(present, key=lambda s: (str(type(s)), str(s)))) or (0,)
@@ -528,18 +539,8 @@ def score_answers(
 
 
 # ----------------------------------------------------------------------------
-# Sealing and rendering
+# Rendering and the command line
 # ----------------------------------------------------------------------------
-
-
-def seal(run_dir: Path) -> dict:
-    """Write the baseline table to sealed/baselines.json; return its hash only."""
-    doc = baseline_table(run_dir)
-    d = Path(run_dir) / "sealed"
-    d.mkdir(exist_ok=True)
-    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
-    (d / "baselines.json").write_text(text)
-    return {"path": "sealed/baselines.json", "sha256": hashlib.sha256(text.encode()).hexdigest()}
 
 
 def _file_sha256(path: Path) -> str:
@@ -582,56 +583,100 @@ def markdown(doc: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     from oal.program import f_corpus as F
+    from oal.program import f_seal
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("baselines", help="the four-baseline table of a frozen corpus")
+    b = sub.add_parser("baselines", help="the sealed four-baseline table of a frozen corpus")
     b.add_argument("dir", type=Path)
     b.add_argument("--out", type=Path, default=None)
     b.add_argument("--markdown", action="store_true")
-    b.add_argument("--unseal", action="store_true", help="required for a production corpus")
     s = sub.add_parser(
-        "score", help="score a model's answers file (its table includes every baseline)"
+        "score", help="score a locked contender's answers (its table includes every baseline)"
     )
     s.add_argument("dir", type=Path)
     s.add_argument("answers", type=Path)
     s.add_argument("--model", required=True)
     s.add_argument(
         "--seeds",
-        required=True,
+        default=None,
         type=parse_seeds,
-        help="the model's training seeds as they appear in the answers file, comma-separated; "
-        "every scored row needs an answer from each, or it counts as missing",
+        help="optional: must equal the seed set the model lock declares for --model",
     )
     s.add_argument("--out", type=Path, default=None)
-    s.add_argument("--config", type=Path, default=F.CONFIG)
-    s.add_argument("--unseal", action="store_true", help="required for a production corpus")
+    for p in (b, s):
+        p.add_argument("--config", type=Path, default=F.CONFIG)
+        p.add_argument("--unseal", action="store_true", help="required: sealed values are shown")
+        p.add_argument("--lock", type=Path, default=None, help="default RUN_DIR/model_lock.json")
     args = ap.parse_args(argv)
-    info = json.loads((args.dir / "run.json").read_text())
-    # Both subcommands print the four-baseline table: on a production corpus it is sealed until
-    # model lock, and every unsealing is logged before anything is computed.
-    if info["profile"] == "production":
-        if not args.unseal:
+    if not args.unseal:
+        print(
+            f"`{args.cmd}` shows sealed values: it needs --unseal, the model lock and a logged "
+            "unsealing",
+            file=sys.stderr,
+        )
+        return 2
+    cfg = F.load_config(args.config)
+    detail, answers = {}, None
+    if args.cmd == "score":
+        detail = {"answers_sha256": _file_sha256(args.answers)}
+        try:  # a malformed or duplicated answers file is refused before any unsealing
+            answers = read_answers(args.answers)
+        except (ValueError, KeyError) as e:
+            print(f"f_score: {e}", file=sys.stderr)
+            return 2
+        unknown = sorted(set(answers) - {r.example_id for r in load_rows(args.dir)})
+        if unknown:
             print(
-                "production baseline table is sealed until model lock (--unseal); "
-                f"`{args.cmd}` prints it",
+                f"f_score: answers for examples not in the corpus: {unknown[:3]}", file=sys.stderr
+            )
+            return 2
+        # So is a --seeds that is not the lock's declared set (the lock itself is not sealed).
+        lock_file = args.lock or args.dir / f_seal.LOCK_FILE
+        try:
+            pre = json.loads(lock_file.read_text())["contenders"][args.model]["seeds"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pre = None
+        if args.seeds is not None and pre is not None and tuple(args.seeds) != tuple(pre):
+            print(
+                f"f_score: --seeds {list(args.seeds)} is not the declared seed set {list(pre)}",
                 file=sys.stderr,
             )
             return 2
-        rec = {
-            "unsealed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "command": args.cmd,
-        }
-        if args.cmd == "score":
-            rec |= {"model": args.model, "answers_sha256": _file_sha256(args.answers)}
-        (args.dir / "sealed").mkdir(exist_ok=True)
-        with open(args.dir / "sealed" / "unsealed.jsonl", "a") as fh:
-            fh.write(json.dumps(rec) + "\n")
+    try:
+        sealed, lock = f_seal.unseal(
+            args.dir,
+            cfg,
+            command=args.cmd,
+            lock_path=args.lock,
+            model=args.model if args.cmd == "score" else None,
+            detail=detail,
+        )
+    except f_seal.SealError as e:
+        print(f"f_score: {e}", file=sys.stderr)
+        return 2
+    freeze_doc = json.loads((args.dir / "freeze.json").read_text())
+    commit = freeze_doc["sealed"]["commitment"]
+    base = baseline_table(args.dir)
+    if json.loads(json.dumps(base)) != sealed.get("baselines"):
+        print("f_score: the corpus no longer gives the sealed baseline table", file=sys.stderr)
+        return 2
     if args.cmd == "baselines":
-        doc = baseline_table(args.dir)
+        doc = base | {"sealed_commitment": commit}
     else:
-        cfg = F.load_config(args.config)
-        doc = score_answers(args.dir, read_answers(args.answers), args.model, cfg, args.seeds)
+        declared = tuple(lock["contenders"][args.model]["seeds"])
+        if args.seeds is not None and tuple(args.seeds) != declared:
+            print(
+                f"f_score: --seeds {list(args.seeds)} is not the declared seed set {list(declared)}",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            doc = score_answers(args.dir, answers, args.model, cfg, declared)
+        except (ValueError, TypeError) as e:
+            print(f"f_score: {e}", file=sys.stderr)
+            return 2
+        doc |= {"sealed_commitment": commit, "declared_seeds": list(declared)}
     text = markdown(doc) if getattr(args, "markdown", False) else json.dumps(doc, indent=2)
     if args.out:
         args.out.write_text(text + "\n")

@@ -16,6 +16,7 @@ from oal.program import f_corpus as F
 from oal.qwen.dataset import split_of
 from oal.ranker.demonstrations import (
     FORK_V1_REVISION,
+    SHARE_TIE_TOLERANCE,
     TIE_BREAK,
     candidate_means,
     fork_v1_label,
@@ -327,41 +328,90 @@ def test_small_native_corpus_run(corpus):
     assert info["shortfall"]["train/judgment"]["accepted"] == train
 
 
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _no_values(obj, path="") -> list[str]:
+    """Released keys that would carry a protected value (ruling C)."""
+    banned = {"rows", "accepted", "missing", "shortfall", "value", "statistics", "table",
+              "parents_considered", "oversize_rate", "stratum_loss", "detail", "rows_by_split"}  # fmt: skip
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += [f"{path}.{k}"] if k in banned else []
+            out += _no_values(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            out += _no_values(v, f"{path}[{i}]")
+    return out
+
+
 def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
-    from oal.program import f_audit, f_score
+    from oal.program import f_audit, f_score, f_seal
 
     cfg, out, _ = corpus
     a = F.assemble(out, out / "x", cfg)
     b = F.assemble(out, out / "y", cfg)
     for k in ("dataset_sha256", "split_sha256", "numeric_sha256", "row_hashes_sha256"):
         assert a[k] == b[k]
+    rows_sha = _sha(out / "rows.jsonl")
     ok = f_audit.audit_and_freeze(out, cfg, jobs=2, sample=0.2)
-    assert ok
+    # Twelve parents cannot exercise every judgment cell and split: check 8 fails, so the audit
+    # does not pass, and the corpus rows are untouched (no twin is ever added).
+    assert not ok
+    assert _sha(out / "rows.jsonl") == rows_sha
     freeze = json.loads((out / "freeze.json").read_text())
     schema = json.loads((F.PROGRAM / "f_freeze.schema.json").read_text())
     assert set(schema["required"]) <= set(freeze)
     for key, sub in schema["properties"].items():
         if isinstance(sub, dict) and "required" in sub:
             assert set(sub["required"]) <= set(freeze[key]), key
-    assert freeze["schema"] == schema["properties"]["schema"]["const"]
+    assert freeze["schema"] == schema["properties"]["schema"]["const"] == "oal.f.freeze/3"
     assert freeze["status"] == "development" and freeze["tier"] == "smoke"
     assert freeze["teacher"]["revision"] == "fork-v1/2"
     assert freeze["teacher"]["tie_break"] == ["rule", "input_bytes", "index"]
-    probe = freeze["checks"]["regeneration"]["selected_barrier_probe"]
-    assert probe["swap_identical"] and probe["salt0_identity"] and probe["scenario_name_invariant"]
-    assert freeze["checks"]["double_assembly"]["identical"]
-    # Gates: machine-checked, and a development smoke corpus can never be eligible.
+    integ = freeze["checks"]["integrity"]
+    assert integ["regeneration"] and integ["selected_barrier_probe"] and integ["double_assembly"]
+    leak = freeze["checks"]["leakage"]
+    assert sorted(leak, key=int) == [str(i) for i in range(1, 11)]
+    assert leak["8"]["status"] == "fail" and any(
+        "leakage checks [8]" in r for r in freeze["reasons"]
+    )
+    assert {v["status"] for k, v in leak.items() if k != "8"} <= {"pass", "not_applicable"}
+    # Gates: pass or fail and the fixed threshold only; a development smoke corpus is no-go.
     gates = freeze["rental"]["corpus_gates"]["checks"]
     assert set(gates) >= {"index_decided_share", "largest_action_type_share", "test_decisive"}
     assert not gates["tier"]["pass"] and freeze["rental"]["decision"] == "no-go"
-    # The baseline table is sealed: freeze.json holds only its hash.
-    sealed = freeze["hashes"]["baselines_sealed"]
-    assert (out / sealed["path"]).is_file() and "table" not in json.dumps(freeze["rental"])
-    assert sealed["sha256"] == f_score.seal(out)["sha256"]  # deterministic
-    leak = json.loads((out / "audit" / "leakage.json").read_text())["checks"]
-    assert len(leak) == 10
-    assert {c["status"] for c in leak} <= {"pass", "not_applicable"}
+    # Nothing protected is released: no value, count, statistic, shortfall or detail.
+    assert _no_values(freeze) == []
+    # Every value is in the sealed document, bound by the released commitment.
+    sealed = f_seal.read_sealed(out, freeze)
+    assert sealed["baselines"] == json.loads(json.dumps(f_score.baseline_table(out)))
+    assert sealed["rental_gates"]["checks"]["test_decisive"]["value"] >= 0
+    c8 = next(c for c in sealed["leakage"] if c["id"] == 8)["detail"]
+    assert c8["scheme"] == "oal.f.check8/1" and c8["rows"] > 0 and c8["c_path"]["passed"]
+    assert c8["discrepancies"] == [] and c8["negative_control"]["detected"] == c8["rows"]
+    assert c8["pairs"] == {"age": c8["rows"], "advert": c8["rows"], "actual": c8["rows"]}
+    assert any("exercised" in r or "splits" in r for r in c8["reasons"])
+    # Held-out parents are sealed; parents.json releases the fitting splits only.
+    parents = json.loads((out / "parents.json").read_text())["splits"]
+    assert set(parents) == {"train", "dev"} and sealed["parents"]["held_out"]
+    assert (out / "assembly-a" / "qwen" / "report.json").exists()
+    rep = json.loads((out / "assembly-a" / "qwen" / "report.json").read_text())["statistics"]
+    assert set(rep["splits"]) == {"train", "dev"} and rep["label_statistics"] == "sealed"
+    assert not (out / "audit" / "leakage.json").exists()
     assert f_audit.verify_freeze(out, cfg)
+    # The verifier refuses an older schema.
+    old = out / "freeze.json"
+    keep = old.read_text()
+    old.write_text(json.dumps(json.loads(keep) | {"schema": "oal.f.freeze/2"}))
+    try:
+        assert not f_audit.verify_freeze(out, cfg)
+    finally:
+        old.write_text(keep)
 
 
 def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(corpus):
@@ -700,3 +750,440 @@ def test_the_judgment_stratum_labels_experiment_cs_focal_decision(tmp_path):
         for c in fork["candidates"]:
             outs = sorted(j["outcomes"][str(c["id"])], key=lambda o: o["salt"])
             assert c["share"] == pytest.approx([o["share"] for o in outs], abs=1e-12), c["id"]
+
+
+# ----- check 8 (ruling B): paired native records on every judgment cell ------------------------
+
+
+@pytest.fixture(scope="module")
+def judgment_rows():
+    """One accepted judgment row per cell of Experiment C's family (both ages, every advertised
+    and actual load), on integration parents of the train, dev and test splits."""
+    import numpy as np
+
+    from oal.program import f_check8
+
+    _need_native()
+    if not F.judgment_binary(F.oal_binary()).exists():
+        pytest.skip("oal-judgment not built")
+    cfg = F.load_config()
+    by_split = {}
+    for p in range(1000, 2000):
+        a = F.assign(cfg, str(p))
+        if a.stratum == "judgment":
+            by_split.setdefault(a.split, a)
+        if len(by_split) == 3:
+            break
+    assert set(by_split) == {"train", "dev", "test"}
+    cells = [
+        f_check8.cell_label(age, adv, act)
+        for age in (2, 90)
+        for adv in ("empty", "busy")
+        for act in ("empty", "busy")
+    ]
+    rows, tens = [], []
+    for i, cell in enumerate(cells):
+        a = by_split[("train", "dev", "test")[i % 3]]
+        task = (
+            {
+                "rule": cfg["_rules"]["rstar"],
+                "salts": [1, 2, 3, 4],
+                "decision_roles": ["D", "E", "F"],
+                "min_feasible_actions": 2,
+                "max_decisions_per_parent": 4,
+                "max_length": 3008,
+                "oal_bin": str(F.oal_binary()),
+                "fork_workers": 1,
+                "source": "integration",
+                "qwen_decisive_train": 3.0,
+                "index": int(a.parent),
+                "seed": int(a.parent),
+            }
+            | F.stratum_task(cfg, a)
+            | {"regime": cell}
+        )
+        res = F._process_parent(task)
+        assert res["status"] == "processed" and len(res["rows"]) == 1, res.get("reason")
+        rows.append(res["rows"][0]["row"])
+        tens.append(res["rows"][0]["tensors"])
+    tensors = {k: np.stack([t[k] for t in tens]) for k in F.OBS}
+    tasks = f_check8.judgment_tasks(cfg, rows, tensors)
+    results = [f_check8.check_row(t) for t in tasks]
+    return cfg, rows, tensors, tasks, results
+
+
+def test_check8_passes_on_paired_native_records_of_every_cell(judgment_rows, corpus):
+    from oal.program import f_audit, f_check8
+
+    cfg, rows, tensors, tasks, results = judgment_rows
+    before = json.dumps(rows, sort_keys=True)
+    assert len(tasks) == len(rows) == 8
+    for r in results:
+        assert r["problems"] == [], (r["cell"], r["problems"])
+        age = r["pairs"]["age"]
+        assert age["dates_changed"] and age["advert_content_unchanged"] and age["common_menu"]
+        assert "record" in age["full_registers"] and age["negative_control_detected"]
+        assert age["no_fresh"] == age["no_msgs"] == [] and r["pairs"]["actual"]["full"] == []
+        assert r["pairs"]["advert"]["advert_content_changed"]
+        assert r["pairs"]["advert"]["no_msgs"] == []
+    cross = f_check8.c_path_crosscheck(cfg, results, tasks[0]["family_file"])
+    assert cross["passed"] and cross["mismatches"] == [] and cross["items"] > 0
+    summary = f_check8.summarize(results, cross, ["dev", "test", "train"])
+    assert summary["passed"], summary["reasons"]
+    assert summary["ages_exercised"] == [2, 90] and len(summary["load_combinations_exercised"]) == 4
+    assert summary["pairs"] == {"age": 8, "advert": 8, "actual": 8}
+    assert summary["negative_control"] == {"age_pairs": 8, "detected": 8}
+    assert summary["compared_exactly"] and summary["discrepancies"] == []
+    # The full builder entry point agrees, in worker processes, and never adds a twin.
+    full = f_check8.run_check8(cfg, rows, tensors, jobs=2)
+    assert full["passed"] and full["rows"] == 8
+    assert json.dumps(rows, sort_keys=True) == before
+    # With check 8 present and passing, check 8 passes among the ten.
+    checks = f_audit.leakage_checks(corpus[1], cfg, [], [], check8=full)
+    assert len(checks) == 10 and next(c for c in checks if c["id"] == 8)["status"] == "pass"
+
+
+def test_check8_fails_on_a_leaky_estimate_and_on_any_source_discrepancy(judgment_rows, monkeypatch):
+    """The deliberately leaky estimate (each candidate's true information age put back into the
+    no_fresh projection) must fail check 8; so must a stored row that is not the regenerated
+    native record."""
+    from oal.program import f_check8
+
+    _, _, _, tasks, results = judgment_rows
+    task = next(t for t in tasks if t["cell"].startswith("age90"))
+    real = f_check8.projection
+
+    def leaky(record_json, treatment):
+        if treatment == "no_fresh":
+            return f_check8.leaky_no_fresh(record_json)
+        return real(record_json, treatment)
+
+    monkeypatch.setattr(f_check8, "projection", leaky)
+    bad = f_check8.check_row(task)
+    assert any(p.startswith("age twin: no_fresh differs") for p in bad["problems"]), bad
+    summary = f_check8.summarize([bad, *results[1:]], {"passed": True}, ["dev", "test", "train"])
+    assert not summary["passed"] and "discrepancies" in summary["reasons"]
+    monkeypatch.setattr(f_check8, "projection", real)
+    for tamper, why in (
+        (lambda t: t["stored"].__setitem__("rule_action", t["stored"]["rule_action"] ^ 1), "r"),
+        (lambda t: t["stored"]["tensors"]["candidates"].__setitem__((0, 0), 99.0), "tensor"),
+        (lambda t: t["stored"]["local"].__setitem__("now", 1), "record"),
+    ):
+        t = json.loads(json.dumps({k: v for k, v in task.items() if k != "stored"}))
+        t["stored"] = {
+            "local": json.loads(json.dumps(task["stored"]["local"])),
+            "rule_action": task["stored"]["rule_action"],
+            "tensors": {k: v.copy() for k, v in task["stored"]["tensors"].items()},
+        }
+        tamper(t)
+        out = f_check8.check_row(t)
+        assert any(p.startswith("source:") and why in p for p in out["problems"]), out["problems"]
+
+
+def test_a_missing_vacuous_or_partial_check8_blocks_the_freeze(judgment_rows, corpus):
+    from oal.program import f_audit, f_check8
+
+    cfg, _, _, tasks, results = judgment_rows
+    ok = {"passed": True, "items": 1, "mismatches": []}
+    splits = ["dev", "test", "train"]
+    assert f_check8.summarize(results, ok, splits)["passed"]
+    cases = {
+        "vacuous": f_check8.summarize([], {"passed": False}, splits),
+        "both ages": f_check8.summarize(
+            [r for r in results if r["cell"].startswith("age90")], ok, splits
+        ),
+        "combination": f_check8.summarize(
+            [r for r in results if "adv_empty-act_empty" in r["cell"]], ok, splits
+        ),
+        "path": f_check8.summarize(results, {"passed": False}, splits),
+        "splits": f_check8.summarize(results, ok, [*splits, "holdout-hardware"]),
+    }
+    for why, summary in cases.items():
+        assert not summary["passed"] and any(why in r for r in summary["reasons"]), why
+        checks = f_audit.leakage_checks(corpus[1], cfg, [], [], check8=summary)
+        assert next(c for c in checks if c["id"] == 8)["status"] == "fail"
+    missing = f_audit.leakage_checks(corpus[1], cfg, [], [], check8=None)
+    c8 = next(c for c in missing if c["id"] == 8)
+    assert len(missing) == 10 and c8["status"] == "fail" and "missing" in json.dumps(c8)
+    # One shared projection: check 8 and Experiment C both call oal_policy::ablation::project.
+    import oal_engine
+
+    rec = tasks[0]["stored"]["local"]
+    assert f_check8.projection(json.dumps(rec), "no_fresh")[0] == oal_engine.project_record(
+        json.dumps(rec), "no_fresh"
+    )
+
+
+# ----- the sealed builder's released surfaces and the export reader (rulings A and C) ---------
+
+CLEAN_AT = "2026-12-15T00:00:00Z"
+
+
+def _evidence() -> dict:
+    """Fixture evidence: all ten checks and every probe pass (what the builder would hold)."""
+    names = {8: "check 8 fixture"}
+    return {
+        "checks": [
+            {"id": i, "name": names.get(i, f"check {i}"), "status": "pass", "detail": {"n": i}}
+            for i in range(1, 11)
+        ],
+        "regeneration": {
+            "passed": True,
+            "selected_barrier_probe": {
+                "swap_identical": True,
+                "salt0_identity": True,
+                "scenario_name_invariant": True,
+            },
+        },
+        "stochastic_probe": {"passed": True},
+    }
+
+
+def _bound_finalize(run, cfg, monkeypatch, tmp_path):
+    """Run the sealed builder over `run` with fixture evidence, a clean tree, a fixed clock and
+    a program freeze record that holds this build."""
+    from oal.program import f_audit
+    from oal.program import freeze as programfreeze
+
+    rec = tmp_path / "program-freeze.json"
+    if not rec.exists():
+        build = programfreeze.build_identity(F.oal_binary())
+        rec.write_text(json.dumps({"fingerprint": "f" * 64, "binaries_sha256": build}))
+    bound = {"freeze": str(rec), "fingerprint": "f" * 64, "mode": "dev", "frozen": False}
+    monkeypatch.setattr(programfreeze, "binding", lambda d: bound)
+    monkeypatch.setattr(f_audit, "_now", lambda: CLEAN_AT)
+    monkeypatch.setattr(f_audit, "_clock", lambda: 0.0)
+    monkeypatch.setattr(f_audit, "_git", lambda *a: "" if a[0] == "status" else "c" * 40)
+    return f_audit.finalize(run, cfg, _evidence())
+
+
+def _copy_run(corpus, dest: Path) -> Path:
+    import shutil
+
+    out = corpus[1]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(out, dest, ignore=shutil.ignore_patterns("x", "y", "assembly-*", "exports",
+                                                             "sealed", "audit"))  # fmt: skip
+    for p in [dest, *dest.rglob("*")]:
+        p.chmod(0o700 if p.is_dir() else 0o600)
+    # Fixture fill: every quota cell met, so both fixtures release the same pass bits.
+    sealed = json.loads((dest / F.RUN_SEALED).read_text())
+    sealed["shortfall"] = {k: v | {"missing": 0} for k, v in sealed["shortfall"].items()}
+    (dest / F.RUN_SEALED).write_text(json.dumps(sealed))
+    return dest
+
+
+def _mask(text: str) -> str:
+    import re
+
+    return re.sub(r"[0-9a-f]{64}", "<sha256>", text)
+
+
+def test_protected_counts_never_reach_a_released_surface(corpus, tmp_path, monkeypatch, capsys):
+    """Ruling C: two fixtures with different protected counts (B's test rows choose another
+    rule action, so its rule agreement, rule-out counts and baseline table differ) and identical
+    pass bits give byte-identical released surfaces once commitments and hashes (64 hex
+    digits) are masked: freeze.json, the console, the report, both assemblies, the rental
+    bundle and its lambda rehearsal manifest. The sealed documents differ."""
+    from oal.program import f_seal
+    from oal.program import report as rp
+
+    sys_path_lambda = F.REPO / "jobs" / "lambda"
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("lambda_freeze", sys_path_lambda / "freeze.py")
+    lfreeze = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lfreeze)
+
+    cfg = corpus[0]
+    runs = {}
+    for name in ("A", "B"):
+        run = _copy_run(corpus, tmp_path / name / "f" / "dev")
+        if name == "B":
+            rows = F.read_jsonl(run / "rows.jsonl")
+            changed = 0
+            for r in rows:
+                if r["fork"]["audit"]["split"] == "test":
+                    # Another rule choice, with the fork-v1 label recomputed for it, so the row
+                    # stays valid: rule agreement, rule-out and the baselines change.
+                    fork = r["fork"]
+                    menu = [c["id"] for c in r["local"]["candidates"]]
+                    fork["rule_action"] = next(m for m in menu if m != fork["rule_action"])
+                    tol = fork.get("tie_tolerance", SHARE_TIE_TOLERANCE)
+                    fork["label"] = fork_v1_label(fork["candidates"], tol, fork["rule_action"])
+                    r["target"] = fork["label"]["target"]
+                    assert validate_fork(fork, menu, r["target"]) == []
+                    changed += 1
+            assert changed
+            # And one test row fewer: the test row count differs too.
+            import numpy as np
+
+            drop = max(i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == "test")
+            with np.load(run / "tensors.npz") as z:
+                tens = {k: np.delete(z[k], drop, axis=0) for k in F.OBS}
+            np.savez_compressed(run / "tensors.npz", **tens)
+            del rows[drop]
+            F._write_jsonl(run / "rows.jsonl", rows)
+        capsys.readouterr()
+        released = _bound_finalize(run, cfg, monkeypatch, tmp_path)
+        console = capsys.readouterr().out
+        study = rp.FStudy("")
+        st = study.status(run)
+        (table,) = study.tables(run)
+        conf = tmp_path / name / "config.json"
+        conf.write_text((sys_path_lambda / "configs" / "qwen3.5-2b.json").read_text())
+        m = lfreeze.write(conf, run / "exports" / "qwen", tmp_path / name / "m.json",
+                          rehearsal=True, f_freeze=run / "freeze.json")  # fmt: skip
+        surfaces = {
+            "freeze.json": (run / "freeze.json").read_text(),
+            "console": console,
+            "report": json.dumps(
+                [
+                    st.state,
+                    st.reason,
+                    st.qualifiers,
+                    st.counts,
+                    table.html,
+                    table.caption,
+                    study.cost(run),
+                ]
+            ),
+            "lambda": json.dumps(
+                [
+                    m["f_freeze"]["summary"],
+                    m["f_freeze"]["problems"],
+                    {k: v for k, v in m["dataset"].items() if k != "path"},
+                ],
+                sort_keys=True,
+            ),
+            "parents.json": (run / "parents.json").read_text(),
+            "run.json": (run / "run.json").read_text(),
+        }
+        for rel in ("assembly-a", "assembly-b", "exports"):
+            for f in sorted((run / rel).rglob("*.json")):
+                surfaces[f.relative_to(run).as_posix()] = f.read_text()
+        assert released["sealed"]["commitment"] in surfaces["freeze.json"]
+        runs[name] = (run, surfaces, f_seal.read_sealed(run, released))
+    (_, sa, da), (_, sb, db) = runs["A"], runs["B"]
+    assert sorted(sa) == sorted(sb)
+    for key in sa:
+        assert _mask(sa[key]) == _mask(sb[key]), key
+    # The protected values do differ, under seal.
+    assert da["baselines"] != db["baselines"]
+    assert da["rental_gates"] != db["rental_gates"]
+    assert da["numeric_rows"]["test"] == db["numeric_rows"]["test"] + 1
+    assert da["dataset_statistics"] != db["dataset_statistics"]
+    # And the commitments differ (private nonces), so nothing is learned from them either.
+    fa = json.loads(sa["freeze.json"])["sealed"]["commitment"]
+    assert fa != json.loads(sb["freeze.json"])["sealed"]["commitment"]
+
+
+def test_the_export_reader_opens_only_verified_fitting_splits(corpus, tmp_path, monkeypatch):
+    """Ruling A: a fitting process reads train or dev only, and only from a freeze record of
+    the current schema with all ten checks, integrity, quotas, seal and build binding, with
+    every hash, quota and parent verified."""
+    import shutil
+
+    from oal.program import f_export
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    # The fixture corpus fills its own quotas (the real tiers are checked by the smoke run).
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+
+    def quotas(c, tier):
+        return {k: have.get(k, 0) for k in real_quotas(c, tier)}
+
+    monkeypatch.setattr(F, "quotas", quotas)
+    _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    build = f_export.current_build()
+    for split in ("train", "dev"):
+        ex = f_export.open_split(run, split, production=False, build=build)
+        assert (
+            ex.split == split
+            and ex.rows
+            and all(r["fork"]["audit"]["split"] == split for r in ex.rows)
+        )
+        assert len(ex.example_ids) == len(ex.rows) == len(ex.tensors["valid"])
+    for split in ("test", "holdout-hardware"):
+        with pytest.raises(f_export.ExportError, match="not exported"):
+            f_export.open_split(run, split, production=False, build=build)
+    with pytest.raises(f_export.ExportError, match="development corpus"):
+        f_export.open_split(run, "train", build=build)
+    # Nothing in the exports or the bundle holds a test or held-out row.
+    names = {p.name for p in (run / "exports").rglob("*")}
+    assert not any(n.startswith(("test", "holdout")) for n in names)
+
+    def refused(edit, why, split="train", b=build):
+        trial = tmp_path / f"trial-{len(list(tmp_path.glob('trial-*')))}"
+        shutil.copytree(run, trial)
+        edit(trial)
+        with pytest.raises(f_export.ExportError, match=why):
+            f_export.open_split(trial, split, production=False, build=b)
+
+    def freeze_edit(fn):
+        def edit(d):
+            doc = json.loads((d / "freeze.json").read_text())
+            fn(doc)
+            (d / "freeze.json").write_text(json.dumps(doc))
+
+        return edit
+
+    refused(freeze_edit(lambda d: d.update(schema="oal.f.freeze/2")), "older is refused")
+    refused(freeze_edit(lambda d: d["checks"]["leakage"]["8"].update(status="fail")), r"\[8\]")
+    refused(freeze_edit(lambda d: d["checks"]["leakage"].pop("8")), "all ten")
+    refused(freeze_edit(lambda d: d["checks"]["integrity"].update(regeneration=False)), "integrity")
+    refused(freeze_edit(lambda d: d["quotas_met"].update(all=False)), "quotas not met")
+    refused(freeze_edit(lambda d: d["sealed"].update(commitment=None)), "not sealed")
+    refused(freeze_edit(lambda d: d["git"].update(clean=False)), "dirty")
+    refused(freeze_edit(lambda d: d["program_freeze"].update(holds_this_build=False)), "build")
+    other = {"binaries_sha256": {"oal": "0" * 64}, "module_sha256": build["module_sha256"]}
+    refused(lambda d: None, "differs from the build", b=other)
+    refused(lambda d: None, "native module", b=build | {"module_sha256": "0" * 64})
+
+    def append(name):
+        def edit(d):
+            with open(d / "exports" / "train" / name, "a") as f:
+                f.write("\n")
+
+        return edit
+
+    refused(append("rows.jsonl"), "rows.jsonl differs")
+    refused(append("manifest.json"), "not the one the freeze record holds")
+
+    def parents(d):
+        doc = json.loads((d / "parents.json").read_text())
+        doc["splits"]["train"] = doc["splits"]["train"][1:]
+        (d / "parents.json").write_text(json.dumps(doc))
+
+    refused(parents, "sealed partition")
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: v + 1 for k, v in quotas(c, t).items()})
+    refused(lambda d: None, "quotas")
+
+
+def test_the_assembly_refuses_a_split_that_is_not_fs_assignment(corpus, tmp_path, monkeypatch):
+    """The unfinished point of the last review: nothing in F may follow an earlier partition.
+    A row whose stored split disagrees with F's whole-parent assignment refuses the assembly,
+    and check 1 compares with `assign`, not the bare split hash."""
+    from oal.program import f_audit
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    ledger = F.read_jsonl(run / "ledger.jsonl")
+    hw = [r for r in rows if r["stratum"] == "hardware"]
+    assert hw and all(r["fork"]["audit"]["split"] == "holdout-hardware" for r in hw)
+    # The hardware parents' bare hash split is an ordinary split: only `assign` is right.
+    assert any(split_of(r["parent"]) != "holdout-hardware" for r in hw)
+    checks = {c["id"]: c for c in f_audit.leakage_checks(run, cfg, rows, ledger)}
+    assert checks[1]["status"] == "pass"
+    moved = json.loads(json.dumps(rows))
+    victim = next(r for r in moved if r["fork"]["audit"]["split"] == "train")
+    victim["fork"]["audit"]["split"] = "dev"
+    checks = {c["id"]: c for c in f_audit.leakage_checks(run, cfg, moved, ledger)}
+    assert checks[1]["status"] == "fail"
+    F._write_jsonl(run / "rows.jsonl", moved)
+    with pytest.raises(RuntimeError, match="not F's assignment"):
+        F.assemble(run, run / "assembly-x", cfg)

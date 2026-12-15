@@ -256,8 +256,8 @@ def _c_fixture(d: Path, study_status: str, parents: int) -> dict:
         ),
         "policies": {"rstar_age": {"weighted_mean": 0.5, "uniform_mean": 0.5}},
         "contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "lower": 0.5, "upper": 1.5}},
-        "evidence_rule": {"c1_reading": FIXTURE},
-        "verdict": "no evidence for useful judgment (fixture)",
+        "exclusion_rule": {"c1_reading": FIXTURE},
+        "verdict": "five-point gain not excluded",
         "eval_rows_sha256": rp.sha256_file(d / "eval_rows.jsonl"),
         "projection": {
             "cpu_s_per_episode": 0.001,
@@ -291,7 +291,7 @@ def test_c_is_development_or_a_pilot_until_trained_on_the_frozen_f_corpus(tmp_pa
     assert "stale" in st.status(tmp_path / "eval").qualifiers
     _c_fixture(tmp_path / "eval", "scored", 1024)
     assert st.status(tmp_path / "eval").state == "complete"
-    assert st.claims(tmp_path / "eval")[0].outcome.startswith("no evidence")
+    assert st.claims(tmp_path / "eval")[0].outcome == "five-point gain not excluded"
 
 
 def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):
@@ -307,40 +307,45 @@ def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path
     assert st.state == "incomplete" and "stale" in st.qualifiers
 
 
-def test_f_development_freeze_shows_gate_values_and_is_development(tmp_path):
+def test_f_freeze_report_shows_pass_fail_only_and_is_development(tmp_path):
+    """Ruling C: the report shows pass or fail and the fixed threshold only, on every profile;
+    a gate value or a count in the record (here injected) never reaches the page, and an
+    unmet quota is named by its cell, never by how many rows are missing."""
     from oal.program import f_audit
 
     d = tmp_path / "f" / "dev"
     d.mkdir(parents=True)
     (d / "rows.jsonl").write_text(json.dumps({"evidence": FIXTURE}) + "\n")
     gates = {"test_decisive": {"min": 150, "pass": False, "value": 58}}
-    (d / "freeze.json").write_text(
-        json.dumps(
-            {
-                "schema": f_audit.FREEZE_SCHEMA,
-                "status": "development",
-                "profile": "development",
-                "tier": "smoke",
-                # The shape f_corpus writes (python/oal/program/f_corpus.py, by split/stratum).
-                "shortfall": {
-                    "train/A1": {"quota": 32, "accepted": 32, "missing": 0},
-                    "train/judgment": {"quota": 32, "accepted": 0, "missing": 32},
-                },
-                "rental": {
-                    "decision": "no-go",
-                    "corpus_gates": {"checks": gates, "pass": False},
-                    "conditions": {"production_status_frozen": False},
-                    "unverified": ["token fit"],
-                },
-            }
-        )
-    )
+    freeze = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "development",
+        "profile": "development",
+        "tier": "smoke",
+        "quotas_met": {"all": False, "cells": {"train/A1": True, "train/judgment": False}},
+        "shortfall": {"train/judgment": {"quota": 32, "accepted": 0, "missing": 32}},
+        "rental": {
+            "decision": "no-go",
+            "corpus_gates": {"checks": gates, "pass": False},
+            "conditions": {"production_status_frozen": False},
+            "unverified": ["token fit"],
+        },
+        "cost_measured": {"corpus_wall_s": 12.5, "audit_wall_s": 3.0},
+    }
+    (d / "freeze.json").write_text(json.dumps(freeze))
     s = rp.FStudy("")
     st = s.status(d)
     assert st.state == "development"
-    assert st.qualifiers == ("shortfall: train/judgment 32 of 32 missing",)
+    assert st.qualifiers == ("quota not met: train/judgment",)
+    assert st.counts == {}
     (t,) = s.tables(d)
-    assert "test_decisive" in t.html and "58" in t.html and "no-go" in t.caption
+    assert "test_decisive" in t.html and "150" in t.html and "no-go" in t.caption
+    assert "58" not in t.html and "32" not in t.html + " ".join(st.qualifiers)
+    assert s.cost(d)["seconds_per_unit"] == 12.5 and "decision" not in s.cost(d)["unit"]
+    # An older schema is no freeze at all.
+    (d / "freeze.json").write_text(json.dumps(freeze | {"schema": "oal.f.freeze/2"}))
+    st = s.status(d)
+    assert st.state == "incomplete" and "freeze/3" in st.reason and s.tables(d) == []
 
 
 # ---------------------------------------------------------------------------------------------
