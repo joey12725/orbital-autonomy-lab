@@ -332,6 +332,17 @@ fn secs_ms(ms: i64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// The seconds `secs_ms(ms)` parses back to as a TOML float, without the text: `ms` is exact
+/// in an `f64` up to 2^53, and one division then rounds the same as parsing the decimal.
+/// Beyond that `ms as f64` would round twice, so the decimal is parsed.
+fn secs_of_ms(ms: i64) -> f64 {
+    if ms.unsigned_abs() <= 1 << 53 {
+        ms as f64 / 1000.0
+    } else {
+        secs_ms(ms).parse().unwrap_or(f64::NAN)
+    }
+}
+
 /// `a / b` rounded up, for `a >= 0` and `b > 0`.
 fn ceil_div_i128(a: i128, b: i128) -> i128 {
     (a + b - 1) / b
@@ -1261,7 +1272,7 @@ fn policy_digest(default: &str, delay_ms: i64) -> Digest {
     let delay_s = if delay_ms == 0 {
         DelayJson::Zero(0)
     } else {
-        DelayJson::Secs(delay_ms as f64 / 1000.0)
+        DelayJson::Secs(secs_of_ms(delay_ms))
     };
     json_digest(&PolicyJson {
         cost_mw: 0,
@@ -1310,7 +1321,7 @@ pub(crate) fn service_of_ms(ms: i64) -> Result<ServiceRate, String> {
     if ms <= 0 {
         return Err("seconds_per_job must be positive".into());
     }
-    let f = ms as f64 / 1000.0;
+    let f = secs_of_ms(ms);
     Ok(ServiceRate {
         num: (f * 1e6).round() as u64,
         den: 1_000_000,
@@ -1327,6 +1338,14 @@ fn constraint_of(s: &str) -> Result<Constraint, String> {
 
 impl DrawnEpisode {
     fn build_scenario(&self) -> Result<Scenario, String> {
+        // The text path writes the relay store as a TOML integer, which a larger value does
+        // not fit: refuse it here too (the caller then reports the text path's reason).
+        if i64::try_from(self.relay_storage).is_err() {
+            return Err(format!(
+                "relay storage {} bytes is out of range",
+                self.relay_storage
+            ));
+        }
         let f = fleet(&self.fleet_name)?;
         let name = format!("{}/{}/{}", self.family, self.regime, self.seed);
         let mut sc = Scenario::new(&name, Time::secs(self.horizon));
@@ -1604,7 +1623,7 @@ impl DrawnEpisode {
             delay: if self.delay_ms == 0 {
                 Dur::ZERO
             } else {
-                Dur(((self.delay_ms as f64 / 1000.0) * 1e6).round() as i64)
+                Dur((secs_of_ms(self.delay_ms) * 1e6).round() as i64)
             },
             timeout: None,
             cost_mw: 0,
@@ -1633,7 +1652,7 @@ impl DrawnEpisode {
                     .map(|&(r, end_ms)| EclipseBlock {
                         nodes: vec![r.to_string()],
                         from_s: 0.0,
-                        to_s: end_ms as f64 / 1000.0,
+                        to_s: secs_of_ms(end_ms),
                         sunlit: 0.0,
                     })
                     .collect(),
@@ -1819,7 +1838,7 @@ impl DrawnEpisode {
                     .map(|&(r, end_ms)| EclipseJson {
                         from_s: 0.0,
                         nodes: [r],
-                        to_s: end_ms as f64 / 1000.0,
+                        to_s: secs_of_ms(end_ms),
                     })
                     .collect(),
                 initial_fraction: e.initial_fraction,
@@ -2019,7 +2038,7 @@ impl DrawnEpisode {
         }
 
         let mut pop_roles = Vec::with_capacity(8);
-        let far_spj = self.service_ms as f64 / 1000.0;
+        let far_spj = secs_of_ms(self.service_ms);
         for &(r, a) in &self.far {
             pop_roles.push(RoleJson::Far {
                 asset: a,
@@ -2038,7 +2057,7 @@ impl DrawnEpisode {
                 kind: "compute",
                 radio_mw: self.radio_mw,
                 role: r,
-                seconds_per_job: self.svc[r] as f64 / 1000.0,
+                seconds_per_job: secs_of_ms(self.svc[r]),
             });
         }
         pop_roles.push(RoleJson::Relay {
@@ -2265,11 +2284,10 @@ impl DrawnEpisode {
 /// Builds one episode directly without rendering or parsing TOML text. Returns `Rejected` with
 /// a reason when the drawn parameters cannot make a valid trial.
 pub fn generate_direct(fam: &Family, regime: &str, d: Draws) -> Result<DirectEpisode, Rejected> {
-    let reject = |reason: String| Rejected { reason };
-    let drawn = draw_episode(fam, regime, d)?;
+    let drawn = draw_episode(fam, regime, d.clone())?;
     let scenario = drawn
         .build_scenario()
-        .map_err(|e| reject(format!("resolve: {e}")))?;
+        .map_err(|e| text_refusal(fam, regime, d, e))?;
     let digests = drawn.build_digests();
     let exo = exogenous_digests(&scenario);
     let loaded = Loaded {
@@ -2303,11 +2321,22 @@ pub fn generate_direct(fam: &Family, regime: &str, d: Draws) -> Result<DirectEpi
 /// Builds only the validated [`Scenario`] directly, skipping manifest and exogenous digests
 /// (for uncut twins whose digests are never reported).
 pub fn generate_scenario(fam: &Family, regime: &str, d: Draws) -> Result<Scenario, Rejected> {
-    let reject = |reason: String| Rejected { reason };
-    let drawn = draw_episode(fam, regime, d)?;
+    let drawn = draw_episode(fam, regime, d.clone())?;
     drawn
         .build_scenario()
-        .map_err(|e| reject(format!("resolve: {e}")))
+        .map_err(|e| text_refusal(fam, regime, d, e))
+}
+
+/// The rejection for drawn parameters the direct build refuses: the text path's own reason,
+/// so a refusal reads exactly as it did through the manifest loader (the sweep records it).
+/// Refusals are rare, so building the text then costs nothing that matters.
+fn text_refusal(fam: &Family, regime: &str, d: Draws, direct: String) -> Rejected {
+    match generate(fam, regime, d) {
+        Err(r) => r,
+        Ok(_) => Rejected {
+            reason: format!("resolve: {direct}"),
+        },
+    }
 }
 
 /// Builds one episode through the TOML text path, including its parsed [`Manifest`]. Used when
@@ -2443,5 +2472,132 @@ mod tests {
         // A range outside the fleet is a rejection, not a panic.
         let bad = "hardware = \"fleet\"\nisland_asset_min = 900\nisland_asset_max = 1500\n";
         assert!(fam(bad).episode("r", 1_000_001).is_err());
+    }
+
+    /// Every parameter pushed to edge and invalid values: the direct and the text path agree
+    /// on acceptance, on the rejection reason (the sweep writes it into its rejected list) and
+    /// on the resolved scenario and digests. The development parents of the shipped families
+    /// never reach a rejection, so this is where the two paths' refusals are compared.
+    #[test]
+    fn direct_and_text_paths_agree_on_edge_parameters_and_refusals() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let strings = [
+            "",
+            "bogus",
+            "D",
+            "E",
+            "F",
+            "A",
+            "cut",
+            "uncut",
+            "impossible",
+            "relay",
+            "direct",
+            "fixed",
+            "fleet",
+            "fleet_stretched",
+            "modelled",
+            "unconstrained",
+            "eclipse_cut",
+            "holdout",
+            "on",
+            "quarter",
+            "start",
+            "spread",
+        ];
+        let ints = [
+            -1i64,
+            0,
+            1,
+            2,
+            3,
+            7,
+            999_999,
+            1_000_000,
+            1_000_000_000_000,
+            10_000_000_000_000,
+            i64::MAX,
+        ];
+        // Parameters that size a collection (jobs) take small counts only: the generator
+        // builds one entry per count, so a huge value would allocate without bound.
+        const SIZING: [&str; 5] = [
+            "jobs_min",
+            "jobs_max",
+            "far_jobs",
+            "stale_load_jobs",
+            "fresh_load_jobs",
+        ];
+        let counts = [-1i64, 0, 1, 2, 3, 7, 1_000];
+        let bases = [
+            "",
+            "hardware = \"fleet\"\npower = \"modelled\"\nthermal = \"modelled\"\nenergy = \"eclipse_cut\"\n",
+            "relay = \"relay\"\nrelay_staging = true\nderate = true\nstale_age_s = 30\n",
+        ];
+        let seeds = crate::families::seeds(Split::Dev, 2);
+        let (mut cases, mut rejected, mut panicked) = (0u32, 0u32, 0u32);
+        let mut reasons = std::collections::BTreeSet::new();
+        for base in bases {
+            let f = fam(base);
+            for (key, default) in PARAMS {
+                let mut values: Vec<Value> = Vec::new();
+                if *default == "true" || *default == "false" {
+                    values.extend([Value::Boolean(true), Value::Boolean(false)]);
+                } else if default.starts_with('"') {
+                    values.extend(strings.iter().map(|v| Value::String(v.to_string())));
+                } else if SIZING.contains(key) {
+                    values.extend(counts.iter().map(|v| Value::Integer(*v)));
+                    values.extend([Value::Float(0.5), Value::String("bogus".into())]);
+                } else {
+                    values.extend(ints.iter().map(|v| Value::Integer(*v)));
+                    values.extend([Value::Float(0.5), Value::String("bogus".into())]);
+                }
+                for v in values {
+                    for &seed in &seeds {
+                        let ov = [(*key, v.clone())];
+                        let d = catch_unwind(AssertUnwindSafe(|| {
+                            f.episode_direct_with("r", seed, &ov)
+                        }));
+                        let t = catch_unwind(AssertUnwindSafe(|| f.episode_with("r", seed, &ov)));
+                        let at = format!("[{}] {key} = {v} @ {seed}", base.trim());
+                        cases += 1;
+                        match (d, t) {
+                            (Err(_), Err(_)) => panicked += 1,
+                            (Ok(Ok(d)), Ok(Ok(t))) => {
+                                assert_eq!(d.loaded.scenario, t.loaded.scenario, "{at}");
+                                assert_eq!(d.loaded.digests, t.loaded.digests, "{at}");
+                                assert_eq!(d.exo, t.exo, "{at}");
+                                assert_eq!(d.roles, t.roles, "{at}");
+                                assert_eq!(d.draws, t.draws, "{at}");
+                                assert_eq!(
+                                    (d.cut, d.outage_s, d.jobs, d.success_floor_ppm),
+                                    (t.cut, t.outage_s, t.jobs, t.success_floor_ppm),
+                                    "{at}"
+                                );
+                            }
+                            (Ok(Err(d)), Ok(Err(t))) => {
+                                assert_eq!(d.reason, t.reason, "{at}");
+                                rejected += 1;
+                                reasons.insert(d.reason.split(':').next().unwrap().to_string());
+                            }
+                            (d, t) => {
+                                let say = |r: &std::thread::Result<Result<(), Rejected>>| match r {
+                                    Ok(Ok(())) => "accepted".to_string(),
+                                    Ok(Err(r)) => format!("rejected ({})", r.reason),
+                                    Err(_) => "panicked".to_string(),
+                                };
+                                let d = d.map(|r| r.map(|_| ()));
+                                let t = t.map(|r| r.map(|_| ()));
+                                panic!("{at}: direct {} but text {}", say(&d), say(&t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{cases} cases, {rejected} rejected ({} reasons), {panicked} panicked in both",
+            reasons.len()
+        );
+        assert!(rejected > 100, "{rejected} rejections");
     }
 }

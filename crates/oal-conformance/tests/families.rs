@@ -656,7 +656,14 @@ fn direct_and_text_episode_paths_match_over_500_dev_parents_of_every_family() {
                                     errs.push(format!("{at}: uncut scenario_with differs"));
                                 }
                             }
-                            (Err(_), Err(_)) => {}
+                            (Err(a), Err(b)) => {
+                                if a.reason != b.reason {
+                                    errs.push(format!(
+                                        "{at}: uncut rejection differs: {} vs {}",
+                                        a.reason, b.reason
+                                    ));
+                                }
+                            }
                             (a, b) => errs.push(format!(
                                 "{at}: uncut ok/err mismatch: {} vs {}",
                                 a.is_ok(),
@@ -675,7 +682,15 @@ fn direct_and_text_episode_paths_match_over_500_dev_parents_of_every_family() {
                         }
                     }
                 }
-                (Err(_), Err(_)) => {}
+                (Err(a), Err(b)) => {
+                    // The sweep writes the reason into its rejected list.
+                    if a.reason != b.reason {
+                        errs.push(format!(
+                            "{at}: rejection differs: direct={} text={}",
+                            a.reason, b.reason
+                        ));
+                    }
+                }
                 (a, b) => errs.push(format!(
                     "{at}: ok/err mismatch: direct={} text={}",
                     a.is_ok(),
