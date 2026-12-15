@@ -31,6 +31,11 @@
 # build ($OAL_RUNS/program/e/dev/) for periodic eligibility. Development output never carries a
 # confirmatory verdict.
 #
+# Eligibility mask (ruling F): a complete development run (all twelve arms on the eight
+# mission_dev parents) locks its per-contrast mask in e/dev/eligibility.json. eval refuses to
+# run any arm without a current lock of this commit's clean build, and refuses --arms other than
+# the tier recorded in e/eval/tier-lock.json (written once by run_all.sh, ruling E).
+#
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh.
 set -euo pipefail
@@ -61,6 +66,15 @@ esac
 
 echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
 program_build
+if [[ $PROGRAM_SPLIT == eval ]]; then
+    # Ruling E: the tier locked before the first arm is the only tier this run may take.
+    program_py -m oal.program.plan check-e-arms --lock "$PROGRAM_OUT/tier-lock.json" \
+        --arms "$arms" || exit 2
+    # Ruling F: the development eligibility mask is locked before any evaluation parent runs.
+    program_py -m oal.program.e_mission "$(dirname "$PROGRAM_OUT")/dev" --check-mask \
+        --binary "$PROGRAM_MISSION_BIN" --revision "$(git -C "$PROGRAM_ROOT" rev-parse HEAD)" ||
+        exit 2
+fi
 program_freeze
 # oal-mission reads experiments/program/frozen/rstar.json of this checkout (OAL_REPO, set by
 # common.sh; no path is compiled into the binary), and the scored run accepts only that path.
@@ -68,4 +82,9 @@ program_freeze
     --out "$PROGRAM_OUT" "${memory[@]+"${memory[@]}"}" "${extra[@]+"${extra[@]}"}"
 
 program_py -m oal.program.e_mission "$PROGRAM_OUT" "${analysis[@]+"${analysis[@]}"}"
+if [[ $PROGRAM_SPLIT == dev ]]; then
+    # Only the complete eight-parent, twelve-arm run can be locked; any other says why not.
+    program_py -m oal.program.e_mission "$PROGRAM_OUT" --lock-mask ||
+        echo "== the eligibility mask was not locked (see above)" >&2
+fi
 echo "== done: $PROGRAM_OUT/report.html" >&2

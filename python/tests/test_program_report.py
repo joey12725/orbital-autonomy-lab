@@ -580,6 +580,7 @@ def _e_runs(runs: Path, *, bind: bool = True) -> tuple[Path, Path]:
     if bind:
         _bind(runs, "e")
     _write(ev, _parents(EVAL, {"E1-nominal-1.25": 0.05}, split="eval"), _run("eval", EVAL))
+    em.lock_mask(dev)  # ruling F: the eligibility mask is locked before evaluation
     em.analyse(ev, dev=dev, resamples=500)
     return dev, ev
 
@@ -653,7 +654,7 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
     (root / "experiments/program").mkdir(parents=True)
     for x in "abe":
         (root / f"experiments/program/run_{x}.sh").write_text("")
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)["experiments"]
     assert plan["a"]["measured"]["cpu_s_per_unit"] == pytest.approx(3.6 * 8 / a_rows)
     assert plan["b"]["measured"]["cpu_s_per_unit"] == pytest.approx(0.004)
     assert plan["e"]["measured"]["cpu_s_per_unit"] == pytest.approx(30.0)  # E1 thread CPU
@@ -662,9 +663,10 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
         and plan["e"]["measured"]["cold_measured"]
     )
     assert plan["e"]["memory"]["peak_rss_gib_per_arm"] == pytest.approx(2400 / 1024, abs=0.01)
-    for x in "abe":
-        assert plan[x]["reason"].startswith("largest tier within its cap"), plan[x]
-    assert plan["e"]["tier"] != "omit" and plan["e"]["projected_minutes"] <= 45
+    for x in "abe":  # ruling G: the registered plan is the full allocation, uncapped
+        assert plan[x]["tier"] == pl.SPECS[x].tiers[0].name, plan[x]
+        assert plan[x]["reason"].startswith("registered full"), plan[x]
+        assert plan[x]["projected_minutes"] > 0, plan[x]
 
     cost = rp.EStudy("").cost(e)
     assert cost["peak_rss_mib"] == 2400.0 and cost["threads"] == 2
