@@ -25,6 +25,39 @@
 
 PROGRAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 PROGRAM_FROZEN=$PROGRAM_ROOT/experiments/program/frozen/rstar.json
+# The binaries and the native module read scenarios/ and experiments/ of this checkout,
+# resolved at run time (oal_scenario::repo_dir), never a path compiled into them.
+export OAL_REPO=$PROGRAM_ROOT
+
+# The one way the release binaries (oal, oal-mission, oal-judgment) and the native module
+# oal_engine are built, by program_build and program_native here and by check.sh: cargo (or
+# maturin) --release with RUSTFLAGS that remap the checkout, the target directory and the cargo
+# home to fixed names, and CFLAGS that do the same for the C and assembly a dependency's build
+# script compiles (blake3). A build's identity is the SHA-256 of its bytes (freeze.py BINARIES,
+# native_sha256), so it must not depend on where the checkout is: the same commit built in two
+# checkouts at different paths gives byte-identical binaries and extension (amendment 1 of
+# docs/amendments.md binds runs to the build). Any RUSTFLAGS or CFLAGS already set are
+# replaced, for the same reason. OAL_BUILD_SCHEME names this scheme in the freeze record; an evaluation freeze
+# refuses binaries built any other way.
+PROGRAM_BUILD_SCHEME=release-remapped/1
+program_cargo_env() {
+    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
+    local root target home from rust=() c=()
+    root=$(cd "$PROGRAM_ROOT" && pwd -P)
+    target=$(realpath -m "$CARGO_TARGET_DIR")
+    home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+    # rustc and gcc use the last prefix that matches, so the most specific comes last.
+    local -a map=("$home=/cargo")
+    [[ $PROGRAM_ROOT != "$root" ]] && map+=("$PROGRAM_ROOT=/oal")
+    map+=("$root=/oal" "$target=/target")
+    for from in "${map[@]}"; do
+        rust+=("--remap-path-prefix=$from")
+        c+=("-ffile-prefix-map=$from")
+    done
+    export RUSTFLAGS="${rust[*]}"
+    export CFLAGS="${c[*]}"
+    export OAL_BUILD_SCHEME=$PROGRAM_BUILD_SCHEME
+}
 
 # program_init LETTER EXTRA_SPLITS "$@": parses the common arguments and sets PROGRAM_SPLIT,
 # PROGRAM_WORKERS, PROGRAM_PARENTS (empty for all), PROGRAM_REST (array), PROGRAM_PY,
@@ -123,15 +156,17 @@ program_seeds() {
     echo "$s"
 }
 
-# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them when OAL_BIN is unset. A build is
-# identified by the SHA-256 of its binary (the freeze record holds it), so a held-out (eval) run
-# accepts a prebuilt OAL_BIN only when its binaries are the ones this clean tree builds: the
-# frozen binary is then known to come from the frozen commit.
+# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them (program_cargo_env) when OAL_BIN is unset.
+# A build is identified by the SHA-256 of its binary (the freeze record holds it), so a held-out
+# (eval) run accepts a prebuilt OAL_BIN only when its binaries are the ones this clean tree
+# builds: the frozen binary is then known to come from the frozen commit. That build does not
+# depend on the checkout's path, so a binary pinned in a committed frozen file matches it in
+# any fresh clone of the commit.
 program_build() {
     local given=${OAL_BIN:-}
     if [[ -z $given || $PROGRAM_SPLIT == eval ]]; then
         [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
-        export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
+        program_cargo_env
         (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins)
         OAL_BIN=$CARGO_TARGET_DIR/release/oal
     fi
@@ -162,6 +197,7 @@ program_native() {
     maturin=$(command -v maturin || true)
     [[ -n $maturin ]] || maturin=$(dirname "$PROGRAM_PY")/maturin
     [[ -x $maturin ]] || { echo "maturin not found (PATH or beside $PROGRAM_PY): cannot build oal_engine" >&2; exit 2; }
+    program_cargo_env
     wheels=$CARGO_TARGET_DIR/program-wheels.$$
     tmp=$CARGO_TARGET_DIR/program-pyext/tmp.$$
     rm -rf "$wheels" "$tmp"

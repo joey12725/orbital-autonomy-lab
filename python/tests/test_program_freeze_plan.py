@@ -459,3 +459,27 @@ def test_the_record_and_d_hash_the_same_native_extension():
     assert rec["sha256"] == fz.native_sha256(oal_engine.__file__)
     assert rec["sha256"] == pilot.module_fingerprint()["oal_engine_sha256"]
     assert rec["path"].endswith((".so", ".pyd"))
+
+
+def test_the_evaluation_freeze_refuses_binaries_not_built_path_independently(
+    tmp_path, native, monkeypatch
+):
+    """Program review F2: a build is identified by its binaries' SHA-256, which a path compiled
+    in would tie to the checkout. The record names how the binaries were built, and an
+    evaluation freeze refuses any build but program_build's (program_cargo_env)."""
+    root = _repo(tmp_path)
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for b in fz.BINARIES:
+        (bins / b).write_text(f"built {b}")
+    monkeypatch.delenv("OAL_BUILD_SCHEME", raising=False)
+    with pytest.raises(fz.FreezeError, match="path-independent"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    monkeypatch.setenv("OAL_BUILD_SCHEME", "a plain cargo build")
+    with pytest.raises(fz.FreezeError, match="path-independent"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    assert fz.build_record("dev", root=root, oal_bin=bins / "oal")["build_scheme"]
+    monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    assert rec["frozen"] and rec["build_scheme"] == fz.BUILD_SCHEME
+    assert set(rec["binaries_sha256"]) == set(fz.BINARIES)

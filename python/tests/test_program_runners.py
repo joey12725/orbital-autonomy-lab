@@ -177,6 +177,8 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "for b in oal oal-mission oal-judgment; do "
         'printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
         "done\n"
+        'printf "%s\\n%s\\n%s\\n" "$RUSTFLAGS" "$CFLAGS" "$OAL_BUILD_SCHEME" '
+        '> "$CARGO_TARGET_DIR/cargo-env"\n'
     )
     cargo.chmod(0o755)
     # A stand-in maturin: `build ... -o DIR` writes a wheel holding an oal_engine module that
@@ -262,3 +264,34 @@ def test_a_built_run_puts_this_trees_native_module_first(tmp_path):
     assert len(list((tmp_path / "target" / "program-pyext").iterdir())) == 1
     r = _build(tmp_path, "dev", other)
     assert r.returncode == 0 and r.stderr.strip().splitlines()[-1] == "PYTHONPATH=", r.stderr
+
+
+def test_the_binaries_are_built_the_one_path_independent_way(tmp_path):
+    """Program review F2: the build identity (the SHA-256 of oal, oal-mission, oal-judgment and
+    the native extension) must not depend on where the repository is checked out. The runners
+    build through program_cargo_env, which remaps the checkout, the target directory and the
+    cargo home; check.sh builds the same way, the freeze names the scheme, and CONTRIBUTING
+    says so. (Two clones at different paths built this way give byte-identical binaries and
+    extension; that is too slow for the gate and is checked by hand.)"""
+    from oal.program import freeze as fz
+
+    r = _build(tmp_path, "eval", None)
+    assert r.returncode == 0, r.stderr
+    rust, c, scheme = (tmp_path / "target" / "cargo-env").read_text().splitlines()
+    root = PROGRAM.parent.parent.resolve()
+    target = (tmp_path / "target").resolve()
+    for flags, opt in ((rust, "--remap-path-prefix="), (c, "-ffile-prefix-map=")):
+        assert f"{opt}{root}=/oal" in flags.split(), flags
+        assert f"{opt}{target}=/target" in flags.split(), flags
+        # rustc and gcc take the last matching prefix: the target directory (often inside the
+        # checkout) must come after the checkout.
+        assert flags.split().index(f"{opt}{target}=/target") == len(flags.split()) - 1
+    assert scheme == fz.BUILD_SCHEME
+    common = (PROGRAM / "common.sh").read_text()
+    assert f"PROGRAM_BUILD_SCHEME={fz.BUILD_SCHEME}" in common
+    assert "export OAL_REPO=$PROGRAM_ROOT" in common
+    check = (REPO / "check.sh").read_text()
+    first_cargo = check.index("cargo fmt -- --check")
+    assert check.index("program_cargo_env") < first_cargo
+    assert "source experiments/program/common.sh" in check
+    assert "program_cargo_env" in (REPO / "CONTRIBUTING.md").read_text()

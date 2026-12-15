@@ -1069,14 +1069,76 @@ fn build(
     Ok(sc)
 }
 
-/// The repository's `scenarios/` directory.
+/// The repository checkout whose `scenarios/` and `experiments/` files this process reads,
+/// found at run time so that no build path is compiled into a binary: a build is identified by
+/// the SHA-256 of its bytes, which must not depend on where the checkout is (docs/amendments.md,
+/// amendment 1). `OAL_REPO` when set (the experiment runners and the Python package set it to
+/// their own checkout); otherwise the nearest ancestor of the current directory, then of the
+/// running executable, that holds `scenarios/` beside a `Cargo.toml`; otherwise the current
+/// directory.
+pub fn repo_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    find_repo(
+        std::env::var_os("OAL_REPO"),
+        &[std::env::current_dir().ok(), exe_dir],
+    )
+}
+
+/// [`repo_dir`] given the `OAL_REPO` value and the directories to search up from.
+fn find_repo(given: Option<std::ffi::OsString>, starts: &[Option<PathBuf>]) -> PathBuf {
+    if let Some(d) = given.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    starts
+        .iter()
+        .flatten()
+        .find_map(|start| {
+            start
+                .ancestors()
+                .find(|d| d.join("Cargo.toml").is_file() && d.join("scenarios").is_dir())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The repository's `scenarios/` directory (of [`repo_dir`]).
 pub fn scenarios_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenarios")
+    repo_dir().join("scenarios")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checkout is found at run time: `OAL_REPO` first, then the nearest ancestor of each
+    /// start directory in turn that holds `scenarios/` beside a `Cargo.toml` (a crate directory
+    /// without `scenarios/` is passed over), then the current directory.
+    #[test]
+    fn the_checkout_is_found_at_run_time_not_compiled_in() {
+        let base = std::env::temp_dir().join(format!("oal-find-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let a = base.join("a");
+        let crate_dir = a.join("crates").join("x");
+        std::fs::create_dir_all(a.join("scenarios")).unwrap();
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(a.join("Cargo.toml"), "").unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "").unwrap();
+        let b = base.join("elsewhere").join("deeper");
+        std::fs::create_dir_all(&b).unwrap();
+        let some = |p: &Path| Some(p.to_path_buf());
+        assert_eq!(find_repo(None, &[some(&crate_dir.join("src"))]), a);
+        assert_eq!(find_repo(None, &[some(&b), some(&crate_dir)]), a);
+        assert_eq!(find_repo(None, &[some(&b), None]), PathBuf::from("."));
+        let given = Some(std::ffi::OsString::from("/given/checkout"));
+        assert_eq!(
+            find_repo(given, &[some(&crate_dir)]),
+            PathBuf::from("/given/checkout")
+        );
+        assert_eq!(find_repo(Some(Default::default()), &[some(&crate_dir)]), a);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn expressions_evaluate() {

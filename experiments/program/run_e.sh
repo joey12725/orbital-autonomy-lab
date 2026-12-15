@@ -62,8 +62,8 @@ esac
 echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
 program_build
 program_freeze
-# oal-mission reads experiments/program/frozen/rstar.json of its own source tree, and the
-# scored run accepts only that path.
+# oal-mission reads experiments/program/frozen/rstar.json of this checkout (OAL_REPO, set by
+# common.sh; no path is compiled into the binary), and the scored run accepts only that path.
 "$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms "$arms" --workers "$PROGRAM_WORKERS" \
     --out "$PROGRAM_OUT" "${memory[@]+"${memory[@]}"}" "${extra[@]+"${extra[@]}"}"
 

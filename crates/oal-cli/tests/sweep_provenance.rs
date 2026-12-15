@@ -19,9 +19,15 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 /// A one-family, one-regime, one-policy sweep of `seeds` into `dir`, run from `cwd` with
-/// `env` added.
+/// `env` added. The binary finds the checkout's scenarios at run time, through `OAL_REPO` as
+/// the program runners set it, since no build path is compiled into it; from a directory
+/// outside the checkout nothing else locates them.
 fn sweep(dir: &Path, seeds: &str, extra: &[&str], cwd: &Path, env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(bin());
+    c.env(
+        "OAL_REPO",
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+    );
     c.args([
         "sweep",
         "--family",

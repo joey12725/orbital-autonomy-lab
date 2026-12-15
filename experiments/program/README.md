@@ -53,6 +53,14 @@ Environment variables, the same for every runner:
   and the freeze record hashes) as a private wheel put first on `PYTHONPATH` (`program_native`;
   `maturin` from `PATH` or beside the interpreter). A development run given `OAL_BIN` uses the
   environment's `oal_engine` as it is; `eval` always builds both.
+  Both builds go through `program_cargo_env` (the same one `check.sh` uses): `--release` with
+  RUSTFLAGS and CFLAGS that remap the checkout, the target directory and the cargo home to
+  fixed names, and no path compiled into any binary (the binaries find `scenarios/` and
+  `experiments/` at run time, from `OAL_REPO`, which the runners and the `oal` Python package
+  set to their own checkout). The same commit then builds byte-identical binaries and native extension in any
+  checkout, so the SHA-256 pinned in a committed frozen file (C's `rstar_age.json`) matches a
+  fresh clone. The freeze record names the scheme (`build_scheme`); an evaluation freeze
+  refuses binaries built any other way.
 - `OAL_RUNS` moves the output root (default `runs/` of this checkout).
 - `OAL_ALLOW_DIRTY=1` lets `eval` run on a dirty tree. The run is then recorded as not frozen.
 

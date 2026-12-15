@@ -127,8 +127,10 @@ struct Opts {
     ledger: ArmLedger,
 }
 
+/// The checkout this run reads its configuration and frozen rule from, resolved at run time
+/// (`oal_scenario::repo_dir`; the runners set `OAL_REPO`), never a path compiled in.
 fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    oal_scenario::repo_dir()
 }
 
 fn parse_seeds(s: &str) -> Result<(Vec<u64>, String), String> {
