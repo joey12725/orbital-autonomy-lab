@@ -75,7 +75,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
 | `run_c.sh` | `judgment_dev`, `judgment_eval`; private demonstrations from `integration` (dev) or `demonstrations` (eval, `demo_seeds`) | `rstar_age_rows.jsonl` (dev), `demo_rows.jsonl`, `models/`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
-| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `audit/`, `assembly-a/`, `freeze.json`, `dryrun.json`, `wall.json` |
+| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json` |
 
 ## Experiment A (rule policies during a split)
 
@@ -311,9 +311,10 @@ Before it generates anything the evaluation run refuses:
 
 - a program freeze record (`program_freeze`, as for every runner) that is not an evaluation
   freeze, is not frozen, or does not hold this `oal-judgment`'s sha256;
-- an absent or unsealed Experiment F corpus: `runs/program/f/eval/freeze.json` must be the
-  production profile at status `frozen`, with the judgment stratum available, sealed
-  partitions and a clean tree (the run plan runs F before C);
+- an absent or unsealed Experiment F corpus: `runs/program/f/eval/freeze.json` must be schema
+  `oal.f.freeze/3`, the production profile at status `frozen`, with the judgment stratum
+  available, all ten leakage checks passed (check 8 included), a sealed commitment and a clean
+  tree (the run plan runs F before C);
 - a stale `rstar_age.json` (another R*, family digest or binary: rerun `dev` and commit).
 
 Both modes read R* from `frozen/rstar.json` without a default, pass it to `oal-judgment` as
@@ -374,9 +375,11 @@ still pending at the cut start and less jobs released exactly at the cut end
 shared by the numerical ranker and the Qwen fine-tune, then runs the exact-resume dry run on its
 rows. It is the CPU go/no-go gate for the GPU rental (`jobs/README.md`, "Go/no-go checklist").
 Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
-[`docs/amendments-experiment-f.md`](../../docs/amendments-experiment-f.md). Code:
-`python/oal/program/f_corpus.py` (generation and assembly),
-`f_audit.py` (leakage checks, regeneration, statistics, freeze, rental conditions), `f_score.py`
+[`docs/amendments-experiment-f.md`](../../docs/amendments-experiment-f.md) and rulings A to C
+of [`docs/amendments-before-freeze.md`](../../docs/amendments-before-freeze.md). Code:
+`python/oal/program/f_corpus.py` (generation and assembly), `f_audit.py` (leakage checks,
+regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `f_seal.py`
+(sealing, model lock, unsealing), `f_export.py` (split exports and their reader), `f_score.py`
 (baselines and answer scoring), `python/oal/ranker/demonstrations.py` (the teacher).
 
 - `dev` uses the `integration` namespace and the development profile, so its freeze is always
@@ -402,14 +405,16 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
   equal probability. Both are independent keyed draws (`oal.f.regime/2`).
 - Loss weight 3.0 on decisive training rows (at least one valid action outside O), 1.0 otherwise.
   The ranker is unweighted.
-- `python -m oal.program.f_score baselines DIR` gives the four baselines (majority type, always
-  `run_local`, r, exact uniform expectation): strict, set, share regret and receipt regret, on
-  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME --seeds S1,S2,S3` scores a
-  model with parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best
-  baseline. Answers are keyed by example ID and training seed; an absent (row, seed) answer is a
-  missing primary prediction and withholds the verdict. On a production corpus both subcommands
-  print the sealed table, so both refuse without `--unseal`, which is logged in
-  `sealed/unsealed.jsonl`.
+- `python -m oal.program.f_score baselines DIR --unseal` gives the four baselines (majority
+  type, always `run_local`, r, exact uniform expectation): strict, set, share regret and receipt
+  regret, on all, decisive and rule-out rows. `score DIR ANSWERS --model NAME --unseal` scores a
+  locked contender with parent-clustered bootstrap intervals (50,000 draws, seed 20261214)
+  against the best baseline. Both show sealed values, so on every profile both need `--unseal`,
+  the model lock and a logged unsealing (below). Answers are keyed by example ID and training
+  seed; the seed set is the one the lock declares (`--seeds`, if given, must equal it); an
+  answer for an unknown example, under an undeclared seed or twice for one (example, seed) is
+  refused before unsealing; an absent or invalid (example, seed) answer is a miss and withholds
+  the verdict.
 - The hardware holdout family is `scenarios/families/prereg-f/f-hardware.toml` on the
   `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training).
 - The judgment stratum is Experiment C's construction: `oal-judgment manifest` builds each
@@ -420,12 +425,114 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
   and gives r; the forks continue with R*. F refuses an `oal-judgment` that does not accept the
   frozen R* (`oal-judgment identity`).
 
+### The sealed builder, schema `oal.f.freeze/3` (rulings A to C of the decisions before the freeze)
+
+`f_corpus audit` (`f_audit.audit_and_freeze`, then `f_audit.finalize`) is the sealed builder.
+
+- **Check 8** (`python/oal/program/f_check8.py`, scheme `oal.f.check8/1`) runs on every accepted
+  judgment row of every split. For each row it regenerates the manifest of the row's cell and of
+  three twins on the same parent: the age twin (the other information age, same advertised
+  content), the advert twin (the other advertised load, same age and actual load) and the
+  actual-load twin (the other hidden load). Each is run to the focal decision on the native
+  engine, which gives the record, the tensors and the age rule's choices. The source must be the
+  stored row byte for byte. The projection is `oal_policy::ablation::project`, the one function
+  Experiment C uses, exposed as `oal_engine.project_record`. The checks are:
+  - the age pair registers in the full view, and its `no_fresh` and `no_msgs` projections are
+    identical;
+  - the advert pair's `no_msgs` projections are identical;
+  - the actual-load pair's full focal records are identical;
+  - the projection keeps the physical menu and cuts history at the decision instant;
+  - the projected fallback choices are equal.
+
+  Compared exactly: the projected record JSON (dates, advertised content, own state, job,
+  attempts, forecasts, history and its length, menu order, estimates, assigned delay), the
+  tensor blocks with padding rows, the valid mask, and the projected fallback choice. Rendered
+  fields are not compared, because the Qwen renderer reads full records only.
+
+  A deliberately leaky estimate (each candidate's true information age put back into `no_fresh`)
+  must be caught on every age pair. `oal-judgment rows` (C's own writer) must reproduce the
+  treatment tensors and the ablated choices.
+
+  Check 8 passes only if all of these hold:
+  - there is at least one row;
+  - no discrepancy was found;
+  - the accepted rows cover both ages and all four advertised/actual combinations;
+  - the negative control was caught on every age pair;
+  - C's path agrees;
+  - there is a judgment row in train, dev and test.
+
+  A missing, vacuous or partial check 8 fails, which blocks the freeze. Twins are never added to
+  the corpus. Pair counts, hashes and discrepancies are archived under seal.
+- **Released versus sealed.** `freeze.json` (schema `oal.f.freeze/3`,
+  `experiments/program/f_freeze.schema.json`) releases:
+  - pass or fail for every leakage check, integrity check and rental gate (with its fixed
+    threshold);
+  - `quotas_met` by cell;
+  - non-outcome provenance (configuration, rules, teacher, sampler, native build, renderer,
+    input and output hashes);
+  - the exports' hashes;
+  - the planned contenders of the model lock;
+  - wall time;
+  - the commitment `SHA-256("oal.f.commit/1" 0 nonce 0 canonical(sealed))`.
+
+  Everything else is in `sealed/sealed.json` under a private 32-byte nonce (`sealed/nonce`):
+  - row and parent counts by split, shortfalls, stop measurements, rejection counts;
+  - label statistics, rental-gate values, the baseline table;
+  - the leakage, regeneration and check 8 details;
+  - the held-out parent lists.
+
+  The same holds for the console, `run.json` (`run_sealed.json` is sealed), both assemblies
+  (`report.json` counts the train and dev splits only), the report (`FStudy`: pass, fail and
+  thresholds; an older schema counts as no freeze) and the rental manifest. Raw rows, ledger,
+  tensors, assemblies, exports and sealed files are owner-only. `python -m oal.program.f_seal
+  verify RUN` checks the commitment.
+- **Exports** (`python/oal/program/f_export.py`, schema `oal.f.export/1`) are what Experiment C
+  and the rental fit on. `RUN/exports/train/` and `RUN/exports/dev/` each hold:
+  - `rows.jsonl`: the split's corpus rows in corpus order;
+  - `tensors.npz`: `self_job`, `peers`, `history`, `candidates`, `valid`, where row i is line i;
+  - `numeric.npz`: the `DemoDataset` companion;
+  - `manifest.json`: split; corpus protocol, profile, tier, config and rows hashes; row count;
+    rows by stratum; the tier's quota; parents; example IDs in order; file hashes (the npz
+    files by `f_corpus.arrays_sha256`).
+
+  `freeze.json` holds each manifest's SHA-256 under `exports.<split>`. `RUN/exports/qwen/` is
+  the rental bundle: `train.jsonl`, `dev.jsonl`, an empty `rejections.jsonl` and `report.json`
+  with row counts only. No test or holdout file exists in any export. `parents.json` releases
+  the train and dev parents only.
+
+  `f_export.open_split(RUN, "train"|"dev", production=True)` is the reader. It refuses any other
+  split. It verifies that the freeze record is schema /3, production, tier full and frozen, with
+  all ten checks passed, every integrity check passed, quotas met, every stratum available, a
+  clean tree and a sealed commitment. It also checks the build binding (the program freeze held
+  these binaries under an evaluation freeze, and the caller runs the same binaries and native
+  module), the manifest and file hashes, the per-stratum quotas, the parents against
+  `f_corpus.assign` and `parents.json`, and the seed registry's other namespaces.
+  `production=False` accepts a development rehearsal and nothing else changes.
+- **Model lock and unsealing** (`python/oal/program/f_seal.py`). `python -m oal.program.f_seal
+  lock RUN CONTENDERS.json` writes `RUN/model_lock.json` (`oal.f.model_lock/1`), once. It binds
+  the freeze record's SHA-256 and the commitment. Every contender planned in `[model_lock]` of
+  `f_corpus.toml` (`c_ranker`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`) is either locked or
+  withdrawn:
+  - locked: checkpoints, preprocessing, thresholds, decoding and scoring choices, and a
+    declared seed set;
+  - withdrawn: irrevocably, with a reason.
+
+  C's lock alone opens nothing. Unsealing (`f_score` for both scoring and baseline display)
+  refuses an older schema, an incomplete or foreign lock, a lock that differs from the first
+  unsealing's, and an unlocked model. It verifies the commitment and appends to
+  `sealed/unsealed.jsonl` before showing anything.
+- **Rental.** `jobs/lambda/freeze.py` reads `RUN/exports/qwen` and `RUN/freeze.json` (schema
+  /3). It needs all ten checks, integrity, quotas and the commitment on top of the earlier
+  conditions. It refuses any directory holding a test or holdout file, rehearsal or not, and so
+  do the preflight item "dataset holds no sealed split" and `launch.sh`, before anything is
+  armed.
+
 Implementation departures W1-W12 (deviation entries 58-69) and their status:
 
 | W | Entry | Now |
 | --- | --- | --- |
 | W1 | 58 | Restated: the families and R* come from the engine. R* is read from `frozen/rstar.json` with no default. The production corpus is refrozen on the final revision. |
-| W2 | 59 | Partly fixed: the hardware holdout and the judgment stratum are built. Check 8 (a freshness-redacted view) is still not applicable, so even a production corpus stays at `development` (ruling 6). |
+| W2 | 59 | Fixed: the hardware holdout and the judgment stratum are built, and check 8 runs on paired native records under ruling B. A missing, vacuous or failing check 8 blocks the freeze. |
 | W3 | 60 | Kept: development uses integration seeds; `eval` uses the `demonstrations` stream. |
 | W4 | 61 | Kept: salts exactly [1,2,3,4]; salt 0 is tested separately as the identity (`test_f_g4.py`). |
 | W5 | 62 | Kept (entry 62, A†): island roles D/E/F with at least two valid actions; judgment focal only. |
