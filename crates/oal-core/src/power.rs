@@ -230,7 +230,12 @@ impl Power {
 
     /// Converts store units to microjoules, rounding toward zero.
     pub fn to_uj(&self, su: i128) -> i128 {
-        su / (1_000_000_000 * self.eta_d())
+        let denom = 1_000_000_000u128 * self.params.discharge_eff_ppm as u128;
+        if su >= 0 {
+            (su as u128 / denom) as i128
+        } else {
+            -((su.unsigned_abs() / denom) as i128)
+        }
     }
 
     /// Sets the constant inputs of the next segment. Settle first.
@@ -293,20 +298,40 @@ impl Power {
         }
         // A protective level passed strictly inside the segment while its latch was clear
         // means the crossing event was scheduled late.
-        let p = self.threshold(self.params.payload_reserve_ppm);
-        if self.params.payload_reserve_ppm > 0 && !self.payload.on && e < p {
+        if self.params.payload_reserve_ppm > 0
+            && !self.payload.on
+            && e < self.threshold(self.params.payload_reserve_ppm)
+        {
             self.late += 1;
         }
-        let b = self.threshold(self.params.bus_reserve_ppm);
-        if self.params.bus_reserve_ppm > 0 && !self.bus.on && e < b {
+        if self.params.bus_reserve_ppm > 0
+            && !self.bus.on
+            && e < self.threshold(self.params.bus_reserve_ppm)
+        {
             self.late += 1;
         }
         self.stored = e;
     }
 
+    /// Store units per ppm of capacity (`cap / MEGA`).
+    ///
+    /// `configure` sets `cap = capacity_uj * 1_000_000_000 * eta_d`, an exact multiple of `MEGA`,
+    /// so threshold multiplication and `soc_ppm_at` cancel the factor of `MEGA` identically.
+    #[inline]
+    fn cap_per_ppm(&self) -> i128 {
+        if self.active {
+            self.params.capacity_uj as i128 * 1_000 * self.eta_d()
+        } else {
+            0
+        }
+    }
+
     /// A level in store units, `ppm` of capacity rounded up.
+    #[inline]
     pub fn threshold(&self, ppm: u32) -> i128 {
-        (self.cap * ppm as i128 + MEGA - 1) / MEGA
+        let exact = self.cap_per_ppm() * ppm as i128;
+        debug_assert_eq!(exact, (self.cap * ppm as i128 + MEGA - 1) / MEGA);
+        exact
     }
 
     /// The level a latch over `reserve_ppm` must reach to leave: `reserve + margin`, and above
@@ -360,15 +385,26 @@ impl Power {
     }
 
     /// Microseconds until a falling store reaches `t`, rounded down (protective).
-    fn fall_time(&self, t: i128) -> Option<i128> {
-        let r = self.rate();
-        (r < 0).then(|| ((self.stored - t).max(0)) / -r)
+    #[inline]
+    fn fall_time_at(&self, t: i128, r: i128) -> i128 {
+        if self.stored <= t {
+            0
+        } else {
+            ((self.stored - t) as u128 / (-r) as u128) as i128
+        }
     }
 
     /// Microseconds until a rising store reaches `t`, rounded up (beneficial).
-    fn rise_time(&self, t: i128) -> Option<i128> {
-        let r = self.rate();
-        (r > 0 && t <= self.cap).then(|| ((t - self.stored).max(0) + r - 1) / r)
+    #[inline]
+    fn rise_time_at(&self, t: i128, r: i128) -> Option<i128> {
+        if r <= 0 || t > self.cap {
+            return None;
+        }
+        if self.stored >= t {
+            Some(0)
+        } else {
+            Some(((t - self.stored) as u128).div_ceil(r as u128) as i128)
+        }
     }
 
     /// The next instant at which a latch may change with the inputs unchanged.
@@ -376,49 +412,71 @@ impl Power {
         if !self.active {
             return None;
         }
+        let r = self.rate();
         let mut best: Option<i128> = None;
-        let mut take = |d: Option<i128>| {
-            if let Some(d) = d {
-                best = Some(best.map_or(d, |b: i128| b.min(d)));
-            }
+        let mut take = |d: i128| {
+            best = Some(best.map_or(d, |b: i128| b.min(d)));
+        };
+        // `fall_time_at(t, r)` is monotonically non-increasing in `t`, so the earliest falling
+        // crossing across all active targets is achieved at the highest target `t` (one division).
+        let mut fall_target: Option<i128> = None;
+        let mut note_fall = |t: i128| {
+            fall_target = Some(fall_target.map_or(t, |cur: i128| cur.max(t)));
         };
         let p = &self.params;
-        if !self.payload.on && p.payload_reserve_ppm > 0 {
-            take(self.fall_time(self.threshold(p.payload_reserve_ppm)));
+        if r < 0 {
+            if !self.payload.on && p.payload_reserve_ppm > 0 {
+                note_fall(self.threshold(p.payload_reserve_ppm));
+            }
+            if !self.bus.on && p.bus_reserve_ppm > 0 {
+                note_fall(self.threshold(p.bus_reserve_ppm));
+            }
+            if !self.empty && self.stored > 0 {
+                note_fall(0);
+            }
         }
-        if !self.bus.on && p.bus_reserve_ppm > 0 {
-            take(self.fall_time(self.threshold(p.bus_reserve_ppm)));
-        }
-        if !self.empty && self.stored > 0 {
-            take(self.fall_time(0));
-        }
-        for (l, exit) in [
-            (&self.payload, self.payload_exit()),
-            (&self.bus, self.bus_exit()),
-        ] {
+        for which in [DWELL_PAYLOAD, DWELL_BUS] {
+            let l = match which {
+                DWELL_PAYLOAD => &self.payload,
+                _ => &self.bus,
+            };
             if !l.on {
                 continue;
             }
             if l.dwell_until.is_some() {
-                take(self.fall_time(exit));
+                if r < 0 {
+                    let exit = match which {
+                        DWELL_PAYLOAD => self.payload_exit(),
+                        _ => self.bus_exit(),
+                    };
+                    note_fall(exit);
+                }
             } else {
-                let d = if self.falls_below(exit) {
-                    self.rise_time(exit)
+                let exit = match which {
+                    DWELL_PAYLOAD => self.payload_exit(),
+                    _ => self.bus_exit(),
+                };
+                let falls = self.stored < exit || (r < 0 && self.stored + r < exit);
+                let d = if falls {
+                    self.rise_time_at(exit, r)
                 } else {
                     Some(0)
                 };
                 // An exit refused in the instant of entry waits one microsecond.
-                take(d.map(|d| {
-                    if d == 0 && l.changed == Some(now) {
+                if let Some(d) = d {
+                    take(if d == 0 && l.changed == Some(now) {
                         1
                     } else {
                         d
-                    }
-                }));
+                    });
+                }
             }
         }
+        if let Some(t) = fall_target {
+            take(self.fall_time_at(t, r));
+        }
         if self.recheck {
-            take(Some(1));
+            take(1);
         }
         let d = best?;
         let d = i64::try_from(d).unwrap_or(i64::MAX);
@@ -430,7 +488,10 @@ impl Power {
         if !self.active {
             return None;
         }
-        Some((self.stored_at(now) * MEGA / self.cap) as u32)
+        let s = self.stored_at(now);
+        let soc = (s as u128 / self.cap_per_ppm() as u128) as u32;
+        debug_assert_eq!(soc, (s * MEGA / self.cap) as u32);
+        Some(soc)
     }
 
     /// State of charge at the last settle, ppm, when sensed.
@@ -508,13 +569,17 @@ impl Kernel {
         // Dwells and exits.
         for which in [DWELL_PAYLOAD, DWELL_BUS] {
             let p = &self.w.nodes[n].power;
-            let (l, exit) = match which {
-                DWELL_PAYLOAD => (p.payload, p.payload_exit()),
-                _ => (p.bus, p.bus_exit()),
+            let l = match which {
+                DWELL_PAYLOAD => p.payload,
+                _ => p.bus,
             };
             if !l.on {
                 continue;
             }
+            let exit = match which {
+                DWELL_PAYLOAD => p.payload_exit(),
+                _ => p.bus_exit(),
+            };
             let dwell = p.params.dwell;
             let mut next = l;
             let mut leave = false;
