@@ -232,19 +232,18 @@ fn diagnostic_retention_scores_a_retransmitted_result_as_the_full_ledger_does() 
         serde_json::to_string(&lean).unwrap()
     );
     assert!(full.value_staged > 0, "{full:?}");
-    for dropped in [RecordKind::ResultRetransmitted] {
-        let kinds: BTreeSet<RecordKind> = DIAGNOSTIC_KINDS
-            .iter()
-            .copied()
-            .filter(|k| *k != dropped)
-            .collect();
-        let (short, _) = run(&sc, 7, Some(Retention::Kinds(kinds)), |_| run_local());
-        assert_ne!(
-            serde_json::to_string(&full).unwrap(),
-            serde_json::to_string(&short).unwrap(),
-            "without {dropped:?} the fixture would not show the kind is read"
-        );
-    }
+    let dropped = RecordKind::ResultRetransmitted;
+    let kinds: BTreeSet<RecordKind> = DIAGNOSTIC_KINDS
+        .iter()
+        .copied()
+        .filter(|k| *k != dropped)
+        .collect();
+    let (short, _) = run(&sc, 7, Some(Retention::Kinds(kinds)), |_| run_local());
+    assert_ne!(
+        serde_json::to_string(&full).unwrap(),
+        serde_json::to_string(&short).unwrap(),
+        "without {dropped:?} the fixture would not show the kind is read"
+    );
 }
 
 /// Every split family and regime, under every rule, on development parents, plus the
