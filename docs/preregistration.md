@@ -1366,5 +1366,7 @@ results were seen.
 
 Entries 1 to 57, with the rulings and amendments behind them, are recorded in
 [amendments.md](amendments.md). Entries 58 to 75 cover Experiment F and are
-recorded in [amendments-experiment-f.md](amendments-experiment-f.md). All were
-written on 14 December 2026, before any held-out seed was run.
+recorded in [amendments-experiment-f.md](amendments-experiment-f.md). Those were
+written on 14 December 2026. Entries 76 to 104, rulings A to J and the freeze
+checklist are in [amendments-before-freeze.md](amendments-before-freeze.md),
+written on 15 December 2026. All precede every held-out seed.
