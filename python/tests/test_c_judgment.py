@@ -491,7 +491,8 @@ def _f_freeze(**over) -> dict:
         "status": "frozen",
         "reasons": [],
         "strata": {"judgment": {"available": True}},
-        "hashes": {"baselines_sealed": {"sha256": "ab" * 32}},
+        "sealed": {"commitment": "ab" * 32},
+        "checks": {"leakage": {str(i): {"status": "pass"} for i in range(1, 11)}},
         "git": {"revision": "c" * 40, "clean": True},
     }
     for k, v in over.items():
@@ -506,9 +507,21 @@ def _f_freeze(**over) -> dict:
         ({"status": "development"}, "not frozen"),
         ({"status": "not_frozen", "reasons": ["a leakage check failed"]}, "leakage"),
         ({"strata": {"judgment": {"available": False}}}, "no judgment stratum"),
-        ({"hashes": {}}, "not sealed"),
+        ({"sealed": {}}, "not sealed"),
         ({"git": {"clean": False}}, "dirty"),
         ({"schema": "oal.f.freeze/1"}, "schema"),
+        ({"schema": "oal.f.freeze/2"}, "schema"),
+        ({"checks": {"leakage": {str(i): {"status": "pass"} for i in range(1, 10)}}}, "ten"),
+        (
+            {
+                "checks": {
+                    "leakage": {
+                        str(i): {"status": "pass" if i != 8 else "fail"} for i in range(1, 11)
+                    }
+                }
+            },
+            "check 8",
+        ),
     ],
 )
 def test_the_held_out_run_needs_fs_sealed_production_corpus(over, why):
@@ -551,7 +564,7 @@ def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path):
     )
     with pytest.raises(SystemExit, match="development corpus"):
         c.main([*base, "--f-corpus", str(f)])
-    (f / "freeze.json").write_text(json.dumps(_f_freeze(hashes={})))
+    (f / "freeze.json").write_text(json.dumps(_f_freeze(sealed={})))
     with pytest.raises(SystemExit, match="not sealed"):
         c.main([*base, "--f-corpus", str(f)])
     # Another build's record is refused first.

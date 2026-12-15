@@ -14,7 +14,7 @@ import pytest
 from qwen_helpers import LAMBDA_DIR, REHEARSAL_HOST_ENV, demo_row, lambda_module
 
 from oal.qwen.canonical import canonical_sha256
-from oal.qwen.dataset import build, write
+from oal.qwen.dataset import build, fitting_only, write
 
 freeze = lambda_module("freeze")
 budget = lambda_module("budget")
@@ -25,7 +25,7 @@ KEY = "preflight-key-not-a-secret"
 @pytest.fixture
 def frozen(tmp_path):
     rows = [demo_row(f"p{i}", 0) for i in range(12)]
-    write(build(list(enumerate(rows, 1)), max_length=10_000), tmp_path / "data")
+    write(fitting_only(build(list(enumerate(rows, 1)), max_length=10_000)), tmp_path / "data")
     cfg = json.loads((LAMBDA_DIR / "configs" / "qwen3.5-2b.json").read_text())
     (tmp_path / "config.json").write_text(json.dumps(cfg, indent=2))
     manifest = tmp_path / "manifest.json"
@@ -270,11 +270,19 @@ def f_freeze_record(data, **over) -> dict:
         "tier": "full",
         "status": "frozen",
         "git": {"revision": "1" * 40, "clean": True},
-        "hashes": {
-            "dataset_sha256": report["dataset_sha256"],
-            "split_sha256": report["split_sha256"],
-            "qwen_files": report["files"],
+        "exports": {
+            "qwen": {
+                "dataset_sha256": report["dataset_sha256"],
+                "split_sha256": report["split_sha256"],
+                "files": report["files"],
+            }
         },
+        "checks": {
+            "leakage": {str(i): {"name": f"check {i}", "status": "pass"} for i in range(1, 11)},
+            "integrity": {"regeneration": True, "double_assembly": True, "stop_conditions": True},
+        },
+        "quotas_met": {"all": True, "cells": {"train/A1": True}},
+        "sealed": {"path": "sealed/sealed.json", "commitment": "c" * 64},
         "rental": {
             "conditions": {k: True for k in freeze.F_RENTAL_CONDITIONS},
             "corpus_gates": {"pass": True, "checks": {}},
@@ -317,13 +325,20 @@ DEFECTS = {
     "not frozen": {"status": "not_frozen"},
     "development status": {"status": "development"},
     "older schema": {"schema": "oal.f.freeze/1"},
+    "schema /2": {"schema": "oal.f.freeze/2"},
+    "check 8 failed": {"checks.leakage.8.status": "fail"},
+    "check 8 missing": {"checks.leakage": {str(i): {"status": "pass"} for i in range(1, 10)}},
+    "an integrity check": {"checks.integrity.double_assembly": False},
+    "no integrity record": {"checks.integrity": {}},
+    "quotas not met": {"quotas_met.all": False},
+    "no sealed commitment": {"sealed.commitment": None},
     "dirty tree": {"git.clean": False},
     "a leakage check": {"rental.conditions.all_ten_leakage_checks_pass": False},
     "a condition absent": {"rental.conditions": {"corpus_gates_pass": True}},
     "corpus gates": {"rental.corpus_gates.pass": False},
-    "other dataset": {"hashes.dataset_sha256": "f" * 64},
-    "other split": {"hashes.split_sha256": "f" * 64},
-    "other files": {"hashes.qwen_files": {}},
+    "other dataset": {"exports.qwen.dataset_sha256": "f" * 64},
+    "other split": {"exports.qwen.split_sha256": "f" * 64},
+    "other files": {"exports.qwen.files": {}},
 }
 
 
@@ -349,15 +364,37 @@ def test_a_real_manifest_refuses_any_f_freeze_short_of_a_rental_corpus(frozen, m
     assert any("rehearsal" in p for p in freeze.verify(tmp / "m.json"))
 
 
+@pytest.mark.parametrize("name", ["test.jsonl", "holdout-hardware.jsonl", "sub/test.jsonl"])
+def test_a_bundle_holding_a_sealed_split_is_refused_even_for_a_rehearsal(frozen, name):
+    """Ruling A: nothing that ships holds test or held-out rows. The manifest writer, its
+    verifier (where the bundle grew a file afterwards) and preflight all refuse, rehearsal or
+    not; the same bundle without the file passes."""
+    tmp, manifest = frozen
+    assert freeze.sealed_split_files(tmp / "data") == []
+    assert freeze.verify(manifest, allow_rehearsal=True) == []
+    extra = tmp / "data" / name
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_text("{}\n")
+    assert freeze.sealed_split_files(tmp / "data") == [name]
+    with pytest.raises(freeze.FreezeError, match="sealed splits"):
+        freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=True)
+    assert any("sealed splits" in p for p in freeze.verify(manifest, allow_rehearsal=True))
+    # A report that names a sealed split is refused even if the file itself is gone.
+    extra.unlink()
+    report = json.loads((tmp / "data" / "report.json").read_text())
+    report["statistics"]["splits"]["test"] = {"rows": 1}
+    assert freeze.sealed_split_files(tmp / "data", report) == ["test"]
+
+
 def test_a_real_manifest_needs_an_f_freeze_and_rechecks_it(frozen, monkeypatch):
     tmp, _ = frozen
     pinned_real(tmp, monkeypatch)
     with pytest.raises(freeze.FreezeError, match="no Experiment F freeze record"):
         freeze.write(tmp / "config.json", tmp / "data", tmp / "m.json", rehearsal=False)
 
-    # F's layout: RUN/assembly-a/qwen with RUN/freeze.json is found without --f-freeze.
+    # F's layout: RUN/exports/qwen with RUN/freeze.json is found without --f-freeze.
     run = tmp / "run"
-    data = run / "assembly-a" / "qwen"
+    data = run / "exports" / "qwen"
     shutil.copytree(tmp / "data", data)
     (run / "freeze.json").write_text(json.dumps(f_freeze_record(data)))
     m = freeze.write(tmp / "config.json", data, tmp / "m.json", rehearsal=False)
@@ -400,3 +437,16 @@ def test_real_preflight_refuses_a_development_corpus(frozen, tmp_path):
     out, items = run_preflight(rental, manifest, tmp_path / "rehearsal", "--rehearsal")
     assert items[item]["ok"] and items[item]["detail"].startswith("rehearsal")
     assert "development/pilot/development" in items[item]["detail"]
+
+
+def test_preflight_refuses_a_bundle_that_grew_a_sealed_split(frozen, tmp_path):
+    """The rehearsal preflight passes its sealed-split item on F's train/dev bundle and fails it
+    once a test file sits in the shipped directory."""
+    tmp, manifest = frozen
+    rental = preflight_rental(tmp, tmp_path, "http://127.0.0.1:9/api/v1")
+    item = "dataset holds no sealed split"
+    _, items = run_preflight(rental, manifest, tmp_path / "before", "--rehearsal")
+    assert items[item]["ok"] and items[item]["detail"] == "train and dev only"
+    (tmp / "data" / "test.jsonl").write_text("{}\n")
+    out, items = run_preflight(rental, manifest, tmp_path / "after", "--rehearsal")
+    assert out.returncode == 1 and not items[item]["ok"] and "test.jsonl" in items[item]["detail"]

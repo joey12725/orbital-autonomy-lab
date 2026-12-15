@@ -1,20 +1,24 @@
 """Experiment F audit: the ten leakage checks, regeneration, double assembly and the freeze.
 
-Protocol OAL-CPU-01, section 7 ("Required leakage checks", "Hashing and freezing"). Reads a
-corpus run directory written by `oal.program.f_corpus run` and writes:
+Protocol OAL-CPU-01, section 7 ("Required leakage checks", "Hashing and freezing"), with
+rulings A to C of docs/amendments-before-freeze.md. Reads a corpus run directory written by
+`oal.program.f_corpus run` and writes:
 
-- `audit/leakage.json`: every check with status `pass`, `fail` or `not_applicable` and detail;
-- `audit/duplicates.json`: the visible-observation hash intersection audit;
-- `audit/regeneration.json`: an independent regeneration of a keyed ~1% parent sample;
 - `assembly-a/`, `assembly-b/`: two assembly passes over the stored inputs;
-- `parents.json`: parent lists per split with the hash-assignment scheme;
-- `sealed/baselines.json`: the four-baseline table (`oal.program.f_score`), sealed: only its
-  hash and the rental gates' pass/fail are released;
-- `freeze.json`: the freeze manifest (schema `experiments/program/f_freeze.schema.json`).
+- `exports/train/`, `exports/dev/`, `exports/qwen/`: the split-specific inputs of a fitting
+  process and the rental bundle (`oal.program.f_export`, ruling A);
+- `parents.json`: the train and development parent lists with the assignment scheme;
+- `sealed/sealed.json` and its private nonce (`oal.program.f_seal`, ruling C): every value
+  behind an outcome-dependent gate, the label statistics, the four-baseline table, the
+  detailed leakage, regeneration and check 8 archives (`oal.program.f_check8`, ruling B);
+- `freeze.json`: the released record, schema `oal.f.freeze/3`
+  (`experiments/program/f_freeze.schema.json`): pass or fail, provenance, fixed quotas,
+  integrity status and commitments, nothing else.
 
-A production freeze needs every check to pass, no stop condition, a clean tree, every stratum
-and full quotas. A build missing a stratum (or check 8) stays at `development` status (ruling
-6); anything else short of that is `not_frozen` with the reasons, never silently accepted.
+A production freeze needs all ten checks to pass (check 8 included: missing or vacuous
+evidence fails), every integrity check, no stop condition, a clean tree, every stratum, full
+quotas and the build binding. A build missing a stratum stays at `development` status (F
+ruling 6); anything else short of that is `not_frozen` with the failing properties named.
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ import numpy as np
 
 from oal.program import f_corpus as F
 
-FREEZE_SCHEMA = "oal.f.freeze/2"
+FREEZE_SCHEMA = "oal.f.freeze/3"
 REGEN_SCHEME = "oal.f.regen/1"
 LABEL_RULE = (
     "1 remove candidates with a hard violation in any of four matched forks (empty: reject); "
@@ -40,6 +44,10 @@ LABEL_RULE = (
     "qualifying receipt; 4 retain the minimum mean executor reserve crossing, the survivors are "
     "O; 5 if the stratum rule's own choice r is in O select it; 6 otherwise minimize nominal "
     "input bytes within O (job input for an offer, else 0); 7 lowest menu index"
+)
+CHECK8_NAME = (
+    "assigned age treatment not reconstructible from the freshness-redacted view (paired "
+    "native records, no_fresh and no_msgs projections, hidden-load invariance)"
 )
 # Salts of the hidden-future swap at the actual selected barriers: the identity, two foreign
 # salts and one of the teacher's.
@@ -65,9 +73,14 @@ def _git(*args: str) -> str:
 # ----------------------------------------------------------------------------
 
 
-def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict]) -> list:
+def leakage_checks(
+    run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict], check8: dict | None = None
+) -> list:
+    """The ten leakage checks. `check8` is the result of `f_check8.run_check8` on these rows;
+    without it check 8 fails (missing evidence blocks the freeze, ruling B). Every detail
+    returned here is sealed; only the statuses are released."""
     from oal.program import seeds as seedreg
-    from oal.qwen.dataset import example_id, split_of
+    from oal.qwen.dataset import example_id
     from oal.qwen.render import (
         SYSTEM_INSTRUCTION,
         UNITS_LEGEND,
@@ -102,11 +115,10 @@ def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict
             in_source = hit == len(corpus)
         elif hit:
             overlaps[name] = hit
-    rehash = [
-        p
-        for p, s in parent_split.items()
-        if not any(x.startswith("holdout-") for x in s) and s != {split_of(p)}
-    ]
+    # F's whole-parent assignment (`f_corpus.assign`: the held-out hardware stratum takes the
+    # parent first, the split hash only otherwise), never the split hash alone.
+    acache: dict = {}
+    rehash = [p for p, s in parent_split.items() if s != {F.assign(cfg, p, acache).split}]
     checks.append(
         _check(
             1,
@@ -118,7 +130,7 @@ def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict
                 "overlap_with_namespaces": overlaps,
                 "all_parents_in_source_namespace": in_source,
                 "source_namespace": source,
-                "split_not_the_hash_rule": rehash[:10],
+                "split_not_fs_assignment": rehash[:10],
                 "registry_sha256": _sha_file(seedreg.REGISTRY),
             },
         )
@@ -276,14 +288,12 @@ def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict
 
     # 6. Visible-observation hash intersection across splits; same-state duplicates.
     dup = duplicate_audit(rows)
-    (run_dir / "audit").mkdir(exist_ok=True)
-    (run_dir / "audit" / "duplicates.json").write_text(json.dumps(dup, indent=2) + "\n")
     checks.append(
         _check(
             6,
             "visible-observation hash intersection audit; no duplicate copied from one state",
             dup["same_state_duplicates"] == 0,
-            {k: v for k, v in dup.items() if k != "examples"},
+            dup,
         )
     )
 
@@ -306,28 +316,20 @@ def leakage_checks(run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict
         )
     )
 
-    # 8. Freshness-redacted estimates cannot reveal the age treatment.
-    judgment = (
-        F.stratum(cfg, "judgment") if any(s["name"] == "judgment" for s in cfg["strata"]) else None
-    )
-    checks.append(
-        _check(
-            8,
-            "assigned age treatment not reconstructible from a freshness-redacted field",
-            None,
-            "no freshness-redacted view exists in this corpus: "
-            + (
-                "the judgment stratum is unavailable ("
-                + (judgment["_reason"] if judgment else "not configured")
-                + ") and "
-                if not (judgment and judgment["_available"])
-                else ""
+    # 8. Freshness-redacted estimates cannot reveal the age treatment (ruling B): paired
+    #    native records of every accepted judgment row (f_check8). Missing or vacuous evidence
+    #    fails.
+    if check8 is None:
+        checks.append(
+            _check(
+                8,
+                CHECK8_NAME,
+                False,
+                {"reasons": ["missing: check 8 did not run (f_check8.run_check8)"]},
             )
-            + "the no-freshness ablation and its fallback belong to Experiment C's ranker "
-            "(oal.ranker / oal_policy::ablation); paired invariance through both ablations and "
-            "fallbacks is checked when both exist",
         )
-    )
+    else:
+        checks.append(_check(8, CHECK8_NAME, bool(check8.get("passed")), check8))
 
     # 9. No test or held-out rows in normalization, prompt examples or balancing.
     from oal.ranker.demonstrations import FORK_V1_REVISION
@@ -1032,65 +1034,131 @@ def corpus_statistics(rows: list[dict], ledger: list[dict]) -> dict:
 
 
 # ----------------------------------------------------------------------------
-# Freeze
+# Freeze: the evidence, the sealed document and the released record
 # ----------------------------------------------------------------------------
 
+DISCLOSURE = (
+    "oal.f.freeze/3 releases pass or fail for every outcome-dependent gate, non-outcome "
+    "provenance, the fixed quotas, integrity status and commitments. Every value, count and "
+    "label statistic behind them is in sealed/sealed.json, committed with a private nonce, "
+    "until the model lock and a logged unsealing (python -m oal.program.f_seal, f_score)."
+)
+# Raw rows, answer labels and the assemblies that hold them: owner-only after the freeze.
+RESTRICTED = (
+    "rows.jsonl",
+    "ledger.jsonl",
+    "tensors.npz",
+    "run_sealed.json",
+    "assembly-a",
+    "assembly-b",
+    "assembly-verify",
+    "audit",
+    "exports/train",
+    "exports/dev",
+)
 
-def _strip_paths(summary: dict) -> dict:
-    return {k: v for k, v in summary.items() if k not in ("statistics",)}
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _clock() -> float:
+    return time.perf_counter()
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def collect_evidence(
+    run_dir: Path, cfg: dict, rows: list[dict], ledger: list[dict], tens: dict, *, jobs: int,
+    sample: float,
+) -> dict:  # fmt: skip
+    """The native evidence of the sealed builder: check 8 on every accepted judgment row, the
+    ten leakage checks, the regeneration sample with its barrier probes, the stochastic probe."""
+    from oal.program import f_check8
+
+    c8 = f_check8.run_check8(cfg, rows, tens, jobs=jobs) if rows else None
+    checks = leakage_checks(run_dir, cfg, rows, ledger, check8=c8)
+    regen = regenerate(run_dir, cfg, rows, sample, jobs) if rows else {"passed": False}
+    return {"checks": checks, "regeneration": regen, "stochastic_probe": stochastic_probe(rows)}
 
 
 def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
+    t0 = _clock()
+    rows = F.read_jsonl(run_dir / "rows.jsonl")
+    ledger = F.read_jsonl(run_dir / "ledger.jsonl")
+    with np.load(run_dir / "tensors.npz") as z:
+        tens = {k: z[k] for k in F.OBS}
+    evidence = collect_evidence(run_dir, cfg, rows, ledger, tens, jobs=jobs, sample=sample)
+    released = finalize(run_dir, cfg, evidence, t0=t0)
+    integ = released["checks"]["integrity"]
+    return all(c["status"] == "pass" for c in released["checks"]["leakage"].values()) and all(
+        integ[k] for k in ("regeneration", "double_assembly")
+    )
+
+
+def released_gates(gates: dict | None) -> dict:
+    """The corpus gates as released: pass or fail and the fixed threshold, never the value."""
+    if not gates:
+        return {"pass": False, "checks": {}}
+    keep = ("required", "min", "max")
+    return {
+        "pass": bool(gates["pass"]),
+        "checks": {
+            name: {"pass": bool(g["pass"]), **{k: g[k] for k in keep if k in g}}
+            for name, g in gates["checks"].items()
+        },
+    }
+
+
+def finalize(run_dir: Path, cfg: dict, evidence: dict, *, t0: float | None = None) -> dict:
+    """Assemble twice, export the fitting splits, seal every value and write the released
+    freeze record (schema /3). Prints the released summary only."""
     import oal_engine
 
+    from oal.program import f_check8, f_export, f_score, f_seal
+    from oal.program import freeze as programfreeze
     from oal.qwen import dataset as qd
     from oal.qwen import render
     from oal.ranker.demonstrations import FORK_V1_REVISION, SHARE_TIE_TOLERANCE
 
-    t0 = time.perf_counter()
+    t0 = _clock() if t0 is None else t0
+    run_dir = Path(run_dir)
     info = json.loads((run_dir / "run.json").read_text())
+    run_sealed = _read_json(run_dir / F.RUN_SEALED)
     rows = F.read_jsonl(run_dir / "rows.jsonl")
     ledger = F.read_jsonl(run_dir / "ledger.jsonl")
-    (run_dir / "audit").mkdir(exist_ok=True)
+    with np.load(run_dir / "tensors.npz") as z:
+        tens = {k: z[k] for k in F.OBS}
+    checks = evidence["checks"]
+    regen = evidence["regeneration"]
+    stoch = evidence["stochastic_probe"]
 
     # Two assembly passes over the stored inputs must agree on every hash and file.
     a = F.assemble(run_dir, run_dir / "assembly-a", cfg)
     b = F.assemble(run_dir, run_dir / "assembly-b", cfg)
-    files_a = {
-        p.relative_to(run_dir / "assembly-a").as_posix(): _sha_file(p)
-        for p in sorted((run_dir / "assembly-a").rglob("*"))
-        if p.is_file() and p.suffix != ".npz"
-    }
-    files_b = {
-        p.relative_to(run_dir / "assembly-b").as_posix(): _sha_file(p)
-        for p in sorted((run_dir / "assembly-b").rglob("*"))
-        if p.is_file() and p.suffix != ".npz"
-    }
+
+    def files(d: Path) -> dict:
+        return {
+            p.relative_to(d).as_posix(): _sha_file(p)
+            for p in sorted(d.rglob("*"))
+            if p.is_file() and p.suffix != ".npz"
+        }
+
     double = {
-        "identical": _strip_paths(a) == _strip_paths(b) and files_a == files_b,
-        "dataset_sha256": a["dataset_sha256"],
-        "numeric_sha256": a["numeric_sha256"],
+        "identical": a == b and files(run_dir / "assembly-a") == files(run_dir / "assembly-b")
     }
+    exports = f_export.write_exports(run_dir, cfg, info, rows, tens, run_dir / "assembly-a")
 
-    checks = leakage_checks(run_dir, cfg, rows, ledger)
-    regen = regenerate(run_dir, cfg, rows, sample, jobs) if rows else {"passed": False}
-    (run_dir / "audit" / "regeneration.json").write_text(json.dumps(regen, indent=2) + "\n")
-    leak = {"schema": "oal.f.leakage/1", "checks": checks}
-    (run_dir / "audit" / "leakage.json").write_text(json.dumps(leak, indent=2) + "\n")
-
-    parents: dict[str, list] = defaultdict(list)
-    phys = {}
-    for e in ledger:
-        if e["kind"] == "parent" and e["status"] == "processed":
-            phys[e["parent"]] = {
-                "physics_digest": e["physics_digest"],
-                "manifest_sha256": e["manifest_sha256"],
-                "family": e["family"],
-                "regime": e["regime"],
-                "stratum": e["stratum"],
-            }
+    split_parents: dict[str, set] = defaultdict(set)
     for r in rows:
-        parents[r["fork"]["audit"]["split"]].append(r["parent"])
+        split_parents[r["fork"]["audit"]["split"]].add(r["parent"])
+    splits = {k: sorted(v, key=int) for k, v in sorted(split_parents.items())}
+    # Released: the fitting splits' parents (C's partition). Sealed: the rest.
     parent_doc = {
         "scheme": {
             "split": qd.SPLIT_SCHEME,
@@ -1098,69 +1166,73 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
             "stratum": F.STRATUM_SCHEME,
             "regime": F.REGIME_SCHEME,
             "select": F.SELECT_SCHEME,
+            "assignment": "f_corpus.assign (held-out hardware takes the whole parent first)",
         },
         "source": info["source"],
-        "splits": {k: sorted(set(v), key=int) for k, v in sorted(parents.items())},
-        "processed": phys,
+        "splits": {k: splits.get(k, []) for k in f_export.FIT_SPLITS},
     }
     (run_dir / "parents.json").write_text(json.dumps(parent_doc, indent=2, sort_keys=True) + "\n")
+    processed = {
+        e["parent"]: {
+            "physics_digest": e["physics_digest"],
+            "manifest_sha256": e["manifest_sha256"],
+            "family": e["family"],
+            "regime": e["regime"],
+            "stratum": e["stratum"],
+        }
+        for e in ledger
+        if e["kind"] == "parent" and e["status"] == "processed"
+    }
 
-    snapshot_audit = hashlib.sha256(
-        "\n".join(
-            sorted(e["audit"]["snapshot_sha256"] for e in ledger if e["kind"] == "decision")
-        ).encode()
-    ).hexdigest()
-    outcome_audit = hashlib.sha256(
-        "\n".join(
-            sorted(
-                e["audit"]["continuation_digests_sha256"] for e in ledger if e["kind"] == "decision"
-            )
-        ).encode()
-    ).hexdigest()
+    def digest_of(values) -> str:
+        return hashlib.sha256("\n".join(sorted(values)).encode()).hexdigest()
+
+    decisions = [e for e in ledger if e["kind"] == "decision"]
+    snapshot_audit = digest_of(e["audit"]["snapshot_sha256"] for e in decisions)
+    outcome_audit = digest_of(e["audit"]["continuation_digests_sha256"] for e in decisions)
     git_rev = _git("rev-parse", "HEAD")
     dirty = _git("status", "--porcelain")
-    stats = corpus_statistics(rows, ledger)
-    stoch = stochastic_probe(rows)
-    passed = all(c["status"] != "fail" for c in checks)
-    full = all(v["missing"] == 0 for v in info["shortfall"].values())
-    # At least rows/4 distinct parents in every split (the tiers' parent floor).
-    parents_ok = {
-        split: len(set(v)) >= -(-len(v) // 4) for split, v in parent_doc["splits"].items()
-    }
+    parents_count = {k: len(v) for k, v in splits.items()}
+    parents_ok = all(len(split_parents[k]) >= -(-sum(
+        r["fork"]["audit"]["split"] == k for r in rows) // 4) for k in split_parents)  # fmt: skip
+    shortfall = run_sealed.get("shortfall") or {}
+    cells_met = {cell: v.get("missing") == 0 for cell, v in sorted(shortfall.items())}
+    quotas_met = {"all": bool(cells_met) and all(cells_met.values()), "cells": cells_met}
+    stop_ok = info.get("stop_conditions") or {}
     unavailable = [n for n, st in info["strata"].items() if not st["available"]]
+    leak_pass = len(checks) == 10 and all(c["status"] == "pass" for c in checks)
+    probe = regen.get("selected_barrier_probe") or {}
+    integrity = {
+        "regeneration": bool(regen.get("passed")),
+        "selected_barrier_probe": bool(
+            probe.get("swap_identical")
+            and probe.get("salt0_identity")
+            and probe.get("scenario_name_invariant")
+        ),
+        "stochastic_probe": bool(stoch.get("passed")),
+        "double_assembly": bool(double["identical"]),
+        "distinct_parents_per_split": bool(parents_ok),
+        "stop_conditions": bool(stop_ok) and all(stop_ok.values()),
+    }
+    # Released reasons name the failing property, never a value.
     reasons = []
-    if not passed:
-        reasons.append("a leakage check failed")
-    if not regen.get("passed"):
-        reasons.append("independent regeneration failed")
-    if not stoch["passed"]:
-        reasons.append("stochastic probe failed or unverified")
-    if not double["identical"]:
-        reasons.append("two assembly passes differ")
-    if info["stop"]:
-        reasons.extend(info["stop"])
-    if not full:
-        reasons.append("quotas not met (see shortfall)")
-    if not all(parents_ok.values()):
-        reasons.append("fewer than rows/4 distinct parents in a split")
+    if not leak_pass:
+        failing = [c["id"] for c in checks if c["status"] != "pass"]
+        reasons.append(f"leakage checks {failing} did not pass")
+    for name, ok in integrity.items():
+        if not ok:
+            reasons.append(f"integrity check {name} did not pass")
+    if not quotas_met["all"]:
+        reasons.append("quotas not met")
     if dirty:
         reasons.append("work tree not clean")
     if unavailable:
         reasons.append(f"strata unavailable: {unavailable}")
-    if any(c["status"] == "not_applicable" for c in checks):
-        reasons.append("a leakage check is not applicable yet (see leakage.json)")
     # The one program freeze record holds the build: the corpus directory must be bound to it
     # (run_f.sh calls program_freeze) and the record must hold the binaries that built it.
-    from oal.program import freeze as programfreeze
-
     build = programfreeze.build_identity(F.oal_binary())
     bound = programfreeze.binding(run_dir) or {}
-    record = {}
-    if bound.get("freeze"):
-        try:
-            record = json.loads(Path(bound["freeze"]).read_text())
-        except (OSError, json.JSONDecodeError):
-            record = {}
+    record = _read_json(Path(bound["freeze"])) if bound.get("freeze") else {}
     program_freeze = {
         "path": bound.get("freeze"),
         "fingerprint": bound.get("fingerprint"),
@@ -1170,25 +1242,44 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         and record.get("fingerprint") == bound.get("fingerprint")
         and all((record.get("binaries_sha256") or {}).get(k) == v for k, v in build.items()),
     }
+    if not program_freeze["holds_this_build"]:
+        reasons.append("the program freeze record does not hold the binaries that built it")
     if info["profile"] == "production":
         if not bound:
             reasons.append("the corpus directory is not bound to the program freeze record")
-        elif not program_freeze["holds_this_build"]:
-            reasons.append("the program freeze record does not hold the binaries that built it")
         elif bound.get("mode") != "eval" or bound.get("frozen") is not True:
             reasons.append("the corpus was bound by an invocation that was not frozen")
-    incomplete = bool(unavailable) or any(c["status"] == "not_applicable" for c in checks)
-    if info["profile"] == "development" or incomplete:
-        status = "development"  # ruling 6: an incomplete build stays at development status
+    if info["profile"] == "development" or unavailable:
+        status = "development"  # F ruling 6: an incomplete build stays at development status
     else:
         status = "frozen" if not reasons else "not_frozen"
 
-    # The four-baseline table is sealed; only its hash and the gates' pass/fail are released.
-    from oal.program import f_score
-
-    sealed = f_score.seal(run_dir) if rows else None
-    gates = f_score.rental_gates(f_score.load_rows(run_dir), cfg, info["tier"]) if rows else None
+    scored = f_score.load_rows(run_dir) if rows else []
+    gates = f_score.rental_gates(scored, cfg, info["tier"]) if rows else None
+    has_train = any(r.split == "train" for r in scored)
+    baselines = f_score.baseline_table(run_dir) if has_train else None
     rental = rental_conditions(status, info, checks, regen, double, gates, stoch)
+    sealed_doc = {
+        "protocol": cfg["protocol"],
+        "profile": info["profile"],
+        "tier": info["tier"],
+        "run": run_sealed,
+        "statistics": corpus_statistics(rows, ledger),
+        "dataset_statistics": a["_sealed"]["dataset_statistics"],
+        "numeric_rows": a["_sealed"]["numeric_rows"],
+        "rental_gates": gates,
+        "baselines": baselines,
+        "leakage": checks,
+        "regeneration": regen,
+        "stochastic_probe": stoch,
+        "parents": {
+            "count_by_split": parents_count,
+            "held_out": {k: v for k, v in splits.items() if k not in f_export.FIT_SPLITS},
+            "processed": processed,
+        },
+        "reasons_detail": list(run_sealed.get("stop") or []),
+    }
+    sealed = f_seal.write_sealed(run_dir, f_check8.to_jsonable(sealed_doc))
 
     families = {
         str(Path(f["file"]).resolve().relative_to(F.REPO)): _sha_file(F._repo_path(f["file"]))
@@ -1211,7 +1302,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         )
     ).hexdigest()
     audit_sha = hashlib.sha256(b"".join(F._canon(r["fork"]["audit"]) for r in rows)).hexdigest()
-    freeze = {
+    released = {
         "schema": FREEZE_SCHEMA,
         "protocol": cfg["protocol"],
         "profile": info["profile"],
@@ -1221,14 +1312,13 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         "status": status,
         "reasons": reasons,
         "evidence": "simulated",
-        "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created": _now(),
+        "disclosure": DISCLOSURE,
+        "source": {"namespace": info["source"]},
         "git": {"revision": git_rev, "clean": not dirty},
         "program_freeze": program_freeze,
         "config": {"path": "experiments/program/f_corpus.toml", "sha256": F.config_sha256(cfg)},
-        "rstar": {
-            "rule": rules["rstar"],
-            "file_sha256": _sha_file(rules["_files"]["rstar"]),
-        },
+        "rstar": {"rule": rules["rstar"], "file_sha256": _sha_file(rules["_files"]["rstar"])},
         "rules": {
             "rstar": rules["rstar"],
             "rstar_age": rules["rstar_age"],
@@ -1269,6 +1359,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
             "oal_cli_sha256": programfreeze.binary_sha256(F.oal_binary()),
             "binaries_sha256": build,
             "layout_sha256": hashlib.sha256(oal_engine.layout_json().encode()).hexdigest(),
+            "projection": "oal_policy::ablation::project (oal_engine.project_record)",
         },
         "renderer": {
             "revision": render.RENDER_REVISION,
@@ -1300,46 +1391,48 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
             "audit_fields_sha256": audit_sha,
             "snapshot_audit_sha256": snapshot_audit,
             "outcome_audit_sha256": outcome_audit,
-            "leakage_sha256": _sha_file(run_dir / "audit" / "leakage.json"),
-            "baselines_sealed": sealed,
         },
+        "exports": exports,
+        "sealed": sealed,
         "checks": {
-            "leakage": {c["name"]: c["status"] for c in checks},
-            "regeneration": {
-                k: regen.get(k)
-                for k in ("passed", "rows_compared", "fraction", "selected_barrier_probe")
-            },
-            "stochastic_probe": stoch,
-            "double_assembly": double,
-            "distinct_parents_per_split": parents_ok,
+            "leakage": {str(c["id"]): {"name": c["name"], "status": c["status"]} for c in checks},
+            "integrity": integrity,
         },
-        "rental": rental,
         "quotas": info["quotas"],
-        "shortfall": info["shortfall"],
-        "stop": info["stop"],
-        "oversize_rate": info["oversize_rate"],
-        "stratum_loss": info["stratum_loss"],
-        "statistics": stats,
-        "cost_measured": info["cost_measured"] | {"audit_wall_s": time.perf_counter() - t0},
+        "quotas_met": quotas_met,
+        "rental": {k: v for k, v in rental.items() if k != "corpus_gates"}
+        | {"corpus_gates": released_gates(gates)},
+        "model_lock": {
+            "schema": f_seal.LOCK_SCHEMA,
+            "planned_contenders": list(f_seal.planned_contenders(cfg)),
+            "rule": "every planned contender locked or irrevocably withdrawn before any sealed "
+            "value is shown; scoring and baseline display need the lock and a logged unsealing",
+        },
+        "cost_measured": {
+            "corpus_wall_s": (info.get("cost") or {}).get("wall_s"),
+            "audit_wall_s": _clock() - t0,
+        },
     }
-    (run_dir / "freeze.json").write_text(json.dumps(freeze, indent=2, sort_keys=True) + "\n")
-    print(
-        json.dumps(
-            {
-                "status": status,
-                "reasons": reasons,
-                "checks": freeze["checks"]["leakage"],
-                "regeneration": freeze["checks"]["regeneration"]["passed"],
-                "double_assembly": double["identical"],
-                "rental_gates": {
-                    k: v["pass"] for k, v in (gates or {"checks": {}})["checks"].items()
-                },
-                "rental": rental["decision"],
-            },
-            indent=2,
-        )
-    )
-    return passed and bool(regen.get("passed")) and double["identical"]
+    (run_dir / "freeze.json").write_text(json.dumps(released, indent=2, sort_keys=True) + "\n")
+    f_seal.restrict(*(run_dir / p for p in RESTRICTED if (run_dir / p).exists()))
+    print(json.dumps(console_summary(released), indent=2))
+    return released
+
+
+def console_summary(released: dict) -> dict:
+    """What the builder prints: the released record's verdicts only."""
+    return {
+        "status": released["status"],
+        "reasons": released["reasons"],
+        "leakage": {k: v["status"] for k, v in released["checks"]["leakage"].items()},
+        "integrity": released["checks"]["integrity"],
+        "quotas_met": released["quotas_met"]["all"],
+        "rental_gates": {
+            k: v["pass"] for k, v in released["rental"]["corpus_gates"]["checks"].items()
+        },
+        "rental": released["rental"]["decision"],
+        "sealed_commitment": released["sealed"]["commitment"],
+    }
 
 
 def rental_conditions(status, info, checks, regen, double, gates, stoch) -> dict:
@@ -1347,7 +1440,8 @@ def rental_conditions(status, info, checks, regen, double, gates, stoch) -> dict
     or a later step can verify (listed as unverified, which means no-go)."""
     conds = {
         "production_status_frozen": status == "frozen" and info["profile"] == "production",
-        "all_ten_leakage_checks_pass": all(c["status"] == "pass" for c in checks),
+        "all_ten_leakage_checks_pass": len(checks) == 10
+        and all(c["status"] == "pass" for c in checks),
         "regeneration_1pct_passed": bool(regen.get("passed")),
         "stochastic_probe_passed": bool(stoch.get("passed")),
         "double_assembly_identical": bool(double["identical"]),
@@ -1377,36 +1471,59 @@ def rental_conditions(status, info, checks, regen, double, gates, stoch) -> dict
 
 
 def verify_freeze(run_dir: Path, cfg: dict) -> bool:
-    """Recompute the assembly from the stored inputs and compare with freeze.json."""
-    freeze = json.loads((run_dir / "freeze.json").read_text())
-    s = F.assemble(run_dir, run_dir / "assembly-verify", cfg)
-    problems = []
-    for k in ("dataset_sha256", "split_sha256", "numeric_sha256", "row_hashes_sha256"):
-        if s[k] != freeze["hashes"][k]:
-            problems.append(k)
-    if s["qwen_files"] != freeze["hashes"]["qwen_files"]:
-        problems.append("qwen_files")
-    if s["rows_sha256"] != freeze["inputs"]["rows_sha256"]:
-        problems.append("rows")
-    if F.config_sha256(cfg) != freeze["config"]["sha256"]:
-        problems.append("config")
-    if _sha_file(run_dir / "ledger.jsonl") != freeze["inputs"]["ledger_sha256"]:
-        problems.append("ledger")
-    sealed = freeze["hashes"].get("baselines_sealed")
-    if sealed:
-        from oal.program import f_score
+    """Recompute the assembly and the exports from the stored inputs, check the sealed
+    commitment and compare with freeze.json. Refuses an older freeze schema. Prints only
+    verdicts and the names of what differs."""
+    from oal.program import f_export, f_score, f_seal
 
-        text = json.dumps(f_score.baseline_table(run_dir), indent=2, sort_keys=True) + "\n"
-        if hashlib.sha256(text.encode()).hexdigest() != sealed["sha256"]:
-            problems.append("sealed baseline table")
+    run_dir = Path(run_dir)
+    freeze = _read_json(run_dir / "freeze.json")
+    problems = []
+    if freeze.get("schema") != FREEZE_SCHEMA:
+        problems.append(f"freeze schema {freeze.get('schema')!r} refused: {FREEZE_SCHEMA} needed")
+    else:
+        s = F.assemble(run_dir, run_dir / "assembly-verify", cfg)
+        for k in ("dataset_sha256", "split_sha256", "numeric_sha256", "row_hashes_sha256"):
+            if s[k] != freeze["hashes"][k]:
+                problems.append(k)
+        if s["qwen_files"] != freeze["hashes"]["qwen_files"]:
+            problems.append("qwen_files")
+        if s["rows_sha256"] != freeze["inputs"]["rows_sha256"]:
+            problems.append("rows")
+        if F.config_sha256(cfg) != freeze["config"]["sha256"]:
+            problems.append("config")
+        if _sha_file(run_dir / "ledger.jsonl") != freeze["inputs"]["ledger_sha256"]:
+            problems.append("ledger")
+        if _sha_file(run_dir / "parents.json") != freeze["inputs"]["parents_sha256"]:
+            problems.append("parents")
+        for split in f_export.FIT_SPLITS:
+            m = run_dir / f_export.EXPORTS / split / "manifest.json"
+            want = ((freeze.get("exports") or {}).get(split) or {}).get("manifest_sha256")
+            if not m.exists() or _sha_file(m) != want:
+                problems.append(f"exports/{split}")
+        bundle = run_dir / f_export.EXPORTS / f_export.BUNDLE
+        for name, digest in (((freeze.get("exports") or {}).get("qwen") or {}).get("files") or {
+                }).items():  # fmt: skip
+            if not (bundle / name).exists() or _sha_file(bundle / name) != digest:
+                problems.append(f"exports/qwen/{name}")
+        try:
+            sealed = f_seal.read_sealed(run_dir, freeze)
+            base = sealed.get("baselines")
+            if base is not None:
+                fresh = json.loads(json.dumps(f_score.baseline_table(run_dir)))
+                if F._canon(fresh) != F._canon(base):
+                    problems.append("sealed baseline table")
+        except f_seal.SealError:
+            problems.append("sealed commitment")
+        f_seal.restrict(run_dir / "assembly-verify")
     print(
         json.dumps(
             {
                 "verified": not problems,
                 "problems": problems,
-                "status": freeze["status"],
+                "status": freeze.get("status"),
                 # A successful reassembly of a development manifest cannot pass the rental gate.
-                "rental_decision": freeze.get("rental", {}).get("decision", "no-go"),
+                "rental_decision": (freeze.get("rental") or {}).get("decision", "no-go"),
             }
         )
     )

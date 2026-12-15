@@ -132,6 +132,14 @@ test_rows = 768
 min_test_decisive = 150
 min_test_rule_out = 75
 
+# Model lock (docs/amendments-before-freeze.md, ruling C): every planned contender must record
+# its final checkpoints, preprocessing, thresholds, decoding and scoring choices, or an
+# irrevocable withdrawal with a reason, in RUN_DIR/model_lock.json (`python -m
+# oal.program.f_seal lock`) before any sealed value is shown. Experiment C's section 4 ranker
+# and every Qwen size the rental may train are planned; C's own lock alone opens nothing.
+[model_lock]
+contenders = ["c_ranker", "qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b"]
+
 # Scoring (python -m oal.program.f_score): parent-clustered paired bootstrap.
 [scoring]
 draws = 50000

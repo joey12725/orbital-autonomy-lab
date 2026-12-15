@@ -68,6 +68,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -115,7 +116,7 @@ DEFAULT_DEMO_PARENTS = 4096
 # stream: its parents are F's production corpus, test and hardware holdout included.
 DEV_DEMO_NAMESPACE = "integration"
 # Experiment F's corpus freeze (python/oal/program/f_audit.py FREEZE_SCHEMA).
-F_FREEZE_SCHEMA = "oal.f.freeze/2"
+F_FREEZE_SCHEMA = "oal.f.freeze/3"
 # The rule oal-judgment runs everywhere but the focal choice, and the base R*age extends
 # (oal_scenario::judgment_gen::RSTAR, oal_policy::age::BASE).
 AGE_BASE = "edf_pull"
@@ -526,8 +527,12 @@ def f_corpus_problems(doc: Mapping | None) -> list[str]:
         )
     if not (doc.get("strata") or {}).get("judgment", {}).get("available"):
         out.append("no judgment stratum")
-    if not ((doc.get("hashes") or {}).get("baselines_sealed") or {}).get("sha256"):
-        out.append("partitions not sealed (no sealed baseline table)")
+    if not re.fullmatch(r"[0-9a-f]{64}", str((doc.get("sealed") or {}).get("commitment"))):
+        out.append("partitions not sealed (no sealed commitment)")
+    leakage = (doc.get("checks") or {}).get("leakage") or {}
+    passed = {k for k, v in leakage.items() if isinstance(v, Mapping) and v.get("status") == "pass"}
+    if passed != {str(i) for i in range(1, 11)}:
+        out.append("not all ten leakage checks passed (check 8 included)")
     if not (doc.get("git") or {}).get("clean"):
         out.append("frozen from a dirty work tree")
     return out

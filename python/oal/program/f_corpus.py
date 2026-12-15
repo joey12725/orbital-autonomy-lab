@@ -71,6 +71,10 @@ REGIME_SCHEME = "oal.f.regime/2"
 JUDGMENT_GENERATOR = "judgment"
 JUDGMENT_BINARY = "oal-judgment"
 SPLITS = ("train", "dev", "test")
+# The run's protected counts (quota fill, rejections by status, oversize and loss rates, stop
+# values, parents considered, cost counts): owner-only, folded into the sealed document by the
+# audit. run.json holds the non-outcome provenance and pass or fail only (ruling C).
+RUN_SEALED = "run_sealed.json"
 OBS = ("self_job", "peers", "history", "candidates", "valid")
 
 
@@ -1025,15 +1029,13 @@ def run(
                     left[key] -= 1
                     accepted.append(row)
                     tensors.append(r["tensors"])
-            done = {k: quota[k] - left[k] for k in quota}
+            # Progress shows only how many quota cells are still open: acceptance counts and
+            # parents consumed depend on outcomes and stay sealed (ruling C).
             log(
                 json.dumps(
                     {
-                        "progress": pos,
-                        "accepted": len(accepted),
-                        "processed": stats["processed"],
                         "wall_s": round(time.perf_counter() - t0, 1),
-                        "filled": {f"{k[0]}/{k[1]}": v for k, v in done.items() if v},
+                        "open_quota_cells": sum(left[k] > 0 for k in left if k[1] in available),
                     }
                 ),
                 file=sys.stderr,
@@ -1054,13 +1056,29 @@ def run(
     for s, v in loss.items():
         if v > cfg["stratum_loss_stop_rate"]:
             stop.append(f"stratum {s} lost {v:.4f} > {cfg['stratum_loss_stop_rate']}")
+    stop_conditions = {
+        "oversize_rate_within_stop_rate": oversize_rate <= cfg["oversize_stop_rate"],
+        "stratum_loss_within_stop_rate": all(
+            v <= cfg["stratum_loss_stop_rate"] for v in loss.values()
+        ),
+    }
+    quotas_met = {f"{k[0]}/{k[1]}": left[k] == 0 for k in quota}
+    sealed_info = {
+        "parents_considered": pos,
+        "shortfall": shortfall,
+        "stats": dict(stats),
+        "sampled": dict(sampled),
+        "oversize_rate": oversize_rate,
+        "stratum_loss": loss,
+        "stop": stop,
+        "cost_measured": dict(cost) | {"wall_s": wall},
+    }
     run_info = {
         "schema": CORPUS_SCHEMA,
         "protocol": cfg["protocol"],
         "profile": profile,
         "evidence": "simulated",
         "source": source_namespace(cfg, profile),
-        "parents_considered": pos,
         "config_sha256": config_sha256(cfg),
         "split_scheme": SPLIT_SCHEME,
         "select_scheme": SELECT_SCHEME,
@@ -1085,21 +1103,21 @@ def run(
         "tier_quotas": cfg["tiers"][tier],
         "index_cap": int(cfg["profiles"][profile]["stop"]),
         "quotas": {f"{k[0]}/{k[1]}": v for k, v in quota.items()},
-        "shortfall": shortfall,
-        "stats": dict(stats),
-        "sampled": dict(sampled),
-        "oversize_rate": oversize_rate,
-        "stratum_loss": loss,
-        "stop": stop,
+        "quotas_met": quotas_met,
+        "stop_conditions": stop_conditions,
+        "stopped": not all(stop_conditions.values()),
         "max_length_bytes": max_length,
         "jobs": jobs,
         "fork_workers": fork_workers,
-        "cost_measured": dict(cost) | {"wall_s": wall},
+        "cost": {"wall_s": wall},
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_start)),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     (out / "run.json").write_text(json.dumps(run_info, indent=2, sort_keys=True) + "\n")
-    return run_info
+    (out / RUN_SEALED).write_text(json.dumps(sealed_info, indent=2, sort_keys=True) + "\n")
+    os.chmod(out / RUN_SEALED, 0o600)
+    # In-process callers (the audit's tests) get both; nothing protected is printed.
+    return run_info | sealed_info
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -1143,7 +1161,9 @@ def arrays_sha256(arrays: dict[str, np.ndarray]) -> str:
 
 def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
     """Build the Qwen JSONL splits with the dataset tooling and the numeric companion (one
-    `DemoDataset` per split) from the stored rows and tensors. Pure function of the inputs."""
+    `DemoDataset` per split) from the stored rows and tensors. Pure function of the inputs.
+    The written reports carry no label statistic; `_sealed` in the returned summary holds them
+    for the sealed document."""
     from oal.qwen import dataset
     from oal.qwen.canonical import file_sha256
     from oal.ranker.demonstrations import TARGETS, DemoDataset
@@ -1161,11 +1181,27 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
     max_length = int(cfg["max_tokens"]) - int(cfg["template_overhead"])
     built = dataset.build(list(enumerate(rows, start=1)), holdout=holdout, max_length=max_length)
     built.input_sha256 = file_sha256(run_dir / "rows.jsonl")
-    report = dataset.write(built, dest / "qwen")
     if built.rejections:
-        raise RuntimeError(f"the dataset tooling rejected {len(built.rejections)} accepted rows")
+        raise RuntimeError("the dataset tooling rejected accepted rows")
     index = {dataset.example_id(r): i for i, r in enumerate(rows)}
-    numeric = {}
+    # F's own whole-parent assignment decides every split (`assign`: the held-out hardware
+    # stratum takes the parent first, the split hash only otherwise). The dataset tooling
+    # re-derives a split from the family and the hash; any disagreement refuses the assembly
+    # rather than letting an earlier partition rule move a row.
+    acache: dict = {}
+    for split, examples in built.splits.items():
+        for e in examples:
+            r = rows[index[e.example_id]]
+            if not (split == r["fork"]["audit"]["split"] == assign(cfg, r["parent"], acache).split):
+                raise RuntimeError(
+                    f"{e.example_id}: the dataset split {split} is not F's assignment"
+                )
+    # Released row counts: the fitting splits only (ruling C); the rest are sealed.
+    report = dataset.write(
+        built, dest / "qwen", label_statistics=False, count_splits=("train", "dev")
+    )
+    numeric: dict[str, dict] = {}
+    numeric_rows: dict[str, int] = {}
     (dest / "numeric").mkdir(exist_ok=True)
     for split, examples in sorted(built.splits.items()):
         idx = [index[e.example_id] for e in examples]
@@ -1206,8 +1242,8 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
             },
         )
         ds.save(dest / "numeric" / f"{split}.npz")
+        numeric_rows[split] = len(idx)
         numeric[split] = {
-            "rows": len(idx),
             "arrays_sha256": arrays_sha256(ds.arrays()),
             "meta_sha256": _sha(_canon(ds.meta)),
         }
@@ -1232,10 +1268,15 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
         "row_hashes_sha256": file_sha256(dest / "row_hashes.jsonl"),
         "tensors_sha256": arrays_sha256(tens),
         "rows_sha256": file_sha256(run_dir / "rows.jsonl"),
-        "statistics": report["statistics"],
     }
     (dest / "assembly.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    return summary
+    # Label statistics and per-split row counts are returned for the sealed document only.
+    return summary | {
+        "_sealed": {
+            "dataset_statistics": dataset.statistics(built),
+            "numeric_rows": numeric_rows,
+        }
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -1278,11 +1319,20 @@ def main(argv: list[str] | None = None) -> int:
             fork_workers=args.fork_workers,
             max_parents=args.max_parents,
         )
-        print(json.dumps({k: info[k] for k in ("stats", "shortfall", "stop", "cost_measured")}))
-        return 3 if info["stop"] else 0
+        print(
+            json.dumps(
+                {
+                    "quotas_met": all(info["quotas_met"].values()),
+                    "stop_conditions": info["stop_conditions"],
+                    "wall_s": round(info["cost"]["wall_s"], 1),
+                }
+            )
+        )
+        return 3 if info["stopped"] else 0
     if args.cmd == "assemble":
         s = assemble(args.dir, args.dir / args.into, cfg)
         print(json.dumps({k: s[k] for k in ("dataset_sha256", "split_sha256", "numeric_sha256")}))
+        os.chmod(args.dir / args.into, 0o700)
         return 0
     from oal.program import f_audit
 

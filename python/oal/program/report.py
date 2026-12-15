@@ -1323,10 +1323,11 @@ class DStudy(_Base):
 
 
 class FStudy(_Base):
-    """Experiment F from ``run_f.sh`` output: ``freeze.json`` as
-    :func:`oal.program.f_audit.audit_and_freeze` writes it (status, rental conditions and
-    corpus gates). The four-baseline table stays sealed (``sealed/baselines.json``) until
-    model lock: the report shows gate pass/fail and, for development, the gate values."""
+    """Experiment F from ``run_f.sh`` output: ``freeze.json`` (schema ``oal.f.freeze/3``) as
+    :func:`oal.program.f_audit.finalize` writes it. Ruling C: until the model lock the report
+    shows pass or fail and the fixed thresholds only, never a gate value, a row count or a
+    shortfall, on every profile; an older freeze schema counts as no freeze. Every value is in
+    the sealed document, opened only by a logged unsealing (``f_score --unseal``)."""
 
     letter = "f"
 
@@ -1337,31 +1338,25 @@ class FStudy(_Base):
         return f if f and f.get("schema") == f_audit.FREEZE_SCHEMA else None
 
     def status(self, run_dir: Path) -> Status:
-        rows = run_dir / "rows.jsonl"
-        if not rows.exists():
+        if not (run_dir / "rows.jsonl").exists():
             return Status("not_run", {}, "no rows")
-        n = scan_rows(rows)
         f = self._freeze(run_dir)
-        counts = {"rows": n}
+        # No row count: the accepted count by split is sealed until the model lock.
         if f is None:
-            return Status("incomplete", counts, "rows present but no freeze (f_corpus audit)")
-        # f_corpus writes the shortfall by "split/stratum" cell: {quota, accepted, missing}.
-        short = [
-            f"shortfall: {cell} {v.get('missing')} of {v.get('quota')} missing"
-            for cell, v in sorted((f.get("shortfall") or {}).items())
-            if isinstance(v, Mapping) and v.get("missing")
-        ]
-        q = tuple(short[:3])
+            return Status("incomplete", {}, "rows present but no oal.f.freeze/3 freeze")
+        cells = ((f.get("quotas_met") or {}).get("cells")) or {}
+        unmet = [f"quota not met: {cell}" for cell, ok in sorted(cells.items()) if not ok]
+        q = tuple(unmet[:3])
         if run_dir.name == "dev" or f.get("profile") != "production":
             return Status(
                 "development",
-                counts,
+                {},
                 f"development profile, tier {f.get('tier')}, freeze status {f.get('status')}",
                 q,
             )
         if f.get("status") == "frozen":
-            return Status("complete", counts, f"production corpus, tier {f.get('tier')}", q)
-        return Status("incomplete", counts, f"freeze status {f.get('status')}", q)
+            return Status("complete", {}, f"production corpus, tier {f.get('tier')}", q)
+        return Status("incomplete", {}, f"freeze status {f.get('status')}", q)
 
     def tables(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
@@ -1370,25 +1365,22 @@ class FStudy(_Base):
             return []
         rental = f.get("rental") or {}
         gates = ((rental.get("corpus_gates") or {}).get("checks")) or {}
-        dev = run_dir.name == "dev"
         rows = []
         for name, g in gates.items():
             need = g.get("required", g.get("min", g.get("max", "")))
-            rows.append(
-                [name, "pass" if g.get("pass") else "fail", g.get("value", "") if dev else "", need]
-            )
+            rows.append([name, "pass" if g.get("pass") else "fail", need])
         for name, ok in (rental.get("conditions") or {}).items():
-            rows.append([name, "pass" if ok else "fail", "", ""])
+            rows.append([name, "pass" if ok else "fail", ""])
         for u in rental.get("unverified") or []:
-            rows.append([u, "unverified", "", ""])
+            rows.append([u, "unverified", ""])
         cap = (
             f"Rental decision: {rental.get('decision', 'no-go')}. {rental.get('scope', '')} "
-            "The four-baseline table is sealed until model lock."
+            "Gate values, counts and the four-baseline table are sealed until the model lock."
         )
         return [
             Fragment(
                 "table",
-                _table(("gate or condition", "result", "value", "required"), rows),
+                _table(("gate or condition", "result", "required"), rows),
                 cap,
                 "measured",
                 st,
@@ -1416,15 +1408,14 @@ class FStudy(_Base):
         ]
 
     def cost(self, run_dir: Path) -> dict | None:
-        f = self._freeze(run_dir) or {}
-        c = f.get("cost_measured") or {}
-        n = scan_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else 0
-        if not c.get("seconds_total") or not n:
+        # Wall time of the whole build only: a per-decision cost would release the row count.
+        c = (self._freeze(run_dir) or {}).get("cost_measured") or {}
+        if not c.get("corpus_wall_s"):
             return None
         return {
-            "seconds_per_unit": float(c["seconds_total"]) / n,
-            "unit": "corpus decision",
-            "threads": int(c.get("workers") or 0),
+            "seconds_per_unit": float(c["corpus_wall_s"]),
+            "unit": "corpus build (wall time)",
+            "threads": 0,
             "label": "measured",
         }
 
