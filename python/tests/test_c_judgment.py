@@ -560,3 +560,93 @@ def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path):
     with pytest.raises(SystemExit, match="not this binary"):
         c.main([*base, "--f-corpus", str(f)])
     assert not (tmp_path / "out" / "eval_rows.jsonl").exists()
+
+
+def test_c_never_trains_or_validates_on_a_parent_f_seals():
+    """Program review F1: no parent Experiment F assigns to its test split or its hardware
+    holdout trains a C ranker or chooses a threshold. C's partition is F's own assignment
+    (f_corpus.assign, a held-out family taking the whole parent), not split_of alone. Pure
+    hashing: no parent is generated."""
+    from oal.program import f_corpus as F
+
+    cfg = F.load_config()
+    for split in ("dev", "eval"):
+        cands, _ = c.demonstration_parents(split, None)
+        parts, source = c.demonstration_partition(split, None)
+        assert "F's assignment" in source
+        assert sorted(parts["train"] + parts["dev"] + parts[c.SEALED]) == sorted(cands)
+        kinds = {s: Counter() for s in parts}
+        for s, ps in parts.items():
+            for p in ps:
+                a = F.assign(cfg, str(p))
+                kinds[s][a.split] += 1
+                if s != c.SEALED:
+                    assert a.kind == "ordinary" and a.split == s, (split, p, a)
+        assert set(kinds["train"]) == {"train"} and set(kinds["dev"]) == {"dev"}
+        # Not vacuous: F seals both test and hardware-holdout parents among the candidates, and
+        # split_of alone would have put holdout parents into C's training and validation.
+        assert kinds[c.SEALED]["test"] > 0 and kinds[c.SEALED]["holdout-hardware"] > 0
+        leaked = [p for p in parts[c.SEALED] if c.split_of(p) in ("train", "dev")]
+        assert leaked, split
+
+
+def test_the_run_generates_only_fs_train_and_dev_parents(tmp_path, monkeypatch):
+    """The run itself hands oal-judgment only F-train and F-dev demonstration parents: the
+    demonstration stage is intercepted before anything is generated."""
+    from oal.program import f_corpus as F
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_rows(binary, items, salts, threads, out, rules=None, rstar=None):
+        if all(cell == "all" for _, cell in items):  # the R*age stage
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text("")
+            return [], {}
+        seen["parents"] = [p for p, _ in items]
+        raise Stop
+
+    monkeypatch.setattr(c, "binary_identity", lambda b, r: {"sha256": "a" * 64})
+    monkeypatch.setattr(c, "run_rows", fake_rows)
+    monkeypatch.setattr(c, "age_comparison", lambda rows, r: {})
+    monkeypatch.setattr(c, "freeze_age", lambda *a, **k: {"rstar_age": c.age_spec(500)})
+    args = c.argparse.Namespace(
+        out=str(tmp_path / "out"),
+        threads=1,
+        bin="oal-judgment",
+        split="dev",
+        scored=False,
+        parents=8,
+        freeze=None,
+        f_corpus=None,
+        demo_parents=200,
+        frozen_age=str(tmp_path / "age.json"),
+    )
+    with pytest.raises(Stop):
+        c.run(args)
+    cfg = F.load_config()
+    got = seen["parents"]
+    assert got and len(got) < 200
+    for p in got:
+        a = F.assign(cfg, str(p))
+        assert a.kind == "ordinary" and a.split in ("train", "dev"), (p, a)
+
+
+def test_with_fs_frozen_corpus_its_train_and_dev_partitions_are_the_source(tmp_path):
+    """Once F's corpus is frozen and sealed, C reads F's train and dev partitions from its
+    parents.json, refusing a file that is not the one F's freeze record hashes."""
+    f = tmp_path / "f"
+    f.mkdir()
+    doc = {"splits": {"train": [5, 3], "dev": [7], "test": [9], "holdout-hardware": [11]}}
+    (f / "parents.json").write_text(json.dumps(doc))
+    freeze = _f_freeze(inputs={"parents_sha256": c.file_sha256(f / "parents.json")})
+    (f / "freeze.json").write_text(json.dumps(freeze))
+    rec = c.f_corpus_record(f)
+    assert rec["problems"] == []
+    parts, source = c.demonstration_partition("eval", None, rec)
+    assert parts == {"train": [5, 3], "dev": [7], c.SEALED: []} and "frozen" in source
+    (f / "parents.json").write_text(json.dumps({"splits": {"train": [9]}}))
+    with pytest.raises(c.Refused, match="parents_sha256"):
+        c.demonstration_partition("eval", None, rec)

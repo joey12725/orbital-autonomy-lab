@@ -19,8 +19,10 @@
 # that reason too. The models and thresholds are fitted inside the run that scores them;
 # manifest.json records their hashes. A dev run draws its private demonstrations from the
 # integration namespace (1000-1999, at most 1,000 parents), never from the shared
-# demonstrations stream, whose parents are F's production corpus; eval draws 4,096 from that
-# stream.
+# demonstrations stream, whose parents are F's production corpus. Either way C takes its
+# partition from F's own assignment: it trains on F-train parents, chooses thresholds on F-dev
+# parents and never generates a parent F assigns to its test split or hardware holdout; eval
+# reads F's frozen train and dev partitions (parents.json of the sealed corpus).
 #
 # Like every runner, C binds its run directory to the one program freeze record
 # (program_freeze), which must hold this oal-judgment's SHA-256. eval runs from a clean,

@@ -290,8 +290,16 @@ threshold triple per treatment on the validation parents, and evaluates 15 polic
 first N development parents (all 128 by default). A development run never draws from the
 `demonstrations` stream, whose parents are Experiment F's production corpus.
 `run_c.sh eval [--tier 1024|512|256]` does the same on `judgment_eval` from a clean committed
-tree, with the registered seeds, 60 epochs and 4,096 `demo_seeds` demonstration parents only.
-Before it generates anything it refuses:
+tree, with the registered seeds and 60 epochs, and takes its demonstration parents from F's
+frozen corpus (the train and dev partitions in its `parents.json`, checked against the hash
+its freeze record holds).
+
+In both modes C's partition is F's own assignment (`f_corpus.assign`, a held-out family
+taking the whole parent): rankers train on F-train parents, thresholds are chosen on F-dev
+parents, and a parent F assigns to its test split or its hardware holdout is never generated
+by C (section 7 keeps both offline test partitions sealed from training and threshold
+fitting). Calibration is therefore reported on the validation parents.
+Before it generates anything the evaluation run refuses:
 
 - a program freeze record (`program_freeze`, as for every runner) that is not an evaluation
   freeze, is not frozen, or does not hold this `oal-judgment`'s sha256;
