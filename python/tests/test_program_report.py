@@ -730,3 +730,16 @@ def test_scored_rows_and_engine_runs_are_distinct_counts():
     assert c["rows"] == 1 and c["engine_runs"] == 3
     assert c["worker_seconds_per_engine_run"] == pytest.approx(2.0)
     assert c["worker_seconds_per_scored_row"] == pytest.approx(6.0)
+
+
+def test_the_report_shows_scored_rows_and_engine_runs_apart(tmp_path):
+    """Ruling I: the engineering section prints A's scored rows and engine runs as two counts,
+    also for the invocation history a resumable sweep records."""
+    runs = tmp_path / "program"
+    d = runs / "a" / "dev" / "analysis"
+    d.mkdir(parents=True)
+    cost = {"invocations": 1, "worker_seconds": 3.5, "engine_runs": 1764, "rows": 1008}
+    (d / "summary.json").write_text(json.dumps({"cost": cost}))
+    text = _text(rp.build_report(runs)[0])
+    assert "3.5 worker-seconds for 1,008 scored rows" in text
+    assert "1,764 engine runs (executed twins and baselines included; not a row count)" in text

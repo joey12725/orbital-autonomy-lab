@@ -1834,12 +1834,21 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                     ]
                 )
     a_cost = ((_json(runs / "a" / "dev" / "analysis" / "summary.json") or {}).get("cost")) or {}
-    if a_cost.get("wall_s"):
+    if a_cost.get("wall_s") or a_cost.get("worker_seconds"):
+        # Ruling I: scored rows and engine runs (executed twins and baselines) are distinct.
+        spent = (
+            f"{a_cost['wall_s']:.1f} s wall"
+            if a_cost.get("wall_s")
+            else f"{a_cost['worker_seconds']:.1f} worker-seconds"
+        )
         rows.append(
             [
                 "Experiment A sweep (dev)",
-                f"{a_cost['wall_s']:.1f} s wall for {a_cost.get('rows', 0):,} rows",
-                f"{a_cost.get('engine_runs', 0):,} engine runs",
+                f"{spent} for {a_cost.get('rows', 0):,} scored rows",
+                (
+                    f"{a_cost.get('engine_runs', 0):,} engine runs (executed twins and "
+                    "baselines included; not a row count)"
+                ),
             ]
         )
     b_t = (
@@ -1907,7 +1916,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 e.upper(),
                 p.get("tier", ""),
                 p.get("threads", ""),
-                p.get("projected_minutes", ""),
+                "not measured"
+                if p.get("projected_minutes") is None
+                else p.get("projected_minutes"),
                 p.get("reason", ""),
             ]
             for e, p in sorted((plan.get("experiments") or {}).items())
