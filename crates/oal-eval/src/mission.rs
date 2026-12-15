@@ -564,9 +564,12 @@ pub enum ArmLedger {
 /// [`run_arm_with`]'s own ledger pass, [`frozen_split`], [`crate::summarize`] (with
 /// `frozen_cohort` and its work table) and [`diagnose`] (with its derating split). The
 /// returner's `TxFinished` bytes, a third of all records, are folded instead ([`ReturnBytes`]).
-/// A kind added to any of those readers must be added here; the conformance test
-/// `lean_and_full_arms_score_identically` compares the two retentions on a whole arm.
-pub const SCORED_KINDS: [RecordKind; 25] = [
+/// A kind added to any of those readers must be added here. The unit test
+/// `every_kind_a_scorer_names_is_kept_by_the_lean_ledger` refuses a kind named in their source
+/// and missing here; the conformance tests `lean_and_full_arms_score_identically` (a whole arm)
+/// and `every_scored_kind_is_read_the_same_from_a_lean_ledger` (fixtures that produce every
+/// kind listed) compare the two retentions.
+pub const SCORED_KINDS: [RecordKind; 27] = [
     RecordKind::JobReleased,
     RecordKind::InputCommitted,
     RecordKind::CustodyReleased,
@@ -574,6 +577,8 @@ pub const SCORED_KINDS: [RecordKind; 25] = [
     RecordKind::WorkFinished,
     RecordKind::ResultStaged,
     RecordKind::ResultForwarded,
+    RecordKind::ResultRetransmitted,
+    RecordKind::ResultReceived,
     RecordKind::AttemptAborted,
     RecordKind::PayloadShed,
     RecordKind::PayloadRestored,
@@ -1065,6 +1070,67 @@ pub fn kinds(sc: &Scenario, plan: &Plan) -> Vec<NodeKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The code of a scorer source file, without its tests and comments.
+    fn scorer_code(text: &str) -> String {
+        let code = text.split("#[cfg(test)]").next().unwrap();
+        code.lines()
+            .map(|l| l.split("//").next().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Every record kind named in the code of the arm's scorers ([`run_arm_with`]'s own pass
+    /// and [`frozen_split`] here, `summarize` and `frozen_cohort` in `lib.rs`, `diagnose` and its
+    /// derating split in `diagnostics.rs`) is kept by the lean ledger, or is the one folded
+    /// kind ([`ReturnBytes`]). Two kinds `summarize` reads were once missing, so a lean arm
+    /// reported a retransmitted result as staged late with an unchanged digest
+    /// (exact equivalence: docs/amendments.md, deviation entry 2). Kinds must be named in full
+    /// (`RecordKind::X`) for this to see them.
+    #[test]
+    fn every_kind_a_scorer_names_is_kept_by_the_lean_ledger() {
+        let sources = [
+            ("mission.rs", include_str!("mission.rs")),
+            ("lib.rs", include_str!("lib.rs")),
+            ("diagnostics.rs", include_str!("diagnostics.rs")),
+        ];
+        let kept: BTreeSet<String> = SCORED_KINDS
+            .iter()
+            .chain(&[RecordKind::TxFinished])
+            .map(|k| format!("{k:?}"))
+            .collect();
+        let mut named = BTreeSet::new();
+        for (file, text) in sources {
+            let code = scorer_code(text);
+            for bad in ["RecordKind::*", "RecordKind::{", "RecordKind as"] {
+                assert!(
+                    !code.contains(bad),
+                    "{file}: `{bad}` hides which kinds a scorer reads; name each as RecordKind::X"
+                );
+            }
+            for (i, _) in code.match_indices("RecordKind::") {
+                let name: String = code[i + "RecordKind::".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(!name.is_empty(), "{file}: a bare RecordKind:: at byte {i}");
+                named.insert((name, file));
+            }
+        }
+        let missing: Vec<_> = named.iter().filter(|(n, _)| !kept.contains(n)).collect();
+        assert!(
+            missing.is_empty(),
+            "kinds a scorer reads that the lean ledger drops: {missing:?}"
+        );
+        // Not vacuous: the scan sees the kinds the scorers are known to read.
+        for k in [
+            "ResultRetransmitted",
+            "ResultReceived",
+            "ThermalTripCleared",
+        ] {
+            assert!(named.iter().any(|(n, _)| n == k), "{k} not seen");
+        }
+    }
 
     fn tol() -> Tolerances {
         Tolerances {

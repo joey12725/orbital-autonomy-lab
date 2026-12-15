@@ -393,18 +393,17 @@ struct Derating {
 /// Island node-seconds at an energy reserve (any power latch holding the payload off) and
 /// below nominal speed with no power or thermal latch holding, to `end`.
 fn split_derating(ledger: &oal_core::Ledger, island: &BTreeSet<AssetId>, end: Time) -> (f64, f64) {
-    use RecordKind::*;
     let mut recs: Vec<&oal_core::ledger::Record> = [
-        ScaleChanged,
-        PayloadShed,
-        PayloadRestored,
-        BusSafeEntered,
-        BusSafeCleared,
-        DischargeCapped,
-        ThermalThrottled,
-        ThermalRecovered,
-        ThermalTripped,
-        ThermalTripCleared,
+        RecordKind::ScaleChanged,
+        RecordKind::PayloadShed,
+        RecordKind::PayloadRestored,
+        RecordKind::BusSafeEntered,
+        RecordKind::BusSafeCleared,
+        RecordKind::DischargeCapped,
+        RecordKind::ThermalThrottled,
+        RecordKind::ThermalRecovered,
+        RecordKind::ThermalTripped,
+        RecordKind::ThermalTripCleared,
     ]
     .into_iter()
     .flat_map(|k| ledger.of_kind(k))
@@ -435,16 +434,16 @@ fn split_derating(ledger: &oal_core::Ledger, island: &BTreeSet<AssetId>, end: Ti
         close(d, r.time);
         d.since = r.time;
         match r.kind {
-            ScaleChanged => d.scale = r.bytes.min(u32::MAX as u64) as u32,
-            PayloadShed => d.shed = true,
-            PayloadRestored => d.shed = false,
-            BusSafeEntered => d.bus_safe = true,
-            BusSafeCleared => d.bus_safe = false,
-            DischargeCapped => d.cap = r.bytes >= 1,
-            ThermalThrottled => d.hot = true,
-            ThermalRecovered => d.hot = false,
-            ThermalTripped => d.tripped = true,
-            ThermalTripCleared => d.tripped = false,
+            RecordKind::ScaleChanged => d.scale = r.bytes.min(u32::MAX as u64) as u32,
+            RecordKind::PayloadShed => d.shed = true,
+            RecordKind::PayloadRestored => d.shed = false,
+            RecordKind::BusSafeEntered => d.bus_safe = true,
+            RecordKind::BusSafeCleared => d.bus_safe = false,
+            RecordKind::DischargeCapped => d.cap = r.bytes >= 1,
+            RecordKind::ThermalThrottled => d.hot = true,
+            RecordKind::ThermalRecovered => d.hot = false,
+            RecordKind::ThermalTripped => d.tripped = true,
+            RecordKind::ThermalTripCleared => d.tripped = false,
             _ => {}
         }
     }
