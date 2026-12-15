@@ -41,7 +41,7 @@ use oal_core::{Capture, Engine};
 use oal_eval::{diagnose, feasibility_bound, run_observed, Bound, Diagnostics, Paired};
 use oal_policy::rules::{Spec, RULES_REVISION};
 use oal_scenario::families::{self, split_of, Family, Split};
-use oal_scenario::split_gen::Episode;
+use oal_scenario::split_gen::DirectEpisode;
 use oal_scenario::Digests;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -408,14 +408,14 @@ pub fn run_unit(
     policies: &[String],
     skip: &BTreeSet<String>,
 ) -> UnitResult {
-    let ep = match fam.episode(&u.regime, u.seed) {
+    let ep = match fam.episode_direct(&u.regime, u.seed) {
         Ok(e) => e,
         Err(r) => return UnitResult::Rejected(r.reason),
     };
     let twin = if ep.cut == "uncut" {
         None
     } else {
-        match fam.episode_with(
+        match fam.scenario_with(
             &u.regime,
             u.seed,
             &[("cut", toml::Value::String("uncut".into()))],
@@ -434,7 +434,7 @@ pub fn run_unit(
     let mut uncut_runs: BTreeMap<String, Run> = BTreeMap::new();
     let mut runs = 0u64;
     let mut sim_s = 0.0;
-    let horizon_s = |e: &Episode| e.loaded.scenario.horizon.0 as f64 / 1e6;
+    let horizon_s = |s: &oal_core::Scenario| s.horizon.0 as f64 / 1e6;
     for p in &all {
         let needed =
             policies.contains(p) && !skip.contains(p) || (p == "local_only" || p == "static_split");
@@ -447,12 +447,12 @@ pub fn run_unit(
             Err(e) => return UnitResult::Failed(format!("{p}: {e}")),
         };
         runs += 1;
-        sim_s += horizon_s(&ep);
+        sim_s += horizon_s(sc);
         if !policies.contains(p) || skip.contains(p) {
             continue;
         }
         match &twin {
-            Some(t) => match run_policy(&t.loaded.scenario, &spec, u.seed) {
+            Some(t) => match run_policy(t, &spec, u.seed) {
                 Ok(r) => {
                     uncut_runs.insert(p.clone(), r);
                     runs += 1;
@@ -467,7 +467,6 @@ pub fn run_unit(
         }
     }
     let mut rows = Vec::new();
-    let mut manifest = ep.manifest.clone();
     for p in policies {
         if skip.contains(p) {
             continue;
@@ -480,30 +479,16 @@ pub fn run_unit(
             cut_runs.get("static_split").map(|r| &r.diag),
             Some(&uncut.diag),
         );
-        let digests = policy_digests(&ep, &mut manifest, p);
+        let digests = ep.digests_for(p);
         rows.push(row(fam, &ep, p, run, uncut, &paired, &bound, &digests));
     }
     UnitResult::Rows { rows, runs, sim_s }
 }
 
-/// The manifest digests of `ep` under `policy`, as `ep.manifest_for(policy).digests()` gives
-/// them. `m` is one copy of the episode's manifest reused across the unit's policies: setting
-/// its default policy makes it equal to `manifest_for(policy)` (debug builds check this), so a
-/// row costs no deep copy of the manifest.
-fn policy_digests(ep: &Episode, m: &mut oal_scenario::Manifest, policy: &str) -> Digests {
-    m.blocks
-        .get_mut("policy")
-        .and_then(toml::Value::as_table_mut)
-        .expect("policy block")
-        .insert("default".into(), toml::Value::String(policy.into()));
-    debug_assert!(*m == ep.manifest_for(policy));
-    m.digests()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn row(
     fam: &Family,
-    ep: &Episode,
+    ep: &DirectEpisode,
     policy: &str,
     run: &Run,
     uncut: &Run,

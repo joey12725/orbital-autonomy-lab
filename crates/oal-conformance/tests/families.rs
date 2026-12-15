@@ -572,3 +572,122 @@ fn the_funnel_is_linked_by_attempt_and_nests_in_every_family() {
         assert!(staged > 0, "{relay}: nothing staged under relay return");
     }
 }
+
+/// Direct split-episode construction (`Family::episode_direct`, `Family::scenario_with`,
+/// `DirectEpisode::digests_for`) produces the exact same resolved scenario, manifest digests,
+/// exogenous digests, role map and draws as the TOML text path (`Family::episode`) over 500
+/// development parents of every split family.
+#[test]
+fn direct_and_text_episode_paths_match_over_500_dev_parents_of_every_family() {
+    let dir = families_dir();
+    let subdirs = [
+        dir.clone(),
+        dir.join("prereg-a"),
+        dir.join("prereg-a/eval"),
+        dir.join("explore-forecast"),
+        dir.join("prereg-f"),
+    ];
+    let mut fams = Vec::new();
+    for d in &subdirs {
+        if d.exists() {
+            fams.extend(Family::load_dir(d).expect("split families load"));
+        }
+    }
+    assert!(
+        fams.len() >= 15,
+        "expected all split families, got {}",
+        fams.len()
+    );
+    let dev = seeds(Split::Dev, 500);
+    let policies = [
+        "local_only",
+        "edf_pull",
+        "resource_aware[soc_guard=0.1,soc_pen=60,temp_guard=5000,temp_pen=60]",
+    ];
+    let uncut = [("cut", toml::Value::String("uncut".into()))];
+
+    let errors = par_map(&fams, |f| {
+        let mut errs = Vec::new();
+        for (idx, &seed) in dev.iter().enumerate() {
+            let regime = &f.regimes[idx % f.regimes.len()].label;
+            let at = format!("{}/{regime}/{seed}", f.name);
+            let direct = f.episode_direct(regime, seed);
+            let text = f.episode(regime, seed);
+            match (direct, text) {
+                (Ok(d), Ok(t)) => {
+                    let d_sc = serde_json::to_vec(&d.loaded.scenario).unwrap();
+                    let t_sc = serde_json::to_vec(&t.loaded.scenario).unwrap();
+                    if d_sc != t_sc {
+                        errs.push(format!("{at}: resolved scenario differs"));
+                    }
+                    if d.loaded.digests != t.loaded.digests {
+                        errs.push(format!(
+                            "{at}: digests differ: direct={:?} text={:?}",
+                            d.loaded.digests, t.loaded.digests
+                        ));
+                    }
+                    if d.loaded.policy != t.loaded.policy
+                        || d.loaded.capture != t.loaded.capture
+                        || d.exo != t.exo
+                        || d.roles != t.roles
+                        || d.draws != t.draws
+                        || d.cut != t.cut
+                        || d.outage_s != t.outage_s
+                        || d.jobs != t.jobs
+                        || d.success_floor_ppm != t.success_floor_ppm
+                    {
+                        errs.push(format!("{at}: episode metadata differs"));
+                    }
+                    for p in policies {
+                        let dd = d.digests_for(p);
+                        let td = t.manifest_for(p).digests();
+                        if dd != td {
+                            errs.push(format!("{at} {p}: digests_for differs"));
+                        }
+                    }
+                    if idx % 10 == 0 && d.cut != "uncut" {
+                        let ds = f.scenario_with(regime, seed, &uncut);
+                        let ts = f.episode_with(regime, seed, &uncut);
+                        match (ds, ts) {
+                            (Ok(ds), Ok(ts)) => {
+                                if serde_json::to_vec(&ds).unwrap()
+                                    != serde_json::to_vec(&ts.loaded.scenario).unwrap()
+                                {
+                                    errs.push(format!("{at}: uncut scenario_with differs"));
+                                }
+                            }
+                            (Err(_), Err(_)) => {}
+                            (a, b) => errs.push(format!(
+                                "{at}: uncut ok/err mismatch: {} vs {}",
+                                a.is_ok(),
+                                b.is_ok()
+                            )),
+                        }
+                    }
+                    if idx == 0 {
+                        let spec = Spec::parse("edf_pull").unwrap();
+                        let mut ed = Engine::new(&d.loaded.scenario, seed, Capture::Off).unwrap();
+                        let mut et = Engine::new(&t.loaded.scenario, seed, Capture::Off).unwrap();
+                        ed.run(|_| spec.build()).unwrap();
+                        et.run(|_| spec.build()).unwrap();
+                        if ed.digest() != et.digest() {
+                            errs.push(format!("{at}: engine digest differs"));
+                        }
+                    }
+                }
+                (Err(_), Err(_)) => {}
+                (a, b) => errs.push(format!(
+                    "{at}: ok/err mismatch: direct={} text={}",
+                    a.is_ok(),
+                    b.is_ok()
+                )),
+            }
+            if errs.len() >= 5 {
+                break;
+            }
+        }
+        errs
+    });
+    let all_errs: Vec<String> = errors.into_iter().flatten().collect();
+    assert!(all_errs.is_empty(), "{all_errs:#?}");
+}
