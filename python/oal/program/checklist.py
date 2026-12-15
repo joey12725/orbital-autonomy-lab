@@ -1,0 +1,535 @@
+"""The freeze checklist of ``docs/amendments-before-freeze.md``, item by item::
+
+    python -m oal.program.checklist [--runs runs/program] [--no-tests] [--json OUT]
+
+Every item is a list of checks. A check either **observes** something now (the work tree, the
+toolchain, the seed registry, a named test it runs) or reads **recorded evidence** (the freeze
+record, the gate record, the eligibility mask, a rule file), naming the file it read. Each
+check reports ``pass``, ``fail`` or ``missing``:
+
+- ``pass`` only for what the check itself observed, or a record it read that states a pass for
+  this commit;
+- ``fail`` for an observed failure or a record that states one;
+- ``missing`` for everything else: no record, a record of another commit, a check that could
+  not run, or a requirement no check here can observe. Such a requirement passes only through
+  an attestation file ``<runs>/checklist/<item>.json`` (``{"status": "pass", "git_revision":
+  HEAD, "evidence": "..."}``) written by the person who did the work; it is reported as
+  recorded, with its evidence, never as observed.
+
+An item is ``fail`` if any check fails, else ``missing`` if any is missing, else ``pass``. The
+command exits 0 only when every item required before the freeze passes. The items after the
+program freeze are listed but do not decide the exit status.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+PASS, FAIL, MISSING = "pass", "fail", "missing"
+SCHEMA = "oal.program.checklist/1"
+
+
+@dataclass
+class Check:
+    what: str
+    status: str
+    detail: str
+    source: str  # "observed", "recorded: <path>" or "none"
+
+
+@dataclass
+class Item:
+    id: str
+    phase: str  # "before freeze" or "after freeze"
+    title: str
+    checks: list[Check] = field(default_factory=list)
+
+    @property
+    def status(self) -> str:
+        states = {c.status for c in self.checks}
+        if FAIL in states:
+            return FAIL
+        if MISSING in states or not self.checks:
+            return MISSING
+        return PASS
+
+
+@dataclass
+class Context:
+    root: Path
+    runs: Path
+    head: str
+    run_tests: bool = True
+    python: str = sys.executable
+
+
+def _git(root: Path, *args: str) -> tuple[int, str]:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    return r.returncode, r.stdout
+
+
+def _json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+# ----- check primitives -------------------------------------------------------------------
+
+
+def clean_tree(ctx: Context) -> Check:
+    code, out = _git(ctx.root, "status", "--porcelain")
+    if code != 0:
+        return Check("clean committed tree", MISSING, "git status could not run", "none")
+    if out.strip():
+        n = len(out.strip().splitlines())
+        return Check("clean committed tree", FAIL, f"{n} uncommitted paths", "observed")
+    return Check("clean committed tree", PASS, f"HEAD {ctx.head[:12]}, no changes", "observed")
+
+
+# Machine-specific paths and private worktree names that must not appear in tracked files or
+# commit messages of a public repository.
+PRIVATE_PATTERN = r"/home/[a-z][a-z0-9_-]*/|/Users/[A-Za-z][A-Za-z0-9_-]*/|worktrees/w[f]_"  # [f]: this line must not match itself
+
+
+def no_private_paths(ctx: Context) -> Check:
+    what = "no home paths or worktree ids in tracked files and commit messages"
+    code, out = _git(ctx.root, "grep", "-lE", PRIVATE_PATTERN, "HEAD", "--", ".")
+    if code not in (0, 1):
+        return Check(what, MISSING, "git grep could not run", "none")
+    files = [x for x in out.splitlines() if x]
+    code2, log = _git(ctx.root, "log", "--format=%B")
+    import re
+
+    msgs = len(re.findall(PRIVATE_PATTERN, log)) if code2 == 0 else None
+    if files or msgs:
+        return Check(
+            what,
+            FAIL,
+            f"{len(files)} files ({', '.join(files[:3])}), {msgs or 0} commit-message matches",
+            "observed",
+        )
+    if msgs is None:
+        return Check(what, MISSING, "git log could not run", "none")
+    return Check(what, PASS, "no match in tracked files or commit messages", "observed")
+
+
+def toolchain(ctx: Context) -> Check:
+    from oal.program.freeze import pinned_channel, rust_toolchain
+
+    what = "the pinned Rust toolchain is the compiler in use"
+    pin = pinned_channel(ctx.root)
+    try:
+        release = (rust_toolchain(ctx.root).get("rustc") or {}).get("release")
+    except Exception as e:  # noqa: BLE001 - any failure to run rustc is missing evidence
+        return Check(what, MISSING, f"rustc -vV could not run: {e}", "none")
+    if not pin or not release:
+        return Check(what, MISSING, f"pin {pin!r}, rustc {release!r}", "none")
+    ok = pin == release
+    return Check(what, PASS if ok else FAIL, f"pin {pin}, rustc {release}", "observed")
+
+
+def seed_registry(ctx: Context) -> Check:
+    from oal.program import seeds
+
+    what = "disjoint expanded seed registry"
+    try:
+        sizes = seeds.check(seeds.load(ctx.root / "experiments/program/seeds.toml"))
+    except ValueError as e:
+        return Check(what, FAIL, str(e), "observed")
+    except Exception as e:  # noqa: BLE001 - an unreadable registry is missing evidence
+        return Check(what, MISSING, f"registry could not be read: {e}", "none")
+    return Check(what, PASS, f"{len(sizes)} namespaces, no overlap", "observed")
+
+
+def gate(ctx: Context, name: str) -> Check:
+    path = ctx.runs / "gates.json"
+    what = f"gate {name} passed on this commit"
+    rec = _json(path)
+    if rec is None:
+        return Check(what, MISSING, "no evaluation gate record", f"recorded: {path}")
+    g = (rec.get("gates") or {}).get(name) or {}
+    status = g.get("status", "not attempted")
+    if rec.get("git_revision") != ctx.head:
+        return Check(
+            what,
+            MISSING,
+            f"recorded for {str(rec.get('git_revision'))[:12]}, not HEAD",
+            f"recorded: {path}",
+        )
+    if status == "passed":
+        return Check(what, PASS, "passed", f"recorded: {path}")
+    if status == "failed":
+        return Check(what, FAIL, "failed", f"recorded: {path}")
+    return Check(what, MISSING, status, f"recorded: {path}")
+
+
+def freeze_record(ctx: Context) -> Check:
+    from oal.program.freeze import BINARIES
+
+    path = ctx.runs / "freeze.json"
+    what = "evaluation freeze record of this commit with every build hash"
+    rec = _json(path)
+    if rec is None:
+        return Check(what, MISSING, "no evaluation freeze record", f"recorded: {path}")
+    if rec.get("git_revision") != ctx.head:
+        return Check(what, MISSING, "recorded for another commit", f"recorded: {path}")
+    problems = []
+    if not rec.get("frozen"):
+        problems.append("not frozen (dirty tree)")
+    absent = [b for b in BINARIES if not (rec.get("binaries_sha256") or {}).get(b)]
+    if absent:
+        problems.append(f"no hash for {', '.join(absent)}")
+    if not rec.get("native_module_sha256"):
+        problems.append("no hash for the loaded oal_engine extension")
+    tc = rec.get("rust_toolchain") or {}
+    if (tc.get("rustc") or {}).get("release") != tc.get("pinned_channel"):
+        problems.append("not built with the pinned toolchain")
+    if problems:
+        return Check(what, FAIL, "; ".join(problems), f"recorded: {path}")
+    return Check(what, PASS, f"fingerprint {str(rec.get('fingerprint'))[:12]}", f"recorded: {path}")
+
+
+def eval_plan(ctx: Context) -> Check:
+    path = ctx.runs / "plan.json"
+    what = "immutable full evaluation plan, uncapped (ruling G)"
+    rec = _json(path)
+    if rec is None:
+        return Check(what, MISSING, "no evaluation plan", f"recorded: {path}")
+    from oal.program.plan import SCHEMA as PLAN_SCHEMA
+    from oal.program.plan import SPECS
+
+    full = all(
+        e.get("tier") == SPECS[x].tiers[0].name
+        for x, e in (rec.get("experiments") or {}).items()
+        if e.get("tier") != "not run"
+    )
+    ok = rec.get("schema") == PLAN_SCHEMA and rec.get("uncapped") is True and full
+    return Check(
+        what,
+        PASS if ok else FAIL,
+        f"schema {rec.get('schema')}, uncapped {rec.get('uncapped')}, full {full}",
+        f"recorded: {path}",
+    )
+
+
+def mask(ctx: Context) -> Check:
+    from oal.program import e_mission as em
+
+    d = ctx.runs / "e" / "dev"
+    what = "E eligibility mask locked from the eight-parent test of this commit (ruling F)"
+    m, why = em.read_mask(d)
+    if why:
+        return Check(what, MISSING, why, f"recorded: {d / em.MASK_FILE}")
+    fp = m.get("fingerprint") or {}
+    if fp.get("revision") != ctx.head or fp.get("tree_dirty", True):
+        return Check(
+            what,
+            MISSING,
+            f"locked on {str(fp.get('revision'))[:12]} "
+            f"(clean {not fp.get('tree_dirty', True)}), not on a clean HEAD",
+            f"recorded: {d / em.MASK_FILE}",
+        )
+    return Check(what, PASS, f"mask {json.dumps(m['mask'])}", f"recorded: {d / em.MASK_FILE}")
+
+
+def age_pin(ctx: Context) -> Check:
+    """The frozen R*age record pins the oal-judgment that computed it; the evaluation build
+    must reproduce that binary, or the rule is regenerated on it."""
+    what = "R*age pin equals the frozen build's oal-judgment"
+    rule = _json(ctx.root / "experiments/program/frozen/rstar_age.json")
+    pin = ((rule or {}).get("binary") or {}).get("sha256")
+    path = ctx.runs / "freeze.json"
+    rec = _json(path)
+    if not pin:
+        return Check(what, MISSING, "no binary pin in rstar_age.json", "none")
+    if rec is None or rec.get("git_revision") != ctx.head:
+        return Check(
+            what, MISSING, "no evaluation freeze record of this commit", f"recorded: {path}"
+        )
+    built = (rec.get("binaries_sha256") or {}).get("oal-judgment")
+    if built != pin:
+        return Check(what, FAIL, f"pin {pin[:12]}, built {str(built)[:12]}", f"recorded: {path}")
+    return Check(what, PASS, f"{pin[:12]}", f"recorded: {path}")
+
+
+def files_exist(ctx: Context, what: str, *rels: str) -> Check:
+    absent = [r for r in rels if not (ctx.root / r).exists()]
+    src = "recorded: " + ", ".join(rels)
+    if absent:
+        return Check(what, MISSING, f"absent: {', '.join(absent)}", src)
+    return Check(what, PASS, "present", src)
+
+
+def tests(ctx: Context, what: str, *nodes: str) -> Check:
+    """Run named pytest tests now (observed); ``--no-tests`` leaves them missing."""
+    if not ctx.run_tests:
+        return Check(what, MISSING, "not run (--no-tests)", "none")
+    r = subprocess.run(
+        [ctx.python, "-m", "pytest", "-p", "no:cacheprovider", "-rN", *nodes],
+        cwd=ctx.root / "python",
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    lines = r.stdout.strip().splitlines() or ["no output"]
+    tail = next((x.strip("= ") for x in reversed(lines) if " in " in x), lines[-1])
+    if r.returncode == 0:
+        return Check(what, PASS, tail, "observed")
+    if r.returncode in (4, 5):  # usage error or no tests collected: the check did not run
+        return Check(what, MISSING, f"pytest exit {r.returncode}: {tail}", "none")
+    return Check(what, FAIL, tail, "observed")
+
+
+def attested(ctx: Context, item: str, what: str) -> Check:
+    """A requirement no check here observes: missing unless the person who did the work
+    recorded it for this commit."""
+    path = ctx.runs / "checklist" / f"{item}.json"
+    rec = _json(path)
+    if rec is None:
+        return Check(what, MISSING, "no check observes this; no attestation recorded", "none")
+    if rec.get("git_revision") != ctx.head:
+        return Check(what, MISSING, "attestation recorded for another commit", f"recorded: {path}")
+    if rec.get("status") == PASS and rec.get("evidence"):
+        return Check(what, PASS, f"attested: {rec['evidence']}", f"recorded: {path}")
+    if rec.get("status") == FAIL:
+        return Check(what, FAIL, f"attested failure: {rec.get('evidence')}", f"recorded: {path}")
+    return Check(what, MISSING, "attestation without status pass and evidence", f"recorded: {path}")
+
+
+# ----- the checklist ----------------------------------------------------------------------
+
+T = "tests/"
+REPAIR_TESTS = (
+    T + "test_program_plan.py::test_both_reduced_mission_launches_run_through_a_real_timeout",
+    T + "test_d_rl_program.py::test_the_uncapped_pilot_reaches_the_trainers_with_no_deadline",
+    T + "test_d_rl_program.py::test_run_d_passes_no_cap_to_the_pilot_unless_given_one",
+    T + "test_program_runners.py::test_the_binaries_are_built_the_one_path_independent_way",
+)
+
+Spec = tuple[str, str, str, Callable[[Context], list[Check]]]
+
+ITEMS: tuple[Spec, ...] = (
+    (
+        "history",
+        "before freeze",
+        "Publication history, archived decisions, dagger items",
+        lambda c: [
+            no_private_paths(c),
+            files_exist(
+                c,
+                "registration and decision records archived",
+                "docs/preregistration.md",
+                "docs/amendments.md",
+                "docs/amendments-experiment-f.md",
+                "docs/amendments-before-freeze.md",
+            ),
+            attested(
+                c,
+                "history",
+                "every applicable dagger item resolved with evidence or marked blocked",
+            ),
+        ],
+    ),
+    (
+        "build",
+        "before freeze",
+        "Clean locked release build, hashed, reproduced elsewhere",
+        lambda c: [
+            clean_tree(c),
+            toolchain(c),
+            freeze_record(c),
+            attested(c, "build", "pinned identity reproduced from a second clean location"),
+        ],
+    ),
+    (
+        "gate",
+        "before freeze",
+        "Repository gate, native conformance and G0 on that build",
+        lambda c: [
+            gate(c, "G0"),
+            attested(
+                c,
+                "gate",
+                "full repository gate (check.sh) and lean/full ledger comparison on this build",
+            ),
+        ],
+    ),
+    (
+        "repairs",
+        "before freeze",
+        "Review repairs, refusals and the uncapped D invocation",
+        lambda c: [
+            tests(c, "reduced launches, uncapped D, portable binary identity", *REPAIR_TESTS),
+            attested(
+                c,
+                "repairs",
+                "C partition membership, fixed versus scalable C costs, "
+                "lean staging parity and refusal rehearsals",
+            ),
+        ],
+    ),
+    (
+        "a",
+        "before freeze",
+        "A's development sweep, grid selection and frozen rule",
+        lambda c: [
+            gate(c, "G1"),
+            files_exist(c, "frozen rule record", "experiments/program/frozen/rstar.json"),
+            attested(c, "a", "30 x 36 x 14 sweep, sizing and declared underpowered decisions"),
+        ],
+    ),
+    (
+        "b",
+        "before freeze",
+        "B's development matrix and G2",
+        lambda c: [gate(c, "G2"), attested(c, "b", "30 x 192 development matrix under the rule")],
+    ),
+    (
+        "age",
+        "before freeze",
+        "Age grid refit and byte-identical replay",
+        lambda c: [
+            files_exist(
+                c,
+                "both rule records",
+                "experiments/program/frozen/rstar.json",
+                "experiments/program/frozen/rstar_age.json",
+            ),
+            age_pin(c),
+            attested(c, "age", "128 x 8 refit, fork parity, ablations, identical replay"),
+        ],
+    ),
+    (
+        "cdf",
+        "before freeze",
+        "G3, G4, D calibration and restart, F-to-C rehearsal",
+        lambda c: [
+            gate(c, "G3"),
+            gate(c, "G4"),
+            attested(
+                c,
+                "cdf",
+                "D calibration and restart; F-to-C handoff rehearsal; no "
+                "protected statistic on any release surface",
+            ),
+        ],
+    ),
+    (
+        "e",
+        "before freeze",
+        "G5 and the ruling F eight-parent test with its mask",
+        lambda c: [gate(c, "G5"), mask(c)],
+    ),
+    (
+        "registry",
+        "before freeze",
+        "Disjoint registry and archived inputs",
+        lambda c: [
+            seed_registry(c),
+            attested(
+                c,
+                "registry",
+                "archived mappings, scenarios, hardware, schemas, "
+                "costs; generation rules committed",
+            ),
+        ],
+    ),
+    (
+        "freeze",
+        "before freeze",
+        "Evaluation fingerprint, gate evidence, immutable full plan",
+        lambda c: [freeze_record(c), gate(c, "G0"), eval_plan(c)],
+    ),
+    (
+        "after-ab",
+        "after freeze",
+        "A and B at full size with their analyses",
+        lambda c: [attested(c, "after-ab", "A 1,024 x 216 and B 640 x 192 complete")],
+    ),
+    (
+        "after-f",
+        "after freeze",
+        "F generated under the evaluation freeze",
+        lambda c: [attested(c, "after-f", "F production counts, salts and screens")],
+    ),
+    (
+        "after-c",
+        "after freeze",
+        "Leakage passes, F production, C lock, E and D evidence",
+        lambda c: [attested(c, "after-c", "ten leakage passes, seals, C lock"), mask(c)],
+    ),
+    (
+        "after-g6",
+        "after freeze",
+        "G6 recorded separately; no rental authorized",
+        lambda c: [gate(c, "G6")],
+    ),
+)
+
+
+def evaluate(ctx: Context, only: Sequence[str] | None = None) -> list[Item]:
+    out = []
+    for item_id, phase, title, fn in ITEMS:
+        if only and item_id not in only:
+            continue
+        item = Item(item_id, phase, title)
+        try:
+            item.checks = fn(ctx)
+        except Exception as e:  # noqa: BLE001 - a check that cannot run is missing, never pass
+            item.checks = [Check("check could not run", MISSING, repr(e), "none")]
+        out.append(item)
+    return out
+
+
+def ready(items: Sequence[Item]) -> bool:
+    before = [i for i in items if i.phase == "before freeze"]
+    return bool(before) and all(i.status == PASS for i in before)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    default_runs = Path(os.environ.get("OAL_RUNS") or REPO / "runs") / "program"
+    ap.add_argument("--runs", type=Path, default=default_runs)
+    ap.add_argument("--root", type=Path, default=REPO)
+    ap.add_argument("--no-tests", action="store_true", help="do not run the named tests")
+    ap.add_argument("--only", default="", help="comma-separated item ids")
+    ap.add_argument("--json", type=Path, default=None)
+    args = ap.parse_args(argv)
+    _, head = _git(args.root, "rev-parse", "HEAD")
+    ctx = Context(args.root, args.runs, head.strip(), run_tests=not args.no_tests)
+    items = evaluate(ctx, [x for x in args.only.split(",") if x] or None)
+    for it in items:
+        print(f"[{it.status.upper():7}] {it.id:9} ({it.phase}) {it.title}")
+        for c in it.checks:
+            print(f"    {c.status:7} {c.what}: {c.detail}  [{c.source}]")
+    ok = ready(items)
+    print(f"freeze checklist: {'all items before the freeze pass' if ok else 'NOT READY'}")
+    if args.json:
+        args.json.write_text(
+            json.dumps(
+                {
+                    "schema": SCHEMA,
+                    "git_revision": ctx.head,
+                    "ready": ok,
+                    "items": [{**asdict(i), "status": i.status} for i in items],
+                },
+                indent=1,
+            )
+            + "\n"
+        )
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
