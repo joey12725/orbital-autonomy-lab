@@ -262,6 +262,8 @@ def _c_fixture(d: Path, study_status: str, parents: int) -> dict:
         "projection": {
             "cpu_s_per_episode": 0.001,
             "episode_runs_full": 102400,
+            "episode_runs_fixed": 20480,
+            "episode_runs_per_eval_parent": 80,
             "training_s_full_serial": 300.0,
         },
     }

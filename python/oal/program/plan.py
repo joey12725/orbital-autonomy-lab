@@ -155,6 +155,11 @@ def measured_cost(runs: Path, letter: str) -> dict | None:
     c = study.cost(d) if hasattr(study, "cost") else None
     if c and c.get("seconds_per_unit"):
         out = {"cpu_s_per_unit": float(c["seconds_per_unit"]), "source": str(d)}
+        if letter == "c":
+            # The part of C no tier reduces (its own projection's split): the demonstration and
+            # R*age episode runs, and training plus Python, which runs serially.
+            out["fixed_cpu_s"] = float(c.get("fixed_cpu_s") or 0.0)
+            out["fixed_serial_s"] = float(c.get("fixed_serial_s") or 0.0)
         if letter == "e":
             # Cold-start arms not measured in development are priced as E1 arms (an upper
             # bound): an unmeasured cost is never taken as zero.
@@ -196,13 +201,25 @@ def e_rss_per_worker(run_dir: Path) -> float | None:
 
 
 def tier_cpu_s(spec: Spec, tier: Tier, cost: Mapping) -> float:
+    """CPU seconds of a tier's units, the part that more threads shorten."""
     if spec.letter == "e":
         e1 = cost["cpu_s_per_unit"]
         cold = cost.get("cold_cpu_s", e1)
         if tier.name == "64x12":
             return 64 * (6 * e1 + 6 * cold)
         return tier.units * e1
+    if spec.letter == "c":
+        # C's demonstrations and R*age runs do not shrink with the tier.
+        return cost.get("fixed_cpu_s", 0.0) + tier.units * cost["cpu_s_per_unit"]
     return tier.units * cost["cpu_s_per_unit"]
+
+
+def tier_minutes(spec: Spec, tier: Tier, cost: Mapping, threads: int) -> float:
+    """Projected wall minutes of a tier with the 20% headroom: its CPU seconds over its threads,
+    plus what runs serially whatever the threads (C's training and Python stages, as C's own
+    projection counts them: c_judgment.projected_wall_s)."""
+    wall = tier_cpu_s(spec, tier, cost) / max(1, threads) + cost.get("fixed_serial_s", 0.0)
+    return wall * HEADROOM / 60
 
 
 def mem_available_gib() -> float | None:
@@ -304,11 +321,11 @@ def make_plan(
         entry["measured"] = dict(cost)
         chosen = None
         for t in spec.tiers:
-            proj = tier_cpu_s(spec, t, cost) / threads * HEADROOM / 60
+            proj = tier_minutes(spec, t, cost, threads)
             if budget_minutes is None or proj <= cap or spec.protected:
                 chosen = (t, proj)
                 break
-        smallest = tier_cpu_s(spec, spec.tiers[-1], cost) / threads * HEADROOM / 60
+        smallest = tier_minutes(spec, spec.tiers[-1], cost, threads)
         if chosen is None and letter == "d":
             # docs/amendments.md, drop order 3: "keep ... 3101 only, else checkpoint and stop":
             # D is not omitted; its smallest block runs to its cap, checkpoints and stops (an

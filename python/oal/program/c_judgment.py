@@ -1756,7 +1756,11 @@ def write_manifest(out: Path, manifest: Mapping) -> Path:
 def project_cost(t: Mapping, eval_parents: int, demo_parents: int, n_seeds: int) -> dict:
     """Projected wall time of the full run (1,024 held-out parents x 8 cells, the default
     demonstration count, three training seeds) at 8 and 20 threads, from this run's measured
-    per-episode and per-model costs. Labelled a projection."""
+    per-episode and per-model costs, split into the part that does not depend on the number of
+    held-out parents (the demonstration and R*age episode runs, training one model at a time,
+    the Python stages) and the episode runs per held-out parent. :func:`projected_wall_s` gives
+    the wall time of any tier from it; the run plan sizes C with the same function. Labelled a
+    projection."""
     ev = t["evaluation"]
     de = t["demonstrations"]
     cpu_per_episode = (ev["wall_s"] * ev["threads"] + de["wall_s"] * de["threads"]) / max(
@@ -1764,8 +1768,11 @@ def project_cost(t: Mapping, eval_parents: int, demo_parents: int, n_seeds: int)
     )
     runs_per_eval_row = ev["episode_runs"] / max(1, ev["rows"])
     runs_per_demo_row = de["episode_runs"] / max(1, de["rows"])
-    full_runs = FULL_EVAL_PARENTS * 8 * runs_per_eval_row + DEFAULT_DEMO_PARENTS * runs_per_demo_row
-    full_runs += 128 * 8 * runs_per_eval_row  # R*age development comparison
+    # R*age development comparison (128 parents x 8 cells) is counted too: an upper bound for a
+    # held-out run, which reads the frozen R*age instead.
+    fixed_runs = DEFAULT_DEMO_PARENTS * runs_per_demo_row + 128 * 8 * runs_per_eval_row
+    per_parent_runs = 8 * runs_per_eval_row
+    full_runs = fixed_runs + FULL_EVAL_PARENTS * per_parent_runs
     models = t["training"]["models"]
     per_decision_epoch = sum(m["wall_s"] for m in models) / max(
         1, sum(m["decisions"] for m in models) * t["training"]["epochs"]
@@ -1778,19 +1785,30 @@ def project_cost(t: Mapping, eval_parents: int, demo_parents: int, n_seeds: int)
     out = {
         "label": "projection from measured costs",
         "episode_runs_full": int(full_runs),
+        "episode_runs_fixed": fixed_runs,
+        "episode_runs_per_eval_parent": per_parent_runs,
         "cpu_s_per_episode": cpu_per_episode,
         "training_s_full_serial": train_full,
+        "python_s_full": py_overhead * scale_py,
     }
     for th in (8, 20):
-        sim = full_runs * cpu_per_episode / th
-        # Training runs one model at a time with up to 8 torch threads; it does not speed up
-        # past 8 threads, and is counted serially.
-        out[f"wall_s_at_{th}_threads"] = sim + train_full + py_overhead * scale_py
+        out[f"wall_s_at_{th}_threads"] = projected_wall_s(out, FULL_EVAL_PARENTS, th)
     out["notes"] = (
         "policy-episodes (1,024 x 8 x 15 = 122,880) are served by the distinct focal-action runs; "
         "Python stages scale with rows and are taken from this run"
     )
     return out
+
+
+def projected_wall_s(p: Mapping, parents: int, threads: int) -> float:
+    """Projected wall seconds of a C run on ``parents`` held-out parents at ``threads`` threads
+    from a :func:`project_cost` projection: every episode run in parallel (the fixed
+    demonstration and R*age runs plus the runs per held-out parent), then training, which runs
+    one model at a time with up to 8 torch threads and is counted serially (it does not speed up
+    with more threads), then the Python stages."""
+    runs = p["episode_runs_fixed"] + parents * p["episode_runs_per_eval_parent"]
+    sim = runs * p["cpu_s_per_episode"] / max(1, threads)
+    return sim + p["training_s_full_serial"] + p.get("python_s_full", 0.0)
 
 
 def _json_default(o):

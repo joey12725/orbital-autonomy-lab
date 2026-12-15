@@ -1164,15 +1164,24 @@ class CStudy(_Base):
         return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state)]
 
     def cost(self, run_dir: Path) -> dict | None:
-        """CPU seconds per policy-episode of the full run (the plan's unit, 1,024 x 8 x 15),
-        from the development run's measured episode and training costs."""
+        """C's cost as its own projection (:func:`oal.program.c_judgment.project_cost`) splits
+        it: CPU seconds per policy-episode of the held-out evaluation (the plan's unit, n x 8 x
+        15 for n parents), and the part no tier reduces: the demonstration and R*age episode
+        runs (``fixed_cpu_s``, parallel) and training plus the Python stages
+        (``fixed_serial_s``, which more threads do not shorten). The plan projects a tier as
+        ``fixed_cpu_s / threads + fixed_serial_s + units * seconds_per_unit / threads``,
+        :func:`~oal.program.c_judgment.projected_wall_s`. An analysis whose projection does not
+        split the two cannot size a tier: None."""
         p = (self._analysis(run_dir) or {}).get("projection") or {}
-        if not p.get("cpu_s_per_episode") or not p.get("episode_runs_full"):
+        need = ("cpu_s_per_episode", "episode_runs_fixed", "episode_runs_per_eval_parent")
+        if not all(p.get(k) for k in need):
             return None
-        cpu = float(p["cpu_s_per_episode"]) * float(p["episode_runs_full"])
-        cpu += float(p.get("training_s_full_serial") or 0.0)
+        cpu = float(p["cpu_s_per_episode"])
         return {
-            "seconds_per_unit": cpu / (1024 * 8 * 15),
+            "seconds_per_unit": float(p["episode_runs_per_eval_parent"]) * cpu / (8 * 15),
+            "fixed_cpu_s": float(p["episode_runs_fixed"]) * cpu,
+            "fixed_serial_s": float(p.get("training_s_full_serial") or 0.0)
+            + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
             "threads": 6,
             "label": "measured (development), projected to the full run",

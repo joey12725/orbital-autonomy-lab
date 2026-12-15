@@ -483,3 +483,52 @@ def test_the_evaluation_freeze_refuses_binaries_not_built_path_independently(
     rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
     assert rec["frozen"] and rec["build_scheme"] == fz.BUILD_SCHEME
     assert set(rec["binaries_sha256"]) == set(fz.BINARIES)
+
+
+def test_the_plan_projects_c_as_cs_own_projection_does(tmp_path):
+    """Program review F4: C's demonstrations, R*age runs and serial training do not shrink with
+    the tier, and training does not speed up with threads. The plan used to fold them into a
+    per-episode rate divided by C's threads, so it accepted 1,024 parents for a C that its own
+    projection puts over the 60-minute cap. Every number here is a synthetic fixture."""
+    from oal.program import c_judgment as cj
+
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abec")
+    proj = {
+        "cpu_s_per_episode": 0.01,
+        "episode_runs_fixed": 77120.0,
+        "episode_runs_per_eval_parent": 120.0,
+        "episode_runs_full": 200000,
+        "training_s_full_serial": 2700.0,
+        "python_s_full": 0.0,
+    }
+    c = runs / "c" / "dev"
+    c.mkdir(parents=True)
+    c.joinpath("analysis.json").write_text(
+        json.dumps({"schema": "oal.program.c/1", "projection": proj})
+    )
+    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
+    assert plan["threads"] == 6 and plan["cap_minutes"] == 60
+    # C's own projection: 1,024 parents take (200,000 x 0.01 / 6 + 2,700) s x 1.2 = 60.7 min.
+    full = cj.projected_wall_s(proj, 1024, 6) * pl.HEADROOM / 60
+    assert full == pytest.approx((200000 * 0.01 / 6 + 2700) * 1.2 / 60)
+    assert full > plan["cap_minutes"]
+    assert plan["tier"] == "512-parents" and plan["env"]["OAL_C_PARENTS"] == "512"
+    assert plan["projected_minutes"] == pytest.approx(
+        cj.projected_wall_s(proj, 512, 6) * pl.HEADROOM / 60, abs=0.01
+    )
+    assert plan["projected_minutes"] <= plan["cap_minutes"]
+    # The tier's projection is C's own for every tier and thread count.
+    cost = pl.measured_cost(runs, "c")
+    for t in pl.SPECS["c"].tiers:
+        n = int(t.env["OAL_C_PARENTS"])
+        for threads in (1, 6, 20):
+            assert pl.tier_minutes(pl.SPECS["c"], t, cost, threads) == pytest.approx(
+                cj.projected_wall_s(proj, n, threads) * pl.HEADROOM / 60
+            )
+    # Training alone over the cap leaves no tier: C is omitted, never started to be killed.
+    over = {**proj, "training_s_full_serial": 3100.0}
+    c.joinpath("analysis.json").write_text(
+        json.dumps({"schema": "oal.program.c/1", "projection": over})
+    )
+    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
+    assert plan["tier"] == "omit"
