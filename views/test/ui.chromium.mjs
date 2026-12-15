@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 
@@ -83,7 +83,11 @@ function drive() {
   mkdirSync(SCRATCH, { recursive: true });
   const harness = join(SCRATCH, 'harness.html');
   writeFileSync(harness, html);
-  const dom = execFileSync(CHROMIUM, ['--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--user-data-dir=' + join(SCRATCH, 'profile'), '--allow-file-access-from-files', '--virtual-time-budget=60000', '--dump-dom', pathToFileURL(harness).href], { encoding: 'utf8', maxBuffer: 64 << 20, timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] });
+  // Chromium puts a socket in TMPDIR, and a socket path has a limit of about 108 bytes. The
+  // gate's TMPDIR lies inside the checkout, so a deep checkout would crash the browser.
+  const sockets = mkdtempSync('/tmp/oal-ui-');
+  let dom;
+  try { dom = execFileSync(CHROMIUM, ['--headless=new', '--no-sandbox', '--disable-gpu', '--no-first-run', '--user-data-dir=' + join(SCRATCH, 'profile'), '--allow-file-access-from-files', '--virtual-time-budget=60000', '--dump-dom', pathToFileURL(harness).href], { encoding: 'utf8', maxBuffer: 64 << 20, timeout: 120000, env: { ...process.env, TMPDIR: sockets }, stdio: ['ignore', 'pipe', 'pipe'] }); } finally { rmSync(sockets, { recursive: true, force: true }); }
   const m = dom.match(/<pre id="oal-ui-result">([^<]*)<\/pre>/);
   assert.ok(m, 'the driver reported back');
   const r = JSON.parse(decodeURIComponent(m[1]));

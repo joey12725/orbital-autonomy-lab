@@ -1,5 +1,7 @@
 # Orbital Autonomy Lab
 
+[![check](https://github.com/joey12725/orbital-autonomy-lab/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/joey12725/orbital-autonomy-lab/actions/workflows/check.yml)
+
 > **Status: under active development. Snapshot of December 2026.**
 >
 > This is a working research repository made public, not a release.
@@ -169,7 +171,6 @@ Three of the commands need a note:
 - **The viewer** has no orbital globe. Its rendering, contrast and small-screen layout are not checked automatically.
 - **Some pages are older than the code.** The design documents under `docs/` were written before the engine and say "will" about things that now exist. The [documentation index](docs/README.md) marks each one.
 - **Platform.** Only Linux x86-64 has been exercised. Hardware sampling uses the platform's floating-point functions; a conformance test pins the resolved hardware so a platform that differs fails loudly.
-- **No continuous integration yet.** The gate is run by hand.
 
 ## Contributing and reporting problems
 

@@ -1,0 +1,48 @@
+name: check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    # The same script developers run. CPU only: no secret, GPU or paid service is involved.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      RUST_TOOLCHAIN: "1.100.0" # clippy runs with warnings as errors, so its version is pinned
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the freeze and provenance tests read the repository's history
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'experiments/fleet/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock', 'experiments/fleet/Cargo.lock') }}-
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: python/uv.lock
+      - name: Python environment
+        working-directory: python
+        run: uv sync --all-extras --locked
+      - name: Gate
+        run: ./check.sh
