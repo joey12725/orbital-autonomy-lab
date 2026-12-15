@@ -471,6 +471,11 @@ impl IncidentFamily {
         if f.workload.jobs_per_release <= 0 || f.workload.work_ppm <= 0 {
             return Err("the workload must be positive".into());
         }
+        // Passes and releases repeat every period until a minute is reached: a period that
+        // is not positive never reaches it, and the episode would grow without bound.
+        if f.timeline.pass_every_min <= 0 || f.workload.release_every_min <= 0 {
+            return Err("pass_every_min and release_every_min must be positive".into());
+        }
         let v: Value = toml::from_str(text).map_err(|e| e.to_string())?;
         let canon = serde_json::to_vec(&v).map_err(|e| e.to_string())?;
         f.digest = blake3::hash(&canon).to_hex().to_string();
@@ -1098,11 +1103,22 @@ impl DrawnIncident {
         if de_to <= 660 {
             return Err("a link slot ends before it starts".into());
         }
+        // Rates and sizes are unsigned in a scenario: the text path refuses a negative one
+        // when it reads the manifest, so the direct path refuses it too (and then reports the
+        // text path's reason) rather than wrapping it.
+        let unsigned = |x: i64| u64::try_from(x).map_err(|_| format!("{x} is negative"));
+        let (rate, rate_ed, rate_de, rate_ef, rate_fe) = (
+            unsigned(self.rate)?,
+            unsigned(self.rate_ed)?,
+            unsigned(self.rate_de)?,
+            unsigned(self.rate_ef)?,
+            unsigned(self.rate_fe)?,
+        );
         add_link(
             AssetId(E_ASSET),
             AssetId(D_ASSET),
-            self.rate_ed as u64,
-            self.rate_de as u64,
+            rate_ed,
+            rate_de,
             &[(self.de_open, self.horizon)],
             vec![
                 Slot {
@@ -1128,16 +1144,16 @@ impl DrawnIncident {
         add_link(
             AssetId(E_ASSET),
             AssetId(F_ASSET),
-            self.rate_ef as u64,
-            self.rate_fe as u64,
+            rate_ef,
+            rate_fe,
             &[(self.ef_open, self.horizon)],
             Vec::new(),
         );
         add_link(
             AssetId(E_ASSET),
             AssetId(G_ASSET),
-            self.rate as u64,
-            self.rate as u64,
+            rate,
+            rate,
             &self.eg,
             Vec::new(),
         );
@@ -1145,8 +1161,8 @@ impl DrawnIncident {
             add_link(
                 AssetId(D_ASSET),
                 AssetId(G_ASSET),
-                self.rate as u64,
-                self.rate as u64,
+                rate,
+                rate,
                 &self.dg,
                 Vec::new(),
             );
@@ -1155,8 +1171,8 @@ impl DrawnIncident {
             add_link(
                 AssetId(F_ASSET),
                 AssetId(G_ASSET),
-                self.rate as u64,
-                self.rate as u64,
+                rate,
+                rate,
                 &self.fg,
                 Vec::new(),
             );
@@ -1167,8 +1183,8 @@ impl DrawnIncident {
         for j in &self.jobs {
             sc.jobs.push(JobSpec {
                 id: JobId(j.id),
-                input_bytes: j.input as u64,
-                result_bytes: j.result as u64,
+                input_bytes: unsigned(j.input)?,
+                result_bytes: unsigned(j.result)?,
                 work: ((j.work_ppm as f64 / 1e6) * REFERENCE_JOB_WORK as f64).round() as u64,
                 release: Time::secs(j.release),
                 deadline: Time::secs(j.deadline),
@@ -1186,7 +1202,7 @@ impl DrawnIncident {
                 issued: Time::ZERO,
                 opens: Time::secs(a),
                 closes: Time::secs(b),
-                rate: self.rate as u64,
+                rate,
             });
         }
 
@@ -1947,11 +1963,17 @@ pub fn generate_direct(
     cell: &Cell,
     policy: &str,
 ) -> Result<DirectIncidentEpisode, Rejected> {
-    let reject = |reason: String| Rejected { reason };
     let drawn = draw_incident(fam, parent, cell)?;
-    let scenario = drawn
-        .build_scenario()
-        .map_err(|e| reject(format!("resolve: {e}")))?;
+    // A refusal carries the text path's own reason, exactly as the manifest loader words it.
+    let scenario =
+        drawn
+            .build_scenario()
+            .map_err(|e| match generate(fam, parent, cell, policy) {
+                Err(r) => r,
+                Ok(_) => Rejected {
+                    reason: format!("resolve: {e}"),
+                },
+            })?;
     let digests = drawn.build_digests(policy);
     let exo = exogenous_digests(&scenario);
     let loaded = Loaded {
@@ -2103,6 +2125,112 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_period_that_is_not_positive_is_refused() {
+        let path = crate::families::families_dir().join("prereg-b-light.toml");
+        let text = std::fs::read_to_string(path).expect("the light family");
+        assert!(IncidentFamily::parse(&text).is_ok());
+        for (from, to) in [
+            ("pass_every_min = 10", "pass_every_min = 0"),
+            ("pass_every_min = 10", "pass_every_min = -10"),
+            ("release_every_min = 10", "release_every_min = 0"),
+            ("release_every_min = 10", "release_every_min = -10"),
+        ] {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            let e = IncidentFamily::parse(&text.replace(from, to)).unwrap_err();
+            assert!(e.contains("must be positive"), "{to}: {e}");
+        }
+    }
+
+    /// Every integer of a family manifest moved to edge values: the direct and the text path
+    /// agree on acceptance, on the refusal reason (`oal gaps` reports it) and on the resolved
+    /// scenario, digests, capacity and scorer facts. Values stay within twice the shipped
+    /// ones, so no count grows the episode beyond twice its size.
+    #[test]
+    fn direct_and_text_incident_paths_agree_on_edge_manifests_and_refusals() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let path = crate::families::families_dir().join("prereg-b-light.toml");
+        let text = std::fs::read_to_string(path).expect("the light family");
+        let table: toml::Table = toml::from_str(&text).expect("toml");
+        let mut edits: Vec<(String, toml::Table)> = Vec::new();
+        let edge = |v: i64| [-1, 0, 1, v / 2, v - 1, v + 1, 2 * v];
+        for section in ["timeline", "workload", "capacity", "draws"] {
+            for (key, value) in table[section].as_table().expect("section") {
+                let mut put = |at: String, new: toml::Value| {
+                    let mut t = table.clone();
+                    t[section].as_table_mut().expect("section")[key] = new;
+                    edits.push((at, t));
+                };
+                match value {
+                    toml::Value::Integer(v) => {
+                        for x in edge(*v) {
+                            put(format!("{section}.{key} = {x}"), toml::Value::Integer(x));
+                        }
+                    }
+                    toml::Value::Array(a) => {
+                        for (i, e) in a.iter().enumerate() {
+                            let Some(v) = e.as_integer() else { continue };
+                            for x in edge(v) {
+                                let mut b = a.clone();
+                                b[i] = toml::Value::Integer(x);
+                                put(format!("{section}.{key}[{i}] = {x}"), toml::Value::Array(b));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let seed = seeds(SeedSet::Dev, 1)[0];
+        let (mut cases, mut refused) = (0u32, 0u32);
+        for (at, t) in &edits {
+            let Ok(fam) = IncidentFamily::parse(&toml::to_string(t).expect("toml")) else {
+                continue;
+            };
+            let p = catch_unwind(AssertUnwindSafe(|| fam.parent(seed)));
+            let Ok(p) = p else { continue };
+            for relay in Relay::ALL {
+                for cell in Cell::of_relay(relay) {
+                    let pol = "query_first@edf_pull";
+                    let d =
+                        catch_unwind(AssertUnwindSafe(|| generate_direct(&fam, &p, &cell, pol)));
+                    let x = catch_unwind(AssertUnwindSafe(|| generate(&fam, &p, &cell, pol)));
+                    let at = format!("{at} {cell:?}");
+                    cases += 1;
+                    match (d, x) {
+                        (Err(_), Err(_)) => {}
+                        (Ok(Ok(d)), Ok(Ok(x))) => {
+                            assert_eq!(d.loaded.scenario, x.loaded.scenario, "{at}");
+                            assert_eq!(d.loaded.digests, x.loaded.digests, "{at}");
+                            assert_eq!(d.exo, x.exo, "{at}");
+                            assert_eq!(d.capacity, x.capacity, "{at}");
+                            assert_eq!(d.spec, x.spec, "{at}");
+                        }
+                        (Ok(Err(d)), Ok(Err(x))) => {
+                            assert_eq!(d.reason, x.reason, "{at}");
+                            refused += 1;
+                        }
+                        (d, x) => {
+                            let say = |r: &std::thread::Result<Result<(), Rejected>>| match r {
+                                Ok(Ok(())) => "accepted".to_string(),
+                                Ok(Err(r)) => format!("refused ({})", r.reason),
+                                Err(_) => "panicked".to_string(),
+                            };
+                            let d = d.map(|r| r.map(|_| ()));
+                            let x = x.map(|r| r.map(|_| ()));
+                            panic!("{at}: direct {} but text {}", say(&d), say(&x));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("{} edits, {cases} cases, {refused} refused", edits.len());
+        assert!(
+            cases > 1_000 && refused > 0,
+            "{cases} cases, {refused} refused"
+        );
     }
 
     #[test]
