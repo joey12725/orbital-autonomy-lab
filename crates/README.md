@@ -324,6 +324,17 @@ Measured on a shared 24-thread host under load, average 38 to 66. Figures are th
 | geo96 peak RSS, `--retain digest` | 228 MiB | 12 MiB |
 | Mission arm, 8 warm-up cycles, peak RSS with the scorer's kinds retained | 1,000 MiB | 54 MiB (measured with an uncommitted change to `oal_eval::mission`, not yet adopted) |
 
+**Short split episodes and the network path.** `oal sweep` keeps one copy of an episode's manifest per unit and sets its policy default per rule, instead of a deep copy per row. Each link holds a lazily built index of the injections that can apply in each direction, so `send` and the transmission path no longer scan every injection per message; the index is never serialized or compared. `flush_adverts` and the advert refresh compute a node's route once and share one advert body across its peers. Rows, digests and snapshot bytes are unchanged. Measured on the same shared host, load 22 to 28, five alternating runs each; instructions are user-space instructions retired, which vary far less than CPU time on a loaded host:
+
+| Workload | Before | After |
+|---|---|---|
+| Experiment A rules on the three `prereg-a` families, 6 rules, `--seeds dev:4 --workers 1` (144 units, 1,512 engine runs): instructions | 41.30 G | 34.78 G |
+| The same sweep, CPU (minimum; median) | 4.87 s; 5.63 s | 4.54 s; 5.13 s |
+| `oal gaps run --seeds dev:4 --workers 1` (768 episodes): instructions; minimum CPU | 10.32 G; 1.06 s | 10.31 G; 1.05 s |
+| `oal scale --cases shell96-full --reps 1`: instructions; minimum CPU | 4.08 G; 0.52 s | 3.99 G; 0.51 s |
+
+Sampled with a debugger before these changes, 34% of the A sweep was scenario generation, which writes each episode as TOML and parses it back, twice per unit (the episode and its uncut twin). Of the uncut twin runs, two in three repeat an engine run that the same parent's `*_uncut` regime or another regime already made, with an identical digest.
+
 `BatchEnv` throughput depends on the episodes (the engine's own work) and on how many cores the process can get. On the shared host the agent's cgroup received about 2.5 cores, so 8 and 16 workers measure contention, not scaling.
 
 ## Checks
