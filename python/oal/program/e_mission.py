@@ -51,6 +51,8 @@ from pathlib import Path
 import numpy as np
 
 from oal.program import seeds
+from oal.program.freeze import _sha as _sha256
+from oal.program.freeze import analysis_binding
 from oal.report.html import CSS
 from oal.report.svg import Chart, bar_chart, nice_ticks
 from oal.stats.paired import bootstrap_means, percentile_interval
@@ -994,6 +996,10 @@ def analyse(
             )
         },
         "development_run": None if dev is None else str(dev),
+        # The rows this analysis was computed from (and the development rows its eligibility
+        # read) and the freeze its run is bound to.
+        **analysis_binding(directory / "rows.jsonl", directory),
+        "development_rows_sha256": None if dev is None else _sha256(dev / "rows.jsonl"),
     }
     traj = last_by_key(read_jsonl(directory / "trajectories.jsonl"))
     shares = share_table(rows)

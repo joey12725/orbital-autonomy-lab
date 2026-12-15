@@ -394,16 +394,25 @@ python -m oal.program.report --runs runs/program --out runs/program/report.html 
    `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
    policy and family files, the protocol hash, the analysis-code hash and the machine. The
    evaluation freeze refuses a dirty tree, and refuses to resume against a different
-   fingerprint (amendment 1). `OAL_DECISION_RECORD` adds the decision record's hash.
+   fingerprint (amendment 1). `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
+   (and the run's binding) then says `frozen: false`, also when only a resume was dirty, and the
+   report gives no confirmatory verdict from it. `OAL_DECISION_RECORD` adds the decision
+   record's hash.
 2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
    and Python tests that demonstrate each) write `gates.json`. Always for `eval`; `--gates` for
    `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**.
 3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
    scored row; an evaluation plan is never re-planned once held-out rows exist.
-4. A, then B, E, F, C, then D. An absent runner (`run_<x>.sh`) is skipped with the reason.
-   Without `--budget-minutes` each runs at its full tier, one after another. With it they run
-   concurrently, an experiment starting once its threads fit within `--workers`, each under
-   `timeout` at the end of its window. A and B are protected: at their cap
+4. A, then B, F, E, C, then D (the plan's `order`; amendment 8 runs F early). An absent runner
+   (`run_<x>.sh`) is skipped with the reason. Without `--budget-minutes` each runs at its full
+   tier, one after another. With it they run concurrently: an experiment starts once its
+   planned start offset has passed and its threads fit within `--workers`, and runs under
+   `timeout` until the end of its window (start + cap). Offsets count from the run's first
+   start, kept in `start[-dev].json`, so a resumed run keeps its original windows (a dev run
+   restarts the clock with `--fresh`, without a budget or once its whole budget has passed); a
+   kept evaluation plan's budget and threads win over the command line. An experiment the plan
+   does not run is recorded as skipped at once. D's pilot gets what is left of its window, less
+   3 minutes, as `--cap-min`, so it checkpoints at its cap and stops. A and B are protected: at their cap
    `python -m oal.program.plan archive` keeps complete consecutive 64-parent blocks
    (`archive.json`, `rows.archived.jsonl`). Finished steps are skipped on a rerun (`--fresh`
    reruns them); every runner resumes its own work. Step times go to `timings[-dev].json`.
@@ -419,14 +428,16 @@ seconds per unit x units / threads x 1.2) fits its cap; nothing held-out is read
 | Exp | Tiers, in drop order | Passed to the runner as |
 | --- | --- | --- |
 | E | 64 x 12 arms; 64 x six E1 arms; 64 x E1 nominal 1.00 and 1.25; omit | `OAL_E_ARMS` (reduced tiers call `oal-mission run --arms` directly, because `run_e.sh` always runs every arm) |
-| D | trainer blocks 3101-3103; 3101-3102; 3101; checkpoint and stop | `OAL_D_SEEDS` |
+| D | trainer blocks 3101-3103; 3101-3102; 3101; 3101 checkpointed at the cap and stopped (an incomplete pilot), never omitted | `OAL_D_SEEDS` |
 | C | 1,024; 512; 256 consecutive parents from 310000, x 8 cells x 15 runs; omit | `OAL_C_PARENTS` |
-| F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128 | `OAL_F_QUOTAS` |
+| F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128; below quarter, harness only (no production corpus) | `OAL_F_QUOTAS` |
 
 E workers are also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) /
 the measured peak RSS per concurrent arm (the `VmHWM` of each `oal-mission` batch over its
-workers), at most 8. A budgeted experiment with no measured development cost is omitted, never
-guessed; A and B run regardless. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
+workers: `per_arm_peak_mib` of `batches.jsonl`, the solo peak of one arm), at most 8. A
+budgeted experiment with no measured development cost is omitted, never guessed; so is a
+budgeted E with no measured peak RSS; A and B run regardless. Cold-start arms not measured in
+development are priced as E1 arms. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
 thread variables are set to the planned values for every runner.
 
 **The report** (`python/oal/program/report.py`) is one self-contained HTML file: no script, no
@@ -442,7 +453,13 @@ everything not run. The loader refuses any run directory holding a row or run ma
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
 **not run**; development seeds only are **development only**; missing assigned rows, a stale
-analysis, or a run commit that differs from the freeze are **incomplete**. Only **complete**
+analysis, or a run commit that differs from the freeze are **incomplete**. An evaluation
+freeze that is not frozen, a run directory that records no commit or was bound by an unfrozen
+invocation, and a summary or analysis that does not record the sha256 of the rows it was
+computed from, the freeze fingerprint of its run and the freeze's analysis code digest
+(`oal.program.freeze.analysis_binding`, written by `a_rules`, `b_gaps` and `e_mission`), or
+records other ones, are **incomplete** (`unverified` or `stale`), never a result. The header
+says whether the freeze is frozen, its mode, work-tree state, fingerprint and resumes. Only **complete**
 shows a confirmatory verdict; every other state shows *not available* for every decision.
 
 ### The study interface (`python/oal/program/__init__.py`)

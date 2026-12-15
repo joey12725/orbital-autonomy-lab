@@ -44,7 +44,7 @@ def _self_contained(html: str) -> None:
 
 def _b_fixture(runs: Path, split: str, seeds) -> Path:
     d = runs / "b" / split
-    d.mkdir(parents=True)
+    d.mkdir(parents=True, exist_ok=True)
     rows = full_matrix(seeds, split=split)
     for r in rows:
         r["evidence"] = FIXTURE
@@ -115,7 +115,9 @@ def test_held_out_rows_without_entry_gates_are_not_run(tmp_path):
 def test_held_out_rows_from_another_commit_carry_no_verdict(tmp_path):
     d = _b_fixture(tmp_path, "eval", range(210000, 210002))
     (d / "COMMIT").write_text("commit " + "1" * 40 + "\n")
-    (tmp_path / "freeze.json").write_text(json.dumps({"git_revision": "2" * 40}))
+    frozen = {"mode": "eval", "frozen": True, "work_tree_clean": True, "fingerprint": "f" * 64}
+    frozen |= {"native_module_sha256": "9" * 64, "binaries_sha256": PRODUCTION_BINARIES}
+    (tmp_path / "freeze.json").write_text(json.dumps({"git_revision": "2" * 40, **frozen}))
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
     (tmp_path / "gates.json").write_text(json.dumps({"git_revision": "2" * 40, "gates": gates}))
     _, sections = rp.build_report(tmp_path)
@@ -265,6 +267,11 @@ def test_f_development_freeze_shows_gate_values_and_is_development(tmp_path):
                 "status": "development",
                 "profile": "development",
                 "tier": "smoke",
+                # The shape f_corpus writes (python/oal/program/f_corpus.py, by split/stratum).
+                "shortfall": {
+                    "train/A1": {"quota": 32, "accepted": 32, "missing": 0},
+                    "train/judgment": {"quota": 32, "accepted": 0, "missing": 32},
+                },
                 "rental": {
                     "decision": "no-go",
                     "corpus_gates": {"checks": gates, "pass": False},
@@ -275,6 +282,383 @@ def test_f_development_freeze_shows_gate_values_and_is_development(tmp_path):
         )
     )
     s = rp.FStudy("")
-    assert s.status(d).state == "development"
+    st = s.status(d)
+    assert st.state == "development"
+    assert st.qualifiers == ("shortfall: train/judgment 32 of 32 missing",)
     (t,) = s.tables(d)
     assert "test_decisive" in t.html and "58" in t.html and "no-go" in t.caption
+
+
+# ---------------------------------------------------------------------------------------------
+# The plan and the report read what the real writers write (a_rules, b_gaps, e_mission), and an
+# evaluation verdict needs a frozen freeze and analyses bound to their rows and that freeze.
+# Every row and cost below is a synthetic fixture, written through the real writers.
+
+REV = "c" * 40
+FP = "f" * 64
+# The binary hashes freeze.sh records (fixtures). The `oal` hash is the build the synthetic A
+# rows carry (test_program_a.BUILD), so the one_build gate finds it held by the record.
+PRODUCTION_BINARIES = {"oal": "b" * 64, "oal-mission": "d" * 64}
+GATES_ALL = ("G0", "G1", "G2", "G3", "G4", "G5", "G6")
+
+
+def _a_eval_family_hashes() -> dict:
+    """The frozen Experiment A evaluation family files, hashed as build_record hashes them."""
+    from oal.program import a_rules
+    from oal.program import freeze as fz
+
+    out: dict[str, str] = {}
+    for f in a_rules.FAMILIES:
+        rel = f"{a_rules.FAMILY_DIRS['evaluation']}/{a_rules.FAMILY_FILE[f]}"
+        out.update(fz.tree_hash(a_rules.REPO, rel))
+    return out
+
+
+def _record(frozen: bool = True, fingerprint: str = FP, mode: str = "eval") -> dict:
+    """A program freeze record as oal.program.freeze.build_record writes it (the hashes of
+    the build are fixtures; the analysis code digest is this tree's own)."""
+    from oal.program import freeze as fz
+
+    return {
+        "schema": fz.SCHEMA,
+        "mode": mode,
+        "frozen": frozen and mode == "eval",
+        "work_tree_clean": frozen,
+        "dirty_paths": [] if frozen else [" M scenarios/notes.txt"],
+        "git_revision": REV,
+        "native_module_sha256": "9" * 64,
+        "binaries_sha256": PRODUCTION_BINARIES,
+        "fingerprint": fingerprint,
+        "analysis_code_digest": fz.analysis_code_digest(),
+        "frozen_files": _a_eval_family_hashes(),
+        "machine": {"platform": FIXTURE},
+        "created_utc": "2026-12-14T19:30:00Z",
+        "resumes": [],
+    }
+
+
+def _bind(runs: Path, letter: str, frozen: bool = True) -> Path:
+    """What program_freeze does before a runner writes a row, and the gates on that commit."""
+    from oal.program import freeze as fz
+
+    d = runs / letter / "eval"
+    fz.bind_run(runs, _record(frozen), letter, d)
+    gates = {g: {"status": "passed"} for g in GATES_ALL}
+    (runs / "gates.json").write_text(json.dumps({"git_revision": REV, "gates": gates}))
+    return d
+
+
+def _a_analyse(run_dir: Path, seeds, manifest: dict | None = None) -> None:
+    """Experiment A rows and their analysis through `python -m oal.program.a_rules analyse`.
+
+    An evaluation directory gets everything A's verdict gates read (test_program_a's
+    evaluation fixture): the frozen choice tuned on every development parent with its sizing,
+    the sweep's run manifest naming the frozen evaluation family files, and ``--freeze`` with
+    the record that ``_bind`` wrote (which holds the rows' build and those files' hashes)."""
+    from test_program_a import POLICIES, evaluation_fixture, rstar_doc, six_effects, synthetic_rows
+
+    from oal.program import a_rules
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    extra: list[str] = []
+    if run_dir.name == "eval":
+        fx = evaluation_fixture(n_eval=len(seeds))
+        assert sorted({r["seed"] for r in fx["rows"]}) == list(seeds)
+        rows, doc = fx["rows"], fx["rstar_doc"]
+        manifest = {**fx["run_manifest"], **(manifest or {})}
+        extra = ["--freeze", str(run_dir.parent.parent / "freeze.json")]
+    else:
+        ra = a_rules.grid_specs(POLICIES)[-1][2]
+        rows = synthetic_rows(list(seeds), six_effects(ra), noise=0.01)
+        doc = rstar_doc(ra)
+    (run_dir / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    rs = run_dir / "rstar.fixture.json"
+    rs.write_text(json.dumps(doc))
+    args = ["analyse", "--rows", str(run_dir / "rows.jsonl"), "--rstar", str(rs)]
+    args += ["--out", str(run_dir / "analysis"), "--resamples", "300", *extra]
+    if manifest is not None:
+        (run_dir / "rows.jsonl.run.json").write_text(json.dumps(manifest))
+        args += ["--run-manifest", str(run_dir / "rows.jsonl.run.json")]
+    assert a_rules.main(args) == 0
+
+
+@pytest.fixture
+def a_eval_namespace(monkeypatch):
+    """The A evaluation namespace shrunk to 40 parents, so that a synthetic matrix is complete."""
+    import copy
+
+    from oal.program import a_rules
+
+    reg = copy.deepcopy(a_rules.seedreg.load())
+    ns = next(e for e in reg["namespace"] if e["name"] == "split_eval")
+    ns["stop"] = ns["start"] + 40
+    monkeypatch.setattr(a_rules.seedreg, "load", lambda: reg)
+    return range(ns["start"], ns["stop"])
+
+
+def _section(runs: Path, letter: str) -> tuple[str, rp.Section]:
+    html, sections = rp.build_report(runs)
+    return html, next(s for s in sections if s.letter == letter)
+
+
+def test_a_frozen_evaluation_run_of_bound_rows_gives_the_verdict(tmp_path, a_eval_namespace):
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    html, a = _section(runs, "a")
+    assert a.status.state == "complete", a.status
+    assert a.claims[0].outcome.startswith("supported: ")
+    assert "frozen; mode eval" in _text(html) and "NOT FROZEN" not in html
+
+
+def test_an_unfrozen_evaluation_freeze_gives_no_verdict(tmp_path, a_eval_namespace):
+    """OAL_ALLOW_DIRTY=1 writes frozen: false; the report must say so and refuse."""
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a", frozen=False), a_eval_namespace)
+    html, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and "unverified" in a.status.qualifiers
+    assert "not frozen" in a.status.reason
+    assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+    text = _text(html)
+    assert "NOT FROZEN" in text and "work tree clean False" in text
+    assert "no confirmatory verdict from any study" in text
+
+
+def test_a_freeze_that_is_not_a_production_freeze_gives_no_verdict(tmp_path, a_eval_namespace):
+    """A clean evaluation freeze written without the native module or the binaries the runners
+    used (not by freeze.sh) is not a production freeze: no confirmatory verdict from it."""
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    _a_analyse(d, a_eval_namespace)
+    good = json.loads((runs / "freeze.json").read_text())
+    for key, value in (
+        ("binaries_sha256", {}),
+        ("binaries_sha256", {"oal": "a" * 64}),
+        ("native_module_sha256", None),
+    ):
+        (runs / "freeze.json").write_text(json.dumps({**good, key: value}))
+        html, a = _section(runs, "a")
+        assert a.status.state == "incomplete" and "not a production freeze" in a.status.reason
+        assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+        assert "NOT FROZEN" in _text(html)
+    (runs / "freeze.json").write_text(json.dumps(good))
+    assert _section(runs, "a")[1].status.state == "complete"
+
+
+def test_a_dirty_resume_of_a_frozen_run_gives_no_verdict(tmp_path, a_eval_namespace):
+    """The fingerprint does not cover the dirty state, so a dirty resume keeps it;
+    it must unfreeze the record and the run's binding."""
+    from oal.program import freeze as fz
+
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    assert fz.bind_run(runs, _record(frozen=False), "a", d)[1] == "resumed"
+    _a_analyse(d, a_eval_namespace)
+    record = json.loads((runs / "freeze.json").read_text())
+    assert record["frozen"] is False and record["resumes"][-1]["dirty_paths"]
+    assert fz.binding(d)["frozen"] is False
+    _, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+
+
+def test_an_evaluation_run_that_records_no_commit_gives_no_verdict(tmp_path, a_eval_namespace):
+    """A run directory with no revision cannot be proven from its files."""
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    b = json.loads((d / "freeze-binding.json").read_text())
+    del b["git_revision"]
+    (d / "freeze-binding.json").write_text(json.dumps(b))
+    _a_analyse(d, a_eval_namespace)
+    _, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and a.status.reason == "the run records no commit"
+    assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+
+
+def test_an_a_summary_not_bound_to_its_rows_and_freeze_gives_no_verdict(tmp_path, a_eval_namespace):
+    """A summary without the rows digest or the freeze fingerprint is unverified;
+    one computed from other rows, or under another freeze, is stale."""
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    _a_analyse(d, a_eval_namespace)
+    path = d / "analysis" / "summary.json"
+    good = json.loads(path.read_text())
+    assert good["rows_sha256"] and good["freeze_fingerprint"] == FP
+    for key, value, qualifier in (
+        ("rows_sha256", None, "unverified"),
+        ("freeze_fingerprint", None, "unverified"),
+        ("analysis_code_digest", None, "unverified"),
+        ("rows_sha256", "0" * 64, "stale"),
+        ("freeze_fingerprint", "e" * 64, "stale"),
+        ("analysis_code_digest", "0" * 64, "stale"),
+    ):
+        path.write_text(json.dumps({**good, key: value}))
+        _, a = _section(runs, "a")
+        assert a.status.state == "incomplete" and qualifier in a.status.qualifiers, (key, a.status)
+        assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+
+
+def test_b_rows_rewritten_after_the_analysis_are_stale(tmp_path):
+    """The same number of rows with other content no longer passes as current."""
+    from oal.program import freeze as fz
+
+    runs = tmp_path / "program"
+    fz.bind_run(runs, _record(mode="dev"), "b", runs / "b" / "dev")
+    d = _b_fixture(runs, "dev", range(200000, 200003))
+    s = json.loads((d / "report" / "summary.json").read_text())
+    assert s["rows_sha256"] == rp.sha256_file(d / "rows.jsonl")
+    assert s["freeze_fingerprint"] == FP and s["analysis_code_digest"]
+    assert rp.BStudy("").status(d).state == "development"
+    rows = [json.loads(x) for x in (d / "rows.jsonl").read_text().splitlines()]
+    rows[0]["success"] = not rows[0]["success"]
+    (d / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    st = rp.BStudy("").status(d)
+    assert st.state == "incomplete" and st.qualifiers == ("stale",)
+
+
+def _e_runs(runs: Path, *, bind: bool = True) -> tuple[Path, Path]:
+    """E development (8 parents) and evaluation (64 parents) runs in oal-mission's layout, all
+    arms converged, with a storage effect on the primary contrast; analysed by e_mission."""
+    from test_program_e_mission import DEV, EVAL, _parents, _run, _write
+
+    from oal.program import e_mission as em
+
+    dev, ev = runs / "e" / "dev", runs / "e" / "eval"
+    _write(dev, _parents(DEV, {"E1-nominal-1.25": 0.05}), _run("dev", DEV))
+    if bind:
+        _bind(runs, "e")
+    _write(ev, _parents(EVAL, {"E1-nominal-1.25": 0.05}, split="eval"), _run("eval", EVAL))
+    em.analyse(ev, dev=dev, resamples=500)
+    return dev, ev
+
+
+def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
+    """A periodic verdict from the real e_mission analysis is printed as the
+    verdict; an analysis of other rows (or other development rows) is stale."""
+    runs = tmp_path / "program"
+    dev, ev = _e_runs(runs)
+    _, e = _section(runs, "e")
+    assert e.status.state == "complete", e.status
+    primary = e.claims[0]
+    assert primary.outcome == "positive storage effect" and "n = 64" in primary.detail
+
+    rows = (ev / "rows.jsonl").read_text()
+    lines = rows.splitlines()
+    first = json.loads(lines[0])
+    first["split_share"] = 0.0  # the rows were rewritten (a rerun) and the analysis was not
+    (ev / "rows.jsonl").write_text("\n".join([json.dumps(first), *lines[1:]]) + "\n")
+    _, e = _section(runs, "e")
+    assert e.status.state == "incomplete" and "stale" in e.status.qualifiers
+    assert {c.outcome for c in e.claims} == {rp.NOT_AVAILABLE}
+    (ev / "rows.jsonl").write_text(rows)
+    assert _section(runs, "e")[1].status.state == "complete"
+
+    dev_rows = (dev / "rows.jsonl").read_text()
+    (dev / "rows.jsonl").write_text(dev_rows + dev_rows.splitlines()[0] + "\n")
+    _, e = _section(runs, "e")
+    assert e.status.state == "incomplete" and "development rows" in e.status.reason
+
+
+# Keys the plan and the report read from oal-mission's own output files.
+OAL_MISSION_KEYS = ("thread_cpu_s", "solo_peak_rss_mib", "per_arm_peak_mib", "workers_admitted")
+
+
+def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
+    """A, B and E development summaries written by a_rules, b_gaps and e_mission
+    (from run manifests in the shapes `oal sweep`, `oal gaps run` and `oal-mission` write) are
+    read by the plan and the report as measured costs, so reader and writer cannot drift."""
+    from test_program_e_mission import DEV, _parents, _run, _write
+
+    from oal.program import e_mission as em
+    from oal.program import plan as pl
+
+    mission = (rp.REPO / "crates/oal-cli/src/bin/oal-mission.rs").read_text()
+    for key in OAL_MISSION_KEYS:
+        assert f'"{key}"' in mission, key
+    runs = tmp_path / "program"
+    # A: `oal sweep` manifest (crates/oal-cli/src/sweep.rs), 12 development parents.
+    sweep = {"throughput_measured": {"wall_s": 3.6}, "engine_runs": 9000, "workers": 8}
+    _a_analyse(runs / "a" / "dev", range(10000, 10012), sweep)
+    a_rows = sum(1 for _ in (runs / "a" / "dev" / "rows.jsonl").open())
+    # B: `oal gaps run` manifest (crates/oal-cli/src/gaps.rs).
+    b = runs / "b" / "dev"
+    b.mkdir(parents=True)
+    gaps = {"throughput_measured": {"cpu_s_per_episode": 0.004, "workers": 4, "wall_s": 2.0}}
+    (b / "rows.jsonl.run.json").write_text(json.dumps(gaps))
+    rows = full_matrix(range(200000, 200003), split="dev")
+    (b / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    b_report(b / "rows.jsonl", b / "report", allow_incomplete=True)
+    # E: oal-mission's directory (timing.jsonl with each arm's thread CPU and the solo peak of
+    # the first, batches.jsonl as oal-mission writes it), analysed by e_mission.
+    e = runs / "e" / "dev"
+    _write(e, _parents(DEV, {}), _run("dev", DEV))
+    batch = {"arms_run": 96, "peak_rss_mib": 5000.0, "per_arm_peak_mib": 2400.0}
+    batch |= {"workers_requested": 2, "workers_admitted": 2, "evidence": "measured"}
+    (e / "batches.jsonl").write_text(json.dumps(batch) + "\n")
+    em.analyse(e, resamples=200)
+
+    root = tmp_path / "root"
+    (root / "experiments/program").mkdir(parents=True)
+    for x in "abe":
+        (root / f"experiments/program/run_{x}.sh").write_text("")
+    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
+    assert plan["a"]["measured"]["cpu_s_per_unit"] == pytest.approx(3.6 * 8 / a_rows)
+    assert plan["b"]["measured"]["cpu_s_per_unit"] == pytest.approx(0.004)
+    assert plan["e"]["measured"]["cpu_s_per_unit"] == pytest.approx(30.0)  # E1 thread CPU
+    assert (
+        plan["e"]["measured"]["cold_cpu_s"] == pytest.approx(2.0)
+        and plan["e"]["measured"]["cold_measured"]
+    )
+    assert plan["e"]["memory"]["peak_rss_gib_per_arm"] == pytest.approx(2400 / 1024, abs=0.01)
+    for x in "abe":
+        assert plan[x]["reason"].startswith("largest tier within its cap"), plan[x]
+    assert plan["e"]["tier"] != "omit" and plan["e"]["projected_minutes"] <= 45
+
+    cost = rp.EStudy("").cost(e)
+    assert cost["peak_rss_mib"] == 2400.0 and cost["threads"] == 2
+    html, sections = rp.build_report(runs)
+    assert {s.letter: s.status.state for s in sections if s.letter in "abe"} == {
+        "a": "development",
+        "b": "development",
+        "e": "development",
+    }
+    text = _text(html)
+    assert "Experiment E (dev) 30.0 s CPU per E1 arm 2 workers; peak RSS 2,400 MiB" in text
+    assert "Experiment B (dev) 4.00 ms CPU per episode" in text
+    assert "Experiment A (dev)" in text
+
+
+def test_an_e_claim_needs_the_periodic_estimate_over_all_64_parents(tmp_path):
+    """A periodic estimate over fewer than the 64 evaluation parents (a converged
+    subset) is never printed as a verdict, even beside a complete section."""
+    runs = tmp_path / "program"
+    _, ev = _e_runs(runs)
+    path = ev / "analysis.json"
+    a = json.loads(path.read_text())
+    a["periodic"]["storage_125_vs_100"]["estimate"]["parents"] = 60
+    path.write_text(json.dumps(a))
+    _, e = _section(runs, "e")
+    primary = e.claims[0]
+    assert primary.outcome == rp.NOT_AVAILABLE and "60 of 64" in primary.detail
+
+
+def test_an_unmeasured_e_cold_start_cost_is_none_not_zero(tmp_path):
+    """The report's E cost names no cold-start cost it did not measure; the plan then prices
+    cold-start arms as E1 arms."""
+    from test_program_e_mission import DEV, _parents, _run, _write
+
+    from oal.program import e_mission as em
+    from oal.program import plan as pl
+
+    e = tmp_path / "program" / "e" / "dev"
+    run = _run("dev", DEV)
+    run["arms"] = [x for x in run["arms"] if x.startswith("E1")]
+    rows = [r for r in _parents(DEV, {}) if str(r["arm"]).startswith("E1")]
+    _write(e, rows, run)
+    timing = [json.loads(x) for x in (e / "timing.jsonl").read_text().splitlines()]
+    kept = [t for t in timing if str(t["arm"]).startswith("E1")]  # the E1 arms ran, nothing else
+    (e / "timing.jsonl").write_text("".join(json.dumps(t) + "\n" for t in kept))
+    em.analyse(e, resamples=200)
+    cost = rp.EStudy("").cost(e)
+    assert cost["seconds_per_unit"] > 0 and cost["seconds_per_cold_arm"] is None
+    measured = pl.measured_cost(tmp_path / "program", "e")
+    assert measured["cold_cpu_s"] == measured["cpu_s_per_unit"]
+    assert measured["cold_measured"] is False

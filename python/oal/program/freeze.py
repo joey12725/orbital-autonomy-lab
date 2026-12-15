@@ -11,12 +11,17 @@ hash, the analysis code hash and the machine. The evaluation freeze refuses a di
 Every run and resumed shard is bound to one fingerprint: the hash of everything above except
 the machine and the times. A second call with the same fingerprint records a resume; a call
 with a different fingerprint is refused (exit 3), so a run is never silently resumed against a
-different build, schema, seed registry, policy or protocol.
+different build, schema, seed registry, policy or protocol. The fingerprint does not cover the
+dirty state, so a resume from a dirty tree is recorded with its paths and sets the record (and
+the run's binding) to ``frozen: false``: the report gives no confirmatory verdict from it.
 
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
 through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
 DIR`` writes or resumes this one record and binds the run directory to its fingerprint
 (``freeze-binding.json``), refusing a held-out directory bound to another build.
+
+Every summary and analysis written from a run directory records :func:`analysis_binding`: the
+sha256 of its rows, the fingerprint the directory is bound to and the analysis code digest.
 """
 
 from __future__ import annotations
@@ -96,6 +101,14 @@ def dirty_paths(root: Path) -> list[str]:
     return [ln for ln in git(root, "status", "--porcelain").splitlines() if ln.strip()]
 
 
+def analysis_code_digest(root: Path = REPO) -> str:
+    """One sha256 over the Python analysis code (:data:`ANALYSIS_CODE`)."""
+    code: dict[str, str] = {}
+    for rel in ANALYSIS_CODE:
+        code.update({k: v for k, v in tree_hash(root, rel).items() if k.endswith(".py")})
+    return digest(code)
+
+
 def native_module() -> dict:
     """Hash and schema digest of the importable native module ``oal_engine``, or the reason
     it is unavailable."""
@@ -163,9 +176,6 @@ def build_record(
     frozen: dict[str, str] = {}
     for rel in FROZEN_FILES:
         frozen.update(tree_hash(root, rel))
-    code: dict[str, str] = {}
-    for rel in ANALYSIS_CODE:
-        code.update({k: v for k, v in tree_hash(root, rel).items() if k.endswith(".py")})
     # The build identity: the SHA-256 of each binary's bytes. `oal` writes the same digest into
     # every sweep row (binary_sha256) and refuses to run unless this record holds it
     # (`oal sweep --freeze`; crates/oal-cli/src/provenance.rs). One definition, here and there.
@@ -187,7 +197,7 @@ def build_record(
         "frozen_files": frozen,
         "frozen_files_digest": digest(frozen),
         "protocol_sha256": _sha(root / "docs/preregistration.md"),
-        "analysis_code_digest": digest(code),
+        "analysis_code_digest": analysis_code_digest(root),
         "decision_record_sha256": _sha(decision_record) if decision_record else None,
     }
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
@@ -206,6 +216,21 @@ def build_record(
         "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "resumes": [],
     }
+
+
+def _invocation(record: Mapping, *, machine: bool = False) -> dict:
+    """One invocation's entry in a freeze or binding history: when, and whether its tree was
+    frozen."""
+    out = {
+        "utc": record["created_utc"],
+        "frozen": record["frozen"],
+        "work_tree_clean": record.get("work_tree_clean") is True,
+    }
+    if record.get("dirty_paths"):
+        out["dirty_paths"] = list(record["dirty_paths"])[:50]
+    if machine:
+        out["machine"] = record["machine"]
+    return out
 
 
 def freeze_path(runs: Path, mode: str) -> Path:
@@ -238,9 +263,13 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
                     "never resumed against a different build."
                 )
         else:
-            old.setdefault("resumes", []).append(
-                {"utc": record["created_utc"], "machine": record["machine"]}
-            )
+            old.setdefault("resumes", []).append(_invocation(record, machine=True))
+            # The fingerprint does not cover every file of the tree: a resume from a dirty tree
+            # (OAL_ALLOW_DIRTY=1) keeps the fingerprint, so it unfreezes the whole record.
+            if not record["frozen"]:
+                old["frozen"] = False
+            if record.get("work_tree_clean") is not True:
+                old["work_tree_clean"] = False
             path.write_text(json.dumps(old, indent=2) + "\n")
             return path, "resumed"
     path.write_text(json.dumps(record, indent=2) + "\n")
@@ -261,11 +290,13 @@ def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path
     freeze, how = write_freeze(runs, record)
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / BINDING
-    entry = {"utc": record["created_utc"], "freeze": how}
+    entry = {**_invocation(record), "freeze": how}
     if path.exists():
         old = json.loads(path.read_text())
         if old.get("fingerprint") == record["fingerprint"]:
             old.setdefault("invocations", []).append(entry)
+            if not record["frozen"]:
+                old["frozen"] = False
             path.write_text(json.dumps(old, indent=2) + "\n")
             return path, "resumed"
         if record["mode"] == "eval":
@@ -303,6 +334,21 @@ def binding(run_dir: Path) -> dict | None:
         return json.loads((Path(run_dir) / BINDING).read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def analysis_binding(rows: Path, run_dir: Path | None = None, *, root: Path = REPO) -> dict:
+    """What every summary and analysis records about its inputs (decision record, row 57): the
+    sha256 of the rows file it was computed from, the freeze fingerprint its run directory is
+    bound to (None when the directory is unbound) and the digest of the analysis code that
+    computed it. The report reads an analysis whose record is missing or differs as
+    unverified or stale, never as a result."""
+    rows = Path(rows)
+    b = binding(run_dir if run_dir is not None else rows.parent) or {}
+    return {
+        "rows_sha256": _sha(rows),
+        "freeze_fingerprint": b.get("fingerprint"),
+        "analysis_code_digest": analysis_code_digest(root),
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:

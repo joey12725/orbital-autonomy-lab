@@ -54,6 +54,7 @@ from ..stats import bootstrap_means, paired_sample_size, rule_sample_size, worst
 from ..stats.paired import _BLOCK_ELEMENTS, percentile_interval
 from . import freeze as freezemod
 from . import seeds as seedreg
+from .freeze import analysis_binding
 
 REPO = Path(__file__).resolve().parents[3]
 POLICY_MANIFEST = REPO / "experiments" / "program" / "a_policies.toml"
@@ -1940,7 +1941,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"a_rules analyse: {e}", file=sys.stderr)
         return 2
     s = result["summary"]
-    s["rows_sha256"] = _digest(args.rows)
+    s.update(analysis_binding(args.rows))  # rows digest, freeze fingerprint, code digest
     title = f"Experiment A: rule policies during a split ({s['mode']}, simulated)"
     write_outputs(result, args.out, title)
     print(f"status: {s['status']}; {s['verdict']}")

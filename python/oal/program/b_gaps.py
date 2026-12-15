@@ -44,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from oal.program import seeds as seed_registry
+from oal.program.freeze import analysis_binding
 from oal.stats.gaps import (
     DEMONSTRATED,
     NOT_DEMONSTRATED,
@@ -828,6 +829,8 @@ def report(rows_path: str | Path, out: str | Path, *, allow_incomplete: bool = F
         "placement": (run_manifest or {}).get("placement"),
         "throughput_measured": (run_manifest or {}).get("throughput_measured"),
         "not_licensed": NOT_LICENSED,
+        # The rows this summary was computed from and the freeze its run is bound to.
+        **analysis_binding(Path(rows_path)),
         "outputs": {
             **{f"table_b1_{k}": str(v) for k, v in tables.items()},
             **{f"figure_{k.lower()}": str(v) for k, v in figs.items()},
