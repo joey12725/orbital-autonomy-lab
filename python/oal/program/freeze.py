@@ -166,6 +166,9 @@ def build_record(
     code: dict[str, str] = {}
     for rel in ANALYSIS_CODE:
         code.update({k: v for k, v in tree_hash(root, rel).items() if k.endswith(".py")})
+    # The build identity: the SHA-256 of each binary's bytes. `oal` writes the same digest into
+    # every sweep row (binary_sha256) and refuses to run unless this record holds it
+    # (`oal sweep --freeze`; crates/oal-cli/src/provenance.rs). One definition, here and there.
     binaries = {}
     if oal_bin is not None:
         for name in ("oal", "oal-mission"):

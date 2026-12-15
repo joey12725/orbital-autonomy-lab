@@ -13,7 +13,8 @@
 # $OAL_RUNS/program/a/<mode>/ (default runs/, git-ignored). `dev` also runs the nine-point
 # resource-aware grid and writes the frozen choice to experiments/program/frozen/rstar.json; it
 # refuses to overwrite a different frozen choice unless --refreeze is given, and never freezes
-# from a partial (--parents) run. `eval` requires that frozen file and a clean work tree.
+# from a partial (--parents) run. `eval` requires that frozen file and a clean work tree, and
+# builds `oal` from it (a prebuilt OAL_BIN must be byte-identical to that build).
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh. OAL_ALLOW_DIRTY=1 runs eval on a dirty tree
@@ -97,8 +98,11 @@ mkdir -p "$OUT/sweeps"
 STAMP=$(date -u +%Y%m%dT%H%M%SZ)
 # The sweep refuses to resume onto rows another build or family version wrote, and its run
 # manifest keeps one entry per invocation; a snapshot of it is kept per invocation.
+# Every row carries the binary's SHA-256; the sweep refuses to write unless the freeze record
+# holds that digest (and, for held-out parents, is an evaluation freeze of a clean tree).
 "$OAL_BIN" sweep --families "$FAMS" --policies "$POLICIES" --seeds "$SEEDS" \
-    --workers "$WORKERS" --out "$OUT/rows.jsonl" --manifest-out "$OUT/rows.jsonl.run.json"
+    --workers "$WORKERS" --out "$OUT/rows.jsonl" --manifest-out "$OUT/rows.jsonl.run.json" \
+    --freeze "$PROGRAM_FREEZE_RECORD"
 cp "$OUT/rows.jsonl.run.json" "$OUT/sweeps/run-$STAMP.json"
 
 if [[ $MODE == explore-forecast ]]; then
@@ -116,7 +120,7 @@ if [[ $MODE == dev ]]; then
         if ! "$PY" - "$OUT/rstar.json" "$FROZEN" <<'EOF'; then
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:3])
-keys = ("resource_aware", "rstar", "grid", "contenders")
+keys = ("resource_aware", "rstar", "grid", "contenders", "sample_size")
 sys.exit(0 if all(a[k] == b[k] for k in keys) else 1)
 EOF
             echo "run_a.sh: the new choice differs from $FROZEN; pass --refreeze to replace it" >&2
@@ -131,9 +135,13 @@ fi
 
 EXPECT=()
 case $MODE in dev) EXPECT=(--expect dev) ;; eval) EXPECT=(--expect eval) ;; esac
+# The analysis evaluates every gate of A's verdict boundary (matched draws, impossible floor,
+# the frozen choice and its development sizing, one build held by the freeze record, the frozen
+# family files) and writes each result to analysis/summary.json; a held-out run that fails or
+# cannot evaluate a gate gets no confirmatory verdict.
 pyrun -m oal.program.a_rules analyse --rows "$OUT/rows.jsonl" --rstar "$FROZEN" \
     --parents "$OUT/parents.jsonl" --run-manifest "$OUT/rows.jsonl.run.json" \
-    "${EXPECT[@]}" --out "$OUT/analysis"
+    --freeze "$PROGRAM_FREEZE_RECORD" "${EXPECT[@]}" --out "$OUT/analysis"
 
 # The run is bound to the program's one freeze record (program_freeze above,
 # runs/program/freeze[-dev].json and $OUT/freeze-binding.json); the rows and parents are

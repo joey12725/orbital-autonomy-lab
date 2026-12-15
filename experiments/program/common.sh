@@ -91,11 +91,15 @@ program_require_clean() {
 # before it writes a row: writes or resumes $OAL_RUNS/program/freeze.json (freeze-dev.json for
 # dev, smoke and other development modes) and binds the run directory (default PROGRAM_OUT) to
 # its fingerprint in freeze-binding.json. eval refuses a different build. Call after
-# program_build.
+# program_build. Sets PROGRAM_FREEZE_RECORD to the record's path: the record holds the SHA-256
+# of each binary (binaries_sha256), the build identity every `oal sweep` row carries and checks
+# with --freeze.
 program_freeze() {
     local dir=${1:-$PROGRAM_OUT} mode=dev runs
     [[ $PROGRAM_SPLIT == eval ]] && mode=eval
     runs=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
+    PROGRAM_FREEZE_RECORD=$runs/freeze-dev.json
+    [[ $mode == eval ]] && PROGRAM_FREEZE_RECORD=$runs/freeze.json
     local extra=()
     if [[ -n ${OAL_DECISION_RECORD:-} ]]; then extra=(--decision-record "$(realpath "$OAL_DECISION_RECORD")"); fi
     program_py -m oal.program.freeze --mode "$mode" --runs "$runs" --oal-bin "$OAL_BIN" \
@@ -119,15 +123,39 @@ program_seeds() {
     echo "$s"
 }
 
-# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them when OAL_BIN is unset.
+# Sets OAL_BIN and PROGRAM_MISSION_BIN, building them when OAL_BIN is unset. A build is
+# identified by the SHA-256 of its binary (the freeze record holds it), so a held-out (eval) run
+# accepts a prebuilt OAL_BIN only when its binaries are the ones this clean tree builds: the
+# frozen binary is then known to come from the frozen commit.
 program_build() {
-    if [[ -z ${OAL_BIN:-} ]]; then
+    local given=${OAL_BIN:-}
+    if [[ -z $given || $PROGRAM_SPLIT == eval ]]; then
         [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
         export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
         (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins)
         OAL_BIN=$CARGO_TARGET_DIR/release/oal
     fi
+    if [[ -n $given && $given != "$OAL_BIN" ]]; then
+        local name
+        for name in oal oal-mission; do
+            program_same_binary "$(dirname "$given")/$name" "$(dirname "$OAL_BIN")/$name" || {
+                echo "eval: OAL_BIN $given is not the build of this tree ($name differs from" \
+                    "the one cargo builds from the frozen commit); unset OAL_BIN" >&2
+                exit 2
+            }
+        done
+    fi
     PROGRAM_MISSION_BIN=$(dirname "$OAL_BIN")/oal-mission
+}
+
+# program_same_binary A B: succeeds when both files exist and have the same SHA-256.
+program_same_binary() {
+    [[ -f $1 && -f $2 ]] || return 1
+    "$PROGRAM_PY" - "$1" "$2" <<'PY'
+import hashlib, sys
+a, b = (hashlib.sha256(open(p, "rb").read()).hexdigest() for p in sys.argv[1:3])
+sys.exit(0 if a == b else 1)
+PY
 }
 
 # The frozen strongest rule R* (the `rstar` spec of experiments/program/frozen/rstar.json,

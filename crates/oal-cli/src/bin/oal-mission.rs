@@ -29,7 +29,8 @@
 //! **Resume and provenance.** Each finished arm is appended to `DIR/rows.jsonl` (one JSON object
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
 //! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Every row
-//! carries the run's fingerprint: git revision and dirty flag, BLAKE3 of this binary, the
+//! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
+//! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
 //! configuration digest, generator revision, the placement rule with the digest of its frozen
 //! record, the warm-up and the row schema digest; and its own scenario digest. A rerun with the
 //! same selection skips finished arms after checking every one of them: a row whose fingerprint
@@ -43,6 +44,12 @@
 //! Held-out evaluation seeds run only with `--scored`, which also demands exactly the
 //! evaluation namespace, a clean tree (untracked files included), the committed configuration
 //! and frozen record, and one of the three tiers.
+
+// The shared build identity (the SHA-256 of the running executable, as the program freeze
+// record holds it); the rest of the module serves `oal`'s runners.
+#[allow(dead_code)]
+#[path = "../provenance.rs"]
+mod provenance;
 
 use oal_core::Scenario;
 use oal_eval::mission::{digest_of, run_arm, Plan};
@@ -395,14 +402,16 @@ fn fingerprint(
     split: &str,
     scored: bool,
 ) -> Result<Value, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate this binary: {e}"))?;
-    let bytes = std::fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let build = provenance::Build::current();
+    if build.binary_sha256 == "unreadable" {
+        return Err("cannot read this binary to identify the build".into());
+    }
     Ok(json!({
         "schema": ROW_SCHEMA,
         "schema_digest": schema_digest(),
         "revision": git(&["rev-parse", "HEAD"])?,
         "tree_dirty": tree_dirty()?,
-        "binary_digest": digest_of(&bytes).to_string(),
+        "binary_sha256": build.binary_sha256,
         "config_digest": cfg.digest.to_string(),
         "generator": GENERATOR_REVISION,
         "illumination": ILLUMINATION_LABEL,

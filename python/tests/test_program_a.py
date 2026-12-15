@@ -17,6 +17,8 @@ POLICIES = a_rules.load_policies()
 REG = seedreg.load()
 DEV = list(range(10000, 10012))
 EVAL = list(range(100000, 100012))
+BUILD = "b" * 64
+FAMILY_DIGEST = {f: f"eval-digest-{f}" for f in a_rules.FAMILIES}
 
 
 def rstar_doc(ra_spec=None, rstar="edf_pull"):
@@ -40,6 +42,8 @@ def synthetic_rows(seeds, effects, *, drop=(), violations=None, noise=0.05, rng_
                 if (p, f, reg, s) in drop:
                     continue
                 v = float(np.clip(base + eff + rng.normal(0, noise), 0, 1))
+                if reg.endswith("_impossible"):
+                    v = 0.0  # the scoring floor: nothing can return
                 rows.append(
                     {
                         "policy": p,
@@ -47,6 +51,12 @@ def synthetic_rows(seeds, effects, *, drop=(), violations=None, noise=0.05, rng_
                         "scenario_family": f,
                         "regime": reg,
                         "seed": s,
+                        # Provenance as the sweep writes it: matched draws across policies,
+                        # one build, one fingerprint per family and policy.
+                        "exogenous_digest": f"exo-{f}-{reg}-{s}",
+                        "family_digest": FAMILY_DIGEST[f],
+                        "binary_sha256": BUILD,
+                        "run_fingerprint": f"fp-{BUILD[:8]}-{f}-{p}",
                         "split_share": v,
                         "on_time_share": min(1.0, v + 0.05),
                         "uncut_on_time_share": 0.9,
@@ -416,20 +426,199 @@ def test_an_incomplete_evaluation_matrix_is_a_pilot_without_a_verdict():
     assert s["parents_complete"] == len(EVAL) - 1
 
 
-def test_a_complete_evaluation_matrix_gives_a_verdict(monkeypatch):
-    # Shrink the evaluation namespace to the synthetic parents so the matrix is complete.
+def evaluation_fixture(n_eval=40):
+    """A complete held-out matrix on a shrunken evaluation namespace, with everything the
+    verdict gates read: the frozen choice tuned on all 30 development parents (with its
+    sizing), the freeze record holding the build, the run directory's binding and the sweep's
+    run manifest naming the frozen evaluation family files."""
+    from oal.program import freeze as fz
+
     reg = copy.deepcopy(REG)
     ns = next(e for e in reg["namespace"] if e["name"] == "split_eval")
-    ns["stop"] = ns["start"] + 40
+    ns["stop"] = ns["start"] + n_eval
     seeds = list(range(ns["start"], ns["stop"]))
-    ra = a_rules.grid_specs(POLICIES)[-1][2]
+    grid = a_rules.grid_specs(POLICIES)
+    effects = {p: 0.0 for p in a_rules.fixed_specs(POLICIES)}
+    effects.update({spec: 0.05 for _, _, spec in grid})
+    effects.update({"static_split": 0.06, "greedy_pull": 0.16, "edf_pull": 0.17})
+    effects["earliest_delivery"] = 0.08
+    effects[grid[-1][2]] = 0.10
+    dev = synthetic_rows(list(range(10000, 10030)), effects, noise=0.03, rng_seed=3)
+    doc = a_rules.tune(dev, POLICIES, list(range(10000, 10030)))
+    ra = doc["resource_aware"]
     rows = synthetic_rows(seeds, six_effects(ra), noise=0.01)
-    s = a_rules.analyse(rows, rstar_doc(ra), POLICIES, reg, n_resamples=500)["summary"]
+    files = {}
+    for f in a_rules.FAMILIES:
+        files.update(
+            fz.tree_hash(
+                a_rules.REPO, f"scenarios/families/prereg-a/eval/{f.replace('_', '-')}.toml"
+            )
+        )
+    freeze = {
+        "schema": "oal.program.freeze/1",
+        "mode": "eval",
+        "frozen": True,
+        "git_revision": "c" * 40,
+        "fingerprint": "f" * 64,
+        "binaries_sha256": {"oal": BUILD},
+        "frozen_files": files,
+    }
+    binding = {"fingerprint": freeze["fingerprint"], "mode": "eval"}
+    run_manifest = {
+        "families": [
+            {
+                "name": f,
+                "digest": FAMILY_DIGEST[f],
+                "path": str(
+                    a_rules.REPO
+                    / "scenarios/families/prereg-a/eval"
+                    / f"{f.replace('_', '-')}.toml"
+                ),
+            }
+            for f in a_rules.FAMILIES
+        ]
+    }
+    return {
+        "rows": rows,
+        "rstar_doc": doc,
+        "reg": reg,
+        "freeze": freeze,
+        "binding": binding,
+        "run_manifest": run_manifest,
+    }
+
+
+def analyse_fixture(fx, n_resamples=300):
+    return a_rules.analyse(
+        fx["rows"],
+        fx["rstar_doc"],
+        POLICIES,
+        fx["reg"],
+        n_resamples=n_resamples,
+        freeze=fx["freeze"],
+        binding=fx["binding"],
+        run_manifest=fx["run_manifest"],
+    )["summary"]
+
+
+def test_a_complete_evaluation_matrix_passing_every_gate_gives_a_verdict():
+    fx = evaluation_fixture()
+    s = analyse_fixture(fx, n_resamples=500)
+    gates = {g["gate"]: g["status"] for g in s["gates"]}
+    assert gates == {
+        "complete_matrix": "pass",
+        "development_matrix": "pass",
+        "g1_matched_draws": "pass",
+        "g1_distinct_parents": "pass",
+        "impossible_floor": "pass",
+        "frozen_choice": "pass",
+        "one_build": "pass",
+        "frozen_families": "pass",
+        "underpowered_declared": "pass",
+    }
     assert s["confirmatory"] is True and s["status"] == "confirmatory"
     assert s["verdict"].startswith("QUALIFYING")
+    # The underpowered declaration frozen from the development sizing is printed with it.
+    assert "Declared before opening" in s["verdict"]
+    assert s["sample_size_declared"] == fx["rstar_doc"]["sample_size"]
     q = s["qualification"]
     assert q["best_eligible"] == "edf_pull"
     assert "greedy_pull" in q["qualifying"] and "earliest_delivery" not in q["qualifying"]
+
+
+def _set(rows, key, value, where=lambda r: True):
+    for r in rows:
+        if where(r):
+            r[key] = value(r) if callable(value) else value
+
+
+BREAKS = {
+    # The reviewer's reproduction: impossible-return rows near 0.4.
+    "impossible_floor": lambda fx: _set(
+        fx["rows"], "split_share", 0.4, lambda r: r["regime"].endswith("_impossible")
+    ),
+    # Every policy saw its own exogenous draws.
+    "g1_matched_draws": lambda fx: _set(
+        fx["rows"], "exogenous_digest", lambda r: f"{r['exogenous_digest']}-{r['policy']}"
+    ),
+    # Every parent drew the same scenario.
+    "g1_distinct_parents": lambda fx: _set(
+        fx["rows"], "exogenous_digest", lambda r: f"{r['scenario_family']}-{r['regime']}"
+    ),
+    # Half the rows from another build.
+    "one_build": lambda fx: _set(
+        fx["rows"], "binary_sha256", "e" * 64, lambda r: r["seed"] % 2 == 0
+    ),
+    # The development family variants (no combined test-only configuration).
+    "frozen_families": lambda fx: _set(
+        fx["rows"], "family_digest", lambda r: "dev-variant-" + r["scenario_family"]
+    ),
+    # Rows of a rules revision older than the frozen choice.
+    "frozen_choice": lambda fx: _set(
+        fx["rows"], "policy_revision", lambda r: "rules/1:" + r["policy_revision"].split(":")[1]
+    ),
+    # A choice frozen from a partial development run.
+    "development_matrix": lambda fx: fx["rstar_doc"]["seeds"].update(
+        list=fx["rstar_doc"]["seeds"]["list"][:10]
+    ),
+}
+
+
+@pytest.mark.parametrize("gate", sorted(BREAKS))
+def test_a_failed_gate_makes_the_held_out_run_invalid_without_a_verdict(gate):
+    fx = evaluation_fixture()
+    BREAKS[gate](fx)
+    s = analyse_fixture(fx, n_resamples=100)
+    status = {g["gate"]: g["status"] for g in s["gates"]}
+    assert status[gate] == "fail", s["gates"]
+    assert s["confirmatory"] is False
+    assert s["status"].startswith("invalid:") and gate in s["status"]
+    assert s["verdict"].startswith("NO VERDICT: invalid") and "QUALIFYING" not in s["verdict"]
+
+
+def test_the_build_must_be_the_one_the_evaluation_freeze_holds():
+    fx = evaluation_fixture()
+    fx["freeze"]["binaries_sha256"]["oal"] = "a" * 64
+    s = analyse_fixture(fx, n_resamples=100)
+    assert s["status"].startswith("invalid: one_build") and not s["confirmatory"]
+    fx = evaluation_fixture()
+    fx["freeze"].update(mode="dev", frozen=False)
+    s = analyse_fixture(fx, n_resamples=100)
+    assert "evaluation freeze of a clean tree" in s["status"] and not s["confirmatory"]
+    fx = evaluation_fixture()
+    fx["binding"]["fingerprint"] = "0" * 64
+    s = analyse_fixture(fx, n_resamples=100)
+    assert "bound to another freeze record" in s["status"] and not s["confirmatory"]
+    # Read from the development family files instead of the frozen evaluation ones.
+    fx = evaluation_fixture()
+    for f in fx["run_manifest"]["families"]:
+        f["path"] = f["path"].replace("/eval/", "/")
+    s = analyse_fixture(fx, n_resamples=100)
+    assert s["status"].startswith("invalid: frozen_families") and not s["confirmatory"]
+
+
+@pytest.mark.parametrize("missing", ["freeze", "binding", "run_manifest", "sample_size"])
+def test_a_gate_that_cannot_be_evaluated_withholds_the_confirmatory_label(missing):
+    fx = evaluation_fixture()
+    if missing == "sample_size":
+        del fx["rstar_doc"]["sample_size"]
+    else:
+        fx[missing] = None
+    s = analyse_fixture(fx, n_resamples=100)
+    assert any(g["status"] == "not evaluated" for g in s["gates"])
+    assert s["confirmatory"] is False
+    assert s["status"].startswith("not confirmatory: gate(s) not evaluated")
+    assert s["verdict"].startswith("NO VERDICT") and "QUALIFYING" not in s["verdict"]
+
+
+def test_the_frozen_choice_carries_the_development_sizing():
+    doc = evaluation_fixture()["rstar_doc"]
+    ss = doc["sample_size"]
+    assert ss["allocation"] == 1024
+    assert isinstance(ss["underpowered"], bool)
+    assert set(ss["per_policy"]) == {
+        c["spec"] for c in doc["contenders"] if c["spec"] not in ("local_only", "static_split")
+    }
 
 
 def test_exploratory_rows_are_labelled_and_summarised_by_variant_and_shift():

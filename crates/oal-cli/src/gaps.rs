@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&one.out).unwrap(), a);
         // Another build, or a row without a fingerprint, is refused and nothing is written.
         let mut other = Build::current();
-        other.binary_blake3 = "f".repeat(64);
+        other.binary_sha256 = "f".repeat(64);
         let e = sweep_as(&one, &other).unwrap_err();
         assert!(e.contains("Refusing to resume"), "{e}");
         let stripped: String = a

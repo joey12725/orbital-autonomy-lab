@@ -12,14 +12,22 @@ Protocol OAL-CPU-01, docs/preregistration.md, section 2. Reads the JSONL rows of
   descriptive intervals, role frequencies, cost and the sample-size check.
 
 A confirmatory verdict is printed only for a complete parent matrix on the held-out
-evaluation namespace. Development seeds are labelled development; an incomplete matrix is
-reported as a pilot and its incomplete parents are excluded from inference. Every outcome
+evaluation namespace that passes every gate of A's verdict boundary (docs/amendments.md,
+"Conditions for not-available verdicts"; :func:`verdict_gates`): G1 matched draws and distinct
+parents, the impossible floor, the complete development matrix the frozen choice came from,
+the frozen choice cross-checked against the rows, one build that the program freeze record
+holds, the frozen evaluation family manifests, and the underpowered declaration made from the
+development sizing before opening. Each gate's result is written to the summary; a failed gate
+makes the run invalid and one that could not be evaluated withholds the confirmatory label.
+Development seeds are labelled development; an incomplete matrix is reported as a pilot and
+its incomplete parents are excluded from inference. Every outcome
 number is simulated (engine episodes under declared synthetic scenarios); cost numbers read
 from the sweep's run manifest are measured on the machine that ran it.
 
     python -m oal.program.a_rules tune --rows ROWS.jsonl --out rstar.json
     python -m oal.program.a_rules analyse --rows ROWS.jsonl --rstar rstar.json --out DIR \\
-        [--parents PARENTS.jsonl] [--run-manifest ROWS.jsonl.run.json] [--expect dev|eval]
+        [--parents PARENTS.jsonl] [--run-manifest ROWS.jsonl.run.json] [--expect dev|eval] \\
+        [--freeze runs/program/freeze.json]
 """
 
 from __future__ import annotations
@@ -44,6 +52,7 @@ from ..report.html import CSS
 from ..report.svg import Chart, legend_swatch, nice_ticks
 from ..stats import bootstrap_means, paired_sample_size, rule_sample_size, worst_tail
 from ..stats.paired import _BLOCK_ELEMENTS, percentile_interval
+from . import freeze as freezemod
 from . import seeds as seedreg
 
 REPO = Path(__file__).resolve().parents[3]
@@ -111,6 +120,13 @@ def fixed_specs(manifest: Mapping) -> list[str]:
 def protocol_order(manifest: Mapping, ra_spec: str) -> list[str]:
     """The six contenders in protocol order, with the chosen resource-aware spec."""
     return [ra_spec if p.get("tuned") else p["spec"] for p in manifest["policy"]]
+
+
+def control_specs(manifest: Mapping) -> tuple[str, str]:
+    """The local-only and static-placement controls of the policy manifest."""
+    local = next(p["spec"] for p in manifest["policy"] if p.get("control") == "local")
+    static = next(p["spec"] for p in manifest["policy"] if p.get("control") == "static")
+    return local, static
 
 
 def short_name(spec: str) -> str:
@@ -279,9 +295,12 @@ def tune(rows: list[dict], manifest: Mapping, seeds: Sequence[int]) -> dict:
         ),
     )
     contenders = protocol_order(manifest, best["spec"])
-    means = {p: float(primary_scores(m, p, seeds).mean()) for p in contenders}
+    scores = {p: primary_scores(m, p, seeds) for p in contenders}
+    means = {p: float(scores[p].mean()) for p in contenders}
     top = max(means.values())
     rstar = next(p for p in contenders if means[p] == top)
+    local, static = control_specs(manifest)
+    adaptive = [p for p in contenders if p not in (local, static)]
     return {
         "schema": "oal.program.a.rstar/1",
         "protocol": "OAL-CPU-01",
@@ -315,6 +334,9 @@ def tune(rows: list[dict], manifest: Mapping, seeds: Sequence[int]) -> dict:
         "in_sample_note": (
             "Development means are in-sample for the tuned resource-aware rule and optimistic."
         ),
+        # The held-out sizing check (section 2), frozen with the choice so each decision's
+        # underpowered flag is declared before the evaluation parents are opened.
+        "sample_size": sample_size_check(scores, adaptive, local, static),
     }
 
 
@@ -1145,6 +1167,342 @@ def cost_from_manifest(run_manifest: Mapping | None, rows: int) -> dict | None:
     }
 
 
+# ----------------------------------------------------------------------------- verdict gates
+
+PASS, FAIL, UNCHECKED = "pass", "fail", "not evaluated"
+FAMILY_FILE = {f: f.replace("_", "-") + ".toml" for f in FAMILIES}
+FAMILY_DIRS = {
+    DEVELOPMENT: "scenarios/families/prereg-a",
+    EVALUATION: "scenarios/families/prereg-a/eval",
+}
+
+
+def _gate(name: str, status: str, detail: str, **extra) -> dict:
+    return {"gate": name, "status": status, "detail": detail, **extra}
+
+
+def _first(xs: Iterable, n: int = 3) -> list:
+    return [list(x) if isinstance(x, tuple) else x for x in list(xs)[:n]]
+
+
+def gate_matched_draws(m: Matrix, order: Sequence[str], seeds: Sequence[int]) -> dict:
+    """G1: changing the policy preserves the exogenous draws. Every (family, regime, parent)
+    unit has one ``exogenous_digest`` across the six policies."""
+    name = "g1_matched_draws"
+    missing, broken = [], []
+    for s in seeds:
+        for f, reg in CONDITIONS:
+            ds = {m.rows[(p, f, reg, s)].get("exogenous_digest") for p in order}
+            if None in ds or "" in ds:
+                missing.append((f, reg, s))
+            elif len(ds) != 1:
+                broken.append((f, reg, s))
+    if broken:
+        return _gate(
+            name,
+            FAIL,
+            f"{len(broken)} units whose policies saw different exogenous draws",
+            examples=_first(broken),
+        )
+    if missing:
+        return _gate(
+            name,
+            UNCHECKED,
+            f"{len(missing)} units with rows lacking an exogenous digest",
+            examples=_first(missing),
+        )
+    return _gate(name, PASS, f"{len(seeds) * len(CONDITIONS)} units, one exogenous digest each")
+
+
+def gate_distinct_parents(m: Matrix, order: Sequence[str], seeds: Sequence[int]) -> dict:
+    """G1: different parents produce different resolved scenarios: within each condition no
+    two parents share an exogenous digest."""
+    name = "g1_distinct_parents"
+    p0 = order[0]
+    same = []
+    for f, reg in CONDITIONS:
+        ds = [m.rows[(p0, f, reg, s)].get("exogenous_digest") for s in seeds]
+        if any(d in (None, "") for d in ds):
+            return _gate(name, UNCHECKED, "rows lack an exogenous digest")
+        dup = [d for d, n in Counter(ds).items() if n > 1]
+        if dup:
+            same.append((f, reg, len(dup)))
+    if same:
+        return _gate(
+            name,
+            FAIL,
+            f"{len(same)} conditions where parents share their exogenous draws",
+            examples=_first(same),
+        )
+    return _gate(name, PASS, f"{len(seeds)} parents, distinct exogenous draws in every condition")
+
+
+def gate_impossible_floor(m: Matrix, order: Sequence[str], seeds: Sequence[int]) -> dict:
+    """The scoring floor: no policy delivers any split share where the return cannot carry one
+    result (amendment 11: impossible is a scoring floor only)."""
+    name = "impossible_floor"
+    impossible = [c for c in CONDITIONS if c[1].endswith("_impossible")]
+    above = [
+        (p, f, reg, s)
+        for p in order
+        for f, reg in impossible
+        for s in seeds
+        if float(m.rows[(p, f, reg, s)].get("split_share") or 0.0) != 0.0
+    ]
+    n = len(order) * len(impossible) * len(seeds)
+    if above:
+        return _gate(
+            name,
+            FAIL,
+            f"{len(above)} of {n} impossible-return rows have a nonzero split share",
+            examples=_first(above),
+        )
+    return _gate(name, PASS, f"split share exactly 0 in all {n} impossible-return rows")
+
+
+def gate_development_matrix(rstar_doc: Mapping, reg: Mapping) -> dict:
+    """The frozen choice was made on the complete fixed development matrix."""
+    name = "development_matrix"
+    sd = rstar_doc.get("seeds")
+    if not isinstance(sd, Mapping) or "list" not in sd:
+        return _gate(name, UNCHECKED, "the frozen rule file records no development parents")
+    ns = next(e for e in reg["namespace"] if e["name"] == "split_dev")
+    want = list(range(int(ns["start"]), int(ns["stop"])))
+    if sd.get("namespace") != "split_dev" or [int(x) for x in sd["list"]] != want:
+        return _gate(
+            name,
+            FAIL,
+            f"the frozen choice used {len(sd['list'])} parents of {sd.get('namespace')}, not the "
+            f"{len(want)} of split_dev",
+        )
+    return _gate(name, PASS, f"tuned on all {len(want)} split_dev parents")
+
+
+def gate_frozen_choice(
+    rows: Iterable[dict], order: Sequence[str], rstar_doc: Mapping, manifest: Mapping
+) -> dict:
+    """The rows ran the frozen rules revision and exactly the frozen six contenders, as the
+    engine spelled them when the choice was frozen."""
+    name = "frozen_choice"
+    contenders = rstar_doc.get("contenders")
+    rev = rstar_doc.get("rules_revision")
+    if not contenders or not rev:
+        return _gate(name, UNCHECKED, "the frozen rule file has no contenders or rules revision")
+    if rev != manifest.get("rules_revision"):
+        return _gate(
+            name,
+            FAIL,
+            f"frozen rules revision {rev} differs from the policy manifest's "
+            f"{manifest.get('rules_revision')}",
+        )
+    frozen = {c["spec"]: c.get("canonical") for c in contenders}
+    if list(frozen) != list(order):
+        return _gate(name, FAIL, f"frozen contenders {list(frozen)} are not the six run {order}")
+    try:
+        ran = canonical_specs(rows, order, str(rev))
+    except ValueError as e:
+        return _gate(name, FAIL, str(e))
+    differ = [p for p in order if ran[p] != frozen[p]]
+    if differ:
+        return _gate(
+            name,
+            FAIL,
+            f"the rows ran {len(differ)} policies other than as frozen",
+            examples=[{"policy": p, "ran": ran[p], "frozen": frozen[p]} for p in differ[:3]],
+        )
+    rstar = rstar_doc.get("rstar_as_run")
+    if rstar_doc.get("rstar") != frozen.get(rstar):
+        return _gate(name, FAIL, f"frozen R* {rstar_doc.get('rstar')} is not {rstar} as run")
+    return _gate(name, PASS, f"rules revision {rev}; six contenders as frozen")
+
+
+def gate_one_build(
+    rows: Sequence[dict],
+    order: Sequence[str],
+    mode: str,
+    freeze: Mapping | None,
+    binding: Mapping | None,
+) -> dict:
+    """One build wrote every row, and it is the build the program freeze record holds: the
+    rows' ``binary_sha256`` (the SHA-256 of the ``oal`` executable) equals the record's
+    ``binaries_sha256.oal``. Held-out rows need an evaluation freeze of a clean tree, and the
+    run directory bound to that record."""
+    name = "one_build"
+    builds = {r.get("binary_sha256") for r in rows if r["policy"] in order}
+    if None in builds or "" in builds:
+        return _gate(name, UNCHECKED, "rows without binary_sha256 (written before build identity)")
+    if len(builds) != 1:
+        return _gate(name, FAIL, f"mixed provenance: {len(builds)} builds wrote the rows")
+    fps: dict[tuple[str, str], set] = defaultdict(set)
+    for r in rows:
+        if r["policy"] in order:
+            fps[(r["scenario_family"], r["policy"])].add(r.get("run_fingerprint"))
+    mixed = [k for k, v in fps.items() if len(v) != 1 or None in v]
+    if mixed:
+        return _gate(
+            name,
+            FAIL,
+            f"mixed provenance: {len(mixed)} family-policy pairs with several run fingerprints",
+            examples=_first(mixed),
+        )
+    (build,) = builds
+    if freeze is None:
+        return _gate(name, UNCHECKED, "no program freeze record given", binary_sha256=build)
+    held = (freeze.get("binaries_sha256") or {}).get("oal")
+    if held != build:
+        return _gate(
+            name,
+            FAIL,
+            f"the rows' build {build[:16]} is not the frozen build {str(held)[:16]}",
+            binary_sha256=build,
+        )
+    if mode == EVALUATION:
+        if freeze.get("mode") != "eval" or freeze.get("frozen") is not True:
+            return _gate(
+                name,
+                FAIL,
+                "held-out rows need an evaluation freeze of a clean tree "
+                f"(mode {freeze.get('mode')}, frozen {freeze.get('frozen')})",
+                binary_sha256=build,
+            )
+        if binding is None:
+            return _gate(name, UNCHECKED, "the run directory has no freeze binding")
+        if binding.get("fingerprint") != freeze.get("fingerprint"):
+            return _gate(name, FAIL, "the run directory is bound to another freeze record")
+    return _gate(
+        name,
+        PASS,
+        f"one build, sha256 {build[:16]}, held by the freeze record of commit "
+        f"{str(freeze.get('git_revision'))[:12]}",
+        binary_sha256=build,
+        git_revision=freeze.get("git_revision"),
+    )
+
+
+def gate_frozen_families(
+    rows: Sequence[dict],
+    order: Sequence[str],
+    mode: str,
+    run_manifest: Mapping | None,
+    freeze: Mapping | None,
+    root: Path = REPO,
+) -> dict:
+    """The rows come from the frozen family manifests of their split (the evaluation variants
+    hold the test-only combined configuration): each row's ``family_digest`` is the digest the
+    sweep recorded for the manifest file it read, that file is this split's manifest, and its
+    bytes are the ones the freeze record hashed."""
+    name = "frozen_families"
+    if mode not in FAMILY_DIRS:
+        return _gate(name, UNCHECKED, f"no frozen family manifests for {mode} parents")
+    if run_manifest is None or not run_manifest.get("families"):
+        return _gate(name, UNCHECKED, "no sweep run manifest given")
+    fams = {f["name"]: f for f in run_manifest["families"]}
+    if set(fams) != set(FAMILIES):
+        return _gate(name, FAIL, f"the sweep read families {sorted(fams)}, not {list(FAMILIES)}")
+    bad = sorted(
+        {
+            (r["scenario_family"], r.get("family_digest"))
+            for r in rows
+            if r["policy"] in order
+            and r.get("family_digest") != fams[r["scenario_family"]].get("digest")
+        }
+    )
+    if bad:
+        return _gate(
+            name,
+            FAIL,
+            f"{len(bad)} row family digests differ from the manifests the sweep read",
+            examples=_first(bad),
+        )
+    frozen = (freeze or {}).get("frozen_files")
+    for f in FAMILIES:
+        rel = f"{FAMILY_DIRS[mode]}/{FAMILY_FILE[f]}"
+        path = fams[f].get("path")
+        if not path or Path(path).resolve() != (root / rel).resolve():
+            return _gate(name, FAIL, f"{f} was read from {path}, not the frozen {rel}")
+        if frozen is None:
+            return _gate(name, UNCHECKED, "no program freeze record given")
+        if frozen.get(rel) is None or frozen[rel] != _digest(root / rel):
+            return _gate(name, FAIL, f"{rel} differs from the file the freeze record hashed")
+    return _gate(name, PASS, f"the three {FAMILY_DIRS[mode]} manifests, as frozen")
+
+
+def gate_underpowered_declared(rstar_doc: Mapping) -> dict:
+    """Each decision is flagged underpowered, or not, from the development sizing frozen with
+    the choice, before the evaluation parents are opened."""
+    name = "underpowered_declared"
+    ss = rstar_doc.get("sample_size")
+    if not isinstance(ss, Mapping) or "underpowered" not in ss:
+        return _gate(
+            name, UNCHECKED, "the frozen rule file carries no development sizing (sample_size)"
+        )
+    ni = (ss.get("noninferiority_2pp_vs_best") or {}).get("underpowered")
+    if ss["underpowered"] is None or ni is None:
+        return _gate(name, UNCHECKED, "the development sizing could not size every decision")
+    return _gate(
+        name,
+        PASS,
+        underpowered_text(ss),
+        improvement_underpowered=ss["underpowered"],
+        noninferiority_underpowered=list(ni),
+        required_parents=ss.get("required_parents"),
+    )
+
+
+def underpowered_text(ss: Mapping) -> str:
+    """The underpowered declaration of the frozen development sizing, in words."""
+    ni = (ss.get("noninferiority_2pp_vs_best") or {}).get("underpowered") or []
+    imp = (
+        f"the improvement decision is UNDERPOWERED (development sizing needs "
+        f"{ss.get('required_parents')} parents, allocation 1,024)"
+        if ss.get("underpowered")
+        else f"the improvement decision is not underpowered ({ss.get('required_parents')} "
+        "parents needed, allocation 1,024)"
+    )
+    nis = (
+        "the 2-point noninferiority decision is UNDERPOWERED for "
+        + ", ".join(short_name(p) for p in ni)
+        if ni
+        else "no 2-point noninferiority decision is underpowered"
+    )
+    return f"Declared before opening, from the frozen development sizing (simulated): {imp}; {nis}."
+
+
+def verdict_gates(
+    rows: Sequence[dict],
+    m: Matrix,
+    order: Sequence[str],
+    seeds: Sequence[int],
+    rstar_doc: Mapping,
+    manifest: Mapping,
+    reg: Mapping,
+    mode: str,
+    *,
+    freeze: Mapping | None = None,
+    binding: Mapping | None = None,
+    run_manifest: Mapping | None = None,
+) -> list[dict]:
+    """Every gate of A's verdict boundary, evaluated on the rows and the frozen records
+    (docs/amendments.md, "Conditions for not-available verdicts", row A; preregistration
+    sections 1.2 G1, 1.3 and 2)."""
+    complete = not m.missing and not m.duplicates
+    return [
+        _gate(
+            "complete_matrix",
+            PASS if complete else FAIL,
+            f"{len(m.missing)} missing cells, {m.duplicates} duplicate rows",
+        ),
+        gate_development_matrix(rstar_doc, reg),
+        gate_matched_draws(m, order, seeds),
+        gate_distinct_parents(m, order, seeds),
+        gate_impossible_floor(m, order, seeds),
+        gate_frozen_choice(rows, order, rstar_doc, manifest),
+        gate_one_build(rows, order, mode, freeze, binding),
+        gate_frozen_families(rows, order, mode, run_manifest, freeze),
+        gate_underpowered_declared(rstar_doc),
+    ]
+
+
 def analyse(
     rows: list[dict],
     rstar_doc: Mapping,
@@ -1155,8 +1513,14 @@ def analyse(
     run_manifest: Mapping | None = None,
     expect: str | None = None,
     n_resamples: int | None = None,
+    freeze: Mapping | None = None,
+    binding: Mapping | None = None,
 ) -> dict:
-    """Everything the report needs, as plain data plus SVG strings."""
+    """Everything the report needs, as plain data plus SVG strings.
+
+    ``freeze`` is the program freeze record (``python/oal/program/freeze.py``) and ``binding``
+    the run directory's freeze binding; with ``run_manifest`` (the sweep's) they are what the
+    provenance gates read. A held-out run without them is not confirmatory."""
     an = manifest["analysis"]
     R = int(n_resamples or an["bootstrap_resamples"])
     seed = int(an["bootstrap_seed"])
@@ -1167,8 +1531,7 @@ def analyse(
     rstar = rstar_doc["rstar_as_run"]
     if rstar not in order:
         raise ValueError(f"frozen R* `{rstar}` is not one of the six contenders {order}")
-    local = next(p["spec"] for p in manifest["policy"] if p.get("control") == "local")
-    static = next(p["spec"] for p in manifest["policy"] if p.get("control") == "static")
+    local, static = control_specs(manifest)
     adaptive = [p for p in order if p not in (local, static)]
 
     seeds_present = sorted({int(r["seed"]) for r in rows if r["policy"] in order})
@@ -1189,12 +1552,36 @@ def analyse(
         raise ValueError("fewer than two complete parents; nothing to analyse")
     fcheck = funnel_check(m, order, seeds)
     complete = not m.missing
-    status = (
-        "pilot (incomplete parent matrix)"
-        if not complete
-        else {DEVELOPMENT: "development", EVALUATION: "confirmatory", OTHER: "other seeds"}[mode]
+    a_rows = [r for r in rows if r["policy"] in order]
+    gates = verdict_gates(
+        a_rows,
+        m,
+        order,
+        seeds,
+        rstar_doc,
+        manifest,
+        reg,
+        mode,
+        freeze=freeze,
+        binding=binding,
+        run_manifest=run_manifest,
     )
-    confirmatory = mode == EVALUATION and complete
+    failed = [g for g in gates if g["status"] == FAIL and g["gate"] != "complete_matrix"]
+    unchecked = [g for g in gates if g["status"] == UNCHECKED]
+    if failed:
+        status = "invalid: " + "; ".join(f"{g['gate']}: {g['detail']}" for g in failed)
+    elif not complete:
+        status = "pilot (incomplete parent matrix)"
+    elif mode == EVALUATION and unchecked:
+        status = "not confirmatory: gate(s) not evaluated: " + "; ".join(
+            f"{g['gate']}: {g['detail']}" for g in unchecked
+        )
+    else:
+        status = {DEVELOPMENT: "development", EVALUATION: "confirmatory", OTHER: "other seeds"}[
+            mode
+        ]
+    confirmatory = mode == EVALUATION and status == "confirmatory"
+    assert not confirmatory or all(g["status"] == PASS for g in gates)
 
     scores = {p: primary_scores(m, p, seeds) for p in order}
     means = {p: float(scores[p].mean()) for p in order}
@@ -1229,10 +1616,16 @@ def analyse(
     }
     if confirmatory:
         verdict = (
-            "QUALIFYING: " + ", ".join(short_name(p) for p in rule["qualifying"])
-            if rule["qualifying"]
-            else "NO adaptive rule qualifies; the primary hypothesis is not supported"
+            (
+                "QUALIFYING: " + ", ".join(short_name(p) for p in rule["qualifying"])
+                if rule["qualifying"]
+                else "NO adaptive rule qualifies; the primary hypothesis is not supported"
+            )
+            + ". "
+            + underpowered_text(rstar_doc["sample_size"])
         )
+    elif failed:
+        verdict = f"NO VERDICT: {status}."
     elif mode == DEVELOPMENT:
         verdict = (
             "DEVELOPMENT: no confirmatory verdict. The rule checks below are in-sample "
@@ -1249,6 +1642,8 @@ def analyse(
         "status": status,
         "confirmatory": confirmatory,
         "verdict": verdict,
+        # Each gate of A's verdict boundary: pass, fail or not evaluated.
+        "gates": gates,
         "parents_planned": len(planned),
         "parents_complete": len(seeds),
         "missing_cells": len(m.missing),
@@ -1269,6 +1664,8 @@ def analyse(
     }
     if mode == DEVELOPMENT:
         out["sample_size"] = sample_size_check(scores, adaptive, local, static)
+    # The underpowered declaration frozen with the choice, before the held-out parents.
+    out["sample_size_declared"] = rstar_doc.get("sample_size")
     if parents is not None:
         out["role_frequencies"] = role_frequencies(parents)
     return {"summary": out, "table": table, "figures": figures, "order": order}
@@ -1319,6 +1716,11 @@ def render_html(result: Mapping, title: str) -> str:
         f"<td>{'yes' if p in s['qualification']['qualifying'] else 'no'}</td></tr>"
         for p, c in s["qualification"]["checks"].items()
     )
+    gate_rows = "".join(
+        f"<tr><td>{escape(g['gate'])}</td><td>{escape(g['status'])}</td>"
+        f"<td>{escape(g['detail'])}</td></tr>"
+        for g in s.get("gates", [])
+    )
     figs = "".join(f"<figure>{svg}</figure>" for svg in result["figures"].values())
     md_rows = "".join(
         "<tr>"
@@ -1338,6 +1740,8 @@ def render_html(result: Mapping, title: str) -> str:
         f"planned; bootstrap {s['bootstrap']['resamples']:,} resamples of whole parents, "
         f"PCG64 seed {s['bootstrap']['seed']}; adjusted confidence "
         f"{s['bootstrap']['confidence']:.5f}.</p><ul class=legend>{legend}</ul></header>"
+        "<section><h2>Verdict gates</h2><table><thead><tr><th>gate</th><th>result</th>"
+        f"<th>detail</th></tr></thead><tbody>{gate_rows}</tbody></table></section>"
         "<section><h2>Four-part qualification rule</h2>"
         "<table><thead><tr><th>policy</th><th>gain vs local</th><th>gain vs static</th>"
         "<th>adj. lower vs local</th><th>adj. lower vs static</th><th>violations</th>"
@@ -1452,6 +1856,9 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--parents", type=Path)
     a.add_argument("--run-manifest", type=Path)
     a.add_argument("--expect", choices=("dev", "eval"))
+    a.add_argument(
+        "--freeze", type=Path, help="the program freeze record (runs/program/freeze.json)"
+    )
     a.add_argument("--policies", type=Path, default=POLICY_MANIFEST)
     a.add_argument("--resamples", type=int, help="override (tests only)")
     ex = sub.add_parser("explore", help="label and summarise the exploratory forecast rows")
@@ -1512,6 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
     rstar_doc = json.loads(args.rstar.read_text())
     parents = load_rows(args.parents) if args.parents else None
     run_manifest = json.loads(args.run_manifest.read_text()) if args.run_manifest else None
+    freeze = json.loads(args.freeze.read_text()) if args.freeze else None
     try:
         result = analyse(
             rows,
@@ -1522,6 +1930,8 @@ def main(argv: list[str] | None = None) -> int:
             run_manifest=run_manifest,
             expect=args.expect,
             n_resamples=args.resamples,
+            freeze=freeze,
+            binding=freezemod.binding(args.rows.parent),
         )
     except ValueError as e:
         print(f"a_rules analyse: {e}", file=sys.stderr)
@@ -1531,6 +1941,8 @@ def main(argv: list[str] | None = None) -> int:
     title = f"Experiment A: rule policies during a split ({s['mode']}, simulated)"
     write_outputs(result, args.out, title)
     print(f"status: {s['status']}; {s['verdict']}")
+    for g in s["gates"]:
+        print(f"  gate {g['gate']}: {g['status']} ({g['detail']})")
     print(table_markdown(result["table"], aggregate_only=True), end="")
     print(f"wrote {args.out}")
     return 0

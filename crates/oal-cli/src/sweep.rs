@@ -3,7 +3,7 @@
 //! ```text
 //! oal sweep [--families DIR|FILE[,FILE...]] [--family NAME]... [--regime LABEL]...
 //!           [--policies SPEC[,SPEC...]] [--seeds dev:N|test:N|dev:A..B|S[,S...]]
-//!           [--workers N] [--out results.jsonl] [--manifest-out run.json]
+//!           [--workers N] [--out results.jsonl] [--manifest-out run.json] [--freeze FILE]
 //! oal tune  [--families ...] [--family NAME]... [--policies SPEC[,...]|grid] [--seeds dev:N]
 //!           [--workers N]
 //! ```
@@ -20,6 +20,13 @@
 //! version, policy spelling, rules revision or row schema. The run manifest keeps one entry per
 //! invocation, with its start and stop times. Column names follow `python/oal/report/load.py`;
 //! `evidence` is always `simulated`.
+//!
+//! Every row carries `binary_sha256`, the identity of the build that wrote it (the SHA-256 of
+//! the `oal` executable, see [`crate::provenance`]). `--freeze FILE` names the program freeze
+//! record (`python/oal/program/freeze.py`): the sweep refuses to write a row unless the record
+//! holds this binary's digest under `binaries_sha256.oal`. Held-out parents (a `held_out`
+//! namespace of `experiments/program/seeds.toml`) run only with `--freeze`, and only against an
+//! evaluation freeze record.
 //!
 //! `oal episode --family NAME --regime LABEL --seed S [--uncut]` prints one generated
 //! manifest as TOML, with the fleet path made absolute so `oal run` can read it from anywhere
@@ -49,7 +56,7 @@ pub const COMMANDS: [&str; 3] = ["sweep", "tune", "episode"];
 const USAGE: &str =
     "usage: oal sweep [--families DIR|FILE[,FILE...]] [--family NAME]... [--regime LABEL]... \
 [--policies SPEC[,SPEC...]] [--seeds dev:N|test:N|dev:A..B|S[,S...]] [--workers N] \
-[--out results.jsonl] [--manifest-out run.json]\n       oal tune [same options] [--policies grid]";
+[--out results.jsonl] [--manifest-out run.json] [--freeze freeze.json]\n       oal tune [same options] [--policies grid]";
 
 /// The rule field run by default.
 pub const DEFAULT_POLICIES: [&str; 6] = [
@@ -75,6 +82,8 @@ pub struct Opts {
     pub workers: usize,
     pub out: PathBuf,
     pub manifest_out: Option<PathBuf>,
+    /// The program freeze record this binary must match (required for held-out parents).
+    pub freeze: Option<PathBuf>,
 }
 
 impl Default for Opts {
@@ -88,6 +97,7 @@ impl Default for Opts {
             workers: 1,
             out: PathBuf::from("results.jsonl"),
             manifest_out: None,
+            freeze: None,
         }
     }
 }
@@ -163,6 +173,7 @@ fn parse_opts(mut it: impl Iterator<Item = String>, tune: bool) -> Result<Opts, 
             }
             "--out" => o.out = PathBuf::from(val("--out")?),
             "--manifest-out" => o.manifest_out = Some(PathBuf::from(val("--manifest-out")?)),
+            "--freeze" if !tune => o.freeze = Some(PathBuf::from(val("--freeze")?)),
             s => return Err(format!("unknown option `{s}`\n{USAGE}")),
         }
     }
@@ -344,6 +355,9 @@ pub struct Row {
     pub capacity_digest: String,
     /// Binds the row to the build and inputs that wrote it (see [`crate::provenance`]).
     pub run_fingerprint: String,
+    /// The identity of the build that wrote the row: SHA-256 of the `oal` executable, the
+    /// digest the program freeze record holds under `binaries_sha256.oal`.
+    pub binary_sha256: String,
 }
 
 /// What one unit produced.
@@ -575,6 +589,7 @@ fn row(
         capacity_digest: ep.exo.capacity.to_string(),
         // Set by the sweep, which knows the build.
         run_fingerprint: String::new(),
+        binary_sha256: String::new(),
     }
 }
 
@@ -628,13 +643,41 @@ pub struct Report {
     pub sim_seconds: f64,
     pub rejected: Vec<serde_json::Value>,
     pub errors: Vec<serde_json::Value>,
-    /// The build and row schema every row of this run is bound to.
+    /// The build and row schema every row of this run is bound to, and the freeze record the
+    /// build was checked against.
     pub provenance: serde_json::Value,
 }
 
+/// Checks `build` against the freeze record `o.freeze`, which held-out parents require.
+/// Returns what the run manifest keeps of the record, or `null` without one.
+pub fn check_freeze(o: &Opts, build: &Build) -> Result<serde_json::Value, String> {
+    let held: BTreeSet<String> = o
+        .seeds
+        .iter()
+        .filter_map(|s| oal_scenario::seed_registry::held_out_namespace_of(*s))
+        .collect();
+    let Some(path) = &o.freeze else {
+        if held.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        return Err(format!(
+            "held-out parents ({}) run only against the program freeze record: pass --freeze \
+             FILE (experiments/program/run_a.sh eval passes runs/program/freeze.json)",
+            held.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    };
+    let mut kept = build
+        .check_freeze(&provenance::read_freeze(path)?, "oal", !held.is_empty())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    kept["path"] = path.display().to_string().into();
+    Ok(kept)
+}
+
 /// Runs a sweep as `build`, appending rows to `o.out`. Refuses an output holding any row this
-/// build would not have written with these families.
+/// build would not have written with these families, and a build the freeze record (required
+/// for held-out parents) does not hold.
 pub fn sweep(o: &Opts, build: &Build) -> Result<Report, String> {
+    let freeze = check_freeze(o, build)?;
     let fams = load_families(o)?;
     let all = units(&fams, &o.regimes, &o.seeds);
     let schema = row_schema_digest();
@@ -666,7 +709,7 @@ pub fn sweep(o: &Opts, build: &Build) -> Result<Report, String> {
     let mut rep = Report {
         units: all.len(),
         provenance: serde_json::json!({ "build": build.json(), "row_schema": ROW_SCHEMA,
-                                        "row_schema_digest": schema }),
+                                        "row_schema_digest": schema, "freeze": freeze }),
         ..Report::default()
     };
     for chunk in all.chunks(CHUNK) {
@@ -713,6 +756,7 @@ pub fn sweep(o: &Opts, build: &Build) -> Result<Report, String> {
                     rep.sim_seconds += sim_s;
                     for mut row in rows {
                         row.run_fingerprint = fingerprint_of(&row.scenario_family, &row.policy)?;
+                        row.binary_sha256 = build.binary_sha256.clone();
                         serde_json::to_writer(&mut buf, &row).map_err(|e| e.to_string())?;
                         buf.push(b'\n');
                         rep.rows_written += 1;
@@ -1177,27 +1221,19 @@ mod tests {
         o.seeds = families::seeds(Split::Dev, 2);
         assert_eq!(sweep(&o, &b).unwrap().rows_skipped, 3 * 4);
         let full = std::fs::read_to_string(&o.out).unwrap();
-        // Another binary, revision, tree state or profile is refused, and nothing is written.
-        for edit in [
-            |b: &mut Build| b.binary_blake3 = "f".repeat(64),
-            |b: &mut Build| b.git_revision = "0".repeat(40),
-            |b: &mut Build| b.tree_dirty = !b.tree_dirty,
-            |b: &mut Build| {
-                b.profile = if b.profile == "debug" {
-                    "release"
-                } else {
-                    "debug"
-                }
-            },
-        ] {
-            let mut other = b.clone();
-            edit(&mut other);
-            let e = sweep(&o, &other).unwrap_err();
-            assert!(
-                e.contains("Refusing to resume") && e.contains("line 1"),
-                "{e}"
-            );
-            assert_eq!(std::fs::read_to_string(&o.out).unwrap(), full);
+        // Another binary is refused, and nothing is written. The build's identity is the
+        // binary's digest alone: the source tree is not read at run time.
+        let mut other = b.clone();
+        other.binary_sha256 = "f".repeat(64);
+        let e = sweep(&o, &other).unwrap_err();
+        assert!(
+            e.contains("Refusing to resume") && e.contains("line 1"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&o.out).unwrap(), full);
+        for line in full.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(v["binary_sha256"], b.binary_sha256.as_str());
         }
         // A row from an edited family file, and a row without a fingerprint, are refused.
         let mut lines: Vec<serde_json::Value> = full

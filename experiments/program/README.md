@@ -29,8 +29,8 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 - Output goes to `runs/program/<letter>/<dev|eval>/` (`a`, `b`, `e` or `f`), git-ignored through
   the repository's `/runs/` rule. Every run resumes: rerunning the same command skips the work
   already written. A resume refuses any existing row whose run fingerprint differs from the
-  one this build would write (another binary, revision, tree state, build profile, family
-  version, policy spelling, rules revision or row schema), and each run manifest keeps one
+  one this build would write (another binary, family version, policy spelling, rules
+  revision or row schema), and each run manifest keeps one
   entry per invocation with its start and stop times (see `crates/README.md`, "Runner
   provenance").
 
@@ -77,20 +77,34 @@ Every mode runs these steps, in order:
    every drawn value, the exogenous digests and the physics digest. It runs no engine.
 4. `oal sweep` runs every policy on all 36 conditions of every parent, plus the uncut twin
    and the controls. The sweep is resumable: rerun the same command after an interruption
-   and the rows already written are skipped.
+   and the rows already written are skipped. Every row carries `binary_sha256`, the SHA-256
+   of the `oal` binary that wrote it: the build's identity, the same digest the program
+   freeze record holds (`binaries_sha256.oal`). With `--freeze` (the runner passes the
+   program freeze record) the sweep refuses to write unless the record holds its digest;
+   held-out parents need an evaluation record. `eval` builds `oal` from the clean tree and
+   accepts a prebuilt `OAL_BIN` only when it is byte-identical to that build.
 5. In `dev` mode only, `python -m oal.program.a_rules tune` evaluates the nine-point
    resource-aware grid and selects R*. It writes `frozen/rstar.json` with the whole grid.
    If a different frozen choice already exists, it refuses (exit 3) unless `--refreeze` is
    given.
+   The frozen file also carries the development sizing (`sample_size`, section 2, "Held-out
+   sample size") with each decision's underpowered flag, declared before any held-out parent
+   is opened.
 6. `python -m oal.program.a_rules analyse` produces Table A1, Figures A1-A3, the four-part
-   rule, the role frequencies, the cost and the sample-size check.
-7. The script writes `freeze.json`, which records:
-   - the git revision and whether the tree was clean
-   - lock-file hashes
-   - the binary hash
-   - family, policy, registry, R*, parents and rows hashes
-   - the machine and worker count
-   - start and stop times
+   rule, the role frequencies, the cost and the sample-size check. It evaluates every gate of
+   A's verdict boundary (`docs/amendments.md`, "Conditions for not-available verdicts") and
+   writes each result to `analysis/summary.json` (`gates`): the complete matrix, the complete
+   development matrix behind the frozen choice, G1 matched draws (one exogenous digest per
+   unit across the six policies) and distinct parents, the impossible floor (split share
+   exactly 0), the frozen choice against the rows' rules revision and canonical specs, one
+   build held by the freeze record (and, for eval, a clean evaluation freeze bound to the run
+   directory), the frozen family files of the split, and the underpowered declaration. A
+   held-out run with a failed gate is `invalid` and one with a gate it could not evaluate is
+   `not confirmatory`; neither prints a verdict. A confirmatory verdict states the
+   underpowered declaration.
+7. The run is bound to the program's one freeze record (`program_freeze`,
+   `runs/program/freeze.json` or `freeze-dev.json`, and `freeze-binding.json` in the run
+   directory): git revision, clean tree, lock-file and binary hashes, frozen files, machine.
 8. It records one success trace and one failure trace for R* and both controls.
 
 Outputs go to `runs/program/a/<mode>/`:
