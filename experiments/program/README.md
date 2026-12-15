@@ -332,8 +332,12 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
   The ranker is unweighted.
 - `python -m oal.program.f_score baselines DIR` gives the four baselines (majority type, always
   `run_local`, r, exact uniform expectation): strict, set, share regret and receipt regret, on
-  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME` scores a model with
-  parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best baseline.
+  all, decisive and rule-out rows. `score DIR ANSWERS --model NAME --seeds S1,S2,S3` scores a
+  model with parent-clustered bootstrap intervals (50,000 draws, seed 20261214) against the best
+  baseline. Answers are keyed by example ID and training seed; an absent (row, seed) answer is a
+  missing primary prediction and withholds the verdict. On a production corpus both subcommands
+  print the sealed table, so both refuse without `--unseal`, which is logged in
+  `sealed/unsealed.jsonl`.
 - The hardware holdout family is `scenarios/families/prereg-f/f-hardware.toml` on the
   `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training). The
   judgment stratum reads `scenarios/families/prereg-c*.toml` when Experiment C writes it, and
