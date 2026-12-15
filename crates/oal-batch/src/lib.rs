@@ -180,17 +180,21 @@ impl Slot {
     /// the controlled ones. Returns true when controlled requests remain.
     fn answer_rules(&mut self, sh: &Shared) -> Result<bool, String> {
         let e = self.engine.as_mut().expect("engine present");
-        let mut out: Vec<(DecisionKey, Choice)> = Vec::new();
-        for r in e.pending() {
-            if !sh.is_controlled(r.key.node) {
-                let p = self
-                    .rules
-                    .entry(r.key.node)
-                    .or_insert_with(|| sh.rule_for(r.key.node));
-                out.push((r.key, p.decide(&r.record)));
+        if !matches!(sh.controlled, Controlled::All) {
+            let mut out: Vec<(DecisionKey, Choice)> = Vec::new();
+            for r in e.pending() {
+                if !sh.is_controlled(r.key.node) {
+                    let p = self
+                        .rules
+                        .entry(r.key.node)
+                        .or_insert_with(|| sh.rule_for(r.key.node));
+                    out.push((r.key, p.decide(&r.record)));
+                }
+            }
+            if !out.is_empty() {
+                e.submit(&out).map_err(|x| x.to_string())?;
             }
         }
-        e.submit(&out).map_err(|x| x.to_string())?;
         let pending = e.pending();
         let mut rows: Vec<usize> = (0..pending.len()).collect();
         rows.sort_by_key(|&i| (pending[i].key.node, pending[i].key.seq));
@@ -820,6 +824,158 @@ impl BatchEnv {
             return Err(BatchError::Episodes(vec![(episode, m)]));
         }
         Ok(())
+    }
+
+    /// Steps every unfinished slot to terminal using a rule policy (`name`, or each slot's
+    /// manifest policy when `None`) without filling intermediate observation tensors. Returns
+    /// the exact number of controlled decision rows submitted across all slots.
+    pub fn run_to_end_with_rule(&mut self, name: Option<&str>) -> Result<u64, BatchError> {
+        if self.stale {
+            return Err(BatchError::State(
+                "the batch changed after restore(); call observe() before step()".into(),
+            ));
+        }
+        if let Some(n) = name {
+            if oal_policy::by_name(n).is_none() {
+                return Err(BatchError::Invalid(format!(
+                    "unknown rule policy `{n}`; known: {:?}",
+                    oal_policy::NAMES
+                )));
+            }
+        }
+        let sh = &self.shared;
+        let results: Vec<(usize, Result<u64, String>)> = self.pool.install(|| {
+            self.slots
+                .par_iter_mut()
+                .enumerate()
+                .map(|(i, slot)| {
+                    slot.applied.clear();
+                    if slot.rows.is_empty() {
+                        return (i, Ok(0));
+                    }
+                    let sh_i = shared_of(sh, i);
+                    let mut count = 0u64;
+                    let mut fixed_pol = name.map(|n| oal_policy::by_name(n).expect("checked"));
+                    let r = guarded(|| {
+                        while !slot.rows.is_empty() {
+                            let e = slot.engine.as_mut().expect("engine present");
+                            let pending = e.pending();
+                            let mut responses = Vec::with_capacity(slot.rows.len());
+                            for &row_idx in &slot.rows {
+                                let req = &pending[row_idx];
+                                let c = match fixed_pol.as_mut() {
+                                    Some(p) => p.decide(&req.record).candidate,
+                                    None => {
+                                        let mut p = sh_i.rule_for(req.key.node);
+                                        p.decide(&req.record).candidate
+                                    }
+                                };
+                                let choice = c.map_or_else(Choice::abstain, Choice::pick);
+                                responses.push((req.key, choice));
+                            }
+                            count += responses.len() as u64;
+                            e.submit(&responses).map_err(|x| x.to_string())?;
+                            slot.advance(sh_i)?;
+                        }
+                        Ok(())
+                    });
+                    match r {
+                        Ok(()) => (i, Ok(count)),
+                        Err(m) => {
+                            slot.fail(m.clone(), 0);
+                            (i, Err(m))
+                        }
+                    }
+                })
+                .collect()
+        });
+        self.last_applied.clear();
+        let mut total = 0u64;
+        let mut errors = Vec::new();
+        for (i, res) in results {
+            match res {
+                Ok(n) => total += n,
+                Err(m) => errors.push((i, m)),
+            }
+        }
+        if errors.is_empty() {
+            Ok(total)
+        } else {
+            Err(BatchError::Episodes(errors))
+        }
+    }
+
+    /// Restores and reseeds multiple slots from a table of unique snapshots in one call,
+    /// deserializing each snapshot once and cloning/advancing slots in parallel.
+    pub fn restore_many(
+        &mut self,
+        blobs: &[Vec<u8>],
+        plan: &[(usize, usize, u64)],
+    ) -> Result<(), BatchError> {
+        for &(episode, blob_idx, _) in plan {
+            self.check_slot(episode)?;
+            if blob_idx >= blobs.len() {
+                return Err(BatchError::Invalid(format!(
+                    "blob index {blob_idx} is out of range 0..{}",
+                    blobs.len()
+                )));
+            }
+        }
+        let mut engines: Vec<Engine> = Vec::with_capacity(blobs.len());
+        for blob in blobs {
+            let e = match &self.restored {
+                Some((bytes, cached)) if bytes.as_slice() == blob.as_slice() => cached.clone(),
+                _ => {
+                    let snap = Snapshot(blob.clone());
+                    Engine::restore(&snap).map_err(|x| BatchError::Invalid(x.to_string()))?
+                }
+            };
+            engines.push(e);
+        }
+        if let (Some(last_blob), Some(last_eng)) = (blobs.last(), engines.last()) {
+            self.restored = Some((last_blob.clone(), last_eng.clone()));
+        }
+        self.stale = true;
+        let mut salts: Vec<Option<u64>> = vec![None; self.slots.len()];
+        for &(episode, blob_idx, salt) in plan {
+            let mut e = engines[blob_idx].clone();
+            e.set_episode(episode as u32);
+            let reported = e.is_terminal();
+            self.slots[episode] = Slot {
+                engine: Some(e),
+                reported,
+                ..Slot::default()
+            };
+            salts[episode] = Some(salt);
+        }
+        let sh = &self.shared;
+        let errors: Vec<(usize, String)> = self.pool.install(|| {
+            self.slots
+                .par_iter_mut()
+                .zip(salts.into_par_iter())
+                .enumerate()
+                .filter_map(|(episode, (slot, salt))| {
+                    let salt = salt?;
+                    let sh_i = shared_of(sh, episode);
+                    let r = guarded(|| {
+                        slot.advance(sh_i)?;
+                        if let Some(eng) = slot.engine.as_mut() {
+                            eng.reseed_future(salt);
+                        }
+                        Ok(())
+                    });
+                    r.err().map(|m| {
+                        slot.fail(m.clone(), 0);
+                        (episode, m)
+                    })
+                })
+                .collect()
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(BatchError::Episodes(errors))
+        }
     }
 
     /// Re-keys the exogenous random draws one slot makes from now on ([`Engine::reseed_future`]).

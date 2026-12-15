@@ -182,9 +182,20 @@ class DemoDataset:
 def _run_to_end(env, choose, batch: DecisionBatch, first_override: dict[int, int]) -> int:
     """Step until every slot is done. `first_override` maps a row of `batch` to a
     forced choice. Returns the number of decisions submitted."""
+    native_rule = (
+        choose.__self__.name
+        if hasattr(env, "run_to_end_with_rule")
+        and isinstance(getattr(choose, "__self__", None), EngineRule)
+        else None
+    )
+    use_native = hasattr(env, "run_to_end_with_rule") and isinstance(
+        getattr(choose, "__self__", None), EngineRule
+    )
     n = 0
     override = first_override
     while len(batch) > 0:
+        if not override and use_native:
+            return n + int(env.run_to_end_with_rule(native_rule))
         choices = np.asarray(choose(env, batch), np.int16).copy()
         for i, c in override.items():
             choices[i] = c
@@ -435,9 +446,15 @@ def fork_continuations(
     if not hasattr(env, "reseed_future"):
         raise NotImplementedError("fork-v1 needs reseed_future")
     choose = _chooser(continuation)
-    for j, (fi, _c, s) in enumerate(plan):
-        env.restore(j, focals[fi].blob)
-        env.reseed_future(j, int(s))
+    if hasattr(env, "restore_many"):
+        env.restore_many(
+            [f.blob for f in focals],
+            [(j, fi, int(s)) for j, (fi, _c, s) in enumerate(plan)],
+        )
+    else:
+        for j, (fi, _c, s) in enumerate(plan):
+            env.restore(j, focals[fi].blob)
+            env.reseed_future(j, int(s))
     batch = DecisionBatch.coerce(env.observe())
     records = env.records_json()
     override: dict[int, int] = {}

@@ -144,6 +144,23 @@ fn rule_choices_through_the_batch_reproduce_the_rule_run() {
             assert_eq!(o.split_delivered as usize, cap);
             assert_eq!(o.fallbacks, 0);
         }
+        // Native run_to_end_with_rule must produce the exact same digests and decision counts.
+        let mut e2 = env(split24(30, p), 2, Controlled::All, 2);
+        let b2 = e2.reset(&[1, 2]).unwrap();
+        assert!(b2.rows > 0);
+        let n_dec = e2.run_to_end_with_rule(Some(p)).unwrap();
+        assert!(n_dec > 0);
+        for o in e2.outcomes() {
+            let want = run_seeded(&split24_with(30, 95, 600), o.seed, p);
+            assert_eq!(
+                o.digest,
+                want.digest().to_string(),
+                "native {p} seed {}",
+                o.seed
+            );
+            assert_eq!(o.split_delivered as usize, cap);
+            assert_eq!(o.decisions, n_dec / 2);
+        }
     }
 }
 

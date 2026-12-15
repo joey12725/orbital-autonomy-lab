@@ -441,6 +441,26 @@ impl PyBatchEnv {
         array(py, v, vec![n])
     }
 
+    /// Steps every unfinished slot to terminal with `name` (or the manifest's rule policy)
+    /// inside Rust without building intermediate observation batches. Returns total decisions.
+    #[pyo3(signature = (name = None))]
+    fn run_to_end_with_rule(&self, py: Python<'_>, name: Option<String>) -> PyResult<u64> {
+        self.detached(py, move |e| e.run_to_end_with_rule(name.as_deref()))?
+            .map_err(to_py)
+    }
+
+    /// Restores and reseeds multiple slots from a list of unique snapshot blobs and a plan of
+    /// `(episode, blob_index, salt)` tuples in one native call.
+    fn restore_many(
+        &self,
+        py: Python<'_>,
+        blobs: Vec<Vec<u8>>,
+        plan: Vec<(usize, usize, u64)>,
+    ) -> PyResult<()> {
+        self.detached(py, move |e| e.restore_many(&blobs, &plan))?
+            .map_err(to_py)
+    }
+
     /// The serialized engine of one slot.
     fn snapshot<'py>(&self, py: Python<'py>, episode: usize) -> PyResult<Bound<'py, PyBytes>> {
         let blob = self.held(|e| e.snapshot(episode))?.map_err(to_py)?;
