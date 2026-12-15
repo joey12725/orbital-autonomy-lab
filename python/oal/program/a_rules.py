@@ -1414,14 +1414,17 @@ def gate_frozen_families(
             f"{len(bad)} row family digests differ from the manifests the sweep read",
             examples=_first(bad),
         )
-    frozen = (freeze or {}).get("frozen_files")
-    for f in FAMILIES:
-        rel = f"{FAMILY_DIRS[mode]}/{FAMILY_FILE[f]}"
+    rels = {f: f"{FAMILY_DIRS[mode]}/{FAMILY_FILE[f]}" for f in FAMILIES}
+    # Every family's path is checked before the record is consulted, so a wrong manifest fails
+    # the gate whether or not a freeze record was given.
+    for f, rel in rels.items():
         path = fams[f].get("path")
         if not path or Path(path).resolve() != (root / rel).resolve():
             return _gate(name, FAIL, f"{f} was read from {path}, not the frozen {rel}")
-        if frozen is None:
-            return _gate(name, UNCHECKED, "no program freeze record given")
+    frozen = (freeze or {}).get("frozen_files")
+    if frozen is None:
+        return _gate(name, UNCHECKED, "no program freeze record given")
+    for rel in rels.values():
         if frozen.get(rel) is None or frozen[rel] != _digest(root / rel):
             return _gate(name, FAIL, f"{rel} differs from the file the freeze record hashed")
     return _gate(name, PASS, f"the three {FAMILY_DIRS[mode]} manifests, as frozen")

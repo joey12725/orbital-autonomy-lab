@@ -10,8 +10,9 @@
 //!
 //! Every sender is sampled before any advert is delivered, so no sample reflects another epoch
 //! advert, and with no advert held no route runs through a peer (the poisoned reverse of
-//! `advert_to` is the identity). Delivery is a provisioned fact: no decision is triggered and
-//! no history event is written. The advert-expiry timer is armed as for any delivered advert.
+//! `advert_to` is the identity). Delivery is a provisioned fact: no decision is triggered, no
+//! history event is written, and a sink sees it as provisioned knowledge (`Sink::provisioned`),
+//! not as an observation. The advert-expiry timer is armed as for any delivered advert.
 
 use crate::kernel::Kernel;
 use crate::knowledge::Obs;
@@ -37,9 +38,14 @@ impl Kernel {
             adv.expires = ea.sampled.saturating_add(ttl);
             out.push((to, alias, adv));
         }
+        let now = self.now();
         for (to, alias, advert) in out {
             let expires = advert.expires;
-            self.observe(to, Obs::Advert { alias, advert });
+            // Provisioned, not observed: a trace records it with the node's starting knowledge.
+            let obs = Obs::Advert { alias, advert };
+            self.ledger
+                .trace_provision(self.w.nodes[to].asset, now, &obs);
+            self.w.nodes[to].know.observe(now, obs);
             self.arm_advert_expiry(to, alias, expires.saturating_add(Dur(1)));
         }
     }

@@ -516,6 +516,10 @@ pub trait Sink: Send {
     fn record(&mut self, r: &Record);
     fn decision(&mut self, _d: &DecisionTrace) {}
     fn observation(&mut self, _o: &ObservationTrace<'_>) {}
+    /// Knowledge a node holds at the epoch as provisioned state (an epoch advert,
+    /// `Scenario::epoch_adverts`), folded before the first event. It is part of what the node
+    /// starts with, not a change it observed, so it is shown apart from the observation stream.
+    fn provisioned(&mut self, _o: &ObservationTrace<'_>) {}
 }
 
 /// How much the engine hands to a sink.
@@ -600,6 +604,22 @@ impl Ledger {
             let after = self.records.len() as u64;
             if let Some(s) = self.sink.as_mut() {
                 s.observation(&ObservationTrace {
+                    node,
+                    at,
+                    after,
+                    obs,
+                });
+            }
+        }
+    }
+
+    /// Shows provisioned epoch knowledge to the sink at any capture level but `Off`. The
+    /// caller folds it either way.
+    pub(crate) fn trace_provision(&mut self, node: AssetId, at: Time, obs: &Obs) {
+        if self.capture != Capture::Off {
+            let after = self.records.len() as u64;
+            if let Some(s) = self.sink.as_mut() {
+                s.provisioned(&ObservationTrace {
                     node,
                     at,
                     after,
