@@ -6,6 +6,8 @@ Reads the directory written by ``oal-mission run`` (``rows.jsonl``, ``trajectori
 ``report.html`` next to them::
 
     python -m oal.program.e_mission DIR [--dev DEV_DIR] [--resamples 50000] [--seed 20261214]
+    python -m oal.program.e_mission DEV_DIR --lock-mask
+    python -m oal.program.e_mission DEV_DIR --check-mask [--binary OAL_MISSION] [--revision REV]
 
 Confirmatory contrasts (split delivery share of the frozen cohort, in points):
 
@@ -28,6 +30,17 @@ The periodic-state rule as amended (amendment 7, deviation entries 42 and 43):
   every assigned parent, regardless of convergence, with 95% descriptive intervals. They are
   exploratory and possibly non-stationary.
 
+The eligibility mask (ruling F before the freeze): the development analysis of the complete
+8 x 12 development run is locked per periodic contrast in ``eligibility.json`` beside its rows
+and trajectories (``--lock-mask``) before any evaluation parent is run, and an evaluation
+analysis reads only that lock, never the development rows afresh. The lock records the build,
+the hashes of the rows, trajectories and run record it was computed from and the convergence
+matrix; a relock never turns a failed contrast eligible again. The confidence level is the
+three-contrast 98.33% whatever the mask. A thermal explanation of an attenuation also needs
+observed thermal throttling or thermal trips in the tight arms; and without a passed G5 (the
+physics, isolation and custody gate) the 24-cycle and cold-start blocks are not service
+evidence.
+
 A confirmatory verdict is given only for the scored run: the held-out evaluation split, run
 with ``--scored`` from a clean tree, every row marked ``scored`` and carrying the run's
 fingerprint. Arms outside the run's tier are **not run**; assigned rows that are missing make
@@ -43,6 +56,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from html import escape
@@ -75,6 +89,13 @@ FACTORS = (0.75, 1.0, 1.25)
 E1_ARMS = tuple(f"E1-{c}-{f:.2f}" for c in ("nominal", "tight") for f in FACTORS)
 COLD_ARMS = tuple(f"{s}-nominal-{f:.2f}" for s in ("E2", "E3") for f in FACTORS)
 ALL_ARMS = E1_ARMS + COLD_ARMS
+MASK_SCHEMA = "oal.program.e.eligibility/1"
+MASK_FILE = "eligibility.json"
+JUDGED_CYCLES = [22, 23, 24]
+TRANSIENT_WARNING = (
+    "transient-state warning: the arms need not have reached a periodic state by cycle 24, so "
+    "these differences describe a finite-duration run and may change with a longer warm-up"
+)
 EXPLORATORY_LABEL = (
     "exploratory: after exactly 24 warm-up cycles over every assigned parent, regardless of "
     "convergence; possibly non-stationary"
@@ -469,11 +490,38 @@ def verdict(run: Mapping, rows: Sequence[Mapping], outcomes: Mapping[str, Period
                 if e.clears
                 else "attenuation not shown"
             )
+            if e.clears:
+                claims[c.name] += "; " + thermal_explanation(rows)[1]
         claims[c.name] += (
             f"; estimate {'reaches' if e.relevant else 'does not reach'} the "
             f"{RELEVANCE_POINTS:g}-point relevance benchmark"
         )
     return Verdict(True, "scored run complete", claims)
+
+
+def thermal_explanation(rows: Sequence[Mapping]) -> tuple[bool, str]:
+    """Ruling F: a thermal explanation of an attenuation additionally needs observed thermal
+    service loss or throttling in the tight-cooling periodic arms."""
+    tight = [r for r in rows if str(r["arm"]).startswith("E1-tight")]
+
+    def get(r: Mapping, path: Sequence[str]) -> float:
+        x: object = r
+        for k in path:
+            x = x.get(k) if isinstance(x, Mapping) else None
+        return float(x) if isinstance(x, (int, float)) else 0.0
+
+    throttle = sum(get(r, DIAGNOSTICS["thermal_throttle_s_island_run"]) for r in tight)
+    throttle += sum(get(r, DIAGNOSTICS["throttle_time_island_cut_s"]) for r in tight)
+    trips = sum(get(r, DIAGNOSTICS["thermal_trips"]) for r in tight)
+    if throttle > 0 or trips > 0:
+        return True, (
+            f"thermal explanation supported: {throttle:.0f} s of thermal throttling and "
+            f"{trips:.0f} thermal trips observed in the tight arms"
+        )
+    return False, (
+        "no thermal explanation: no thermal throttling or thermal trip was observed in the "
+        "tight arms"
+    )
 
 
 def mean_by_arm(rows: Iterable[Mapping], path: Sequence[str]) -> dict[str, float]:
@@ -805,6 +853,13 @@ def _periodic_table(block: Mapping[str, Mapping]) -> str:
     return f"<div class=table-wrap><table>{head}{''.join(rows)}</table></div>"
 
 
+def service_note(analysis: Mapping) -> str:
+    se = analysis.get("service_evidence") or {}
+    if se.get("granted"):
+        return "Service evidence: G5 passed."
+    return f"These blocks are {se.get('reason') or 'not service evidence'}."
+
+
 def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
     status = analysis["status"]
     v = analysis["verdict"]
@@ -852,6 +907,9 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         "98.33% is the three-contrast correction.</p>"
         + _periodic_table(analysis["periodic"])
         + f"<h3>After exactly 24 cycles, every assigned parent ({escape(EXPLORATORY_LABEL)})</h3>"
+        + f"<p><strong>{escape(analysis.get('transient_warning', TRANSIENT_WARNING))}.</strong> "
+        + escape(service_note(analysis))
+        + "</p>"
         + _estimate_table(analysis["unconditional"], CONFIRMATORY)
         + "<h3>Cold-start sensitivities (not averaged into the periodic outcome)</h3>"
         + _estimate_table(analysis["sensitivity"], SENSITIVITY)
@@ -897,6 +955,141 @@ def _same_build(a: Mapping, b: Mapping) -> bool:
     }
 
 
+class MaskError(ValueError):
+    """The development run cannot be locked as the eligibility mask."""
+
+
+def _file_sha(path: Path) -> str | None:
+    return _sha256(path) if path.exists() else None
+
+
+def mask_problems(run: Mapping, rows: Sequence[Mapping]) -> list[str]:
+    """Why a development run is not the ruling-F eight-parent test: it must be one run of
+    precisely mission_dev 500000-500007 with all twelve arms per parent, every row present,
+    and each periodic arm judged at cycles 22, 23 and 24 after 24 warm-up cycles."""
+    out = list(provenance_problems(run, rows))
+    if run.get("split") != "dev":
+        out.append(f"split is {run.get('split')!r}, not dev")
+    if sorted(int(s) for s in run.get("seeds", [])) != sorted(DEV_SEEDS):
+        out.append("the run's parents are not precisely the mission_dev parents")
+    if sorted(run.get("arms", [])) != sorted(ALL_ARMS):
+        out.append("the run does not hold all twelve arms per parent")
+    have = {(int(r["seed"]), str(r["arm"])) for r in rows}
+    absent = [(s, a) for s in DEV_SEEDS for a in ALL_ARMS if (s, a) not in have]
+    if absent:
+        out.append(f"{len(absent)} of {DEV_PARENTS * len(ALL_ARMS)} development rows missing")
+    for r in rows:
+        if not str(r["arm"]).startswith("E1"):
+            continue
+        warm = (r.get("layout") or {}).get("warm_cycles")
+        judged = sorted((r.get("convergence") or {}).get("judged_cycles") or [])
+        if warm != WARM_CYCLES or judged != JUDGED_CYCLES:
+            out.append(
+                f"{r['arm']}@{r['seed']} was judged at cycles {judged} after {warm} warm-up "
+                f"cycles, not {JUDGED_CYCLES} after {WARM_CYCLES}"
+            )
+            break
+    return out
+
+
+def lock_mask(dev_dir: Path, *, now: str | None = None) -> dict:
+    """Lock the per-contrast eligibility mask from the complete development run (ruling F).
+    An existing lock of the same rows is returned unchanged; a relock over other rows can only
+    withdraw eligibility (a contrast that failed stays failed)."""
+    import time
+
+    dev_dir = Path(dev_dir)
+    run, rows = _load(dev_dir)
+    problems = mask_problems(run, rows)
+    if problems:
+        raise MaskError("cannot lock the eligibility mask: " + "; ".join(problems))
+    rows_sha = _sha256(dev_dir / "rows.jsonl")
+    traj_sha = _file_sha(dev_dir / "trajectories.jsonl")
+    if traj_sha is None:
+        raise MaskError("cannot lock the eligibility mask: the development trajectories are absent")
+    path = dev_dir / MASK_FILE
+    old = json.loads(path.read_text()) if path.exists() else None
+    if old is not None and old.get("rows_sha256") == rows_sha:
+        return old
+    matrix = convergence_matrix(rows)
+    mask, reasons = {}, {}
+    for c in CONFIRMATORY:
+        ok, why = eligibility(rows, c)
+        if old is not None and not old.get("mask", {}).get(c.name, False) and ok:
+            ok, why = (
+                False,
+                (
+                    "failed in an earlier locked development test; a failed contrast loses its "
+                    "periodic claim permanently for this run"
+                ),
+            )
+        mask[c.name], reasons[c.name] = ok, why
+    record = {
+        "schema": MASK_SCHEMA,
+        "evidence": "simulated",
+        "locked_utc": now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "rule": "ruling F: every arm of the contrast passes at cycles 22, 23 and 24 on all "
+        "eight development parents",
+        "mask": mask,
+        "reasons": reasons,
+        "confidence": {"adjusted": ADJUSTED, "nominal": NOMINAL},
+        "fingerprint": run.get("fingerprint"),
+        "revision": run.get("revision"),
+        "convergence": run.get("convergence"),
+        "seeds": sorted(int(s) for s in run.get("seeds", [])),
+        "arms": list(ALL_ARMS),
+        "rows_sha256": rows_sha,
+        "trajectories_sha256": traj_sha,
+        "run_json_sha256": _file_sha(dev_dir / "run.json"),
+        "convergence_matrix": {str(k): x for k, x in sorted(matrix.items())},
+        "convergence_criteria": criterion_counts(matrix),
+        "previous": None if old is None else {k: old.get(k) for k in ("mask", "rows_sha256")},
+        "note": "an all-false mask is valid: it permits the finite-duration and cold-start "
+        "descriptions only",
+    }
+    path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    return record
+
+
+def read_mask(dev_dir: Path | None, run: Mapping | None = None) -> tuple[dict | None, str | None]:
+    """The locked mask of ``dev_dir`` and why it cannot be used (None when it can): absent,
+    another schema, stale against the development rows or trajectories it was locked from, or
+    of another build than ``run``."""
+    if dev_dir is None:
+        return None, "no development run of this build was given (--dev)"
+    path = Path(dev_dir) / MASK_FILE
+    if not path.exists():
+        return None, "no locked eligibility mask (ruling F: lock it before mission evaluation)"
+    try:
+        m = json.loads(path.read_text())
+    except ValueError:
+        return None, "the eligibility mask is not valid JSON"
+    if m.get("schema") != MASK_SCHEMA or set(m.get("mask", {})) != {c.name for c in CONFIRMATORY}:
+        return None, f"the eligibility mask is not {MASK_SCHEMA} with all three contrasts"
+    if m.get("rows_sha256") != _file_sha(Path(dev_dir) / "rows.jsonl"):
+        return None, "the eligibility mask is stale: the development rows changed after the lock"
+    if m.get("trajectories_sha256") != _file_sha(Path(dev_dir) / "trajectories.jsonl"):
+        return None, "the eligibility mask is stale: the development trajectories changed"
+    if run is not None and not _same_build({"fingerprint": m.get("fingerprint")}, run):
+        return None, "the eligibility mask is not of this build (fingerprints differ)"
+    return m, None
+
+
+def service_evidence(directory: Path, split: str) -> tuple[bool, str]:
+    """Whether the 24-cycle and cold-start blocks may be read as service evidence: only for an
+    evaluation run whose program gates record G5 passed (ruling F)."""
+    if split == "dev":
+        return False, "development run: diagnostics only"
+    gates = Path(directory).parent.parent / "gates.json"
+    try:
+        g5 = json.loads(gates.read_text())["gates"]["G5"]["status"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, "not service evidence: no G5 record (physics, isolation and custody)"
+    if g5 != "passed":
+        return False, f"not service evidence: G5 (physics, isolation and custody) is {g5}"
+    return True, "G5 passed"
+
+
 def analyse(
     directory: Path,
     *,
@@ -904,37 +1097,43 @@ def analyse(
     resamples: int = RESAMPLES,
     seed: int = SEED,
 ) -> dict:
+    import time
+
+    started = time.perf_counter()
     run, rows = _load(directory)
     split = run.get("split", "unknown")
     problems = provenance_problems(run, rows)
     # Development eligibility: a development analysis reads itself; any other reads the
     # development run of the same build.
+    # Ruling F: any analysis other than a development one reads only the locked mask.
     dev_rows: list[dict] | None
     why_not = None
+    mask: dict | None = None
     if split == "dev" and dev is None:
         dev_rows = rows
         if problems:
             why_not = "the development rows are of mixed provenance: " + "; ".join(problems)
-    elif dev is None:
-        dev_rows = None
+        eligible = {c.name: eligibility(dev_rows, c, why_not) for c in CONFIRMATORY}
     else:
-        dev_run, dev_rows = _load(dev)
-        dev_problems = provenance_problems(dev_run, dev_rows)
-        if dev_problems:
-            why_not = "the development run is not one run: " + "; ".join(dev_problems)
-        elif not _same_build(dev_run, run):
-            why_not = "the development run is not of this build (fingerprints differ)"
+        mask, why_not = read_mask(dev, run)
+        if why_not is None and dev is not None:
+            dev_run, dev_rows = _load(dev)
+            dev_problems = provenance_problems(dev_run, dev_rows)
+            if dev_problems:
+                why_not = "the development run is not one run: " + "; ".join(dev_problems)
+            elif not _same_build(dev_run, run):
+                why_not = "the development run is not of this build (fingerprints differ)"
+        eligible = {
+            c.name: (False, why_not)
+            if why_not
+            else (bool(mask["mask"][c.name]), "locked mask: " + mask["reasons"][c.name])
+            for c in CONFIRMATORY
+        }
     outcomes = {
-        c.name: periodic(
-            rows,
-            run,
-            c,
-            eligibility(dev_rows, c, why_not),
-            resamples=resamples,
-            seed=seed,
-        )
+        c.name: periodic(rows, run, c, eligible[c.name], resamples=resamples, seed=seed)
         for c in CONFIRMATORY
     }
+    service, service_why = service_evidence(directory, split)
     v = verdict(run, rows, outcomes)
     status = (
         "scored evaluation run"
@@ -961,6 +1160,12 @@ def analyse(
         "periodic": {k: asdict(o) for k, o in outcomes.items()},
         "unconditional": unconditional(rows, run, CONFIRMATORY, resamples=resamples, seed=seed),
         "unconditional_label": EXPLORATORY_LABEL,
+        "transient_warning": TRANSIENT_WARNING,
+        "service_evidence": {"granted": service, "reason": service_why},
+        "eligibility_mask": None
+        if mask is None
+        else {k: mask.get(k) for k in ("mask", "locked_utc", "rows_sha256")},
+        "thermal_explanation": dict(zip(("observed", "reason"), thermal_explanation(rows))),
         "sensitivity": unconditional(
             rows,
             run,
@@ -1011,6 +1216,8 @@ def analyse(
         "temp": trajectory_plot(traj, first, "tight", "temp") if first is not None else "",
         "bottleneck": bottleneck_plot(diag),
     }
+    # The serial analysis time, a measured cost the plan reads (ruling E's launch calculation).
+    analysis["cost"]["analysis_wall_s"] = round(time.perf_counter() - started, 3)
     (directory / "analysis.json").write_text(json.dumps(analysis, indent=1, sort_keys=True))
     (directory / "report.html").write_text(render(analysis, figures))
     return analysis
@@ -1030,6 +1237,7 @@ def summary(a: Mapping) -> str:
         )
         lines.append(f"{c.label}: {p['status']} ({p['reason']}){tail}")
     lines.append(f"-- {EXPLORATORY_LABEL}")
+    lines.append(f"   {a.get('transient_warning', TRANSIENT_WARNING)}. {service_note(a)}")
     for c in CONFIRMATORY:
         e = a["unconditional"].get(c.name)
         if e is None:
@@ -1056,7 +1264,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p.add_argument("--resamples", type=int, default=RESAMPLES)
     p.add_argument("--seed", type=int, default=SEED)
+    p.add_argument(
+        "--lock-mask",
+        action="store_true",
+        help="lock the eligibility mask of this complete development run (ruling F)",
+    )
+    p.add_argument(
+        "--check-mask",
+        action="store_true",
+        help="exit 2 unless this development directory holds a valid, current locked mask "
+        "of a clean tree (and of --binary and --revision, when given)",
+    )
+    p.add_argument("--binary", type=Path, default=None, help="the oal-mission the lock must match")
+    p.add_argument("--revision", default=None, help="the commit the lock must match")
     args = p.parse_args(argv)
+    if args.lock_mask:
+        try:
+            m = lock_mask(args.directory)
+        except MaskError as e:
+            print(e, file=sys.stderr)
+            return 2
+        print(f"eligibility mask locked {m['locked_utc']}: {json.dumps(m['mask'])}")
+        return 0
+    if args.check_mask:
+        m, why = read_mask(args.directory)
+        fp = (m or {}).get("fingerprint") or {}
+        if why is None and fp.get("tree_dirty", True):
+            why = "the eligibility mask was locked from a dirty tree"
+        if why is None and args.revision and fp.get("revision") != args.revision:
+            why = f"the eligibility mask is of revision {fp.get('revision')}, not {args.revision}"
+        if why is None and args.binary and fp.get("binary_sha256") != _sha256(args.binary):
+            why = "the eligibility mask is not of this oal-mission build (binary differs)"
+        if why:
+            print(f"mission evaluation refused: {why}", file=sys.stderr)
+            return 2
+        print(f"eligibility mask locked {m['locked_utc']}: {json.dumps(m['mask'])}")
+        return 0
     a = analyse(args.directory, dev=args.dev, resamples=args.resamples, seed=args.seed)
     print(summary(a))
     print(f"wrote {args.directory / 'analysis.json'} and {args.directory / 'report.html'}")

@@ -54,7 +54,7 @@ Environment variables, the same for every runner:
   `maturin` from `PATH` or beside the interpreter). A development run given `OAL_BIN` uses the
   environment's `oal_engine` as it is; `eval` always builds both.
   Both builds go through `program_cargo_env` (the same one `check.sh` uses): `--release` with
-  RUSTFLAGS and CFLAGS that remap the checkout, the target directory and the cargo home to
+  CARGO_ENCODED_RUSTFLAGS and CFLAGS that remap the checkout, the target directory and the cargo home to
   fixed names, and no path compiled into any binary (the binaries find `scenarios/` and
   `experiments/` at run time, from `OAL_REPO`, which the runners and the `oal` Python package
   set to their own checkout). The same commit then builds byte-identical binaries and native extension in any
@@ -357,8 +357,16 @@ still pending at the cut start and less jobs released exactly at the cut end
   growth at all of the unresolved count, no bus violation). A contrast is eligible only if all
   its arms converged on all eight development parents and has a verdict only if they converged
   on all 64 evaluation parents; parents are never dropped. The same differences after exactly 24
-  cycles over every parent are always reported, 95% descriptive, as exploratory. The eval
-  analysis reads `runs/program/e/dev/` of the same build for eligibility.
+  cycles over every parent are always reported, 95% descriptive, as exploratory, with a
+  transient-state warning, and as service evidence only after a passed G5.
+- **Eligibility mask (ruling F).** A complete development run (all twelve arms on the eight
+  `mission_dev` parents) locks its per-contrast mask in `runs/program/e/dev/eligibility.json`
+  (`oal.program.e.eligibility/1`: mask, reasons, build fingerprint, rows, trajectories and
+  run-record hashes, convergence matrix). `run_e.sh dev` locks it after its analysis; a relock
+  over other rows never turns a failed contrast eligible. `run_e.sh eval` refuses to run any arm
+  without a current lock of this commit's clean `oal-mission`, and the eval analysis reads only
+  the lock. An all-false mask is valid: the run then gives finite-duration and cold-start
+  descriptions only. A thermal explanation also needs observed throttling or thermal trips.
 - **Tiers.** `--arms all|e1|E1-nominal-1.00,E1-nominal-1.25`: the drop order's tiers, the only
   selections a scored run accepts. The three-contrast correction (98.33%) is kept in every tier.
 - **Memory.** Arms keep a lean ledger by default: an E1 arm peaked at 118 MiB, measured alone in
@@ -450,7 +458,7 @@ learner decides for the island workers D, E and F; every other node runs R*.
 | --- | --- | --- |
 | `calibrate` | trainer 3999, integration parents | `runs/program/d/dev/calibrate/calibration.json` (weights discarded) |
 | `harness` | trainer 3999, integration parents | `runs/program/d/dev/harness/` and `report/` (harness check) |
-| `pilot [--tier full\|3101-3102\|3101] [--cap-min 60]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
+| `pilot [--tier full\|3101-3102\|3101] [--cap-min M]` | trainers 3101-3103, `rl_eval_pilot` | `runs/program/d/eval/pilot/` and `report/` (frozen commit only) |
 
 The pilot runs the checkpoint restart check, R* on the 256 RL-evaluation parents, then one
 three-method block per trainer seed. A restart check that is not equivalent blocks the pilot
@@ -458,7 +466,9 @@ three-method block per trainer seed. A restart check that is not equivalent bloc
 and the restart check carry the build (commit, native module, `oal` binary, families) and are
 reused only from the same build, recomputed otherwise. Each run checkpoints every 50 waves and
 resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
-decisions and refuses any other budget. A run still training at the cap is checkpointed,
+decisions and refuses any other budget. The pilot is uncapped by default (ruling G: no
+trainer deadline); only a contingency passes a positive `--cap-min`, and no block starts past
+it. A run still training at such a cap is checkpointed,
 marked incomplete and never evaluated on the 256 parents. `oal.program.d_rl` prints the
 section 5 caption and the pilot evidence label only for a complete matrix whose restart check
 is present and equivalent, whose tree was clean and whose runs are all pilot-mode runs at the
@@ -468,66 +478,83 @@ mixed provenance across the plan, the R* rows, the restart check and the runs.
 ## The whole program and the evidence report
 
 ```sh
-experiments/program/run_all.sh dev  --workers 8                      # development, every runner present
-experiments/program/run_all.sh eval --workers 20 --budget-minutes 120 # held-out, the protocol's run plan
-experiments/program/run_all.sh eval --workers 20 --dry-run            # print the plan, run nothing
+experiments/program/run_all.sh dev  --workers 7                      # development, every runner present
+experiments/program/run_all.sh eval                                  # held-out: the registered plan, 20 threads, uncapped
+experiments/program/run_all.sh eval --budget-minutes 240 --constraint "host reclaimed at 18:00"  # documented contingency only
+experiments/program/run_all.sh eval --dry-run                        # print the plan, run nothing
 python -m oal.program.report --runs runs/program --out runs/program/report.html   # from python/
+python -m oal.program.checklist --runs runs/program                  # the freeze checklist, item by item
 ```
 
-`run_all.sh` runs, in priority order:
+`run_all.sh` runs, in order:
 
 1. `freeze.sh` writes `runs/program/freeze.json` (`freeze-dev.json` for dev) before any scored
    row; every runner checks that one record again before it writes (`program_freeze` in
    `common.sh`, which binds its run directory in `freeze-binding.json` and refuses a held-out
-   directory bound to another build): git revision, `Cargo.lock` and `uv.lock` hashes, native module and binary hashes, the
+   directory bound to another build): git revision, `rustc -vV` and the pinned
+   `rust-toolchain.toml` channel, `Cargo.lock` and `uv.lock` hashes, native module and binary hashes, the
    `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
    policy and family files, the protocol hash, the analysis-code hash and the machine. The
-   evaluation freeze refuses a dirty tree, and refuses to resume against a different
-   fingerprint (amendment 1). `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
+   evaluation freeze refuses a dirty tree, another Rust release than the pinned one, and
+   a resume against a different fingerprint (amendment 1). `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
    (and the run's binding) then says `frozen: false`, also when only a resume was dirty, and the
    report gives no confirmatory verdict from it. `OAL_DECISION_RECORD` adds the decision
    record's hash.
 2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
    and Python tests that demonstrate each) write `gates.json`. Always for `eval`; `--gates` for
-   `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**.
+   `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**;
+   each study has its own entry gates, and C also needs F complete at its full tier.
 3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
    scored row; an evaluation plan is never re-planned once held-out rows exist.
-4. A, then B, F, E, C, then D (the plan's `order`; amendment 8 runs F early). An absent runner
-   (`run_<x>.sh`) is skipped with the reason. Without `--budget-minutes` each runs at its full
-   tier, one after another. With it they run concurrently: an experiment starts once its
-   planned start offset has passed and its threads fit within `--workers`, and runs under
-   `timeout` until the end of its window (start + cap). Offsets count from the run's first
-   start, kept in `start[-dev].json`, so a resumed run keeps its original windows (a dev run
-   restarts the clock with `--fresh`, without a budget or once its whole budget has passed); a
-   kept evaluation plan's budget and threads win over the command line. An experiment the plan
-   does not run is recorded as skipped at once. D's pilot gets what is left of its window, less
-   3 minutes, as `--cap-min`, so it checkpoints at its cap and stops. A and B are protected: at their cap
-   `python -m oal.program.plan archive` keeps complete consecutive 64-parent blocks
-   (`archive.json`, `rows.archived.jsonl`). Finished steps are skipped on a rerun (`--fresh`
-   reruns them); every runner resumes its own work. Step times go to `timings[-dev].json`.
+4. A, B, F, E, C, D, one after another (ruling G). Each launch goes through
+   `python -m oal.program.launch`, which retries an infrastructure failure (a crash, a kill, a
+   missing program) at most twice with identical inputs, never a refusal (exit 2), a blocked
+   check (exit 3) or a policy result, and appends to `steps[-dev].jsonl` (`oal.program.step/2`)
+   its tier, threads, wall and CPU seconds, peak RSS (the process's and a sampled process-tree
+   peak), peak threads, attempts, restarts and failures. An absent runner is recorded as not
+   run. Finished steps are skipped on a rerun (`--fresh` reruns them); every runner resumes its
+   own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per study.
 5. The report.
 
-**The run plan** (decision record, "Run plan" and "Drop order"). Offsets from the start, caps and
-threads at 20 threads (scaled by `workers / 20`): A 0-25 min, 8 threads, protected (1,024 x
-216); B 0-25, 4, protected (640 x 192); F 0-45, 8; E 10-55, up to 8; C 45-105, 6; D 45-105, 6;
-the last 15 minutes are kept for the report. With a budget, each cap is min(author cap, budget -
-15 - start). Each tier is the largest whose projected wall time (measured development CPU
-seconds per unit x units / threads x 1.2) fits its cap; nothing held-out is read. Tiers:
+**The run plan** (`oal.program.plan/2`, ruling G). One uncapped, sequential plan at full
+allocation: no outer timeout, no window, no trainer deadline. At most 20 threads in total
+including native and math pools (`--workers`, default 20 for eval, more is refused); E at most
+8 workers, also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) / the
+measured peak RSS per concurrent arm; D three trainers with two torch threads each. The plan
+records the frozen development costs it read (`measured`) and a projection for information;
+a projection never changes a tier. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the
+BLAS thread variables are set to the planned values for every runner.
+
+**A contingency** (`oal.program.contingency/1`, `contingency[-dev].json`) exists only for a
+documented loss of resources independent of outcomes: `--budget-minutes` and `--constraint`
+together (either alone is refused). It is written once, never recomputed on resume, and
+touches only studies not yet started. It applies the drop order one step at a time (E, then
+D, then C, then F, each down one tier, twice) until the sequential projection fits, then omits
+in the order E, D, C, F; A and B are protected and run to the end of the window. A study with
+no measured development cost is omitted, never guessed. Reduced F blocks C. Each study runs
+under coreutils `timeout` until its window ends; D gets the remainder less 3 minutes as
+`--cap-min` and does not start without a positive remainder. E's tier is fixed once at its
+actual launch (ruling E, `python -m oal.program.plan e-launch`): original window end minus the
+launch time against the frozen warm and cold arm costs, memory-admitted workers, the solo arm
+and the analysis, with 20% headroom, downward from the planned tier, then omit; the
+calculation and the selection are locked in `runs/program/e/<split>/tier-lock.json`, and
+`run_e.sh eval` refuses any other `--arms`. Without a contingency lateness has no effect.
+Tiers:
 
 | Exp | Tiers, in drop order | Passed to the runner as |
 | --- | --- | --- |
-| E | 64 x 12 arms; 64 x six E1 arms; 64 x E1 nominal 1.00 and 1.25; omit | `OAL_E_ARMS` (reduced tiers call `oal-mission run --arms` directly, because `run_e.sh` always runs every arm) |
-| D | trainer blocks 3101-3103; 3101-3102; 3101; 3101 checkpointed at the cap and stopped (an incomplete pilot), never omitted | `OAL_D_SEEDS` |
+| E | 64 x 12 arms; 64 x six E1 arms; 64 x E1 nominal 1.00 and 1.25; omit | `run_e.sh --arms` (`OAL_E_ARMS`) |
+| D | trainer blocks 3101-3103; 3101-3102; 3101; omit | `OAL_D_SEEDS` |
 | C | 1,024; 512; 256 consecutive parents from 310000, x 8 cells x 15 runs; omit | `OAL_C_PARENTS` |
 | F | 3584/768/768/512; 1792/384/384/256; 896/192/192/128; below quarter, harness only (no production corpus) | `OAL_F_QUOTAS` |
 
-E workers are also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) /
-the measured peak RSS per concurrent arm (the `VmHWM` of each `oal-mission` batch over its
-workers: `per_arm_peak_mib` of `batches.jsonl`, the solo peak of one arm), at most 8. A
-budgeted experiment with no measured development cost is omitted, never guessed; so is a
-budgeted E with no measured peak RSS; A and B run regardless. Cold-start arms not measured in
-development are priced as E1 arms. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the BLAS
-thread variables are set to the planned values for every runner.
+**The freeze checklist** (`python -m oal.program.checklist`) walks every item of the checklist
+in `docs/amendments-before-freeze.md`. Each check observes something now (work tree, pinned
+toolchain, private paths, seed registry, named tests) or reads a named record (gates, freeze
+record, plan, eligibility mask, the R*age pin); it reports pass, fail or missing, a pass of
+another commit is missing, and a requirement no check observes passes only through an
+attestation `runs/program/checklist/<item>.json` of this commit naming its evidence. It exits
+non-zero unless every item required before the freeze passes.
 
 **The report** (`python/oal/program/report.py`) is one self-contained HTML file: no script, no
 network reference, system fonts, light and dark, phone width, tabular numerals (the stylesheet

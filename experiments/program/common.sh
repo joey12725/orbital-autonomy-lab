@@ -36,9 +36,13 @@ export OAL_REPO=$PROGRAM_ROOT
 # script compiles (blake3). A build's identity is the SHA-256 of its bytes (freeze.py BINARIES,
 # native_sha256), so it must not depend on where the checkout is: the same commit built in two
 # checkouts at different paths gives byte-identical binaries and extension (amendment 1 of
-# docs/amendments.md binds runs to the build). Any RUSTFLAGS or CFLAGS already set are
-# replaced, for the same reason. OAL_BUILD_SCHEME names this scheme in the freeze record; an evaluation freeze
-# refuses binaries built any other way.
+# docs/amendments.md binds runs to the build). The rustc flags go to cargo as
+# CARGO_ENCODED_RUSTFLAGS (one flag per 0x1f-separated field), which cargo reads before
+# RUSTFLAGS and never splits on whitespace; RUSTFLAGS is unset and any CFLAGS already set are
+# replaced, for the same reason. CFLAGS has no reliable escaping, so a checkout, target
+# directory or cargo home whose path holds whitespace is refused with a clear message.
+# OAL_BUILD_SCHEME names this scheme in the freeze record; an evaluation freeze refuses
+# binaries built any other way.
 PROGRAM_BUILD_SCHEME=release-remapped/1
 program_cargo_env() {
     export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PROGRAM_ROOT/target}
@@ -46,6 +50,14 @@ program_cargo_env() {
     root=$(cd "$PROGRAM_ROOT" && pwd -P)
     target=$(realpath -m "$CARGO_TARGET_DIR")
     home=$(realpath -m "${CARGO_HOME:-$HOME/.cargo}")
+    for from in "$PROGRAM_ROOT" "$root" "$target" "$home"; do
+        if [[ $from =~ [[:space:]] ]]; then
+            echo "cannot build at '$from': the path holds whitespace, which the path-remapping" \
+                "build flags cannot carry (CFLAGS has no escaping). Use a checkout, target" \
+                "directory (CARGO_TARGET_DIR) and cargo home (CARGO_HOME) without spaces." >&2
+            exit 2
+        fi
+    done
     # rustc and gcc use the last prefix that matches, so the most specific comes last.
     local -a map=("$home=/cargo")
     [[ $PROGRAM_ROOT != "$root" ]] && map+=("$PROGRAM_ROOT=/oal")
@@ -54,7 +66,9 @@ program_cargo_env() {
         rust+=("--remap-path-prefix=$from")
         c+=("-ffile-prefix-map=$from")
     done
-    export RUSTFLAGS="${rust[*]}"
+    unset RUSTFLAGS
+    CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${rust[*]}")
+    export CARGO_ENCODED_RUSTFLAGS
     export CFLAGS="${c[*]}"
     export OAL_BUILD_SCHEME=$PROGRAM_BUILD_SCHEME
 }

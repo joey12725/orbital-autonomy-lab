@@ -18,7 +18,7 @@ Prerequisites are in the [README quick start](README.md#quick-start): Rust 1.85 
 
 In a second checkout that has no `python/.venv`, point the gate at an existing interpreter with `OAL_PYTHON=/path/to/python ./check.sh`. The header of `check.sh` explains what it then builds and where.
 
-The gate and the experiment runners build the same way: `program_cargo_env` in [experiments/program/common.sh](experiments/program/common.sh) sets RUSTFLAGS and CFLAGS (path remapping of the checkout, the target directory and the cargo home) for every cargo and maturin step. A build is identified by the SHA-256 of its binaries and of the native extension, and with those flags the same commit gives the same bytes wherever it is checked out. To build the release binaries by hand the same way:
+The gate and the experiment runners build the same way: `program_cargo_env` in [experiments/program/common.sh](experiments/program/common.sh) sets CARGO_ENCODED_RUSTFLAGS and CFLAGS (path remapping of the checkout, the target directory and the cargo home) for every cargo and maturin step. A build is identified by the SHA-256 of its binaries and of the native extension, and with those flags the same commit gives the same bytes wherever it is checked out. To build the release binaries by hand the same way:
 
 ```sh
 source experiments/program/common.sh && program_cargo_env

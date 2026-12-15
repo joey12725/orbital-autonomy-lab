@@ -13,7 +13,7 @@
 # put first on PYTHONPATH for the tests.
 #
 # One build per profile. Every cargo step runs with the same environment (PYO3_PYTHON and the
-# path-remapping RUSTFLAGS and CFLAGS of experiments/program/common.sh are set once, for the
+# path-remapping CARGO_ENCODED_RUSTFLAGS and CFLAGS of experiments/program/common.sh are set once, for the
 # whole script), and clippy runs once over the whole workspace with oal-py included. Two clippy runs, one without oal-py and one of oal-py alone, resolve dependency
 # features differently (pyo3's macros need more of syn than serde's do), so the second run
 # re-checked serde and every oal crate. No crate has features of its own, so one run lints

@@ -580,6 +580,7 @@ def _e_runs(runs: Path, *, bind: bool = True) -> tuple[Path, Path]:
     if bind:
         _bind(runs, "e")
     _write(ev, _parents(EVAL, {"E1-nominal-1.25": 0.05}, split="eval"), _run("eval", EVAL))
+    em.lock_mask(dev)  # ruling F: the eligibility mask is locked before evaluation
     em.analyse(ev, dev=dev, resamples=500)
     return dev, ev
 
@@ -593,6 +594,10 @@ def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
     assert e.status.state == "complete", e.status
     primary = e.claims[0]
     assert primary.outcome == "positive storage effect" and "n = 64" in primary.detail
+    # Ruling F: the 24-cycle block carries the transient-state warning; it is service evidence
+    # only with G5 passed (this fixture's gate record; test_program_e_mission covers a failed G5).
+    caps = " ".join(f.caption for f in rp.EStudy("").tables(ev))
+    assert "Transient-state warning" in caps and "Service evidence: G5 passed" in caps
 
     rows = (ev / "rows.jsonl").read_text()
     lines = rows.splitlines()
@@ -653,7 +658,7 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
     (root / "experiments/program").mkdir(parents=True)
     for x in "abe":
         (root / f"experiments/program/run_{x}.sh").write_text("")
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)["experiments"]
     assert plan["a"]["measured"]["cpu_s_per_unit"] == pytest.approx(3.6 * 8 / a_rows)
     assert plan["b"]["measured"]["cpu_s_per_unit"] == pytest.approx(0.004)
     assert plan["e"]["measured"]["cpu_s_per_unit"] == pytest.approx(30.0)  # E1 thread CPU
@@ -662,9 +667,10 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
         and plan["e"]["measured"]["cold_measured"]
     )
     assert plan["e"]["memory"]["peak_rss_gib_per_arm"] == pytest.approx(2400 / 1024, abs=0.01)
-    for x in "abe":
-        assert plan[x]["reason"].startswith("largest tier within its cap"), plan[x]
-    assert plan["e"]["tier"] != "omit" and plan["e"]["projected_minutes"] <= 45
+    for x in "abe":  # ruling G: the registered plan is the full allocation, uncapped
+        assert plan[x]["tier"] == pl.SPECS[x].tiers[0].name, plan[x]
+        assert plan[x]["reason"].startswith("registered full"), plan[x]
+        assert plan[x]["projected_minutes"] > 0, plan[x]
 
     cost = rp.EStudy("").cost(e)
     assert cost["peak_rss_mib"] == 2400.0 and cost["threads"] == 2
@@ -716,3 +722,28 @@ def test_an_unmeasured_e_cold_start_cost_is_none_not_zero(tmp_path):
     measured = pl.measured_cost(tmp_path / "program", "e")
     assert measured["cold_cpu_s"] == measured["cpu_s_per_unit"]
     assert measured["cold_measured"] is False
+
+
+def test_scored_rows_and_engine_runs_are_distinct_counts():
+    """Ruling I: a cut condition's executed twin and the baseline are engine runs, not rows;
+    the cost record and the report keep the two counts apart."""
+    from oal.program import a_rules
+
+    manifest = {"throughput_measured": {"wall_s": 6.0}, "engine_runs": 3, "workers": 1}
+    c = a_rules.cost_from_manifest(manifest, rows=1)
+    assert c["rows"] == 1 and c["engine_runs"] == 3
+    assert c["worker_seconds_per_engine_run"] == pytest.approx(2.0)
+    assert c["worker_seconds_per_scored_row"] == pytest.approx(6.0)
+
+
+def test_the_report_shows_scored_rows_and_engine_runs_apart(tmp_path):
+    """Ruling I: the engineering section prints A's scored rows and engine runs as two counts,
+    also for the invocation history a resumable sweep records."""
+    runs = tmp_path / "program"
+    d = runs / "a" / "dev" / "analysis"
+    d.mkdir(parents=True)
+    cost = {"invocations": 1, "worker_seconds": 3.5, "engine_runs": 1764, "rows": 1008}
+    (d / "summary.json").write_text(json.dumps({"cost": cost}))
+    text = _text(rp.build_report(runs)[0])
+    assert "3.5 worker-seconds for 1,008 scored rows" in text
+    assert "1,764 engine runs (executed twins and baselines included; not a row count)" in text
