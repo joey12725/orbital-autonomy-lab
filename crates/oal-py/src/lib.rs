@@ -425,6 +425,29 @@ impl PyBatchEnv {
         outcome_dict(py, &out)
     }
 
+    /// Compact outcomes for fork continuations: for each ended slot `ep`, returns
+    /// `(episode, split_share, hard_violations, digest, Option<(qualifying, crossed)>)`
+    /// looking up only `focal_keys[ep]` instead of building a Python dict for every decision.
+    #[allow(clippy::type_complexity)]
+    fn fork_outcomes(
+        &self,
+        py: Python<'_>,
+        focal_keys: Vec<(u32, u32)>,
+    ) -> PyResult<Vec<(usize, f64, u64, String, Option<(bool, bool)>)>> {
+        let out = self.detached(py, |e| e.outcomes())?;
+        let mut rows = Vec::with_capacity(out.len());
+        for o in out {
+            let label = focal_keys.get(o.episode).and_then(|&(node, seq)| {
+                o.decision_outcomes
+                    .iter()
+                    .find(|d| d.node.0 == node && d.seq == seq)
+                    .map(|d| (d.qualifying, d.executor_crossed_reserve))
+            });
+            rows.push((o.episode, o.split_share, o.hard_violations, o.digest, label));
+        }
+        Ok(rows)
+    }
+
     /// Canonical JSON of the local records of the current batch, one string per row.
     #[pyo3(signature = (rows = None))]
     fn records_json(

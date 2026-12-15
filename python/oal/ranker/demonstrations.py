@@ -490,6 +490,51 @@ def fork_continuations(
         for j, r in focal_row.items()
     }
     n += _run_to_end(env, choose, batch, {})
+    if hasattr(env, "fork_outcomes"):
+        focal_keys = [(int(focals[fi].node), int(focals[fi].seq)) for fi, _c, _s in plan]
+        raw_rows = env.fork_outcomes(focal_keys)
+        if len(raw_rows) != len(plan):
+            raise RuntimeError(
+                f"{len(plan) - len(raw_rows)} continuations ended without an outcome"
+            )
+        fast_outs = {ep: (share, viol, dig, lbl) for ep, share, viol, dig, lbl in raw_rows}
+        result = []
+        for fi, f in enumerate(focals):
+            per_c = {
+                c: {
+                    "id": int(c),
+                    **{k: [] for k in FORK_OUTCOMES},
+                    "applied": [],
+                    "applied_as": [],
+                    "digest": [],
+                }
+                for c in f.candidates
+            }
+            for j, (pfi, c, _s) in enumerate(plan):
+                if pfi != fi:
+                    continue
+                share, viol, dig, lbl = fast_outs[j]
+                if lbl is None:
+                    raise RuntimeError(f"no decision label for {(f.node, f.seq)}")
+                receipt, trouble = lbl
+                e = per_c[c]
+                e["share"].append(float(share))
+                e["receipt"].append(int(bool(receipt)))
+                e["trouble"].append(int(bool(trouble)))
+                e["violation"].append(int(viol > 0))
+                e["applied"].append(applied[j] == c)
+                e["applied_as"].append(applied[j])
+                e["digest"].append(str(dig))
+            rec, tsha = seen[fi]
+            result.append(
+                {
+                    "candidates": [per_c[c] for c in f.candidates],
+                    "record_json": rec,
+                    "tensor_sha256": tsha,
+                    "prefork_identical": identical[fi],
+                }
+            )
+        return {"focals": result, "fork_transitions": n, "continuations": len(plan)}
     outs = {int(o["episode"]): o for o in outcome_rows(env.outcomes())}
     if len(outs) != len(plan):
         raise RuntimeError(f"{len(plan) - len(outs)} continuations ended without an outcome")
