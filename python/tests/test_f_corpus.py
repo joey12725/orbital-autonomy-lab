@@ -456,6 +456,187 @@ def test_check_2_follows_individual_continuations_and_check_9_weights(corpus):
     assert checks[9] == "fail" and checks[4] == "fail"
 
 
+def _audit_task(cfg: dict, out: Path, rows: list[dict], parent: str) -> dict:
+    """The task the audit's regeneration builds for one parent (f_audit.regenerate)."""
+    info = json.loads((out / "run.json").read_text())
+    r0 = next(r for r in rows if r["parent"] == parent)
+    return {
+        "rule": cfg["_rules"]["rstar"],
+        "salts": list(cfg["salts"]),
+        "decision_roles": list(cfg["decision_roles"]),
+        "min_feasible_actions": int(cfg["min_feasible_actions"]),
+        "max_decisions_per_parent": int(cfg["max_decisions_per_parent"]),
+        "max_length": info["max_length_bytes"],
+        "oal_bin": str(F.oal_binary()),
+        "fork_workers": 1,
+        "source": info["source"],
+        "qwen_decisive_train": float(cfg["weights"]["qwen_decisive_train"]),
+        "index": r0["fork"]["audit"]["parent_index"],
+        "seed": int(parent),
+    } | F.stratum_task(cfg, F.assign(cfg, parent, {}))
+
+
+def _one_parent_per_stratum(rows: list[dict]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for r in sorted(rows, key=lambda r: int(r["parent"])):
+        out.setdefault(r["stratum"], r["parent"])
+    return out
+
+
+def test_check_1_expands_the_registry_streams_through_their_definition(corpus, monkeypatch):
+    """Check 1 finds a corpus parent shared with another namespace or stream by expanding the
+    registry through the stream functions themselves (oal.env), so a parent drawn from a
+    changed stream definition is still found; nothing keeps a copy of the definition."""
+    import numpy as np
+
+    import oal.env as E
+    from oal.mock_env import keyed_u64
+    from oal.program import f_audit
+    from oal.program import seeds as seedreg
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    real = seedreg.load()
+
+    def registry():  # the registered ranges, a stream of an unregistered trainer seed and a
+        # far range, for this test only (the registered streams are left out for speed)
+        reg = json.loads(json.dumps(real))
+        reg["stream"] = []
+        reg["stream"].append(
+            {
+                "name": "test_stream",
+                "function": "derive_seeds",
+                "trainer_seeds": [3999],
+                "max_waves": 40,
+                "episodes_per_wave": 16,
+            }
+        )
+        reg.setdefault("namespace", []).append(
+            {"name": "test_range", "start": 2_000_000, "stop": 2_000_010}
+        )
+        return reg
+
+    monkeypatch.setattr(seedreg, "load", registry)
+
+    def check1(extra: list[int]) -> dict:
+        led = ledger + [
+            {"kind": "parent", "parent": str(p), "split": "train", "status": "processed"}
+            for p in extra
+        ]
+        (c,) = [c for c in f_audit.leakage_checks(out, cfg, rows, led) if c["id"] == 1]
+        return c
+
+    assert check1([])["status"] == "pass"
+    c = check1([int(E.derive_seeds(3999, 17, 16)[5])])
+    assert c["status"] == "fail" and "test_stream" in c["detail"]["overlap_with_namespaces"]
+    c = check1([2_000_005])
+    assert c["status"] == "fail" and "test_range" in c["detail"]["overlap_with_namespaces"]
+
+    def changed(seed, wave, n):  # the stream's definition changes (another key)
+        return np.array(
+            [keyed_u64(0x7472616F, seed, wave, i) | E.TRAIN_SEED_BIT for i in range(n)],
+            np.uint64,
+        )
+
+    monkeypatch.setattr(E, "derive_seeds", changed)
+    c = check1([int(changed(3999, 17, 16)[5])])
+    assert c["status"] == "fail" and "test_stream" in c["detail"]["overlap_with_namespaces"]
+
+
+def test_the_perturbation_check_encodes_an_independent_copy(corpus, monkeypatch):
+    """The perturbed row shares no object with the original: an encoder that keeps state on
+    the record object it is given (here a memo keyed by the record's identity, standing in
+    for any cache or in-place write) must still expose a prompt that depends on metadata."""
+    import copy
+    import dataclasses
+
+    import oal.qwen.train_lora as TL
+    from oal.program import f_audit
+
+    _, out, _ = corpus
+    row = copy.deepcopy(F.read_jsonl(out / "rows.jsonl")[0])
+    assert f_audit.perturbation_problems(row) is None
+    real = TL.encode_row
+    memo: dict[int, int] = {}
+
+    def memo_encode(tok, r, c):
+        hint = memo.setdefault(id(r["local"]), r["target"])
+        e = real(tok, r, c)
+        return dataclasses.replace(e, input_ids=(hint, *e.input_ids))
+
+    monkeypatch.setattr(TL, "encode_row", memo_encode)
+    assert f_audit.perturbation_problems(row) is not None
+
+
+def test_regeneration_runs_apart_from_the_auditors_process(corpus, monkeypatch):
+    """The keyed regeneration runs every task in a fresh spawned worker, at any job count and
+    sample size: a generator changed in the auditor's own process (state, caches, a patched
+    function) cannot reach the regenerated rows."""
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    real = F._process_parent
+
+    def tampered(task):
+        res = real(task)
+        for r in res["rows"]:
+            menu = [c["id"] for c in r["row"]["local"]["candidates"]]
+            r["row"]["target"] = next(i for i in menu if i != r["row"]["target"])
+        return res
+
+    monkeypatch.setattr(F, "_process_parent", tampered)
+    res = f_audit.regenerate(out, cfg, rows, 0.05, jobs=1)
+    assert res["rows_compared"] > 0 and res["mismatches"] == [] and res["passed"]
+
+
+def test_the_selected_barrier_probe_reads_parents_apart_from_the_generator(corpus, monkeypatch):
+    """The probe reads each parent through the binaries and the manifest text, restores and
+    reseeds one slot at a time and steps the salt-0 continuation in Python: none of the
+    generator's in-process episodes, batched restores or native continuations."""
+    import oal.env as E
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("the probe used a generator fast path")
+
+    for name in ("_generate_episode", "_split_families", "_judgment_family"):
+        monkeypatch.setattr(F, name, forbidden)
+    for name in ("restore_many", "run_to_end_with_rule"):
+        monkeypatch.setattr(E.NativeEnv, name, forbidden, raising=False)
+    for parent in _one_parent_per_stratum(rows).values():
+        rs = [r for r in rows if r["parent"] == parent]
+        barriers = sorted({r["fork"]["audit"]["barrier"] for r in rs})
+        keys = [(r["fork"]["audit"]["node"], r["fork"]["audit"]["seq"]) for r in rs]
+        probe = f_audit.selected_barrier_probe(_audit_task(cfg, out, rows, parent), barriers, keys)
+        assert probe["swap_identical"] and probe["salt0_identity"], parent
+        assert probe["scenario_name_invariant"] and probe["rows"] > 0, parent
+
+
+def test_in_process_episodes_match_the_generator_binaries(corpus):
+    """The generator's in-process episodes are the binaries' manifests: the same text, role
+    assets, focal job and physics, on one parent of every stratum in the corpus."""
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    for parent in _one_parent_per_stratum(rows).values():
+        t = _audit_task(cfg, out, rows, parent)
+        args = (Path(t["oal_bin"]), t["family_file"], t["family"], t["regime"], t["seed"])
+        text = F.generate_manifest(*args)
+        src, ep_text, assets, ep = F._generate_episode(*args, t["rule"])
+        assert ep is not None, "the native module has no in-process generator"
+        assert ep_text == text, parent
+        assert dict(assets) == F.role_assets(text), parent
+        focal = t.get("focal")
+        assert F._resolve_focal_from_ep(focal, ep, ep_text) == F.resolve_focal(focal, text)
+        a = F.factory_for(src, t["rule"], 1)(1)
+        b = F.factory_for(text, t["rule"], 1)(1)
+        assert str(a.physics_digest) == str(b.physics_digest), parent
+
+
 def test_the_judgment_stratum_labels_experiment_cs_focal_decision(tmp_path):
     """One decision per judgment parent: E's decision on the focal job at its release (T =
     decision_s), on the four-way menu, decided by R*_age in behaviour and as r, R* elsewhere.
