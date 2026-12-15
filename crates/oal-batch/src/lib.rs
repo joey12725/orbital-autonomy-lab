@@ -865,7 +865,6 @@ impl BatchEnv {
                     }
                     let sh_i = shared_of(sh, i);
                     let mut count = 0u64;
-                    let mut fixed_pol = name.map(|n| oal_policy::by_name(n).expect("checked"));
                     let r = guarded(|| {
                         while !slot.rows.is_empty() {
                             let e = slot.engine.as_mut().expect("engine present");
@@ -873,13 +872,14 @@ impl BatchEnv {
                             let mut responses = Vec::with_capacity(slot.rows.len());
                             for &row_idx in &slot.rows {
                                 let req = &pending[row_idx];
-                                let c = match fixed_pol.as_mut() {
-                                    Some(p) => p.decide(&req.record).candidate,
-                                    None => {
-                                        let mut p = sh_i.rule_for(req.key.node);
-                                        p.decide(&req.record).candidate
-                                    }
+                                // A fresh instance per request, as `rule_choices` makes: the
+                                // incident rules remember queried jobs inside an instance, and
+                                // one kept across requests or nodes would decide differently.
+                                let mut p = match name {
+                                    Some(n) => oal_policy::by_name(n).expect("checked"),
+                                    None => sh_i.rule_for(req.key.node),
                                 };
+                                let c = p.decide(&req.record).candidate;
                                 let choice = c.map_or_else(Choice::abstain, Choice::pick);
                                 responses.push((req.key, choice));
                             }

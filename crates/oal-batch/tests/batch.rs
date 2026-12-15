@@ -164,6 +164,47 @@ fn rule_choices_through_the_batch_reproduce_the_rule_run() {
     }
 }
 
+/// `run_to_end_with_rule` answers as `rule_choices` + `step` do: a fresh rule instance per
+/// request. The incident rules remember queried jobs inside an instance, so one instance kept
+/// across requests (or shared between nodes) would decide differently.
+#[test]
+fn native_run_to_end_answers_like_rule_choices_for_stateful_rules() {
+    let path = oal_scenario::scenarios_dir().join("job42.toml");
+    for p in [
+        "query_first",
+        "query_deadline",
+        "retry_immediately",
+        "trust",
+    ] {
+        for hidden in ["receipt", "lost", "late"] {
+            let sets = [format!("hidden={hidden}"), format!("policy.default={p}")];
+            let load = || load_manifest(path.to_str().unwrap(), &sets).unwrap();
+            let seeds = [3u64, 4, 5];
+            let mut a = env(load(), 3, Controlled::All, 2);
+            let mut b = a.reset(&seeds).unwrap();
+            let mut rows = 0u64;
+            while b.rows > 0 {
+                let c = a.rule_choices(Some(p)).unwrap();
+                rows += c.len() as u64;
+                b = a.step(&c).unwrap();
+            }
+            let mut n = env(load(), 3, Controlled::All, 2);
+            n.reset(&seeds).unwrap();
+            assert_eq!(
+                n.run_to_end_with_rule(Some(p)).unwrap(),
+                rows,
+                "{p}/{hidden}"
+            );
+            let key = |o: &oal_batch::EpisodeOutcome| (o.episode, o.digest.clone(), o.decisions);
+            let mut want: Vec<_> = a.outcomes().iter().map(key).collect();
+            let mut got: Vec<_> = n.outcomes().iter().map(key).collect();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "{p}/{hidden}");
+        }
+    }
+}
+
 #[test]
 fn rows_are_sorted_and_keyed_by_slot() {
     let mut e = env(split24(30, "greedy_pull"), 4, Controlled::All, 3);
