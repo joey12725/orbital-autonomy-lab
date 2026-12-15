@@ -494,6 +494,259 @@ fn canon_outcome(x: &Outcome, o: &mut Vec<u8>) {
     }
 }
 
+/// Stack buffer for hashing `head (32 B) || canonical(Record)` without per-field `Vec`
+/// capacity checks or heap indirection. Records with up to 16 observers need at most 228 bytes.
+struct StackBuf {
+    data: [u8; 256],
+    len: usize,
+}
+
+impl StackBuf {
+    #[inline(always)]
+    fn new(head: &[u8; 32]) -> Self {
+        let mut data = [0u8; 256];
+        data[..32].copy_from_slice(head);
+        StackBuf { data, len: 32 }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+
+    #[inline(always)]
+    fn u8(&mut self, v: u8) {
+        self.data[self.len] = v;
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn u16(&mut self, v: u16) {
+        let end = self.len + 2;
+        self.data[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
+    }
+
+    #[inline(always)]
+    fn u32(&mut self, v: u32) {
+        let end = self.len + 4;
+        self.data[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
+    }
+
+    #[inline(always)]
+    fn u64(&mut self, v: u64) {
+        let end = self.len + 8;
+        self.data[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
+    }
+
+    #[inline(always)]
+    fn i64(&mut self, v: i64) {
+        let end = self.len + 8;
+        self.data[self.len..end].copy_from_slice(&v.to_le_bytes());
+        self.len = end;
+    }
+
+    #[inline(always)]
+    fn opt_asset(&mut self, v: Option<AssetId>) {
+        match v {
+            None => self.u8(0),
+            Some(a) => {
+                self.u8(1);
+                self.u32(a.0);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn opt_u64(&mut self, v: Option<u64>) {
+        match v {
+            None => self.u8(0),
+            Some(x) => {
+                self.u8(1);
+                self.u64(x);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn opt_time(&mut self, v: Option<Time>) {
+        match v {
+            None => self.u8(0),
+            Some(t) => {
+                self.u8(1);
+                self.i64(t.0);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn attempt(&mut self, a: &AttemptId) {
+        self.u64(a.job.0);
+        self.u32(a.issuer.0);
+        self.u16(a.ordinal);
+    }
+
+    #[inline(always)]
+    fn action(&mut self, a: Action) {
+        match a {
+            Action::RunLocal => self.u8(0),
+            Action::Offer { peer, duplicate } => {
+                self.u8(1);
+                self.u8(peer.0);
+                self.u8(duplicate as u8);
+            }
+            Action::Query { peer } => {
+                self.u8(2);
+                self.u8(peer.0);
+            }
+            Action::Defer => self.u8(3),
+            Action::Procedure(n) => {
+                self.u8(4);
+                self.u16(n);
+            }
+        }
+    }
+
+    #[inline]
+    fn write_record(&mut self, r: &Record) {
+        self.u64(r.seq);
+        self.i64(r.time.0);
+        self.u32(r.round);
+        self.u8(r.phase as u8);
+        self.u16(r.kind as u16);
+        self.opt_asset(r.actor);
+        self.opt_asset(r.peer);
+        match &r.subject {
+            Subject::None => self.u8(0),
+            Subject::Job(j) => {
+                self.u8(1);
+                self.u64(j.0);
+            }
+            Subject::Attempt(a) => {
+                self.u8(2);
+                self.attempt(a);
+            }
+            Subject::Link(a, b) => {
+                self.u8(3);
+                self.u32(a.0);
+                self.u32(b.0);
+            }
+            Subject::Message {
+                sender,
+                seq,
+                kind,
+                class,
+                attempt,
+            } => {
+                self.u8(4);
+                self.u32(sender.0);
+                self.u64(*seq);
+                self.u8(*kind as u8);
+                self.u8(*class as u8);
+                match attempt {
+                    None => self.u8(0),
+                    Some(a) => {
+                        self.u8(1);
+                        self.attempt(a);
+                    }
+                }
+            }
+            Subject::Decision { seq, job } => {
+                self.u8(5);
+                self.u32(*seq);
+                self.u64(job.0);
+            }
+            Subject::Timer { id } => {
+                self.u8(6);
+                self.u32(*id);
+            }
+            Subject::Fault { index } => {
+                self.u8(7);
+                self.u32(*index);
+            }
+            Subject::Command { id } => {
+                self.u8(8);
+                self.u64(*id);
+            }
+            Subject::Incident { node, ordinal } => {
+                self.u8(9);
+                self.u32(node.0);
+                self.u32(*ordinal);
+            }
+        }
+        self.opt_u64(r.cause);
+        self.opt_time(r.sampled);
+        self.opt_time(r.received);
+        self.u64(r.bytes);
+        self.i64(r.delta.work);
+        self.i64(r.delta.storage);
+        self.i64(r.delta.energy_uj);
+        match r.outcome {
+            Outcome::Ok => self.u8(0),
+            Outcome::Credited => self.u8(1),
+            Outcome::Late => self.u8(2),
+            Outcome::Duplicate => self.u8(3),
+            Outcome::Invalid => self.u8(4),
+            Outcome::Kept => self.u8(5),
+            Outcome::Restarted => self.u8(6),
+            Outcome::Applied(a) => {
+                self.u8(7);
+                self.action(a);
+            }
+            Outcome::Fallback(a, reason) => {
+                self.u8(8);
+                self.action(a);
+                self.u8(reason as u8);
+            }
+            Outcome::Stale(a) => {
+                self.u8(9);
+                self.action(a);
+            }
+            Outcome::Status(s) => {
+                self.u8(10);
+                self.u8(s as u8);
+            }
+            Outcome::Passed => self.u8(11),
+            Outcome::Failed => self.u8(12),
+            Outcome::Rejected(reason) => {
+                self.u8(13);
+                self.u8(reason as u8);
+            }
+            Outcome::Phase(p) => {
+                self.u8(14);
+                self.u8(p as u8);
+            }
+            Outcome::Command(c) => {
+                use crate::command::CmdState;
+                self.u8(15);
+                match c {
+                    CmdState::Queued => self.u8(0),
+                    CmdState::InFlight => self.u8(1),
+                    CmdState::Received => self.u8(2),
+                    CmdState::Rejected(reason) => {
+                        self.u8(3);
+                        self.u8(reason as u8);
+                    }
+                    CmdState::Accepted => self.u8(4),
+                    CmdState::Started => self.u8(5),
+                    CmdState::Completed => self.u8(6),
+                    CmdState::Verified => self.u8(7),
+                    CmdState::Unresolved => self.u8(8),
+                }
+            }
+            Outcome::Resolved => self.u8(16),
+            Outcome::Unresolved => self.u8(17),
+            Outcome::Expired => self.u8(18),
+        }
+        self.u16(r.observers.len() as u16);
+        for a in &r.observers {
+            self.u32(a.0);
+        }
+    }
+}
+
 /// A decision as captured for `decisions.jsonl`: record, menu, response, delay and what was
 /// applied.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -582,6 +835,23 @@ impl Retention {
             Retention::Kinds(set) => set.contains(&kind) || KERNEL_KINDS.contains(&kind),
         }
     }
+
+    /// Precomputed bitmask of retained kinds (including [`KERNEL_KINDS`]) for O(1) checks in
+    /// [`Ledger::append`].
+    fn mask(&self) -> u128 {
+        match self {
+            Retention::All => u128::MAX,
+            Retention::Kinds(set) => {
+                let mut m = 0u128;
+                for &k in set.iter().chain(&KERNEL_KINDS) {
+                    let bit = k as u32;
+                    assert!(bit < 128, "RecordKind discriminant {bit} exceeds u128 mask");
+                    m |= 1u128 << bit;
+                }
+                m
+            }
+        }
+    }
 }
 
 /// A streaming accumulator over every committed record, part of the engine's state.
@@ -622,6 +892,8 @@ pub struct Ledger {
     /// Records chained so far: the next record's sequence number.
     appended: u64,
     retention: Retention,
+    /// Bitmask equivalent of `retention.keeps(kind)` for O(1) filtering in `append`.
+    keep_mask: u128,
     /// True when every record was chained by this process's [`Ledger::append`], so the head is
     /// the chain over the records by construction (see [`Ledger::verify`]). False after
     /// deserialization.
@@ -629,7 +901,7 @@ pub struct Ledger {
     sink: Option<Box<dyn Sink>>,
     capture: Capture,
     folds: Vec<Box<dyn Fold>>,
-    /// Scratch for canonical bytes, reused by every append. Not state.
+    /// Scratch for canonical bytes when a record exceeds the stack buffer. Not state.
     scratch: Vec<u8>,
 }
 
@@ -641,6 +913,7 @@ impl Default for Ledger {
             head: Digest::default(),
             appended: 0,
             retention: Retention::All,
+            keep_mask: u128::MAX,
             trusted: true,
             sink: None,
             capture: Capture::Off,
@@ -662,6 +935,7 @@ impl Clone for Ledger {
             head: self.head,
             appended: self.appended,
             retention: self.retention.clone(),
+            keep_mask: self.keep_mask,
             trusted: self.trusted,
             sink: None,
             capture: self.capture,
@@ -728,10 +1002,12 @@ impl<'de> Deserialize<'de> for Ledger {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let x = LedgerIn::deserialize(d)?;
         let appended = x.appended.unwrap_or(x.records.len() as u64);
+        let keep_mask = x.retention.mask();
         let mut l = Ledger {
             head: x.head,
             appended,
             retention: x.retention,
+            keep_mask,
             trusted: false,
             capture: x.capture,
             ..Ledger::default()
@@ -756,11 +1032,19 @@ impl Ledger {
     pub fn append(&mut self, mut r: Record) -> u64 {
         r.seq = self.appended;
         self.appended += 1;
-        // The chain step is BLAKE3(head || canonical bytes), hashed as one buffer.
-        self.scratch.clear();
-        self.scratch.extend_from_slice(&self.head.0);
-        r.canonical_into(&mut self.scratch);
-        self.head = Digest(*blake3::hash(&self.scratch).as_bytes());
+        // The chain step is BLAKE3(head || canonical bytes), batched into a single stack buffer
+        // in the common case (<= 16 observers, <= 228 bytes) to avoid per-field Vec checks.
+        if r.observers.len() <= 16 {
+            let mut buf = StackBuf::new(&self.head.0);
+            buf.write_record(&r);
+            debug_assert_eq!(&buf.as_slice()[32..], &r.canonical()[..]);
+            self.head = Digest(*blake3::hash(buf.as_slice()).as_bytes());
+        } else {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(&self.head.0);
+            r.canonical_into(&mut self.scratch);
+            self.head = Digest(*blake3::hash(&self.scratch).as_bytes());
+        }
         if self.capture != Capture::Off {
             if let Some(s) = self.sink.as_mut() {
                 s.record(&r);
@@ -770,7 +1054,9 @@ impl Ledger {
             f.record(&r);
         }
         let seq = r.seq;
-        if self.retention.keeps(r.kind) {
+        let keep = (self.keep_mask & (1u128 << (r.kind as u32))) != 0;
+        debug_assert_eq!(keep, self.retention.keeps(r.kind));
+        if keep {
             if self.tail.capacity() == 0 {
                 self.tail.reserve_exact(CHUNK);
             }
@@ -832,6 +1118,7 @@ impl Ledger {
     }
 
     pub(crate) fn set_retention(&mut self, retention: Retention) {
+        self.keep_mask = retention.mask();
         self.retention = retention;
     }
 
