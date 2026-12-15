@@ -154,9 +154,9 @@ program_build() {
 # it first on PYTHONPATH, as check.sh does, so D and F run (and the freeze record hashes, as
 # native_module) the engine of this build rather than whatever the interpreter has installed.
 # Called by program_build whenever it builds the binaries (always for eval). The unpacked module
-# goes to CARGO_TARGET_DIR/program-pyext/<sha256 prefix>/, so concurrent runners share it and
-# never replace a module another runner has loaded. maturin is taken from PATH or from beside
-# the interpreter.
+# goes to CARGO_TARGET_DIR/program-pyext/<sha256 prefix of the module's files>/, so concurrent
+# runners share it and never replace a module another runner has loaded. maturin is taken from
+# PATH or from beside the interpreter.
 program_native() {
     local maturin wheels tmp sha
     maturin=$(command -v maturin || true)
@@ -171,10 +171,12 @@ program_native() {
     rm -rf "$wheels"
     sha=$("$PROGRAM_PY" - "$tmp" <<'PY'
 import hashlib, pathlib, sys
+# The module's own files only: the wheel's metadata carries a fresh SBOM serial number per build.
+pkg = pathlib.Path(sys.argv[1]) / "oal_engine"
 h = hashlib.sha256()
-for p in sorted(pathlib.Path(sys.argv[1]).rglob("*")):
-    if p.is_file():
-        h.update(str(p.relative_to(sys.argv[1])).encode() + b"\0" + p.read_bytes())
+for p in sorted(pkg.rglob("*")):
+    if p.is_file() and "__pycache__" not in p.parts:
+        h.update(str(p.relative_to(pkg)).encode() + b"\0" + p.read_bytes())
 print(h.hexdigest()[:16])
 PY
 )

@@ -206,12 +206,11 @@ def method_config(algo: str, budget: int):
 def module_fingerprint() -> dict[str, Any]:
     import oal_engine
 
-    from oal.rl.mixture import file_sha256
+    from oal.program.freeze import native_sha256
 
-    so = [p for p in Path(oal_engine.__file__).parent.glob("*.so")]
     return {
         "oal_engine": str(Path(oal_engine.__file__).parent),
-        "oal_engine_sha256": file_sha256(so[0]) if so else None,
+        "oal_engine_sha256": native_sha256(oal_engine.__file__),
         "schema_digest": str(oal_engine.schema_digest()),
     }
 

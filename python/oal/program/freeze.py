@@ -89,6 +89,23 @@ def build_identity(oal_bin: Path | str) -> dict[str, str]:
     return {name: binary_sha256(d / name) for name in BINARIES if (d / name).exists()}
 
 
+def native_extension(spec_origin: Path | str) -> Path | None:
+    """The compiled extension of the ``oal_engine`` package whose ``__init__`` is
+    ``spec_origin``: the one file whose bytes change with the build (the package's
+    ``__init__.py`` is the same shim in every build)."""
+    d = Path(spec_origin).parent
+    so = sorted(p for p in d.iterdir() if p.suffix in (".so", ".pyd") or ".so." in p.name)
+    return so[0] if so else None
+
+
+def native_sha256(spec_origin: Path | str) -> str | None:
+    """The build identity of the native module: the SHA-256 of its compiled extension, the
+    value the freeze record (``native_module_sha256``), Experiment D's build fields
+    (``oal_engine_sha256``) and Experiment F's freeze (``native.module_sha256``) all hold."""
+    so = native_extension(spec_origin)
+    return _sha(so) if so else None
+
+
 def tree_hash(root: Path, rel: str) -> dict[str, str]:
     """sha256 of every file under ``rel`` (a file or a directory), by repository path."""
     p = root / rel
@@ -136,7 +153,12 @@ def native_module() -> dict:
     spec = importlib.util.find_spec("oal_engine")
     if spec is None or not spec.origin:
         return {"available": False, "reason": "oal_engine is not importable"}
-    out: dict = {"available": True, "path": spec.origin, "sha256": _sha(Path(spec.origin))}
+    so = native_extension(spec.origin)
+    out: dict = {
+        "available": True,
+        "path": str(so or spec.origin),
+        "sha256": native_sha256(spec.origin),
+    }
     try:
         from ..env import native_layout
 

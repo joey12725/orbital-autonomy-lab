@@ -428,3 +428,34 @@ def test_one_build_identity_for_every_runner(tmp_path, native):
     assert "binary_sha256" in src  # D's build field is this definition, not its own
     for rel in ("scenarios/families/prereg-c-judgment.toml", "experiments/program/f_corpus.toml"):
         assert any(rel == f or rel.startswith(f + "/") for f in fz.FROZEN_FILES), rel
+
+
+def test_the_native_module_is_identified_by_its_compiled_extension(tmp_path):
+    """The package's ``__init__.py`` is the same shim in every build, so it cannot identify one:
+    the freeze record, D's build fields and F's freeze all hash the compiled extension, by one
+    definition, and a different build of the extension gives a different identity."""
+    import hashlib
+
+    pkg = tmp_path / "oal_engine"
+    pkg.mkdir()
+    init = pkg / "__init__.py"
+    init.write_text("from .oal_engine import *\n")
+    ext = pkg / "oal_engine.abi3.so"
+    ext.write_bytes(b"build one")
+    assert fz.native_extension(init) == ext
+    one = fz.native_sha256(init)
+    assert one == hashlib.sha256(b"build one").hexdigest()
+    ext.write_bytes(b"build two")
+    assert fz.native_sha256(init) != one
+    ext.unlink()
+    assert fz.native_sha256(init) is None
+
+
+def test_the_record_and_d_hash_the_same_native_extension():
+    oal_engine = pytest.importorskip("oal_engine", reason="native module not built")
+    from oal.rl import pilot
+
+    rec = fz.native_module()
+    assert rec["sha256"] == fz.native_sha256(oal_engine.__file__)
+    assert rec["sha256"] == pilot.module_fingerprint()["oal_engine_sha256"]
+    assert rec["path"].endswith((".so", ".pyd"))

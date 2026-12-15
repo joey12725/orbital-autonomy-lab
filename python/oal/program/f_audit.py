@@ -1190,8 +1190,6 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
     gates = f_score.rental_gates(f_score.load_rows(run_dir), cfg, info["tier"]) if rows else None
     rental = rental_conditions(status, info, checks, regen, double, gates, stoch)
 
-    engine_file = Path(oal_engine.__file__).parent
-    so = sorted(engine_file.glob("*.so"))
     families = {
         str(Path(f["file"]).resolve().relative_to(F.REPO)): _sha_file(F._repo_path(f["file"]))
         for st in cfg["strata"]
@@ -1267,7 +1265,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         "native": {
             "obs_schema": str(oal_engine.OBS_SCHEMA),
             "schema_digest": str(oal_engine.schema_digest()),
-            "module_sha256": _sha_file(so[0]) if so else None,
+            "module_sha256": programfreeze.native_sha256(oal_engine.__file__),
             "oal_cli_sha256": programfreeze.binary_sha256(F.oal_binary()),
             "binaries_sha256": build,
             "layout_sha256": hashlib.sha256(oal_engine.layout_json().encode()).hexdigest(),
