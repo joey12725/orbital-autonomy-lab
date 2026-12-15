@@ -141,8 +141,44 @@ class ManifestSource:
         self.generator = "native" if self._native is not None else "oal"
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
         self._futures: dict[tuple[str, str, int], Future] = {}
+        self._ep_futures: dict[tuple[str, str, int, str | None], Future] = {}
         self.wait_s = 0.0
         self.generated = 0
+
+    @property
+    def can_load_episodes(self) -> bool:
+        return (
+            self._native is not None and self.cache_dir is None and hasattr(self._native, "episode")
+        )
+
+    def _load_episode(self, key: tuple[str, str, int, str | None]):
+        f, r, s, rule = key
+        overrides = {"policy.default": rule} if rule else None
+        ep = self._native.episode(f, r, int(s), overrides)
+        self.generated += 1
+        return ep
+
+    def prefetch_episodes(
+        self, keys: Sequence[tuple[str, str, int]], rule: str | None = None
+    ) -> None:
+        for k in keys:
+            ek = (str(k[0]), str(k[1]), int(k[2]), rule)
+            if ek not in self._ep_futures:
+                self._ep_futures[ek] = self._pool.submit(self._load_episode, ek)
+
+    def get_episodes(
+        self, keys: Sequence[tuple[str, str, int]], rule: str | None = None
+    ) -> list[Any]:
+        self.prefetch_episodes(keys, rule)
+        out = []
+        for k in keys:
+            ek = (str(k[0]), str(k[1]), int(k[2]), rule)
+            t0 = time.perf_counter()
+            fut = self._ep_futures.pop(ek, None)
+            ep = fut.result() if fut is not None else self._load_episode(ek)
+            self.wait_s += time.perf_counter() - t0
+            out.append(ep)
+        return out
 
     def _path(self, key: tuple[str, str, int]) -> Path | None:
         if self.cache_dir is None:
@@ -268,7 +304,11 @@ class MixtureEnv:
         return self.conditions[condition_of(seed, self.conditions)]
 
     def prefetch(self, seeds: Sequence[int]) -> None:
-        self.source.prefetch([(*self.spec_of(int(s)), int(s)) for s in seeds])
+        keys = [(*self.spec_of(int(s)), int(s)) for s in seeds]
+        if self.source.can_load_episodes:
+            self.source.prefetch_episodes(keys, self.rule)
+        else:
+            self.source.prefetch(keys)
 
     # -- the BatchEnv contract -----------------------------------------------
 
@@ -305,6 +345,26 @@ class MixtureEnv:
             raise ValueError("seeds of one batch must be distinct")
         specs = [self.spec_of(int(s)) for s in seeds]
         keys = [(f, r, int(s)) for (f, r), s in zip(specs, seeds)]
+        if self.source.can_load_episodes:
+            w0 = self.source.wait_s
+            episodes = self.source.get_episodes(keys, self.rule)
+            self.timing["generate_wait"] += self.source.wait_s - w0
+            if self._env is None:
+                t0 = time.perf_counter()
+                env = self._make(episodes)
+                self.timing["construct"] += time.perf_counter() - t0
+                t0 = time.perf_counter()
+                b = env.reset(seeds)
+                self.timing["engine"] += time.perf_counter() - t0
+                self._env = env
+            else:
+                t0 = time.perf_counter()
+                b = self._env.reset_mixed(episodes, seeds)
+                self.timing["engine"] += time.perf_counter() - t0
+            self._seeds = seeds.copy()
+            self._labels = specs
+            self.role_assets = [ep.role_assets for ep in episodes]
+            return self._emit(b)
         w0 = self.source.wait_s
         texts = self.source.get_many(keys)
         self.timing["generate_wait"] += self.source.wait_s - w0

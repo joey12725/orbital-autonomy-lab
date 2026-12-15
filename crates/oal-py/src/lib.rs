@@ -8,12 +8,13 @@
 
 use numpy::ndarray::{ArrayD, IxDyn};
 use numpy::{Element, IntoPyArray, PyReadonlyArray1};
+use oal_batch::generate::GeneratedEpisode;
 use oal_batch::{layout, Batch, BatchEnv, BatchError, Controlled, EpisodeOutcome};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 fn to_py(e: BatchError) -> PyErr {
@@ -127,6 +128,11 @@ fn int_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Ve
 }
 
 fn seed_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, u64>>() {
+        return Ok(ro
+            .as_slice()
+            .map_or_else(|_| ro.as_array().to_vec(), |s| s.to_vec()));
+    }
     let np = py.import("numpy")?;
     let a = np.call_method1("asarray", (obj,))?;
     let size: usize = a.getattr("size")?.extract()?;
@@ -163,6 +169,11 @@ fn seed_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 }
 
 fn choice_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<i16>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, i16>>() {
+        return Ok(ro
+            .as_slice()
+            .map_or_else(|_| ro.as_array().to_vec(), |s| s.to_vec()));
+    }
     int_vector(py, obj, "choices")?
         .into_iter()
         .enumerate()
@@ -175,6 +186,16 @@ fn choice_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<i16>> {
 }
 
 fn index_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<usize>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        return ro
+            .as_array()
+            .iter()
+            .map(|&i| {
+                usize::try_from(i)
+                    .map_err(|_| PyValueError::new_err(format!("{what}: {i} is negative")))
+            })
+            .collect();
+    }
     int_vector(py, obj, what)?
         .into_iter()
         .map(|i| {
@@ -246,10 +267,6 @@ struct PyBatchEnv {
     rust_ns: Mutex<u128>,
     num_episodes: usize,
     workers: usize,
-    physics_digest: String,
-    /// Per slot when each slot has its own manifest, else one entry.
-    physics_digests: Vec<String>,
-    scenario: String,
 }
 
 impl PyBatchEnv {
@@ -298,12 +315,26 @@ impl PyBatchEnv {
     ) -> PyResult<Self> {
         let sets = overrides_of(overrides)?;
         let controlled = controlled_of(controlled)?;
-        let (env, digests) = if let Ok(one) = manifest.cast::<PyString>() {
+        let env = if let Ok(one) = manifest.cast::<PyString>() {
             let loaded =
                 oal_batch::load_manifest(one.to_str()?, &sets).map_err(PyValueError::new_err)?;
-            let d = vec![format!("{}", loaded.digests.physics)];
-            let env = BatchEnv::new(loaded, num_episodes, controlled, workers).map_err(to_py)?;
-            (env, d)
+            BatchEnv::new(loaded, num_episodes, controlled, workers).map_err(to_py)?
+        } else if let Ok(ep) = manifest.extract::<PyRef<'_, PySplitEpisode>>() {
+            BatchEnv::new_arc(
+                Arc::clone(&ep.inner.loaded),
+                num_episodes,
+                controlled,
+                workers,
+            )
+            .map_err(to_py)?
+        } else if let Ok(eps) = extract_episodes(manifest) {
+            if eps.len() != num_episodes {
+                return Err(PyValueError::new_err(format!(
+                    "{} manifests for {num_episodes} episodes",
+                    eps.len()
+                )));
+            }
+            BatchEnv::new_mixed_arc(eps, controlled, workers).map_err(to_py)?
         } else {
             let texts: Vec<String> = manifest.extract().map_err(|_| {
                 PyValueError::new_err("manifest must be a path, TOML text, or a list of them")
@@ -322,22 +353,13 @@ impl PyBatchEnv {
                         .collect::<Result<Vec<_>, _>>()
                 })
                 .map_err(PyValueError::new_err)?;
-            let d = loaded
-                .iter()
-                .map(|l| format!("{}", l.digests.physics))
-                .collect();
-            let env = BatchEnv::new_mixed(loaded, controlled, workers).map_err(to_py)?;
-            (env, d)
+            BatchEnv::new_mixed(loaded, controlled, workers).map_err(to_py)?
         };
-        let scenario = env.loaded().scenario.name.clone();
         Ok(PyBatchEnv {
             workers: env.workers(),
             num_episodes,
             inner: Mutex::new(env),
             rust_ns: Mutex::new(0),
-            physics_digest: digests[0].clone(),
-            physics_digests: digests,
-            scenario,
         })
     }
 
@@ -346,6 +368,22 @@ impl PyBatchEnv {
         let seeds = seed_vector(py, seeds)?;
         let b = self
             .detached(py, move |e| e.reset(&seeds))?
+            .map_err(to_py)?;
+        wrap(py, b)
+    }
+
+    /// Replaces every slot's manifest from pre-resolved `SplitEpisode` objects (reusing the
+    /// thread pool) and starts every slot from `seeds` (u64[E]).
+    fn reset_mixed(
+        &self,
+        py: Python<'_>,
+        episodes: &Bound<'_, PyAny>,
+        seeds: &Bound<'_, PyAny>,
+    ) -> PyResult<PyBatch> {
+        let loaded = extract_episodes(episodes)?;
+        let seeds = seed_vector(py, seeds)?;
+        let b = self
+            .detached(py, move |e| e.reset_mixed(loaded, &seeds))?
             .map_err(to_py)?;
         wrap(py, b)
     }
@@ -387,6 +425,29 @@ impl PyBatchEnv {
         outcome_dict(py, &out)
     }
 
+    /// Compact outcomes for fork continuations: for each ended slot `ep`, returns
+    /// `(episode, split_share, hard_violations, digest, Option<(qualifying, crossed)>)`
+    /// looking up only `focal_keys[ep]` instead of building a Python dict for every decision.
+    #[allow(clippy::type_complexity)]
+    fn fork_outcomes(
+        &self,
+        py: Python<'_>,
+        focal_keys: Vec<(u32, u32)>,
+    ) -> PyResult<Vec<(usize, f64, u64, String, Option<(bool, bool)>)>> {
+        let out = self.detached(py, |e| e.outcomes())?;
+        let mut rows = Vec::with_capacity(out.len());
+        for o in out {
+            let label = focal_keys.get(o.episode).and_then(|&(node, seq)| {
+                o.decision_outcomes
+                    .iter()
+                    .find(|d| d.node.0 == node && d.seq == seq)
+                    .map(|d| (d.qualifying, d.executor_crossed_reserve))
+            });
+            rows.push((o.episode, o.split_share, o.hard_violations, o.digest, label));
+        }
+        Ok(rows)
+    }
+
     /// Canonical JSON of the local records of the current batch, one string per row.
     #[pyo3(signature = (rows = None))]
     fn records_json(
@@ -409,6 +470,26 @@ impl PyBatchEnv {
         let v = self.held(|e| e.rule_choices(name))?.map_err(to_py)?;
         let n = v.len();
         array(py, v, vec![n])
+    }
+
+    /// Steps every unfinished slot to terminal with `name` (or the manifest's rule policy)
+    /// inside Rust without building intermediate observation batches. Returns total decisions.
+    #[pyo3(signature = (name = None))]
+    fn run_to_end_with_rule(&self, py: Python<'_>, name: Option<String>) -> PyResult<u64> {
+        self.detached(py, move |e| e.run_to_end_with_rule(name.as_deref()))?
+            .map_err(to_py)
+    }
+
+    /// Restores and reseeds multiple slots from a list of unique snapshot blobs and a plan of
+    /// `(episode, blob_index, salt)` tuples in one native call.
+    fn restore_many(
+        &self,
+        py: Python<'_>,
+        blobs: Vec<Vec<u8>>,
+        plan: Vec<(usize, usize, u64)>,
+    ) -> PyResult<()> {
+        self.detached(py, move |e| e.restore_many(&blobs, &plan))?
+            .map_err(to_py)
     }
 
     /// The serialized engine of one slot.
@@ -466,25 +547,25 @@ impl PyBatchEnv {
     }
 
     #[getter]
-    fn scenario(&self) -> &str {
-        &self.scenario
+    fn scenario(&self) -> PyResult<String> {
+        self.held(|e| e.loaded().scenario.name.clone())
     }
 
     /// Digest of the manifest's scenario, population, fidelity and policy blocks (slot 0's
     /// when each slot has its own manifest).
     #[getter]
-    fn physics_digest(&self) -> &str {
-        &self.physics_digest
+    fn physics_digest(&self) -> PyResult<String> {
+        self.held(|e| format!("{}", e.loaded().digests.physics))
     }
 
     /// The physics digest of each slot's manifest (one entry per slot).
     #[getter]
-    fn physics_digests(&self) -> Vec<String> {
-        if self.physics_digests.len() == self.num_episodes {
-            self.physics_digests.clone()
-        } else {
-            vec![self.physics_digest.clone(); self.num_episodes]
-        }
+    fn physics_digests(&self) -> PyResult<Vec<String>> {
+        self.held(|e| {
+            (0..e.num_episodes())
+                .map(|i| format!("{}", e.loaded_of(i).expect("slot").digests.physics))
+                .collect()
+        })
     }
 
     #[getter]
@@ -511,9 +592,10 @@ impl PyBatchEnv {
     }
 
     fn __repr__(&self) -> String {
+        let scenario = self.scenario().unwrap_or_else(|_| "<busy>".into());
         format!(
             "BatchEnv(scenario={:?}, num_episodes={}, workers={})",
-            self.scenario, self.num_episodes, self.workers
+            scenario, self.num_episodes, self.workers
         )
     }
 }
@@ -595,6 +677,57 @@ fn outcome_dict<'py>(py: Python<'py>, out: &[EpisodeOutcome]) -> PyResult<Bound<
     Ok(d)
 }
 
+/// One resolved split episode generated directly in memory by `SplitFamilies.episode`.
+#[pyclass(module = "oal_engine", name = "SplitEpisode", frozen)]
+struct PySplitEpisode {
+    inner: GeneratedEpisode,
+}
+
+#[pymethods]
+impl PySplitEpisode {
+    #[getter]
+    fn physics_digest(&self) -> String {
+        format!("{}", self.inner.loaded.digests.physics)
+    }
+
+    #[getter]
+    fn role_assets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (role, &asset) in &self.inner.roles {
+            d.set_item(role, asset)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn all_assets<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (role, &asset) in &self.inner.all_assets {
+            d.set_item(role, asset)?;
+        }
+        Ok(d)
+    }
+
+    #[getter]
+    fn text(&self) -> Option<&str> {
+        self.inner.text.as_deref()
+    }
+
+    fn focal_job(&self, job_id: u64) -> PyResult<(String, i64, u32)> {
+        self.inner.focal_job(job_id).map_err(PyValueError::new_err)
+    }
+}
+
+fn extract_episodes(obj: &Bound<'_, PyAny>) -> PyResult<Vec<Arc<oal_batch::Loaded>>> {
+    let list = obj.cast::<PyList>()?;
+    let mut out = Vec::with_capacity(list.len());
+    for item in list.iter() {
+        let ep: PyRef<'_, PySplitEpisode> = item.extract()?;
+        out.push(Arc::clone(&ep.inner.loaded));
+    }
+    Ok(out)
+}
+
 /// The split families of one directory, loaded once, generating parents in process.
 ///
 /// `SplitFamilies(families_dir).manifest(family, regime, seed)` returns exactly the text
@@ -619,6 +752,81 @@ impl PySplitFamilies {
     fn manifest(&self, py: Python<'_>, family: &str, regime: &str, seed: u64) -> PyResult<String> {
         py.detach(|| self.inner.manifest_text(family, regime, seed))
             .map_err(PyRuntimeError::new_err)
+    }
+
+    /// A pre-resolved `SplitEpisode` generated directly in memory (no TOML round-trip).
+    #[pyo3(signature = (family, regime, seed, overrides = None))]
+    fn episode(
+        &self,
+        py: Python<'_>,
+        family: &str,
+        regime: &str,
+        seed: u64,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PySplitEpisode> {
+        let sets = overrides_of(overrides)?;
+        let inner = py
+            .detach(|| self.inner.episode_loaded(family, regime, seed, &sets))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PySplitEpisode { inner })
+    }
+
+    /// A pre-resolved `SplitEpisode` with exact manifest text attached (for hashing/provenance).
+    #[pyo3(signature = (family, regime, seed, overrides = None))]
+    fn episode_with_text(
+        &self,
+        py: Python<'_>,
+        family: &str,
+        regime: &str,
+        seed: u64,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PySplitEpisode> {
+        let sets = overrides_of(overrides)?;
+        let inner = py
+            .detach(|| self.inner.episode_with_text(family, regime, seed, &sets))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PySplitEpisode { inner })
+    }
+}
+
+/// Experiment C's judgment family loaded once, generating cells in process identically to
+/// `oal-judgment manifest`.
+#[pyclass(module = "oal_engine", name = "JudgmentFamily", frozen)]
+struct PyJudgmentFamily {
+    inner: oal_batch::generate::JudgmentFamilies,
+}
+
+#[pymethods]
+impl PyJudgmentFamily {
+    #[new]
+    fn new(py: Python<'_>, family_path: &str) -> PyResult<Self> {
+        let p = std::path::PathBuf::from(family_path);
+        let inner = py
+            .detach(|| oal_batch::generate::JudgmentFamilies::load(&p))
+            .map_err(PyValueError::new_err)?;
+        Ok(PyJudgmentFamily { inner })
+    }
+
+    /// The generated manifest text of one cell (identical to `oal-judgment manifest`).
+    fn manifest(&self, py: Python<'_>, cell: &str, parent: u64) -> PyResult<String> {
+        py.detach(|| self.inner.manifest_text(cell, parent))
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// A pre-resolved `SplitEpisode` with exact manifest text attached.
+    #[pyo3(signature = (cell, parent, overrides = None))]
+    fn episode_with_text(
+        &self,
+        py: Python<'_>,
+        cell: &str,
+        parent: u64,
+        overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PySplitEpisode> {
+        let sets = overrides_of(overrides)?;
+        let inner = py
+            .detach(|| self.inner.episode_with_text(cell, parent, &sets))
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PySplitEpisode { inner })
     }
 }
 
@@ -658,6 +866,8 @@ fn oal_engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBatchEnv>()?;
     m.add_class::<PyBatch>()?;
     m.add_class::<PySplitFamilies>()?;
+    m.add_class::<PySplitEpisode>()?;
+    m.add_class::<PyJudgmentFamily>()?;
     m.add_function(wrap_pyfunction!(rule_policies, m)?)?;
     m.add_function(wrap_pyfunction!(feature_names, m)?)?;
     m.add_function(wrap_pyfunction!(shapes, m)?)?;
