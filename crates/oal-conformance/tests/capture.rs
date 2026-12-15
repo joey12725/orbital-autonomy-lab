@@ -575,7 +575,7 @@ fn operations_and_energy_records_export_verify_and_are_described() {
     ] {
         runs.push((file, String::new(), "greedy_pull"));
     }
-    // A tighter thermal family makes the compute node throttle (reviewer fact (a)).
+    // A tighter thermal family makes the compute node throttle.
     runs.push((
         "eclipse-thermal.toml",
         "scenario.energy.cooling_factor=0.85".to_string(),
@@ -627,8 +627,8 @@ fn operations_and_energy_records_export_verify_and_are_described() {
     }
 }
 
-/// The ledger's storage deltas are not a storage balance, and the trace says so (review finding
-/// trace-kinds-storage-deltas-unbalanced). On job 42 delivered through D, D committed the 300 MB
+/// The ledger's storage deltas are not a storage balance, and the trace says so.
+/// On job 42 delivered through D, D committed the 300 MB
 /// input (+), freed it when its work finished (no delta), took the 60 MB result (no delta) and
 /// released it once ground had it (-): its deltas sum to input minus result although it holds
 /// nothing. kinds.json and the header state the coverage instead of leaving a reader to sum.
@@ -677,7 +677,7 @@ fn storage_deltas_cover_job_inputs_only_as_the_kinds_table_states() {
         .any(|n| n == trace::STORAGE_DELTA_NOTE));
 }
 
-/// A withdrawn message ends at its withdrawal (review finding trace-unclosed-spans-drawn-wrong).
+/// A withdrawn message ends at its withdrawal.
 /// No committed scenario withdraws a message, so job 42's lost receipt (D to E at 26:00) is
 /// relabelled `msg_withdrawn`, as the kernel records a queued message taken off its link. The
 /// window export must end the span there with fate `withdrawn` and draw nothing for it: the

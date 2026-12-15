@@ -1,5 +1,5 @@
 """Experiment F scoring, fixed before any model is trained (OAL-CPU-01 section 7 as amended by
-the author's F rulings of 14 December 2026, "Add to §7 before the CPU gate").
+the Experiment F rulings of 14 December 2026, "Add to §7 before the CPU gate").
 
 Everything here is a function of the frozen corpus (`rows.jsonl` of a run directory) and, for a
 model, of an answers file. No model is needed to compute the baseline table.

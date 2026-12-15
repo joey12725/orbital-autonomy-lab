@@ -18,7 +18,11 @@ Orbital Autonomy Lab is a research project building one headless Rust simulator 
 
 Three spacecraft lose every route to ground. E sends urgent work to D, then hears nothing. F has spare capacity. Should E spend energy on a second copy, wait for confirmation, or ask D for status while there is still time to retry?
 
-[Try the decision at minute 25](docs/incident-replay.html) · [Check the timing](docs/lost-receipt.md) · [Render a 60-second illustration](experiments/replay/README.md)
+![The job 42 explainer: what satellite E knows, what ground knows, and the timeline that neither of them can see. E asked D for status and waited, so the retry on F finished after the contact closed.](docs/images/incident-replay.png)
+
+*The job 42 explainer, a hand-calculated case. Open [`docs/incident-replay.html`](docs/incident-replay.html) from a clone to make the decision yourself; GitHub shows only its source.*
+
+[Check the timing](docs/lost-receipt.md) · [Render a 60-second illustration](experiments/replay/README.md)
 
 The operator, the satellite and the person reviewing the incident have different evidence. Ground issues work and operating limits over real contacts. Each satellite acts on local state and messages it has received. No dispatcher can see every queue. A result earns credit once, when ground receives and validates it by the deadline.
 
@@ -92,6 +96,10 @@ cargo run --locked --release -p oal-cli --bin oal -- trace bundle runs/job42-lat
 
 **Open the viewer.** Open [`views/index.html`](views/index.html) in a browser, straight from disk. It shows the bundled sample, a simulated run of the 24-job split. To see your own run, use *choose files*, pick `runs/job42-late/trace.js`, then select it under *Trace*. Switch between what ground knew, what one satellite knew, and the after-action view. [views/README.md](views/README.md) explains each screen.
 
+![Mission control in the trace viewer, set to what ground knew at 1:02. Every satellite except the relay reads unknown, because no message from it has reached ground.](docs/images/trace-viewer.png)
+
+*The bundled sample at 1:02, from ground's side. A simulated run of the 24-job fixture.*
+
 **Run the gate.** One script formats, lints and tests the Rust workspace, builds the native module, then lints and tests the Python packages.
 
 ```sh
@@ -107,14 +115,20 @@ Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was
 
 | | Question | Status today | Development command | Label on its numbers |
 |---|---|---|---|---|
-| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds | `experiments/program/run_a.sh dev` | Simulated |
+| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds; the frozen file is out of date (see below) | `experiments/program/run_a.sh dev` | Simulated |
 | **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Development runs only | `experiments/program/run_b.sh dev` | Simulated |
 | **C** | Does a learned ranker place work better than a tuned age-aware rule when a peer's advertisement is stale and misleading? | Not run. The runner is not in this tree yet | none yet | Simulated |
 | **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Harness checks only. The registered pilot has not been run | `experiments/program/run_d.sh dev` | Simulated, pilot |
 | **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Development runs only, on part of the development set. Periodic operation is not yet demonstrated | `experiments/program/run_e.sh dev --parents 1` | Simulated |
 | **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Development tiers only. Go/no-go verdict: no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
 
-Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `run_a.sh dev` also rewrites the frozen rule file `experiments/program/frozen/rstar.json`. `run_d.sh dev` is a cost calibration; its weights are discarded. `run_e.sh dev` without `--parents` runs every development parent and needs several GiB of memory per concurrent arm. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores; the only committed product of a run is the frozen rule file.
+Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores; the only committed product of a run is the frozen rule file, `experiments/program/frozen/rstar.json`.
+
+Three of the commands need a note:
+
+- `run_a.sh dev` retunes the strongest rule and compares the result with the committed frozen file. **At this snapshot it stops there with exit code 3.** The committed file was written before the latest engine fixes: the same rule is selected, with different development means. `run_a.sh dev --refreeze` replaces the file and finishes the analysis. The development selection is due to be repeated and refrozen ([amendment 4](docs/amendments.md#amendments-before-evaluation)).
+- `run_d.sh dev` is a cost calibration. Its weights are discarded.
+- `run_e.sh dev` without `--parents` runs every development parent. Each periodic arm holds its whole ledger in memory, so the runner admits only as many arms at once as the free memory allows.
 
 `experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
 
@@ -144,16 +158,16 @@ Every runner takes `dev` or `eval`. `dev` uses development seeds and can be reru
 ## What is not done, and known limitations
 
 - **No held-out result exists.** Experiments A, B, E and F have been run on development seeds only, and only the frozen rule file from A is committed. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
+- **The frozen rule file is out of date.** It was written before the latest engine fixes. Rerunning the development selection picks the same rule with different means, and the selection has to be repeated and refrozen before any held-out run.
 - **Experiment C is not in this tree.** Experiment F's corpus has no judgment stratum until C's scenario family and its age-tuned rule exist.
 - **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
 - **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
 - **Nothing has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. The one GPU measurement in the repository is the optional CUDA path of the standalone visibility probe, a geometry benchmark.
-- **The deviation log is in two places.** Section 12 of the protocol still reads "No entries yet". The entries are in the two amendment documents and are being folded in.
 - **Scale.** The largest world run through the engine is a 96-satellite shell with its ground stations. Geometry-only contact screening, the hardware sampler and the visibility probe have been measured on larger populations, each as a separate component check. No fleet-scale mission has been run, and nothing here supports a claim about a million spacecraft.
 - **Physics is deliberately simple and synthetic.** Circular orbits with secular J2 drift, a mean Sun, a cylindrical shadow, one first-order heat store per node, scripted or geometric contacts. Hardware parameters, outages and workloads are declared assumptions. No orbit, link, thermal or power model has been validated against an independent reference or flight data. Results cannot establish real outage frequencies, flight reliability or onboard model feasibility.
 - **A known engine gap.** A ground forecast cannot yet describe a return path through a relay; one conformance test is ignored for it and the affected scenario family works around it.
 - **The viewer** has no orbital globe. Its rendering, contrast and small-screen layout are not checked automatically.
-- **Some pages are older than the code.** The design documents under `docs/` were written before the engine and say "will" about things that now exist; [python/README.md](python/README.md) opens with a warning about a mock fallback that predates the native environment.
+- **Some pages are older than the code.** The design documents under `docs/` were written before the engine and say "will" about things that now exist. The [documentation index](docs/README.md) marks each one.
 - **Platform.** Only Linux x86-64 has been exercised. Hardware sampling uses the platform's floating-point functions; a conformance test pins the resolved hardware so a platform that differs fails loudly.
 - **No continuous integration yet.** The gate is run by hand.
 

@@ -1,4 +1,4 @@
-//! Reviewer fact: the compute class cannot overheat at the default cooling.
+//! Check: the compute class cannot overheat at the default cooling.
 //!
 //! The mixed fleet's compute class rejects 160 kW at its hot limit and dissipates at most
 //! 10 kW of bus plus 135 kW of payload. With no external heat its steady temperature is

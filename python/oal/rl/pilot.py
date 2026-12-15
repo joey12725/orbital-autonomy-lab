@@ -1,6 +1,6 @@
 """Experiment D of protocol OAL-CPU-01: equal-interaction RL pilots on the native engine.
 
-docs/preregistration.md, section 5, with the author's rulings of 14 December 2026. Three
+docs/preregistration.md, section 5, with the protocol's rulings of 14 December 2026. Three
 methods (Independent Double DQN, IPPO, recurrent IPPO) train against randomized split parents
 drawn from the equal-weight mixture of Experiment A's nine primary conditions
 (`oal.rl.mixture`), all three island nodes controlled with shared weights and separate local

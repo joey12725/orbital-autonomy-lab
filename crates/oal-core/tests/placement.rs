@@ -90,7 +90,7 @@ fn releases(e: &Engine) -> Vec<(Time, Subject, Outcome, u64)> {
         .collect()
 }
 
-/// The reviewer's leak. D accepts E's offer and reserves its only slot, and the input is lost.
+/// Regression, a leaked reservation. D accepts E's offer and reserves its only slot, and the input is lost.
 /// E queries at its receipt timeout; D answers `InputMissing` and releases the reservation
 /// then, so D's slot is free again and it runs E's next job.
 #[test]
@@ -279,7 +279,7 @@ fn an_outbox_attempt_reopens_when_the_peers_advert_expires() {
     assert!(credits.contains(&(JobId(1), true)), "{credits:?}");
 }
 
-/// The reviewer's case. E's copy for F waits in F's outbox when D's result reaches E. The job
+/// Regression: E's copy for F waits in F's outbox when D's result reaches E. The job
 /// is complete, so E withdraws the copy: F never gets the offer or the input and runs nothing
 /// for job 1.
 #[test]

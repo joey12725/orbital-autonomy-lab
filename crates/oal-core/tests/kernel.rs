@@ -363,7 +363,7 @@ fn the_retry_deadline_is_armed_when_a_forecast_closes() {
     assert_eq!(times(&e, RecordKind::RetryDeadline), vec![Time::secs(474)]);
 }
 
-/// The reviewer's case: F's link to E opens at `f_open`, before or after E's 65 s receipt
+/// Regression: F's link to E opens at `f_open`, before or after E's 65 s receipt
 /// timeout. Whenever F's advert arrives, the deadline is armed from it, at the same 474 s.
 #[test]
 fn the_retry_deadline_is_armed_whenever_the_spare_peers_advert_arrives() {

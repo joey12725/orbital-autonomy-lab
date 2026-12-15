@@ -8,6 +8,7 @@ __pycache__/
 /python/.venv/
 /runs/
 *.so
+*.egg-info/
 
-# Agent worktrees
+# Local tool state
 /.claude/

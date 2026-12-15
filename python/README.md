@@ -4,7 +4,7 @@
 
 Python designs experiments, trains and evaluates policies, and analyses results around the shared Rust engine. The engine is the native module `oal_engine`, built from `crates/oal-py`. This page covers the environment boundary, the conventional RL baselines, the numerical ranker and the training entry points.
 
-> **Mock-environment numbers are not results.** Until `oal_engine.BatchEnv` exists, `make_env` falls back to `MockSplitEnv`, a small pure-Python test double of the six-satellite split. It exists to test the contract and to check that learners receive a learning signal. Every run directory produced on it is labeled `"backend": "mock"` with a notice. Do not report, plot or compare its numbers as policy performance.
+> **Mock-environment numbers are not results.** When `oal_engine` is not built, `make_env` warns and falls back to `MockSplitEnv`, a small pure-Python test double of the six-satellite split. It exists to test the contract and to check that learners receive a learning signal. Every run directory produced on it is labeled `"backend": "mock"` with a notice. Do not report, plot or compare its numbers as policy performance.
 
 ## Set up
 
@@ -78,7 +78,7 @@ The default hyperparameters were chosen only so the mock smoke tests pass within
 
 ```sh
 # RL baselines. --manifest is required for the native engine; the mock reads only [mock].
-.venv/bin/python -m oal.train.rl --algo ddqn  --manifest ../scenarios/split.toml \
+.venv/bin/python -m oal.train.rl --algo ddqn  --manifest ../scenarios/split24.toml \
     --transitions 150000 --seed 0 --out ../runs/ddqn-s0 --eval-seeds 0:64 --threads 2
 .venv/bin/python -m oal.train.rl --algo ippo  ... --out ../runs/ippo-s0
 .venv/bin/python -m oal.train.rl --algo rippo ... --out ../runs/rippo-s0
@@ -87,7 +87,7 @@ The default hyperparameters were chosen only so the mock smoke tests pass within
     --resume ../runs/ddqn-s0/checkpoints/latest.pt
 
 # Ranker: demonstrations, training, calibration and evaluation in one run.
-.venv/bin/python -m oal.train.ranker --manifest ../scenarios/split.toml --demo-episodes 0:200 \
+.venv/bin/python -m oal.train.ranker --manifest ../scenarios/split24.toml --demo-episodes 0:200 \
     --k 4 --sample-prob 0.25 --seed 0 --out ../runs/ranker-s0 --eval-seeds 0:64
 ```
 

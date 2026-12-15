@@ -10,7 +10,7 @@
 # then says frozen: false) and refuses to overwrite a freeze made from a different build: a
 # held-out run is only ever resumed against the fingerprint it started with.
 #
-# Environment: see experiments/program/common.sh. OAL_DECISION_RECORD names the author's
+# Environment: see experiments/program/common.sh. OAL_DECISION_RECORD names the
 # decision record (amendments and rulings) to hash into the freeze.
 set -euo pipefail
 # shellcheck source=experiments/program/common.sh

@@ -12,7 +12,7 @@ Open with the moment an operator loses contact. Ground's last report is still gr
 - [Battery reserve](battery.html) and [geometric visibility](visibility.html) display results from separate component checks. Their fleet sizes do not imply a shared run.
 - [The missing receipt](../experiments/replay/README.md) is a 60-second authored film with three spacecraft, panning cameras and symbolic links. It demonstrates the rendering path. Its clock is independent of the two-hour acceptance test.
 
-Once the engine records a complete episode, attach its run ID, observation permissions and time range to every derived view. Only a new simulation branch can change an outcome.
+The [trace viewer](../views/README.md) replays an episode the engine recorded: ground's view, one satellite's view and the after-action view. Attach the run ID, observation permissions and time range to every derived view. Only a new simulation branch can change an outcome.
 
 ## One recording, four views
 

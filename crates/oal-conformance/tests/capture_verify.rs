@@ -288,8 +288,8 @@ fn every_family_trace_verifies() {
     assert!(n >= 20, "{n} family traces");
 }
 
-/// The ground perspective starts from what the operator held before the episode (review finding
-/// trace-ground-perspective-wrong-content): job 42 provisions G with E's report sampled ten
+/// The ground perspective starts from what the operator held before the episode:
+/// job 42 provisions G with E's report sampled ten
 /// minutes before the start, and the export carries it, with the staleness threshold, on G's
 /// provision line only. The kernel builds this book at the first advance, after the recorder has
 /// attached; the export must not depend on that order.

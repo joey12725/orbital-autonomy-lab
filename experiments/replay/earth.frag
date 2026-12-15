@@ -10,6 +10,8 @@ vec2 uv(vec3 n) {
     vec3 p=world*n;
     return vec2(.5+atan(p.y,p.x)*.159154943,.5-asin(clamp(p.z,-1.,1.))*.318309886);
 }
+// hash12 from Dave Hoskins, "Hash without Sine" (https://www.shadertoy.com/view/4djSRW).
+// MIT License, Copyright (c) 2014 David Hoskins.
 float hash(vec2 p) {
     vec3 p3=fract(vec3(p.xyx)*.1031);
     p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);

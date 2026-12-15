@@ -1,7 +1,0 @@
-pyproject.toml
-oal/__init__.py
-oal.egg-info/PKG-INFO
-oal.egg-info/SOURCES.txt
-oal.egg-info/dependency_links.txt
-oal.egg-info/requires.txt
-oal.egg-info/top_level.txt

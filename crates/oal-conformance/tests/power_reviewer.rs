@@ -1,4 +1,4 @@
-//! Reviewer fact: at full load a compute node is energy-negative over an orbit with 63 %
+//! Check: at full load a compute node is energy-negative over an orbit with 63 %
 //! sunlight, so the battery factor mainly moves the first reserve crossing.
 //!
 //! The mixed fleet's compute class generates 190 kW in sunlight: 119.7 kW averaged over an

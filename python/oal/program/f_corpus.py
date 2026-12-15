@@ -2,7 +2,7 @@
 
 One corpus feeds both the numerical ranker and the Qwen fine-tuning run. Every row is a local
 decision of a native-engine behaviour episode run by the frozen strongest rule R*, labelled by
-the amended fork-v1 teacher (revision `fork-v1/2`, the author's F rulings of 14 December
+the amended fork-v1 teacher (revision `fork-v1/2`, the Experiment F rulings of 14 December
 2026): one snapshot at the decision's barrier, every valid candidate tried under the same four
 re-keyed hidden futures with R* deciding everything else, the outcome-optimal set O (steps
 1-4), then the stratum rule's own choice r if it is in O, fewer nominal input bytes, the lowest

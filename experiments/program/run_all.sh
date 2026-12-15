@@ -11,7 +11,7 @@
 # work already written).
 #
 #   --workers N          total threads for the whole program (default 8; the plan never exceeds it)
-#   --budget-minutes M   run concurrently under the author's timeline and wall caps, with tiers
+#   --budget-minutes M   run concurrently under the protocol's timeline and wall caps, with tiers
 #                        frozen from measured development throughput (+20% headroom) before any
 #                        scored row; without it every experiment runs at its full tier, in order
 #   --parents N          development only: the first N parents of A, B and E

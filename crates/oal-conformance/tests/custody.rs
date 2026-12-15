@@ -78,7 +78,7 @@ fn at(e: &Engine, kind: RecordKind, actor: u32) -> Vec<Time> {
         .collect()
 }
 
-/// The reviewer's P, Q, Z case. P routes its 30 MB result to Q; while it is on the air a
+/// Regression: the P, Q, Z case. P routes its 30 MB result to Q; while it is on the air a
 /// better route via Z appears and Q switches to routing via P, so the result comes back to P
 /// at 70 s. P released its copy when Q acknowledged it, so it takes custody again and sends the
 /// result on via Z. Before the fix P discarded it as a duplicate after acknowledging it, and
@@ -171,7 +171,7 @@ fn a_receipt_for_an_earlier_transfer_releases_nothing() {
     assert_eq!(e.credits().count(), 1);
 }
 
-/// The reviewer's dead-link case. P's link to Q closes at 5 s while Q's advert stays valid for
+/// Regression: the dead-link case. P's link to Q closes at 5 s while Q's advert stays valid for
 /// 600 s. P finishes at 10 s and routes over the link that is up, to Z, instead of queueing the
 /// result on the dead link to Q forever.
 #[test]
@@ -284,7 +284,7 @@ fn a_queued_result_is_pulled_back_when_the_route_changes() {
     assert_eq!(e.credits().count(), 1);
 }
 
-/// The reviewer's lost-result case. D's result message to E is dropped. D keeps custody, its
+/// Regression: the lost-result case. D's result message to E is dropped. D keeps custody, its
 /// custody timer runs out 60 s after the last byte left, and it sends the result again; E
 /// stages it and ground credits it.
 #[test]
@@ -405,7 +405,7 @@ fn a_repeated_result_is_acknowledged_idempotently() {
     assert_eq!(e.duplicate_receipts(), 0);
 }
 
-/// The reviewer's storage case. Relay R holds 1 MB and already has P's first result when the
+/// Regression: the storage case. Relay R holds 1 MB and already has P's first result when the
 /// second arrives at 21 s. R refuses custody instead of overflowing; P keeps the result and
 /// offers it again after the back-off, until R has delivered the first and has room.
 #[test]

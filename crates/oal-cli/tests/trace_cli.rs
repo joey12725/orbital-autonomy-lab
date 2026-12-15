@@ -44,7 +44,7 @@ fn header(dir: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(dir.join("header.json")).unwrap()).unwrap()
 }
 
-/// Review finding trace-header-wrong-policy-digest-and-params: `--policy` used to replace the
+/// Regression: `--policy` used to replace the
 /// policy after the digests were computed, so a trust run carried the manifest default's policy
 /// digest, and string parameters (`hidden`) were missing from the header.
 #[test]

@@ -42,7 +42,7 @@ Where a page and the code disagree, the code and its tests are right.
 | [amendments.md](amendments.md) | Protocol | Rulings and amendments of 14 December 2026, made after a review of the first integrated build and before any held-out run: ten rulings, eight amendments, deviation entries 1 to 57, the run plan and drop order, and the conditions under which a verdict is not available. |
 | [amendments-experiment-f.md](amendments-experiment-f.md) | Protocol | The same day's rulings on Experiment F: the amended teacher `fork-v1/2`, sampling, scoring, deviation entries 58 to 75 and the go/no-go gates for a GPU rental. |
 
-The deviation entries are being folded into section 12 of the protocol. Until that is done, section 12 reads "No entries yet" and the two amendment pages are the record.
+Section 12 of the protocol, the deviation log, points to the two amendment pages. They hold the entries.
 
 ### How the code cites the protocol
 
@@ -62,7 +62,7 @@ The deviation entries are being folded into section 12 of the protocol. Until th
 | [crates/README.md](../crates/README.md) | The contracts between the crates, the Python package and the views: time, event order, the decision boundary, the tensor layout, the ledger and digest, trace export, the invariants the suite enforces. |
 | [crates/oal-orbit/README.md](../crates/oal-orbit/README.md) | The orbit, shadow, visibility and link model, and its limits. |
 | [crates/oal-contract/fixtures/README.md](../crates/oal-contract/fixtures/README.md) | Machine-readable fixtures of the policy contract for consumers outside Rust. |
-| [python/README.md](../python/README.md) | The Python environment boundary, the RL baselines, the ranker and the training entry points. Its opening note about a mock fallback predates the native environment. |
+| [python/README.md](../python/README.md) | The Python environment boundary, the RL baselines, the ranker and the training entry points. |
 | [experiments/program/README.md](../experiments/program/README.md) | Every runner of the program, its inputs, outputs and tests, and the report. |
 | [jobs/README.md](../jobs/README.md) | The rented-GPU launch kit and the go/no-go checklist, currently no-go. |
 | [views/README.md](../views/README.md) | The trace viewer and the `oal.trace/1` format. |

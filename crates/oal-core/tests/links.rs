@@ -40,7 +40,7 @@ fn run_greedy(sc: &Scenario) -> Engine {
     e
 }
 
-/// The reviewer's zero-length window: E and D's only contact is the instant [10 s, 10 s]. The
+/// Regression, a zero-length window: E and D's only contact is the instant [10 s, 10 s]. The
 /// window is skipped, so no advert, offer or receipt crosses it.
 #[test]
 fn a_zero_length_window_carries_nothing() {
@@ -105,7 +105,7 @@ fn a_window_before_the_epoch_is_skipped_and_the_next_one_opens() {
         .all(|r| r.time >= Time::secs(100) && r.time <= Time::secs(200)));
 }
 
-/// The reviewer's case: E and D's window [0, 5 s] closes during a 10 s acquisition. Both ends
+/// Regression: E and D's window [0, 5 s] closes during a 10 s acquisition. Both ends
 /// sensed the link acquiring; when the window closes they sense it down and decide again.
 #[test]
 fn a_window_that_closes_during_acquisition_leaves_the_link_down() {
@@ -188,7 +188,7 @@ fn receipt_lost_salted(sc: &Scenario, seed: u64, salt: Option<u64>) -> bool {
     e.ledger().of_kind(RecordKind::MsgLost).count() > 0
 }
 
-/// The reviewer's probe. A 50 % loss of D's receipt meets the same fate on each of 32 seeds
+/// Regression: a 50 % loss of D's receipt meets the same fate on each of 32 seeds
 /// whether or not an unrelated injection, which never matches any message, is listed before
 /// it. Draws are keyed by the message and the injection's content, never by list position.
 #[test]
@@ -211,7 +211,7 @@ fn an_unrelated_injection_does_not_change_another_injections_draws() {
 }
 
 /// The future salt (`Engine::reseed_future`) enters the injection draws without changing their
-/// keying. On the reviewer's 32-seed probe: salt 0 is the identity; a salt gives the same fates
+/// keying. On the same 32 seeds: salt 0 is the identity; a salt gives the same fates
 /// every time; a salt moves some fates; and under a salt an unrelated injection, before or after
 /// the target in the list, still changes no fate.
 #[test]

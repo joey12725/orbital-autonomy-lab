@@ -12,7 +12,7 @@ functions. :class:`Study` states them as a Protocol; a module satisfies it struc
 ``status(run_dir) -> Status``
     One of ``not_run``, ``development``, ``incomplete`` or ``complete``, with counts
     (planned and present parents, rows) and the reason. ``qualifiers`` carry the other
-    labels the author's not-available table uses (``pilot``, ``underpowered``,
+    labels the protocol's not-available table uses (``pilot``, ``underpowered``,
     ``exploratory``, ``archival prefix``, ``finite-duration only``, ...).
 ``tables(run_dir) -> list[Fragment]`` and ``figures(run_dir) -> list[Fragment]``
     Report-includable HTML (a ``<table>``) and SVG fragments, each with a caption and its

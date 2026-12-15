@@ -264,7 +264,7 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
 
 - `dev` uses the `integration` namespace and the development profile, so its freeze is always
   `development`. `eval` uses the `demonstrations` namespace and the production profile, from a
-  clean tree only. The production corpus is generated once, by the program owner.
+  clean tree only. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.
@@ -292,11 +292,11 @@ Configuration: `f_corpus.toml` (schema 2), as amended by the binding ruling
   judgment stratum reads `scenarios/families/prereg-c*.toml` when Experiment C writes it, and
   until then records a shortfall.
 
-The engineer's departures W1-W12 (deviation log entries 58-69) as they stand after the ruling:
+Implementation departures W1-W12 (deviation entries 58-69) and their status:
 
 | W | Entry | Now |
 | --- | --- | --- |
-| W1 | 58 | Restated: the branch merges `engine/shared-event-loop` (families and R* included). R* is read from `frozen/rstar.json` with no default. The production corpus is refrozen on the final revision. |
+| W1 | 58 | Restated: the families and R* come from the engine. R* is read from `frozen/rstar.json` with no default. The production corpus is refrozen on the final revision. |
 | W2 | 59 | Partly fixed: the hardware holdout is built. Judgment (needs C's family and R*_age) and check 8 stay absent, so the freeze stays at `development` (ruling 6). |
 | W3 | 60 | Kept: development uses integration seeds; `eval` uses the `demonstrations` stream. |
 | W4 | 61 | Kept: salts exactly [1,2,3,4]; salt 0 is tested separately as the identity (`test_f_g4.py`). |
@@ -333,7 +333,7 @@ incomplete and never evaluated on the 256 parents.
 
 ```sh
 experiments/program/run_all.sh dev  --workers 8                      # development, every runner present
-experiments/program/run_all.sh eval --workers 20 --budget-minutes 120 # held-out, the author's run plan
+experiments/program/run_all.sh eval --workers 20 --budget-minutes 120 # held-out, the protocol's run plan
 experiments/program/run_all.sh eval --workers 20 --dry-run            # print the plan, run nothing
 python -m oal.program.report --runs runs/program --out runs/program/report.html   # from python/
 ```
@@ -392,7 +392,7 @@ measurements (measured), the deviation log rendered from section 12 of the proto
 everything not run. The loader refuses any run directory holding a row or run manifest whose
 `backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 3).
 
-Statuses follow the author's not-available table literally: no rows or an absent runner is
+Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
 **not run**; development seeds only are **development only**; missing assigned rows, a stale
 analysis, or a run commit that differs from the freeze are **incomplete**. Only **complete**

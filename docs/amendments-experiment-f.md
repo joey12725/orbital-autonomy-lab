@@ -1,5 +1,5 @@
 > **Rulings and amendments to protocol OAL-CPU-01 for Experiment F** ([preregistration.md](preregistration.md), sections 4 and 7), made on 14 December 2026 after an independent review of the first integrated build, before any held-out seed was run.
-> The deviation entries (58 to 75, continuing [amendments.md](amendments.md)) are being folded into [section 12 of the protocol](preregistration.md#12-deviation-log).
+> The deviation entries (58 to 75, continuing [amendments.md](amendments.md)) belong to the protocol's [deviation log](preregistration.md#12-deviation-log).
 > Code and READMEs cite this file as "the F rulings" or "the Experiment F ruling"; the text below is the author's, unchanged.
 
 # Rulings

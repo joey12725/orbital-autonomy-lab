@@ -164,7 +164,7 @@ def test_parses_the_protocol_deviation_log_as_committed():
     log = rp.parse_deviation_log(rp.PROTOCOL.read_text())
     assert log.preamble.startswith("Entries are appended in order")
     if not log.rows:
-        assert any("No entries yet" in p for p in log.paragraphs)
+        assert any("amendments.md" in p for p in log.paragraphs)
 
 
 AMENDED = """# Protocol

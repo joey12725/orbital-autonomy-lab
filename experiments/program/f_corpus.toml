@@ -1,5 +1,5 @@
 # Experiment F corpus configuration (protocol OAL-CPU-01, docs/preregistration.md, sections 4
-# and 7, as amended by the author's F rulings of 14 December 2026: deviation entries 58-75,
+# and 7, as amended by the Experiment F rulings of 14 December 2026: deviation entries 58-75,
 # docs/amendments-experiment-f.md).
 #
 # The one file that fixes the shared demonstration corpus: teacher, rules, salts, tiers,
@@ -72,7 +72,7 @@ tiers = ["smoke", "pilot", "quarter", "half", "full"]
 default_tier = "smoke"
 
 # Accepted rows per split (train/dev/test, then the hardware holdout). Ordinary splits are
-# shared equally by the four ordinary strata. full/half/quarter are the author's fixed tiers
+# shared equally by the four ordinary strata. full/half/quarter are the protocol's fixed tiers
 # (docs/amendments.md ruling 7 and entry 54): at least rows/4 distinct parents per split, all
 # strata, keyed mixture, assignment order, four salts and every check. Below quarter is harness
 # only: smoke and pilot are development tiers. The stratum draw always uses the full tier's

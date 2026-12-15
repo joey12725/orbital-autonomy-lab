@@ -98,7 +98,7 @@ fn viewer_data_layer_passes_under_node() {
     );
 }
 
-/// Perspective boundary in the real page (review finding trace-view-perspective-leak): the
+/// Perspective boundary in the real page: the
 /// selection, detail pane and fork note of `views/index.html` in headless chromium.
 #[test]
 fn viewer_interface_keeps_the_perspective_boundary_in_chromium() {

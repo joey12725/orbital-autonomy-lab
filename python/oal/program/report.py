@@ -15,7 +15,7 @@ shims that call their modules' own functions over the outputs the runners write.
 imported as ``oal.program.c_judgment`` when it exists and implements the interface;
 otherwise it is reported as not run, with the reason.
 
-Statuses follow the author's not-available table (decision record, "Conditions for
+Statuses follow the protocol's not-available table (decision record, "Conditions for
 not-available verdicts") literally: an absent runner or an unmet entry gate means **not
 run** for evaluation; development seeds alone mean **development only**; missing assigned
 rows mean **incomplete**. A section that is not complete shows no confirmatory verdict.
@@ -349,7 +349,7 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
             (
                 "The rental is eligible only when every dataset, pipeline and rental-control check "
                 "of section 7 passes. Unattempted checks are unverified, failed checks failed; "
-                "both mean no-go under G6. No GPU and no paid API tonight."
+                "both mean no-go under G6. No GPU and no paid API in this program."
             ),
         ),
     ),

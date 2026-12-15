@@ -1364,4 +1364,7 @@ Entries are appended in order. Each names the section it departs from, what was
 done instead, why, and whether it was decided before or after the affected
 results were seen.
 
-*No entries yet.*
+Entries 1 to 57, with the rulings and amendments behind them, are recorded in
+[amendments.md](amendments.md). Entries 58 to 75 cover Experiment F and are
+recorded in [amendments-experiment-f.md](amendments-experiment-f.md). All were
+written on 14 December 2026, before any held-out seed was run.

@@ -99,7 +99,7 @@ summary() {
 trap summary EXIT
 
 # experiments/fleet is a standalone package (own lockfile) that the workspace uses as a path
-# dependency. Inside a checkout nested in another one (a git worktree under .claude/), cargo
+# dependency. Inside a checkout nested in another one (for example a nested git worktree), cargo
 # resolves its manifest to the outer workspace and refuses it. Its format and test steps then
 # run on a copy outside the tree: the same sources, lockfile and commands.
 fleet="$PWD/experiments/fleet"

@@ -11,7 +11,7 @@ from **measured** development throughput (seconds per unit read from the develop
 with 20% headroom: the largest tier whose projected wall time fits its cap. Nothing held-out
 is read. An evaluation plan is written once; once held-out rows exist it is never re-planned.
 
-The author's timeline, as offsets from the start of the run (minutes), caps and threads at a
+The protocol's timeline, as offsets from the start of the run (minutes), caps and threads at a
 20-thread machine (scaled by ``workers / 20`` on a smaller one):
 
     A   0-25  8 threads, protected (1,024 x 216)
