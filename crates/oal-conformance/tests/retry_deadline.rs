@@ -175,3 +175,28 @@ fn an_armed_retry_deadline_is_cancelled_after_a_denial_when_no_spare_peer_remain
     let sc = busy_from(load(&["hidden=lost"]), min(30), &[F]);
     assert_eq!(deadlines(&run_with(&sc, defer_after_denial)), vec![min(43)]);
 }
+
+/// A deadline that lands exactly on the instant it is computed is due, not past. With the
+/// margin set so that the last feasible start less the margin is the receipt-timeout instant
+/// itself, the deadline fires then, once, and the rule copies to F at that instant. Before the
+/// fix a deadline equal to the current time was treated as already past and dropped, and every
+/// later re-evaluation found it in the past, so the last chance to retry was never announced.
+#[test]
+fn a_retry_deadline_that_lands_on_the_current_instant_fires_then() {
+    let sc = load(&["hidden=late"]);
+    let e = run(&sc, "query_deadline");
+    let t0 = e
+        .ledger()
+        .of_kind(RecordKind::ReceiptTimeout)
+        .find(|r| r.actor == Some(E))
+        .map(|r| r.time)
+        .expect("E's receipt for job 42 times out");
+    // The default margin is one minute before the minute-44 last feasible start.
+    assert_eq!(deadlines(&e), vec![min(43)]);
+    assert!(t0 < min(43), "receipt timeout at {t0:?}");
+    let mut sc = sc;
+    sc.protocol.retry_margin = min(44).saturating_since(t0);
+    let e = run(&sc, "query_deadline");
+    assert_eq!(deadlines(&e), vec![t0]);
+    assert_eq!(copies_to_f(&e).first().map(|c| c.0), Some(t0));
+}

@@ -206,6 +206,10 @@ pub struct Proto {
     /// Per job: the retry-deadline time currently armed and its timer.
     #[serde(default)]
     pub retry_armed: crate::ids::SortedMap<JobId, (Time, u32)>,
+    /// Per job: when its retry deadline last fired. A deadline that lands on the current
+    /// instant is armed for that instant once, never again for the same time.
+    #[serde(default)]
+    pub retry_fired: crate::ids::SortedMap<JobId, Time>,
     /// Per peer alias: the advert-expiry timer currently armed and when it fires.
     pub advert_timers: Vec<Option<(Time, u32)>>,
     /// The smallest input this node has been offered as a worker. While its free storage
@@ -1939,6 +1943,8 @@ impl Kernel {
                 if !self.is_open(n, job) {
                     return;
                 }
+                let now = self.now();
+                self.w.nodes[n].proto.retry_fired.insert(job, now);
                 let mut rec = Record::new(RecordKind::RetryDeadline, Subject::Job(job));
                 rec.actor = Some(self.asset(n));
                 rec.observers = vec![self.asset(n)];
@@ -2082,7 +2088,9 @@ impl Kernel {
     /// example a capacity advertisement that arrives after the receipt timeout). When the node
     /// now knows no peer that could still take the job in time, or the deadline is already
     /// past, an armed timer is cancelled: it would announce a retry the node's own estimate
-    /// says cannot succeed.
+    /// says cannot succeed. A deadline that lands exactly on the current instant is due, not
+    /// past: it fires at this instant, once (`retry_fired`), so a re-evaluation at the same
+    /// instant cannot fire it again.
     fn arm_retry_deadline(&mut self, n: NodeIx, job: JobId) {
         let at = self
             .local_record(n, job, Trigger::ReceiptTimeout)
@@ -2096,7 +2104,9 @@ impl Kernel {
             self.cancel_timer(n, id);
             self.w.nodes[n].proto.retry_armed.remove(&job);
         }
-        let Some(at) = at.filter(|t| *t > self.now()) else {
+        let now = self.now();
+        let fired = self.w.nodes[n].proto.retry_fired.get(&job).copied();
+        let Some(at) = at.filter(|t| *t > now || (*t == now && fired != Some(now))) else {
             return;
         };
         let id = self.set_timer(n, at, TimerKind::RetryDeadline { job });
