@@ -631,7 +631,7 @@ impl BatchEnv {
         let mut batch = Batch::zeroed(total);
         let outs = batch.split_by(&counts);
         if total <= 16 || self.pool.current_num_threads() <= 1 {
-            for (i, (slot, mut out)) in self.slots.iter().zip(outs.into_iter()).enumerate() {
+            for (i, (slot, mut out)) in self.slots.iter().zip(outs).enumerate() {
                 for (j, r) in slot.requests().enumerate() {
                     out.fill(j, i, r);
                 }
