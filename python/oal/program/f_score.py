@@ -627,7 +627,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         unknown = sorted(set(answers) - {r.example_id for r in load_rows(args.dir)})
         if unknown:
-            print(f"f_score: answers for examples not in the corpus: {unknown[:3]}", file=sys.stderr)
+            print(
+                f"f_score: answers for examples not in the corpus: {unknown[:3]}", file=sys.stderr
+            )
             return 2
         # So is a --seeds that is not the lock's declared set (the lock itself is not sealed).
         lock_file = args.lock or args.dir / f_seal.LOCK_FILE
