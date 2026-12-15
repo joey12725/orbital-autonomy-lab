@@ -60,7 +60,7 @@ Section 12 of the protocol, the deviation log, points to the two amendment pages
 | "ruling N", "amendment N", "the decision record", "run plan", "drop order" | [amendments.md](amendments.md) |
 | "deviation entry N", "entry N" | [amendments.md](amendments.md) for 1 to 57, [amendments-experiment-f.md](amendments-experiment-f.md) for 58 to 75 |
 | "the F rulings", "the Experiment F ruling", a ruling number next to `fork-v1/2`, W1 to W12 | [amendments-experiment-f.md](amendments-experiment-f.md) |
-| "R\*", "R\*age" | The frozen strongest rule and its age-tuned counterpart. R\* is `experiments/program/frozen/rstar.json` |
+| "R\*", "R\*age" | The frozen strongest rule and its age-tuned counterpart. R\* is `experiments/program/frozen/rstar.json`, written by Experiment A; R\*age is `experiments/program/frozen/rstar_age.json`, written by Experiment C |
 
 ## As-built references outside this directory
 

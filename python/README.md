@@ -74,6 +74,18 @@ The default hyperparameters were chosen only so the mock smoke tests pass within
 3. **Policy.** `RankerPolicy(ensemble, std_max, margin_min, trouble_max)` picks the eligible candidate with the highest mean predicted share. It falls back when nothing is eligible, when members disagree (`std_max`), or when the lead is below `margin_min`. The default fallback abstains so the engine applies its rule. Fallbacks are counted by reason and reported per seed.
 4. **Calibration.** `reliability_bins` and `expected_calibration_error` accept hard outcomes or fractions of K continuations. For fractions, `calibration_report(p, y, targets="fraction", continuations=K)` reports `brier` over the individual outcomes (`brier_score_from_fractions`) and the smaller, K-dependent error against the averaged target separately as `brier_vs_soft_target`. With the default `targets="hard"` it refuses non-binary targets.
 
+## The experiment program (`oal/program`)
+
+The analyses of protocol OAL-CPU-01, one module per experiment, run by the shell runners in
+[`experiments/program/`](../experiments/program/README.md), which documents their inputs and
+outputs: `a_rules` and `a_families` (A), `b_gaps` (B), `c_judgment` (C: the R\*age fit, the
+private demonstration set, the rankers, thresholds and analysis over `oal-judgment` rows),
+`d_rl` (D), `e_mission` (E), `f_corpus`, `f_audit` and `f_score` (F). Around them: `seeds` (the
+seed registry), `freeze` (the one program freeze record and the build identity, the SHA-256 of
+`oal`, `oal-mission` and `oal-judgment`), `gates` (the entry gates), `plan` (the run plan) and
+`report` (the evidence report). Development measurements outside the protocol are in
+`oal/explore` ([headroom map](../docs/headroom-map.md)).
+
 ## Training and evaluation
 
 ```sh

@@ -132,7 +132,7 @@ fn the_focal_decision_is_a_release_at_t_with_a_four_way_menu_and_a_valid_f_adver
             for want in ["run_local", "offerfalse:D", "offerfalse:F", "defer"] {
                 assert!(m.iter().any(|s| s == want), "{}: {m:?}", c.label());
             }
-            // F holds a valid advert at both ages.
+            // The stale age must not remove a peer: F holds a valid advert at both ages.
             let fa = peer_role(&x, "F").advert.as_ref().expect("F advert");
             assert_eq!(fa.sampled, Time(ep.plan.f_sample_us), "{}", c.label());
             assert!(fa.received < x.record.now);

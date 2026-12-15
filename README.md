@@ -45,7 +45,7 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 | Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Development runs only |
 | Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Development runs only. The corpus fails its own go/no-go gate today |
 | Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Built, not run. Harness checks only |
-| Experiment C, the stale-message judgment test | not in this tree | Planned. Its runner and scenario family are not published yet |
+| Experiment C, the stale-message judgment test | `experiments/program/run_c.sh`, `python/oal/program/c_judgment.py`, the `oal-judgment` binary | Development runs only. A held-out run could only be a pilot (see the limitations) |
 | Numerical candidate ranker | `python/oal/ranker` | Built, not run. Exercised by tests only |
 | Kit for fine-tuning a small language model on rented GPU time | [`jobs/lambda/`](jobs/README.md), `python/oal/qwen` | Built, not run. CPU dry run and a rehearsal against a local imitation of the provider only |
 | Client for hosted reference models | `python/oal/hosted` | Built, not run. No paid API has been called |
@@ -115,22 +115,22 @@ Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was
 
 | | Question | Status today | Development command | Label on its numbers |
 |---|---|---|---|---|
-| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds; the frozen file is out of date (see below) | `experiments/program/run_a.sh dev` | Simulated |
+| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds on the current build | `experiments/program/run_a.sh dev` | Simulated |
 | **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Development runs only | `experiments/program/run_b.sh dev` | Simulated |
-| **C** | Does a learned ranker place work better than a tuned age-aware rule when a peer's advertisement is stale and misleading? | Not run. The runner is not in this tree yet | none yet | Simulated |
+| **C** | Does a learned ranker place work better than a tuned age-aware rule when a peer's advertisement is stale and misleading? | Development runs only. The age-aware rule is frozen from development seeds on the current build. A held-out run would be a pilot | `experiments/program/run_c.sh dev` | Simulated, pilot |
 | **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Harness checks only. The registered pilot has not been run | `experiments/program/run_d.sh dev` | Simulated, pilot |
 | **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Development runs only, on part of the development set. Periodic operation is not yet demonstrated | `experiments/program/run_e.sh dev --parents 1` | Simulated |
 | **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Development tiers only. Go/no-go verdict: no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
 
-Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores; the only committed product of a run is the frozen rule file, `experiments/program/frozen/rstar.json`.
+Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores. The only committed products of runs are the two frozen rule files: `experiments/program/frozen/rstar.json` from A and `experiments/program/frozen/rstar_age.json` from C.
 
 Three of the commands need a note:
 
-- `run_a.sh dev` retunes the strongest rule and compares the result with the committed frozen file. **At this snapshot it stops there with exit code 3.** The committed file was written before the latest engine fixes: the same rule is selected, with different development means. `run_a.sh dev --refreeze` replaces the file and finishes the analysis. The development selection is due to be repeated and refrozen ([amendment 4](docs/amendments.md#amendments-before-evaluation)).
+- `run_a.sh dev` retunes the strongest rule and compares the result with the committed frozen file. If the selection or its development means differ, it stops with exit code 3; `run_a.sh dev --refreeze` replaces the file and finishes the analysis. The committed file was refrozen on the current build ([amendment 4](docs/amendments.md#amendments-before-evaluation)), so the plain command finishes. `run_c.sh dev` always rewrites `rstar_age.json`; commit it if it changes.
 - `run_d.sh dev` is a cost calibration. Its weights are discarded.
-- `run_e.sh dev` without `--parents` runs every development parent. Each periodic arm holds its whole ledger in memory, so the runner admits only as many arms at once as the free memory allows.
+- `run_e.sh dev` without `--parents` runs every development parent. Each arm keeps only the ledger records its scores read: an E1 arm peaked at 118 MiB in a development run on this build (measured), against about 2.4 GiB with `oal-mission run --full-ledger`. The runner measures that peak first and admits only as many arms at once as the free memory, less 5 GiB for the host, allows.
 
-`experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
+`experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. On this build, `run_all.sh dev --parents 2 --workers 10` ran all six experiments end to end in about four minutes (measured) and built a report in which each of A to F is *development only* and C is also labelled pilot. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
 
 ## How results are kept honest
 
@@ -157,9 +157,9 @@ Three of the commands need a note:
 
 ## What is not done, and known limitations
 
-- **No held-out result exists.** Experiments A, B, E and F have been run on development seeds only, and only the frozen rule file from A is committed. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
-- **The frozen rule file is out of date.** It was written before the latest engine fixes. Rerunning the development selection picks the same rule with different means, and the selection has to be repeated and refrozen before any held-out run.
-- **Experiment C is not in this tree.** Experiment F's corpus has no judgment stratum until C's scenario family and its age-tuned rule exist.
+- **No held-out result exists.** No held-out seed has been run. Experiments A, B, C, E and F have been run on development seeds only, and Experiment D only as harness checks and cost calibrations. The only committed run products are the frozen rule files from A and C. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
+- **The frozen rule files are current.** `rstar.json` and `rstar_age.json` were refrozen on the current build and select the same rules as before (R\* = `edf_pull`, R\*age = `edf_pull_age[b=0.5]`). Any change to the engine or the binaries means repeating both development selections before a held-out run.
+- **Experiment C can only give a pilot.** Section 4 of the protocol trains C's rankers on Experiment F's frozen corpus. C trains on a private set of judgment decisions that each run builds, so every C output is labelled pilot. Its held-out run refuses to start without F's sealed production corpus, and no F corpus can be frozen while F's leakage check 8 (a freshness-redacted view) is not applicable. So C's held-out run cannot start today. F's corpus now has its judgment stratum, built from C's scenario family and age-aware rule.
 - **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
 - **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
 - **No model has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. Two standalone tools have used a local GPU: the optional CUDA path of the visibility probe, which is a geometry benchmark, and the replay film's renderer, which draws an illustration. Neither is part of the engine or the experiment program.
