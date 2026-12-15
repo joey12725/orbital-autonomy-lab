@@ -4,8 +4,9 @@
 # CPU only. No GPU, model download, credential or network service is needed once
 # dependencies are fetched. Pass --fast to skip the release-mode suite.
 #
-# The native module is built into python/.venv, which is shared by every checkout of this
-# repository on the machine: run the full gate from the checkout whose module you mean to test.
+# The native module is built into this checkout's python/.venv. Git worktrees that use the main
+# checkout's environment share it: run the full gate from the checkout whose module you mean to
+# test.
 # OAL_PYTHON=<interpreter> runs the Python steps with another environment (for example the main
 # checkout's venv from a git worktree, which has none). The module is then never installed
 # there: it is built as a wheel into the target directory, unpacked into pyext/ beside it and
@@ -131,6 +132,10 @@ if ((!fast)); then
     cargo test --release -p oal-conformance
 fi
 
+# The Python tests that drive the command line skip themselves when it is not built.
+step 'rust: release command line (the Python tests run it)'
+cargo build --release -p oal-cli
+
 if [[ $py == "$own_py" ]]; then
     step 'python: native module (oal_engine, installed into python/.venv)'
     (cd python && "$bin/maturin" develop --release --quiet \
@@ -149,7 +154,10 @@ step 'python: lint'
 (cd python && "$bin/ruff" check . ../jobs/lambda && "$bin/ruff" format --check . ../jobs/lambda)
 
 step 'python: tests (the whole suite in one process)'
-(cd python && "$py" -m pytest -q)
+(cd python && OAL_BIN="${OAL_BIN:-$target/release/oal}" "$py" -m pytest -q -rs)
 
 finish_step
+for tool in "${NODE:-node}" "${CHROMIUM:-chromium}"; do
+    command -v "$tool" >/dev/null || echo "note: $tool is not installed; the viewer tests that need it did not exercise the viewer"
+done
 printf '\nall checks passed\n'

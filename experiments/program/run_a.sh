@@ -96,7 +96,7 @@ a, b = (json.load(open(p)) for p in sys.argv[1:3])
 keys = ("resource_aware", "rstar", "grid", "contenders")
 sys.exit(0 if all(a[k] == b[k] for k in keys) else 1)
 EOF
-            echo "run_a.sh: the new choice differs from $FROZEN; pass --refreeze to replace it" >&2
+            echo "run_a.sh: the new selection or its development means differ from $FROZEN; pass --refreeze to replace it" >&2
             exit 3
         fi
     else

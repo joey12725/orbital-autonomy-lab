@@ -156,7 +156,7 @@ A watchdog armed by name before the instance exists waits for the deadline, term
 
 ## What the CPU checks establish
 
-`python -m oal.qwen.dryrun` builds a tiny tokenizer and a tiny randomly initialized Qwen3-style model locally and runs the same dataset, collator, LoRA, loss and optimizer code as the GPU job. Twenty uninterrupted updates and ten updates, a checkpoint, a fresh-process resume and ten more give identical sampled example IDs, bit-identical losses, identical adapter and optimizer tensors, and identical decoded choices. On this desktop it takes about 22 seconds on two threads (measured). It proves pipeline correctness only. It says nothing about how well any Qwen checkpoint chooses actions; decision quality is scored on deliveries in the engine.
+`python -m oal.qwen.dryrun` builds a tiny tokenizer and a tiny randomly initialized Qwen3-style model locally and runs the same dataset, collator, LoRA, loss and optimizer code as the GPU job. Twenty uninterrupted updates and ten updates, a checkpoint, a fresh-process resume and ten more give identical sampled example IDs, bit-identical losses, identical adapter and optimizer tensors, and identical decoded choices. On the development machine it takes about 22 seconds on two threads (measured). It proves pipeline correctness only. It says nothing about how well any Qwen checkpoint chooses actions; decision quality is scored on deliveries in the engine.
 
 `tests/test_qwen_launch_rehearsal.py` runs `launch.sh --rehearsal`: the same sequence against the local mock API, with a directory standing in for the instance and the CPU environment. It checks that the watchdog was armed before the launch request, that the plan stays inside both limits, that artifacts were exported, that termination was confirmed and that the run was recorded in the ledger. Its failure cases: a launch request that times out or fails while the instance is created later (terminate-confirm catches it, or the watchdog stays armed and terminates it), a hangup or termination signal to the launching terminal mid-run, and a non-loopback API base in a rehearsal. `tests/test_qwen_watchdog.py` covers empty or malformed listings, a target whose name never matches, and an instance that appears late. The rehearsal never contacts a non-loopback API.
 
@@ -170,7 +170,7 @@ The freeze machine-checks the ruling's rental conditions and writes them to `fre
 
 The four-baseline table (majority type, always `run_local`, the rule's choice r, exact uniform expectation) is computed from the frozen corpus by `python -m oal.program.f_score baselines DIR`. Its hash is sealed in the freeze. A production table is shown only with `--unseal`, which is logged. Model answers are scored later by `python -m oal.program.f_score score DIR ANSWERS --model NAME`.
 
-Status words: **verified on CPU** means checked on this desktop on the development corpus (`run_f.sh dev --tier pilot`, integration seeds 1000-1999, 1,152 ordinary rows plus the hardware holdout stratum) or by the test suite. **Open** means not yet established. **No-go** means it is known to fail now.
+Status words: **verified on CPU** means checked on the development machine on the development corpus (`run_f.sh dev --tier pilot`, integration seeds 1000-1999, 1,152 ordinary rows plus the hardware holdout stratum) or by the test suite. **Open** means not yet established. **No-go** means it is known to fail now.
 
 **Dataset and model**
 

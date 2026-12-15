@@ -62,11 +62,11 @@ The [American Astronomical Society](https://aas.org/press/spacex-data-center-fcc
 
 ## Hardware numbers and their limits
 
-The [SpaceX AI1 page](https://new.spacex.com/spacexai/starmind) lists a 30 m deployed height, 75 m span and up to 250 kW peak / 175 kW average compute payload. [Earlier published specifications](https://www.supercomputing.news/emerging/nvidia-nvl72-starmind-spacex-ai1-spec-sheets-diverge) gave 150 / 120 kW and smaller dimensions. Keep both as dated design cases. No power number alone establishes useful tokens per second, available memory, communication bandwidth or radiator performance.
+SpaceX has published two AI1 envelopes: a 30 m deployed height, 75 m span and up to 250 kW peak / 175 kW average compute payload, and 150 / 120 kW with 20 m by 70 m. [Both were served at once on different SpaceX hosts in August 2026](https://www.supercomputing.news/emerging/nvidia-nvl72-starmind-spacex-ai1-spec-sheets-diverge), and which one is current cannot be told from outside. Keep both as dated design cases. No power number alone establishes useful tokens per second, available memory, communication bandwidth or radiator performance.
 
 Three scale checks help prevent mistakes.
 
-1. One million identical nodes at the newer average would imply **175 GW** of simultaneous payload power. This multiplication assumes a uniform, fully deployed fleet.
+1. One million identical nodes at the larger published average would imply **175 GW** of simultaneous payload power. This multiplication assumes a uniform, fully deployed fleet.
 2. SpaceX's [annual ambition of 100 GW deployed](https://www.sec.gov/Archives/edgar/data/1181412/000162828026042639/spaceexplorationtechnologi.htm) assumes 100 kW per tonne and 100 tonnes per flight in its example. Those assumptions imply **10,000 flights per year**. This is a sensitivity calculation. Terafab's [1 TW per year](https://www.terafab.ai/) is a separate manufacturing target.
 3. At 175 kW, even 0.01% is **17.5 W**. At one million continuously active nodes that allocation would sum to 17.5 MW. Treat it as a candidate budget and measure marginal energy and displaced payload work separately.
 

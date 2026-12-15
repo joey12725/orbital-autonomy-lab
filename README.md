@@ -12,7 +12,7 @@
 
 Orbital Autonomy Lab is a research project building one headless Rust simulator for distributed spacecraft operations. The aim is to follow a decision from a single satellite's inbox to its effect on an entire fleet. A six-spacecraft incident and a fleet survey are meant to share the same rules for motion, communications, power, heat, compute and operations. Today the engine runs a six-spacecraft incident and a 96-satellite shell under those rules. Nothing larger has been run as a mission.
 
-[SpaceX's Starmind proposal](https://new.spacex.com/spacexai/starmind) motivates the orbital data center. Terafab motivates studying successive generations of hardware. The [public record](docs/public-record.md) explains which constraints come from public plans. Fleet layouts, mission rules, outages and example hardware are independent research choices.
+[SpaceX's Starmind proposal](https://new.spacex.com/spacexai/starmind) motivates the orbital data center. [Terafab](docs/public-record.md#manufacturing-and-timing), a proposed chip fabrication project, motivates studying successive generations of hardware. The [public record](docs/public-record.md) explains which constraints come from public plans. Fleet layouts, mission rules, outages and example hardware are independent research choices.
 
 ## Start with a decision
 
@@ -45,7 +45,7 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 | Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Development runs only |
 | Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Development runs only. The corpus fails its own go/no-go gate today |
 | Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Built, not run. Harness checks only |
-| Experiment C, the stale-message judgment test | not in this tree yet | Planned. Its runner is written and is being integrated |
+| Experiment C, the stale-message judgment test | not in this tree | Planned. Its runner and scenario family are not published yet |
 | Numerical candidate ranker | `python/oal/ranker` | Built, not run. Exercised by tests only |
 | Kit for fine-tuning a small language model on rented GPU time | [`jobs/lambda/`](jobs/README.md), `python/oal/qwen` | Built, not run. CPU dry run and a rehearsal against a local imitation of the provider only |
 | Client for hosted reference models | `python/oal/hosted` | Built, not run. No paid API has been called |
@@ -60,7 +60,7 @@ Everything here runs on a CPU. No GPU, model download, credential or network ser
 
 - Rust 1.85 or newer, with Cargo (the workspace's `rust-version`).
 - For the Python side and the full gate: Python 3.12 to 3.14 and [uv](https://docs.astral.sh/uv/). The native module `oal_engine` is built from `crates/oal-py` with maturin, which uv installs. [python/README.md](python/README.md) has the details.
-- Optional: Node.js and Chromium. The viewer's tests use them and say so when they are skipped.
+- Optional: Node.js and Chromium. The viewer's tests need them. Without them those tests pass without exercising the viewer, and the gate prints a note saying so.
 
 **Build the command line.** Cargo fetches the locked dependencies on first use.
 
@@ -100,7 +100,7 @@ cargo run --locked --release -p oal-cli --bin oal -- trace bundle runs/job42-lat
 
 *The bundled sample at 1:02, from ground's side. A simulated run of the 24-job fixture.*
 
-**Run the gate.** One script formats, lints and tests the Rust workspace, builds the native module, then lints and tests the Python packages.
+**Run the gate.** One script checks formatting, lints and tests the Rust workspace, builds the command line and the native module, then lints and tests the Python packages.
 
 ```sh
 (cd python && uv sync --all-extras)
@@ -138,7 +138,7 @@ Three of the commands need a note:
 - **The information boundary.** A policy receives one local record and returns one choice. The record is built only from what that node was provisioned with, sensed, did, and actually received. The policy crate depends on the contract crate alone, so it cannot name the engine's world state. Tests change hidden truth elsewhere in the world and require the node's records to stay byte-identical until a message could have carried the news.
 - **Accounting.** One credit per job, when ground receives a valid result by the deadline. Every finished result is accounted for at every step: at ground, held, in flight, or dropped with a logged reason.
 - **Pre-registration.** Scenario families, seeds, contrasts, intervals and decision rules were fixed in the protocol before any scored run. Departures go in its deviation log with the reason, and are never edited into the sections above it.
-- **Labels.** Every number is *measured* (time, memory and throughput of the machine that ran it), *simulated* (engine episodes under declared synthetic scenarios), *illustrative* (arithmetic fixtures and planning figures) or carries *pilot* status. The report builder refuses rows from the mock environment used in software tests.
+- **Labels.** Every number is *measured* (time, memory and throughput of the machine that ran it), *simulated* (engine episodes under declared synthetic scenarios), *illustrative* (arithmetic fixtures and planning figures) or carries *pilot* status. The program's report builder (`run_all.sh`, `python/oal/program/report.py`) refuses rows from the mock environment used in software tests.
 - **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds only. The held-out namespaces are reserved for one run each from a frozen commit.
 
 ## Repository map
@@ -162,7 +162,7 @@ Three of the commands need a note:
 - **Experiment C is not in this tree.** Experiment F's corpus has no judgment stratum until C's scenario family and its age-tuned rule exist.
 - **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
 - **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
-- **Nothing has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. The one GPU measurement in the repository is the optional CUDA path of the standalone visibility probe, a geometry benchmark.
+- **No model has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. Two standalone tools have used a local GPU: the optional CUDA path of the visibility probe, which is a geometry benchmark, and the replay film's renderer, which draws an illustration. Neither is part of the engine or the experiment program.
 - **Scale.** The largest world run through the engine is a 96-satellite shell with its ground stations. Geometry-only contact screening, the hardware sampler and the visibility probe have been measured on larger populations, each as a separate component check. No fleet-scale mission has been run, and nothing here supports a claim about a million spacecraft.
 - **Physics is deliberately simple and synthetic.** Circular orbits with secular J2 drift, a mean Sun, a cylindrical shadow, one first-order heat store per node, scripted or geometric contacts. Hardware parameters, outages and workloads are declared assumptions. No orbit, link, thermal or power model has been validated against an independent reference or flight data. Results cannot establish real outage frequencies, flight reliability or onboard model feasibility.
 - **A known engine gap.** A ground forecast cannot yet describe a return path through a relay; one conformance test is ignored for it and the affected scenario family works around it.

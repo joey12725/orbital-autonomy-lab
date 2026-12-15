@@ -12,7 +12,7 @@ Measure three effects independently. Increase the population at fixed fidelity a
 
 At each size, record which of the six subsystems were exercised, the precision used, the number of detailed agents and the time simulated. A hardware sample, a visibility query and an autonomous mission have different denominators.
 
-## What this desktop has done
+## What has been measured on one desktop
 
 The [standalone Rust and CUDA probe](../experiments/visibility/README.md) classified station visibility at 64 instants in three regular circular shells. In the largest synthetic case, 1,000 planes × 1,000 slots, the serial scan, parallel scan and compact intervals agreed, including the CUDA implementations. The [trial data](../experiments/visibility/samples.csv) separate common preparation, GPU-resident timing and transfers back to the host. The CPU can solve this screening problem by itself. An alternative GPU path is worthwhile when it returns intervals that the next step can consume directly.
 

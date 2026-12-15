@@ -1,4 +1,4 @@
-//! Hand-computable acceptance tests for the geometric contact source (build brief, Section 9).
+//! Hand-computable acceptance tests for the geometric contact source.
 //!
 //! Constants: R = 6378.137 km, a = 6938.137 km, Kepler period 5751.4227 s, edge grid
 //! q = 512 µs at a 1000 µs tolerance. Geometry tests assert each edge within q of the closed

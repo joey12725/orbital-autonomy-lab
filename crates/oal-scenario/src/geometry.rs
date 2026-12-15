@@ -148,7 +148,7 @@ pub struct NodeOverride {
     pub buffer_slots: Option<u8>,
 }
 
-/// The embedded split incident (Section 5 of the build brief).
+/// The embedded split incident.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IncidentSpec {
     pub island: Vec<String>,

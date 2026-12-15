@@ -9,7 +9,7 @@
 //!   and outcomes equal (E1 to E3).
 //! - G15 forks the parent inside the return window and requires the same digest.
 //!
-//! Expected on-time counts are hand calculations from the build brief (labelled H there) and
+//! Expected on-time counts are hand calculations (labelled H) and
 //! simulated here: greedy pull at W = 6 and 30 gives 6 and 24, local-only at W = 6 gives 6.
 
 use oal_conformance::embed::{
@@ -451,7 +451,7 @@ fn g12_shell24_roles_alone_equal_the_quarantined_parent() {
     );
 }
 
-/// The alone run's shape (V for the topology in the build brief): 7 roles, 16 closed stubs,
+/// The alone run's shape (V for this topology): 7 roles, 16 closed stubs,
 /// 3 stations; 22 inter-satellite links of which 5 hold a window; 7 ground links, all with G2.
 #[test]
 fn g12a_shell96_alone_run_has_the_hand_checked_shape() {
