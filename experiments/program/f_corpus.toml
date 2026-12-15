@@ -165,12 +165,14 @@ families = [{ file = "scenarios/families/prereg-a/prereg-a3.toml", name = "prere
 regimes = "mix"
 focal_rule = "rstar"
 
-# Experiment C's controlled stale-advertisement scenario. Available the moment its family files
-# match the glob and R*_age's frozen file exists. One decision per parent: the common focal
-# decision (the `ordinal`-th eligible decision of the focal role whose trigger is not listed),
-# decided by R*_age in behaviour and as r; R* everywhere else. The §4 judgment mixture is the
-# family file's own regime probabilities. The focal definition is provisional until C's
-# family states its own.
+# Experiment C's controlled stale-advertisement scenario (scenarios/families/prereg-c-judgment.toml,
+# built by its own generator; manifests come from `oal-judgment manifest`). Available the moment
+# its family files match the glob and R*_age's frozen file exists. One decision per parent:
+# Experiment C's focal decision, as `oal-judgment` defines it: the holder of job `job` (role
+# `role`) deciding on that job at its release (`trigger`). It is decided by R*_age in behaviour
+# and as r; R* decides everywhere else. A parent's regime is one of the eight matched cells,
+# drawn with the section 4 weights (0.225 accurate fresh, 0.025 inaccurate fresh, 0.125 stale):
+# the protocol's judgment mixture.
 [[strata]]
 name = "judgment"
 kind = "ordinary"
@@ -178,7 +180,7 @@ description = "Controlled stale-advertisement judgment scenario of Experiment C,
 families_glob = "scenarios/families/prereg-c*.toml"
 regimes = "family"
 focal_rule = "rstar_age"
-focal = { role = "E", ordinal = 0, exclude_triggers = ["advert"] }
+focal = { role = "E", job = 1, trigger = "release" }
 
 # Held-out hardware: the A3 design on an unseen hardware type (experiments/fleet/holdout.toml)
 # with tighter cooling and headroom, island and far asset ids 1000-1999, disjoint from every

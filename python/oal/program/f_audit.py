@@ -698,7 +698,7 @@ def _replay_to(task: dict, manifest: str, barriers: list[int]):
         asset_role,
         tuple(task["decision_roles"]),
         task["min_feasible_actions"],
-        task.get("focal"),
+        F.resolve_focal(task.get("focal"), manifest),
     )
     override = {(n, s): r for _, n, s, r, *_ in eligible}
     want = set(barriers)
