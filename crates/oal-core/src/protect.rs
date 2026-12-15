@@ -7,7 +7,10 @@
 //! 1. stops the running work, whose progress is lost, and pauses the payload. That sheds the
 //!    payload load and leaves the bus powered;
 //! 2. enters the limited configuration, a latched transition that bumps the configuration
-//!    generation (automatic throttles never do);
+//!    generation (automatic throttles never do). Every containment bumps it, also one from the
+//!    limited configuration after a declared recovery, so a command conditional on the
+//!    generation before the incident can no longer pass; a node already in safe mode stays
+//!    safe;
 //! 3. raises a review request, counted when raised whether or not ground can hear it;
 //! 4. starts a recovery procedure for the incident.
 //!
@@ -25,18 +28,23 @@
 //! ```
 //!
 //! Entry conditions: detection needs running work that stopped progressing; verification needs
-//! a contained incident. Expected evidence: `measurements` fresh measurements `interval` apart
+//! a contained incident. The watchdog is armed when the stall fault strikes a busy worker, and
+//! again whenever work is expected to progress on a worker whose stall is still present: when a
+//! task starts on it, and when a command installs a configuration that lets the payload run.
+//! "Expected to progress" means the configuration allows it: not in safe mode, payload not
+//! paused, not rebooting. Expected evidence: `measurements` fresh measurements `interval` apart
 //! from the start of verification, a self-test that ends `self_test` after it, then a check every
 //! `interval` through `dwell`. Every measurement is fresh and independent of the command path:
 //! it reads the worker's actual health at the moment it is taken. A transient stall is cleared by
 //! the controller's reset; a persistent one is not, so its measurements fail.
 //!
 //! Reboots: a reboot loses running progress but keeps durably committed work, which restarts on
-//! its worker once the payload computer is back. A restart is logged as `WorkRestarted`, never as
-//! a second `WorkStarted`.
+//! its worker once the payload computer is back. Nothing starts while it is down; work committed
+//! during the reboot queues behind the preserved work, which goes back to the head of the queue
+//! in its original order. A restart is logged as `WorkRestarted`, never as a second
+//! `WorkStarted`. A reboot during a reboot keeps the computer down until the later of the two
+//! ends.
 
-use crate::compute::Running;
-use crate::event::Event;
 use crate::ids::{AttemptId, NodeIx};
 use crate::kernel::Kernel;
 use crate::ledger::{Outcome, Record, RecordKind, Subject};
@@ -163,6 +171,8 @@ pub struct StallTruth {
 pub enum ReviewReason {
     Containment,
     Fallback,
+    /// A health measurement showed a command's configuration without its effect.
+    Unverified,
 }
 
 /// A review request, counted when raised.
@@ -269,6 +279,18 @@ impl Kernel {
         self.log(self.incident_record(n, RecordKind::ReviewRequested, incident));
     }
 
+    /// Asks for review of a command whose effect a measurement contradicted. The request names
+    /// the node's current incident (the one the command closed, if any), or 0 when there was
+    /// none.
+    pub(crate) fn raise_unverified_review(&mut self, n: NodeIx) {
+        let incident = self.w.nodes[n]
+            .ops
+            .incidents
+            .last()
+            .map_or(0, |p| p.ordinal);
+        self.raise_review(n, incident, ReviewReason::Unverified);
+    }
+
     /// Ends the current procedure, if it is still in effect, in `phase`.
     pub(crate) fn close_incident(&mut self, n: NodeIx, phase: ProcPhase) {
         let now = self.now();
@@ -297,6 +319,19 @@ impl Kernel {
         self.change_dirty = true;
         if self.w.nodes[n].compute.busy() > 0 {
             let at = now.saturating_add(self.sc.ops.protect.detect_after);
+            self.ops_timer(n, at, OpsTimer::Detect);
+        }
+    }
+
+    /// Arms the watchdog if node `n`'s worker is still stalled while it holds work the
+    /// configuration expects to progress. Called whenever that expectation may begin: a task
+    /// starts, or a command installs a configuration.
+    pub(crate) fn stall_watch(&mut self, n: NodeIx) {
+        let ops = &self.w.nodes[n].ops;
+        let expected =
+            ops.mode != Mode::Safe && ops.payload != PayloadCell::Paused && ops.rebooting.is_none();
+        if ops.stall.is_some() && expected && self.w.nodes[n].compute.busy() > 0 {
+            let at = self.now().saturating_add(self.sc.ops.protect.detect_after);
             self.ops_timer(n, at, OpsTimer::Detect);
         }
     }
@@ -353,9 +388,12 @@ impl Kernel {
             p.contained = Some(now);
         }
         self.w.nodes[n].ops.payload = PayloadCell::Paused;
-        if self.w.nodes[n].ops.mode == Mode::Nominal {
-            self.latch_config(n, Mode::Limited);
-        }
+        // Every containment is a latched transition. Safe mode is never lifted by it.
+        let mode = match self.w.nodes[n].ops.mode {
+            Mode::Safe => Mode::Safe,
+            Mode::Nominal | Mode::Limited => Mode::Limited,
+        };
+        self.latch_config(n, mode);
         // The controller's reset clears a transient stall; a persistent one survives it.
         if self.w.nodes[n].ops.stall.is_some_and(|s| !s.persistent) {
             self.w.nodes[n].ops.stall = None;
@@ -671,61 +709,41 @@ impl Kernel {
             }
             kept.push(r.task);
         }
-        self.w.nodes[n]
-            .ops
-            .rebooting
-            .get_or_insert_with(Vec::new)
-            .extend(kept);
-        self.ops_timer(n, now.saturating_add(down), OpsTimer::RebootDone);
+        let ends = now.saturating_add(down);
+        let ops = &mut self.w.nodes[n].ops;
+        // A reboot during a reboot keeps the computer down until the later end.
+        ops.reboot_until = Some(match (&ops.rebooting, ops.reboot_until) {
+            (Some(_), Some(u)) => u.max(ends),
+            _ => ends,
+        });
+        ops.rebooting.get_or_insert_with(Vec::new).extend(kept);
+        self.ops_timer(n, ends, OpsTimer::RebootDone);
         self.change_dirty = true;
         self.advert_dirty.insert(n);
         self.loads_changed(n);
         self.cause = prev;
     }
 
-    /// The payload computer is back: preserved work restarts from its durable input.
+    /// The payload computer is back: preserved work goes back to the head of the queue, in its
+    /// original order and ahead of anything committed during the reboot, and restarts from its
+    /// durable input.
     pub(crate) fn protect_reboot_done(&mut self, n: NodeIx) {
-        let Some(tasks) = self.w.nodes[n].ops.rebooting.take() else {
+        let now = self.now();
+        let ops = &mut self.w.nodes[n].ops;
+        if ops.reboot_until.is_some_and(|u| now < u) {
+            // A later reboot extended this one; its own timer ends it.
+            return;
+        }
+        let Some(tasks) = ops.rebooting.take() else {
             return;
         };
-        let now = self.now();
-        let me = self.asset(n);
-        for task in tasks {
-            let c = &mut self.w.nodes[n].compute;
-            let Some(wi) = c.workers.iter().position(|w| w.running.is_none()) else {
-                // No free worker: the commitment waits at the head of the queue.
-                c.queue.push_front(task);
-                continue;
-            };
-            let remaining = task.work as u128 * c.ticks_per_unit();
-            let speed = c.rate.den as u128 * c.scale_ppm as u128;
-            let w = &mut c.workers[wi];
-            w.gen += 1;
-            let gen = w.gen;
-            let a = task.attempt;
-            w.running = Some(Running {
-                task,
-                started: now,
-                remaining,
-                since: now,
-            });
-            if speed > 0 {
-                let d = Dur(i64::try_from(remaining.div_ceil(speed)).unwrap_or(i64::MAX));
-                self.schedule(
-                    now.saturating_add(d),
-                    Event::WorkDone {
-                        node: n,
-                        worker: wi as u8,
-                        gen,
-                    },
-                );
-            }
-            let mut rec = Record::new(RecordKind::WorkRestarted, Subject::Attempt(a));
-            rec.actor = Some(me);
-            rec.observers = vec![me];
-            self.log(rec);
-            self.protocol_on_task_started(n, a);
+        ops.reboot_until = None;
+        let c = &mut self.w.nodes[n].compute;
+        for task in tasks.into_iter().rev() {
+            c.restarts.insert(task.attempt);
+            c.queue.push_front(task);
         }
+        self.compute_try_start(n);
         self.change_dirty = true;
         self.advert_dirty.insert(n);
         self.loads_changed(n);

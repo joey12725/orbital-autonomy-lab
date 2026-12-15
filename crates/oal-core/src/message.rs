@@ -82,6 +82,15 @@ pub struct JobMsg {
     pub model_version: u32,
 }
 
+/// Which custody a receipt acknowledges: part of a receipt's semantic identity, so an input
+/// receipt and a result-custody receipt for the same attempt are different messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustodyKind {
+    Input,
+    Result,
+}
+
 /// What a custody receipt acknowledges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +101,15 @@ pub enum Custody {
     /// result, from the sender's transfer with this sender-local number. A receipt for an
     /// older transfer releases nothing.
     Result(AttemptId, u32),
+}
+
+impl Custody {
+    pub fn kind(&self) -> CustodyKind {
+        match self {
+            Custody::Input(_) => CustodyKind::Input,
+            Custody::Result(..) => CustodyKind::Result,
+        }
+    }
 }
 
 /// A worker's answer to a status query.
@@ -214,6 +232,14 @@ impl Payload {
         }
     }
 
+    /// For a receipt, the custody it acknowledges.
+    pub fn custody_kind(&self) -> Option<CustodyKind> {
+        match self {
+            Payload::Receipt { custody, .. } => Some(custody.kind()),
+            _ => None,
+        }
+    }
+
     /// The job the message concerns, if any.
     pub fn job(&self) -> Option<JobId> {
         self.attempt().map(|a| a.job)
@@ -243,6 +269,12 @@ pub struct Message {
     pub progress: u64,
     /// Semantic identity, used for injection lookups and the ledger.
     pub ident: MsgIdent,
+    /// For a receipt, its occurrence among the receipts of the same custody kind for the same
+    /// job from this sender to this recipient, whatever their attempts, counted from 0. An
+    /// injection that names a custody kind draws its coin by this occurrence. Counted only for
+    /// senders that some injection names, like `ident.nth`.
+    #[serde(default)]
+    pub nth_any_attempt: u32,
     /// Ledger sequence of the record that queued the message.
     pub cause: Option<u64>,
 }

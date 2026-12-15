@@ -7,23 +7,33 @@
 //! - **Delivery**: per job, when a result was first staged at a node holding a ground contact
 //!   and when ground credited it.
 //! - **Recovery**: per incident, fault to containment and fault to verification; degraded
-//!   minutes (payload not serving at full configuration); false recoveries; missed detections
-//!   (a stall fault the controller never detected); censored non-recoveries (still open at the
-//!   end); bus availability kept apart from payload availability.
-//! - **Operator demand**: review requests per 1000 satellite-hours, requests whose incident
-//!   record never reached ground, and the time from detection to the first report ground held.
+//!   minutes (payload not serving at full configuration); false recoveries; missed detections;
+//!   censored non-recoveries (still open at the end); bus availability kept apart from payload
+//!   availability, which counts incident downtime and reboot downtime (from the ledger's
+//!   `NodeRebooted` records) once each where they overlap.
+//! - **Missed detections** count stall exposures the controller never detected. A stall fault
+//!   is an exposure. So is work black-holed on a worker whose stall is still present after an
+//!   earlier detection: a task that starts on it, or running work a command lets run again,
+//!   while the configuration expects progress (not safe mode, payload not paused). A
+//!   `StallDetected` on the node closes the open exposure; the controller's reset clears a
+//!   transient stall, a persistent one stays. An exposure still open at the end, or replaced by
+//!   a new stall fault, is missed.
+//! - **Operator demand**: distinct incidents that request review per 1000 satellite-hours
+//!   (several requests for one incident count once; the raw request count is its own field),
+//!   requests whose incident record never reached ground, and the time from detection to the
+//!   first report ground held.
 //! - **Reconciliation**: time from contact start until every item ground knew of was terminal,
 //!   items left unresolved, duplicate compute, and stale actions rejected.
 //! - **Cost**: worker-minutes per attempt, retransmissions, extra copies and policy decisions.
 
-use oal_contract::{AssetId, Dur, Time};
+use oal_contract::{AssetId, Dur, Mode, Time};
 use oal_core::command::RejectReason;
 use oal_core::message::MsgKind;
 use oal_core::operator::Accounting;
-use oal_core::protect::{PayloadCell, ProcPhase};
+use oal_core::protect::ProcPhase;
 use oal_core::{AttemptId, Engine, FaultEffect, JobId, NodeKind, Outcome, RecordKind, Subject};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn secs(d: Dur) -> f64 {
     d.0 as f64 / 1e6
@@ -65,8 +75,11 @@ pub struct Recovery {
     /// Minutes, summed over nodes, that the payload spent paused, limited or in fallback.
     pub degraded_min: f64,
     pub false_recoveries: usize,
-    /// Stall faults the protective controller never detected.
+    /// Stall exposures the protective controller never detected: stall faults, and work
+    /// black-holed on a worker whose stall was still present after an earlier detection.
     pub missed_detections: usize,
+    /// Tasks started on a stalled worker while the configuration expected progress.
+    pub stalled_work_starts: usize,
     /// Incidents still open, not recovered, at the end of the episode.
     pub censored_non_recoveries: usize,
     /// Share of satellite time with the bus powered. The controller never sheds the bus.
@@ -78,7 +91,11 @@ pub struct Recovery {
 /// Operator demand.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperatorDemand {
+    /// Review requests raised, each counted.
     pub review_requests: usize,
+    /// Distinct incidents (node and incident ordinal) that requested review.
+    pub review_incidents: usize,
+    /// Distinct incidents that requested review, per 1000 satellite-hours.
     pub reviews_per_1000_sat_hours: f64,
     /// Requests whose incident record never reached a ground station.
     pub unresolved_requests: usize,
@@ -204,16 +221,18 @@ fn recovery(e: &Engine, stall_faults: &[(usize, AssetId)]) -> Recovery {
     let mut degraded = Dur::ZERO;
     let mut false_recoveries = 0;
     let mut censored = 0;
-    let mut detected_faults = 0;
     let compute: Vec<AssetId> = sc
         .nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Compute)
         .map(|n| n.asset)
         .collect();
+    let exposures = stall_exposures(e, &compute);
     let mut payload_down = Dur::ZERO;
     for &node in &compute {
         let Some(ops) = e.ops_of(node) else { continue };
+        // Intervals with the payload unable to serve: incidents, then reboots.
+        let mut down: Vec<(Time, Time)> = Vec::new();
         for p in &ops.incidents {
             // The latest stall fault at or before detection is this incident's fault.
             let fault = fault_at
@@ -221,9 +240,6 @@ fn recovery(e: &Engine, stall_faults: &[(usize, AssetId)]) -> Recovery {
                 .filter(|(n, t)| *n == node && *t <= p.detected)
                 .map(|(_, t)| *t)
                 .max();
-            if fault.is_some() {
-                detected_faults += 1;
-            }
             let from = |t: Option<Time>| fault.zip(t).map(|(f, t)| secs(t.saturating_since(f)));
             incidents.push(IncidentTimes {
                 node,
@@ -246,14 +262,20 @@ fn recovery(e: &Engine, stall_faults: &[(usize, AssetId)]) -> Recovery {
             degraded = degraded.saturating_add(stop.saturating_since(p.detected));
             // The payload cannot serve from detection until limited service is recovered.
             let serving_from = p.recovered.unwrap_or(stop).min(stop);
-            payload_down = payload_down.saturating_add(serving_from.saturating_since(p.detected));
+            down.push((p.detected, serving_from));
             false_recoveries += p.false_recovery as usize;
             censored += (p.phase.is_open() && p.recovered.is_none()) as usize;
         }
-        // A payload still paused with no incident (a reboot in progress) counts as down too.
-        if ops.incidents.is_empty() && ops.payload == PayloadCell::Paused {
-            payload_down = payload_down.saturating_add(end.saturating_since(Time::ZERO));
+        // A reboot keeps the payload computer down for its stated time, cut at the end.
+        for r in e.ledger().of_kind(RecordKind::NodeRebooted) {
+            if r.actor == Some(node) {
+                let until = r
+                    .time
+                    .saturating_add(Dur(i64::try_from(r.bytes).unwrap_or(i64::MAX)));
+                down.push((r.time, until.min(end)));
+            }
         }
+        payload_down = payload_down.saturating_add(union_length(down));
     }
     let node_time = |n: usize| secs(end.saturating_since(Time::ZERO)) * n as f64;
     let sats = sc
@@ -266,7 +288,8 @@ fn recovery(e: &Engine, stall_faults: &[(usize, AssetId)]) -> Recovery {
         incidents,
         degraded_min: mins(degraded),
         false_recoveries,
-        missed_detections: fault_at.len().saturating_sub(detected_faults),
+        missed_detections: exposures.missed,
+        stalled_work_starts: exposures.stalled_starts,
         censored_non_recoveries: censored,
         bus_availability: if sats == 0 { 0.0 } else { 1.0 },
         payload_availability: if compute_time > 0.0 {
@@ -275,6 +298,122 @@ fn recovery(e: &Engine, stall_faults: &[(usize, AssetId)]) -> Recovery {
             0.0
         },
     }
+}
+
+/// Total length of a set of intervals `[from, to)`, overlaps counted once.
+fn union_length(mut v: Vec<(Time, Time)>) -> Dur {
+    v.retain(|(a, b)| b > a);
+    v.sort();
+    let mut total = Dur::ZERO;
+    let mut cur: Option<(Time, Time)> = None;
+    for (a, b) in v {
+        match cur {
+            Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+            Some((ca, cb)) => {
+                total = total.saturating_add(cb.saturating_since(ca));
+                cur = Some((a, b));
+            }
+            None => cur = Some((a, b)),
+        }
+    }
+    if let Some((ca, cb)) = cur {
+        total = total.saturating_add(cb.saturating_since(ca));
+    }
+    total
+}
+
+/// Stall exposures and their detection, replayed from the ledger.
+struct Exposures {
+    missed: usize,
+    stalled_starts: usize,
+}
+
+/// One compute node's state as the replay of its records sees it.
+#[derive(Default)]
+struct NodeWatch {
+    /// A stall is present; `persistent` survives the controller's reset.
+    stalled: bool,
+    persistent: bool,
+    /// An exposure is waiting for detection.
+    open: bool,
+    /// The payload cell is paused (an open incident or a fallback).
+    paused: bool,
+    safe: bool,
+    running: BTreeSet<AttemptId>,
+}
+
+impl NodeWatch {
+    fn expects_progress(&self) -> bool {
+        !self.paused && !self.safe
+    }
+}
+
+fn stall_exposures(e: &Engine, compute: &[AssetId]) -> Exposures {
+    let sc = e.scenario();
+    let mut nodes: BTreeMap<AssetId, NodeWatch> =
+        compute.iter().map(|a| (*a, NodeWatch::default())).collect();
+    let mut out = Exposures {
+        missed: 0,
+        stalled_starts: 0,
+    };
+    for r in e.ledger().records() {
+        let Some(w) = r.actor.and_then(|a| nodes.get_mut(&a)) else {
+            continue;
+        };
+        match (r.kind, r.subject) {
+            (RecordKind::FaultApplied, Subject::Fault { index }) => {
+                match sc.private.faults.get(index as usize).map(|f| &f.effect) {
+                    Some(&FaultEffect::Stall { persistent }) => {
+                        // A new stall replaces the old one; an undetected exposure is missed.
+                        out.missed += w.open as usize;
+                        w.stalled = true;
+                        w.persistent = persistent;
+                        w.open = true;
+                    }
+                    Some(&FaultEffect::Mode { mode, .. }) => w.safe = mode == Mode::Safe,
+                    _ => {}
+                }
+            }
+            (RecordKind::StallDetected, _) => {
+                w.open = false;
+                w.paused = true;
+                if !w.persistent {
+                    w.stalled = false;
+                }
+            }
+            (RecordKind::ProcedureChanged, _) => match r.outcome {
+                Outcome::Phase(ProcPhase::FellBack) => {
+                    w.paused = true;
+                    w.safe = true;
+                }
+                Outcome::Phase(ProcPhase::Recovered | ProcPhase::Restored) => w.paused = false,
+                Outcome::Phase(_) => w.paused = true,
+                _ => {}
+            },
+            (RecordKind::CommandCompleted, _) => {
+                // Every command action (full load, limited) installs a configuration that lets
+                // the payload run: work already on a stalled worker is black-holed from here.
+                w.paused = false;
+                w.safe = false;
+                if w.stalled && !w.open && !w.running.is_empty() {
+                    w.open = true;
+                }
+            }
+            (RecordKind::WorkStarted | RecordKind::WorkRestarted, Subject::Attempt(a)) => {
+                w.running.insert(a);
+                if w.stalled && w.expects_progress() {
+                    out.stalled_starts += 1;
+                    w.open = true;
+                }
+            }
+            (RecordKind::WorkFinished | RecordKind::AttemptAborted, Subject::Attempt(a)) => {
+                w.running.remove(&a);
+            }
+            _ => {}
+        }
+    }
+    out.missed += nodes.values().filter(|w| w.open).count();
+    out
 }
 
 fn operator(e: &Engine) -> OperatorDemand {
@@ -297,12 +436,14 @@ fn operator(e: &Engine) -> OperatorDemand {
         .filter_map(|s| e.operator_book(*s))
         .collect();
     let mut reviews = 0;
+    let mut review_incidents: BTreeSet<(AssetId, u32)> = BTreeSet::new();
     let mut unresolved = 0;
     let mut first_report = Vec::new();
     for &node in &sats {
         let Some(ops) = e.ops_of(node) else { continue };
         for r in &ops.reviews {
             reviews += 1;
+            review_incidents.insert((node, r.incident));
             let accounted = books.iter().any(|b| {
                 b.incidents
                     .get(&(node, r.incident))
@@ -322,8 +463,9 @@ fn operator(e: &Engine) -> OperatorDemand {
     let sat_hours = secs(end.saturating_since(Time::ZERO)) / 3600.0 * sats.len() as f64;
     OperatorDemand {
         review_requests: reviews,
+        review_incidents: review_incidents.len(),
         reviews_per_1000_sat_hours: if sat_hours > 0.0 {
-            reviews as f64 * 1000.0 / sat_hours
+            review_incidents.len() as f64 * 1000.0 / sat_hours
         } else {
             0.0
         },

@@ -603,6 +603,59 @@ fn arm_results_do_not_depend_on_how_many_workers_run_them() {
     }
 }
 
+/// The lean arm ledger (`ArmLedger::Lean`, what the driver runs) keeps only the scored kinds
+/// and folds the returner's transmissions, yet every number of the arm, the digest and the
+/// record count included, is what the full ledger gives.
+#[test]
+fn lean_and_full_arms_score_identically() {
+    use oal_eval::mission::{run_arm_with, ArmLedger, SCORED_KINDS};
+    let cfg = small();
+    for seed in [1u64, 4] {
+        let parent = Parent::resolve(&cfg, seed).unwrap();
+        for a in arms(&cfg.mission.battery_factors) {
+            let ep = generate(&cfg, &parent, a).unwrap();
+            for rule in ["greedy_pull", "local_only"] {
+                let go = |ledger| {
+                    run_arm_with(&ep.scenario, &plan_of(&ep), seed, ledger, |_| {
+                        oal_policy::by_name(rule).unwrap()
+                    })
+                    .unwrap()
+                };
+                let (lean, le) = go(ArmLedger::Lean);
+                let (full, fe) = go(ArmLedger::Full);
+                let what = format!("seed {seed} {} {rule}", a.label());
+                assert_eq!(
+                    serde_json::to_string(&lean).unwrap(),
+                    serde_json::to_string(&full).unwrap(),
+                    "{what}"
+                );
+                assert_eq!(full.records, fe.ledger().len() as u64, "{what}");
+                assert_eq!(lean.records, full.records, "{what}");
+                assert!(
+                    le.ledger().len() < fe.ledger().len(),
+                    "{what}: nothing dropped"
+                );
+                let kept: BTreeSet<RecordKind> = SCORED_KINDS
+                    .into_iter()
+                    .chain(oal_core::KERNEL_KINDS)
+                    .collect();
+                assert!(
+                    le.ledger().records().iter().all(|r| kept.contains(&r.kind)),
+                    "{what}"
+                );
+                let full_scored: Vec<_> = fe
+                    .ledger()
+                    .records()
+                    .iter()
+                    .filter(|r| kept.contains(&r.kind))
+                    .cloned()
+                    .collect();
+                assert_eq!(le.ledger().records(), full_scored, "{what}");
+            }
+        }
+    }
+}
+
 // ----- kernel defects found by this study, fixed by the kernel fix wave ----------------------
 
 /// Island nodes used to keep routing results to outside neighbours for up to one advert

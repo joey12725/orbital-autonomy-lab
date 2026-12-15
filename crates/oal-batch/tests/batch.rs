@@ -304,7 +304,10 @@ fn snapshot_restore_replays_and_forks_leave_the_original_alone() {
     );
     assert_ne!(fork.digest, d0);
     let (a, b) = (g.engine(0).unwrap(), g.engine(1).unwrap());
-    assert_eq!(a.ledger().records()[..at], b.ledger().records()[..at]);
+    assert_eq!(
+        a.ledger().records().slice(..at),
+        b.ledger().records().slice(..at)
+    );
 }
 
 /// split24 with hidden, probabilistic delays on the island's adverts to E.
@@ -320,6 +323,7 @@ fn with_random_delays() -> Loaded {
                     job: None,
                     attempt: None,
                     nth,
+                    custody: None,
                 },
                 effect: InjectionEffect::Delay(Dur::secs(40)),
                 probability_ppm: 500_000,
@@ -361,8 +365,8 @@ fn reseeding_the_future_keys_only_later_draws() {
     for i in 1..salts.len() {
         let (a, b) = (f.engine(0).unwrap(), f.engine(i).unwrap());
         assert_eq!(
-            a.ledger().records()[..at],
-            b.ledger().records()[..at],
+            a.ledger().records().slice(..at),
+            b.ledger().records().slice(..at),
             "the past is untouched"
         );
     }
@@ -379,6 +383,46 @@ fn reseeding_the_future_keys_only_later_draws() {
     assert_eq!(after.self_job[..half * w], after.self_job[half * w..]);
     let c = after.candidates.len() / after.rows;
     assert_eq!(after.candidates[..half * c], after.candidates[half * c..]);
+}
+
+#[test]
+fn restoring_the_same_blob_again_is_the_same_as_parsing_it() {
+    let mut e = env(with_random_delays(), 2, Controlled::All, 1);
+    e.reset(&[3, 4]).unwrap();
+    e.step(&e.rule_choices(None).unwrap()).unwrap();
+    let (blob, other) = (e.snapshot(0).unwrap(), e.snapshot(1).unwrap());
+    // Slot 0 parses the blob; slot 1 reuses it and is then reseeded, which must not reach the
+    // reused engine; slot 2 reuses it again; slot 3 parses it again after another blob.
+    let mut f = env(with_random_delays(), 5, Controlled::All, 2);
+    f.reset(&[1; 5]).unwrap();
+    f.restore(0, &blob).unwrap();
+    f.restore(1, &blob).unwrap();
+    f.reseed_future(1, 5).unwrap();
+    f.restore(2, &blob).unwrap();
+    f.restore(4, &other).unwrap();
+    f.restore(3, &blob).unwrap();
+    let mut b = f.observe();
+    while b.rows > 0 {
+        b = f.step(&f.rule_choices(None).unwrap()).unwrap();
+    }
+    let mut out = f.outcomes();
+    out.sort_by_key(|o| o.episode);
+    let d: Vec<&str> = out.iter().map(|o| o.digest.as_str()).collect();
+    assert_eq!(d[0], d[2], "a reused parse continues as the parse");
+    assert_eq!(d[0], d[3], "a fresh parse continues the same way");
+    assert_ne!(d[0], d[1], "the reseed reached only its own slot");
+    let (a, c) = (f.engine(0).unwrap(), f.engine(2).unwrap());
+    assert_eq!(a.ledger().records(), c.ledger().records());
+    assert_eq!(a.stats(), c.stats());
+    // An engine restored from scratch, outside any batch, ends where the slots do.
+    let mut g = env(with_random_delays(), 1, Controlled::All, 1);
+    g.reset(&[9]).unwrap();
+    g.restore(0, &blob).unwrap();
+    let mut b = g.observe();
+    while b.rows > 0 {
+        b = g.step(&g.rule_choices(None).unwrap()).unwrap();
+    }
+    assert_eq!(g.outcomes()[0].digest, d[0]);
 }
 
 #[test]

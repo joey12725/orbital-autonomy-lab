@@ -616,6 +616,9 @@ struct InjectionBlock {
     attempt_ordinal: Option<u16>,
     #[serde(default)]
     nth: u32,
+    /// For a receipt: `input` or `result`, the custody it acknowledges. Named, it covers every
+    /// attempt and occurrence (see `oal_core::MsgIdent::custody`).
+    custody: Option<String>,
     effect: String,
     delay_s: Option<Secs>,
     probability_ppm: Option<u32>,
@@ -996,6 +999,12 @@ fn build(
                 ))
             }
         };
+        let custody = match i.custody.as_deref() {
+            None => None,
+            Some("input") => Some(oal_core::message::CustodyKind::Input),
+            Some("result") => Some(oal_core::message::CustodyKind::Result),
+            Some(x) => return Err(format!("injection custody `{x}` is not input or result")),
+        };
         private.injections.push(Injection {
             sender: role(&i.sender)?,
             ident: MsgIdent {
@@ -1004,6 +1013,7 @@ fn build(
                 job: i.job.map(JobId),
                 attempt,
                 nth: i.nth,
+                custody,
             },
             effect,
             probability_ppm: i.probability_ppm.unwrap_or(PPM),

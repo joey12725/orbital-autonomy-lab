@@ -10,8 +10,9 @@
 # seed registry (namespaces incident_dev and incident_eval of experiments/program/seeds.toml).
 #
 # Worker placement is held at the frozen strongest rule R* of experiments/program/frozen/
-# rstar.json (written by run_a.sh dev); the runner refuses to start without it, and records the
-# rule and the file's sha256 in the run manifest. Output goes to $OAL_RUNS/program/b/<split>/
+# rstar.json (written by run_a.sh dev). `oal gaps run --rstar` reads the full specification from
+# its `rstar` key itself, with no default; the runner refuses to start without the file, and
+# records the rule, the file and its sha256 in the run manifest. Output goes to $OAL_RUNS/program/b/<split>/
 # (default runs/, git-ignored): rows.jsonl, rows.jsonl.run.json, report/ and COMMIT.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
@@ -44,7 +45,7 @@ program_build
 program_freeze
 "$OAL_BIN" gaps run \
     --seeds "$seeds" \
-    --placement "$placement" \
+    --rstar "$PROGRAM_FROZEN" \
     --placement-source "$source" \
     --workers "$PROGRAM_WORKERS" \
     --out "$out/rows.jsonl" \

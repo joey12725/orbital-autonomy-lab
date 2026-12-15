@@ -84,7 +84,10 @@ fn a_fork_diverges_only_after_the_fork() {
     .unwrap();
     finish(&mut e, "greedy_pull");
     finish(&mut fork, "greedy_pull");
-    assert_eq!(e.ledger().records()[..at], fork.ledger().records()[..at]);
+    assert_eq!(
+        e.ledger().records().slice(..at),
+        fork.ledger().records().slice(..at)
+    );
     assert_ne!(e.digest(), fork.digest());
     assert!(fork.stats().abstained > 0);
 }
