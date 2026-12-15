@@ -69,14 +69,21 @@ class Replay:
 
     def add(self, items: dict[str, np.ndarray]) -> None:
         n = len(items["action"])
-        for i in range(0, n, self.capacity):
-            chunk = {k: v[i : i + self.capacity] for k, v in items.items()}
-            m = len(chunk["action"])
-            idx = (self.ptr + np.arange(m)) % self.capacity
-            for k, v in chunk.items():
-                self.data[k][idx] = v
-            self.ptr = int((self.ptr + m) % self.capacity)
-            self.size = int(min(self.size + m, self.capacity))
+        cap = self.capacity
+        for i in range(0, n, cap):
+            end = min(i + cap, n)
+            m = end - i
+            p = self.ptr
+            if p + m <= cap:
+                for k, v in items.items():
+                    self.data[k][p : p + m] = v[i:end]
+            else:
+                first = cap - p
+                for k, v in items.items():
+                    self.data[k][p:cap] = v[i : i + first]
+                    self.data[k][: m - first] = v[i + first : end]
+            self.ptr = (p + m) % cap
+            self.size = min(self.size + m, cap)
 
     def sample(self, rng: np.random.Generator, batch: int) -> dict[str, np.ndarray]:
         idx = rng.integers(0, self.size, batch)
@@ -98,16 +105,17 @@ class Replay:
 def nstep_items(tr: Transitions, n: int, gamma: float) -> dict[str, np.ndarray]:
     g, boot, disc = nstep_targets(tr, n, gamma, extend_past_no_choice=True)
     keep = tr.applied >= 0
-    has = boot >= 0
-    safe = np.where(has, boot, 0)
+    boot_k = boot[keep]
+    has_k = boot_k >= 0
+    safe_k = np.where(has_k, boot_k, 0)
     items = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
     for k in OBS_FIELDS:
-        b = getattr(tr, "next_" + k)[safe].copy()
-        b[~has] = 0
-        items["boot_" + k] = b[keep]
+        b = getattr(tr, "next_" + k)[safe_k].copy()
+        b[~has_k] = 0
+        items["boot_" + k] = b
     items["action"] = tr.applied[keep].astype(np.int64)
     items["ret"] = g[keep].astype(np.float32)
-    items["disc"] = np.where(has, disc, 0.0)[keep].astype(np.float32)
+    items["disc"] = np.where(has_k, disc[keep], 0.0).astype(np.float32)
     return items
 
 
@@ -124,7 +132,7 @@ def double_dqn_target(online, target, boot: dict[str, torch.Tensor], ret, disc) 
     a_next = masked_argmax(q_next_online, boot["valid"])
     q_next_target, _ = target.forward_obs(boot)
     q_next = q_next_target.gather(1, a_next.clamp(min=0)[:, None]).squeeze(1)
-    q_next = torch.where(a_next >= 0, q_next, torch.zeros_like(q_next))
+    q_next = torch.where(a_next >= 0, q_next, 0.0)
     return ret + disc * q_next
 
 
@@ -143,12 +151,16 @@ class DDQNTrainer(Trainer):
         frac = min(1.0, self.transitions / max(1, c.eps_decay_transitions))
         return c.eps_start + frac * (c.eps_end - c.eps_start)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, batch):
         eps = self.epsilon()
-        obs = to_tensors(batch.obs())
-        q, _ = self.net.forward_obs(obs)
-        greedy = masked_argmax(q, obs["valid"]).numpy()
+        sj = torch.from_numpy(batch.self_job)
+        pr = torch.from_numpy(batch.peers)
+        hi = torch.from_numpy(batch.history)
+        ca = torch.from_numpy(batch.candidates)
+        valid = torch.from_numpy(batch.valid)
+        q, _ = self.net(sj, pr, hi, ca)
+        greedy = masked_argmax(q, valid).numpy()
         explore = self.rng.random(len(batch)) < eps
         out = greedy.astype(np.int16)
         for i in np.flatnonzero(explore):
@@ -169,7 +181,7 @@ class DDQNTrainer(Trainer):
         q_a = q.gather(1, action[:, None]).squeeze(1)
         y = double_dqn_target(self.net, self.target, boot, ret, disc)
         loss = F.huber_loss(q_a, y, delta=c.huber_delta)
-        self.opt.zero_grad()
+        self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.net.parameters(), c.max_grad_norm)
         self.opt.step()

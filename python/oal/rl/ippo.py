@@ -115,15 +115,19 @@ class IPPOTrainer(Trainer):
     algo = "ippo"
     config_cls = IPPOConfig
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, batch):
-        obs = to_tensors(batch.obs())
-        scores, value = self.net.forward_obs(obs)
-        logp = masked_log_softmax(scores, obs["valid"])
+        sj = torch.from_numpy(batch.self_job)
+        pr = torch.from_numpy(batch.peers)
+        hi = torch.from_numpy(batch.history)
+        ca = torch.from_numpy(batch.candidates)
+        valid = torch.from_numpy(batch.valid)
+        scores, value = self.net(sj, pr, hi, ca)
+        logp = masked_log_softmax(scores, valid)
         choice = sample_rows(logp.exp().double().numpy(), batch.valid, self.rng)
         idx = torch.from_numpy(np.maximum(choice, 0).astype(np.int64))
-        lp = logp.gather(1, idx[:, None]).squeeze(1).numpy().astype(np.float32)
-        return choice, {"logp": lp, "value": value.numpy().astype(np.float32)}
+        lp = logp.gather(1, idx[:, None]).squeeze(1).numpy()
+        return choice, {"logp": lp, "value": value.numpy()}
 
     def iteration(self) -> dict[str, Any]:
         c = self.config
@@ -136,29 +140,39 @@ class IPPOTrainer(Trainer):
         adv = applied_advantages(
             ret, old_v, tr.applied[keep] == tr.proposed[keep], c.normalize_advantage
         )
-        obs_all = {k: getattr(tr, k)[keep] for k in OBS_FIELDS}
-        act_all = tr.proposed[keep].astype(np.int64)
+        obs_t = to_tensors({k: getattr(tr, k)[keep] for k in OBS_FIELDS})
+        act_t = torch.from_numpy(tr.proposed[keep].astype(np.int64))
+        old_logp_t = torch.from_numpy(np.ascontiguousarray(old_logp, dtype=np.float32))
+        adv_t = torch.from_numpy(np.ascontiguousarray(adv, dtype=np.float32))
+        ret_t = torch.from_numpy(np.ascontiguousarray(ret, dtype=np.float32))
+        sj_t, pr_t, hi_t, ca_t, va_t = (
+            obs_t["self_job"],
+            obs_t["peers"],
+            obs_t["history"],
+            obs_t["candidates"],
+            obs_t["valid"],
+        )
         n = int(keep.sum())
         stats = {"policy_loss": [], "value_loss": [], "entropy": [], "clip_frac": []}
         for _ in range(c.epochs):
             perm = self.rng.permutation(n)
+            perm_t = torch.from_numpy(perm)
             for s in range(0, n, c.minibatch_size):
-                mb = perm[s : s + c.minibatch_size]
-                obs = to_tensors({k: v[mb] for k, v in obs_all.items()})
-                scores, value = self.net.forward_obs(obs)
+                mb = perm_t[s : s + c.minibatch_size]
+                scores, value = self.net(sj_t[mb], pr_t[mb], hi_t[mb], ca_t[mb])
                 loss, terms = ppo_loss(
                     scores,
                     value,
-                    obs["valid"],
-                    torch.from_numpy(act_all[mb]),
-                    torch.from_numpy(old_logp[mb]),
-                    torch.from_numpy(adv[mb]),
-                    torch.from_numpy(ret[mb]),
+                    va_t[mb],
+                    act_t[mb],
+                    old_logp_t[mb],
+                    adv_t[mb],
+                    ret_t[mb],
                     c.clip,
                     c.value_coef,
                     c.entropy_coef,
                 )
-                self.opt.zero_grad()
+                self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.net.parameters(), c.max_grad_norm)
                 self.opt.step()

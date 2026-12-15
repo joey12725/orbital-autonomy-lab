@@ -57,7 +57,7 @@ class RLPolicy:
         self.deterministic = greedy  # greedy rows depend only on their own observation
         self.rng = np.random.default_rng(seed)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, batch: DecisionBatch) -> np.ndarray:
         if len(batch) == 0:
             return np.zeros(0, np.int16)
