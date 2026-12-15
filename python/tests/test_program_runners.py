@@ -295,3 +295,71 @@ def test_the_binaries_are_built_the_one_path_independent_way(tmp_path):
     assert check.index("program_cargo_env") < first_cargo
     assert "source experiments/program/common.sh" in check
     assert "program_cargo_env" in (REPO / "CONTRIBUTING.md").read_text()
+
+
+def test_a_budgeted_run_all_runs_a_reduced_e_tier_under_its_timeout(tmp_path):
+    """Program review F3: under --budget-minutes every step runs under `timeout`, which can only
+    run a program. A reduced E tier of the drop order (here the six E1 arms) used to be launched
+    as a shell function, so it exited 127 and never ran. It now goes through run_e.sh --arms.
+    The real run_all.sh and common.sh run in a copy of the tree whose runners are stand-ins
+    that record how they were called; the plan is made from synthetic development costs."""
+    import json
+    import shutil
+    import time
+
+    from oal.program import plan as pl
+
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    prog.mkdir(parents=True)
+    for name in ("run_all.sh", "common.sh"):
+        shutil.copy(PROGRAM / name, prog / name)
+    (root / "python").symlink_to(REPO / "python")
+    runs = tmp_path / "runs"
+    calls = tmp_path / "calls.log"
+    stub = f'#!/bin/sh\necho "$(basename "$0") $*" >> "{calls}"\n'
+    for name in [*(f"run_{x}.sh" for x in "abcdef"), "freeze.sh"]:
+        (prog / name).write_text(stub)
+        (prog / name).chmod(0o755)
+    # Synthetic development costs (fixtures): 30 CPU s per E arm, warm or cold, 1 MiB per arm.
+    # At 8 E threads the twelve-arm tier projects over E's 45-minute cap, six E1 arms fit.
+    e = runs / "program" / "e" / "dev"
+    e.mkdir(parents=True)
+    per_arm = {
+        "E1-nominal-1.00": {"cpu_s_mean": 30.0, "solo_peak_rss_mib_max": 1.0},
+        "E2-nominal-1.00": {"cpu_s_mean": 30.0},
+    }
+    analysis = {"periodic": {}, "unconditional": {}, "cost": {"per_arm": per_arm}}
+    e.joinpath("analysis.json").write_text(json.dumps(analysis))
+    # The windows count from a first start 11 minutes ago, so E (start offset 10) is due now.
+    t0 = int(time.time()) - 11 * 60
+    start = {"schema": "oal.program.start/1", "t0_epoch": t0, "mode": "dev", "budget_minutes": 600}
+    (runs / "program" / "start-dev.json").write_text(json.dumps(start))
+    env = {
+        **_HOST_ENV,
+        "OAL_PYTHON": sys.executable,
+        "OAL_RUNS": str(runs),
+        "OAL_BIN": str(tmp_path / "prebuilt" / "oal"),
+    }
+    r = subprocess.run(
+        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "20", "--budget-minutes", "600"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=600,
+    )
+    assert r.returncode == 0, r.stderr[-2000:]
+    plan = json.loads((runs / "program" / "plan-dev.json").read_text())
+    assert plan["experiments"]["e"]["tier"] == "64x6-E1", plan["experiments"]["e"]
+    steps = [
+        json.loads(line) for line in (runs / "program" / "steps-dev.jsonl").read_text().splitlines()
+    ]
+    e_steps = [s for s in steps if s["name"] == "e"]
+    assert e_steps and e_steps[-1]["exit"] == 0 and e_steps[-1]["status"] == "done", (
+        e_steps,
+        r.stderr[-2000:],
+    )
+    assert "cap 45" in r.stderr  # launched under its window's timeout
+    e_calls = [ln for ln in calls.read_text().splitlines() if ln.startswith("run_e.sh")]
+    assert e_calls == [f"run_e.sh dev --workers 8 --arms {pl.E_ARMS_E1}"], e_calls

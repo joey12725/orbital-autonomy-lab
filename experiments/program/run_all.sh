@@ -142,24 +142,6 @@ sys.exit(0 if all(g.get(n, {}).get("status") == "passed" for n in sys.argv[2:]) 
 PY
 }
 
-# A reduced E tier (drop order: six E1 arms, then E1 nominal 1.00 and 1.25). run_e.sh always
-# runs every arm, so the reduced tiers call oal-mission with the planned --arms directly, with
-# the same checks: clean tree for eval, frozen R*, --scored for eval.
-run_e_tier() (
-    program_init e "" "$@"
-    program_require_clean
-    program_rstar >/dev/null
-    case $PROGRAM_SPLIT in
-    dev) seeds=$(program_seeds mission_dev); extra=() ;;
-    eval) seeds=$(program_seeds mission_eval); extra=(--scored) ;;
-    esac
-    program_build
-    program_freeze
-    "$PROGRAM_MISSION_BIN" run --seeds "$seeds" --arms "$OAL_E_ARMS" --workers "$PROGRAM_WORKERS" \
-        --out "$PROGRAM_OUT" "${extra[@]+"${extra[@]}"}"
-    program_py -m oal.program.e_mission "$PROGRAM_OUT"
-)
-
 # ---- one experiment ----------------------------------------------------------------------
 # launch LETTER: runs the experiment at its planned tier and threads, under its cap.
 launch() {
@@ -209,11 +191,11 @@ launch() {
         [[ $x == d ]] && extra=("${dcap[@]+"${dcap[@]}"}")
         cmd=("$HERE/run_$x.sh" "$MODE" --workers "$threads" "${extra[@]+"${extra[@]}"}") ;;
     e)
-        if [[ ${OAL_E_ARMS:-all} == all ]]; then
-            cmd=("$HERE/run_e.sh" "$MODE" --workers "$threads" "${PARENTS[@]+"${PARENTS[@]}"}")
-        else
-            cmd=(run_e_tier "$MODE" --workers "$threads" "${PARENTS[@]+"${PARENTS[@]}"}")
-        fi ;;
+        # Every tier of the drop order (all twelve arms, the six E1 arms, E1 nominal 1.00 and
+        # 1.25) through run_e.sh --arms: a program `timeout` can run, with run_e.sh's checks
+        # (clean tree and --scored for eval, frozen R*, the freeze binding, the analysis).
+        cmd=("$HERE/run_e.sh" "$MODE" --workers "$threads" --arms "${OAL_E_ARMS:-all}"
+            "${PARENTS[@]+"${PARENTS[@]}"}") ;;
     esac
     echo "-- $x: tier $tier, $threads threads${tmo:+, cap ${cap} min}: ${cmd[*]}" >&2
     local t0 code
