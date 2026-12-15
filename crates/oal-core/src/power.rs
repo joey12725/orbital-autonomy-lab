@@ -807,7 +807,7 @@ impl Kernel {
         }
         self.w.nodes[n].power.edge.at = None;
         self.settle_energy(n);
-        self.w.nodes[n].loads.settle_due = true;
+        self.settle_due(n);
         self.change_dirty = true;
     }
 
@@ -823,7 +823,7 @@ impl Kernel {
             return self.stale();
         }
         self.settle_energy(n);
-        self.w.nodes[n].loads.settle_due = true;
+        self.settle_due(n);
         self.change_dirty = true;
     }
 }

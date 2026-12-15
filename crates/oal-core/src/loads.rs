@@ -142,6 +142,7 @@ impl Kernel {
             busy: node.compute.busy() as u64,
         };
         if parts != node.loads.parts {
+            self.settle_set.mark(n);
             self.settle_energy(n);
             self.w.nodes[n].loads.parts = parts;
             if self.w.nodes[n].power.constraint == Constraint::Modelled || self.energy_modelled(n) {
@@ -178,8 +179,8 @@ impl Kernel {
     /// crossing. The stores must be settled at the current time. An input change is an own
     /// event: the latches are due for evaluation.
     pub(crate) fn energy_inputs_changed(&mut self, n: NodeIx) {
+        self.settle_due(n);
         let node = &mut self.w.nodes[n];
-        node.loads.settle_due = true;
         let (load, sun) = (node.loads.parts.total(), node.loads.sun_ppm);
         if node.power.active {
             node.power.set_inputs(load, sun);
@@ -295,20 +296,28 @@ impl Kernel {
         self.change_dirty = true;
     }
 
+    /// An own event of node `n` calls for its latches to be evaluated at the next settle.
+    pub(crate) fn settle_due(&mut self, n: NodeIx) {
+        self.w.nodes[n].loads.settle_due = true;
+        self.settle_set.mark(n);
+    }
+
     /// Evaluates node `n`'s power and heat latches in the stable-state iteration. Picks up any
     /// load change from the previous pass first. Does nothing unless an own event of the node
     /// is due (see the module documentation): its stores are then settled to now and its
     /// latches evaluated. Returns the first latch record logged, which becomes the cause of the
-    /// cell changes that follow.
-    pub(crate) fn settle_protection(&mut self, n: NodeIx) -> Option<u64> {
+    /// cell changes that follow, and whether the visit changed anything (a draw picked up or
+    /// the latches evaluated).
+    pub(crate) fn settle_protection(&mut self, n: NodeIx) -> (Option<u64>, bool) {
         if !self.energy_modelled(n) {
-            return None;
+            return (None, false);
         }
+        let parts = self.w.nodes[n].loads.parts;
         self.loads_changed(n);
         let ops = self.w.nodes[n].ops.scale_request();
         let loads = &mut self.w.nodes[n].loads;
         if !loads.settle_due && loads.ops_ppm_seen == Some(ops) {
-            return None;
+            return (None, loads.parts != parts);
         }
         loads.settle_due = false;
         loads.ops_ppm_seen = Some(ops);
@@ -324,7 +333,9 @@ impl Kernel {
         }
         self.repredict(n);
         // A latch change may enable another in the next pass of the same instant.
-        self.w.nodes[n].loads.settle_due |= first.is_some();
-        first
+        if first.is_some() {
+            self.settle_due(n);
+        }
+        (first, true)
     }
 }

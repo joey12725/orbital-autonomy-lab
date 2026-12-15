@@ -135,6 +135,7 @@ impl Engine {
             cycle: CycleCheck::default(),
             overflow,
             future_salt: 0,
+            settle_set: crate::kernel::SettleSet::default(),
         };
         k.ledger.set_sink(None, capture);
         Ok(Engine { k, started: false })

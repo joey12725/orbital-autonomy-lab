@@ -71,6 +71,100 @@ pub struct Kernel {
     /// Zero keeps the episode's own draws.
     #[serde(default)]
     pub(crate) future_salt: u64,
+    /// Nodes the stable-state iteration visits next ([`Kernel::stabilize`]). Not part of a
+    /// snapshot: a restored or new kernel visits every node once.
+    #[serde(skip)]
+    pub(crate) settle_set: SettleSet,
+}
+
+/// The nodes whose visit by the stable-state iteration may change something: those an event
+/// touched (its node, or both ends of its link), those whose draw changed, and those with an
+/// own event due at their latches (`Loads::settle_due`). A visit of any other node is a no-op,
+/// so [`Kernel::stabilize`] skips it; in debug builds it visits every node and checks that
+/// (see [`settle_check`]).
+#[derive(Clone, Debug)]
+pub(crate) struct SettleSet {
+    /// Every node is marked (a new or restored kernel).
+    all: bool,
+    bits: Vec<u64>,
+}
+
+impl Default for SettleSet {
+    fn default() -> Self {
+        SettleSet {
+            all: true,
+            bits: Vec::new(),
+        }
+    }
+}
+
+impl SettleSet {
+    /// Marks node `n` for the next visit.
+    pub(crate) fn mark(&mut self, n: NodeIx) {
+        if self.all {
+            return;
+        }
+        let w = n / 64;
+        if w >= self.bits.len() {
+            self.bits.resize(w + 1, 0);
+        }
+        self.bits[w] |= 1 << (n % 64);
+    }
+
+    fn expand(&mut self, len: usize) {
+        if self.all {
+            self.all = false;
+            self.bits = vec![0; len.div_ceil(64)];
+            for n in 0..len {
+                self.bits[n / 64] |= 1 << (n % 64);
+            }
+        }
+    }
+
+    /// Unmarks node `n`; returns whether it was marked.
+    fn take(&mut self, n: NodeIx, len: usize) -> bool {
+        self.expand(len);
+        let Some(w) = self.bits.get_mut(n / 64) else {
+            return false;
+        };
+        let bit = 1 << (n % 64);
+        let was = *w & bit != 0;
+        *w &= !bit;
+        was
+    }
+
+    /// Unmarks and returns the lowest marked node at or above `from`.
+    fn take_from(&mut self, from: NodeIx, len: usize) -> Option<NodeIx> {
+        self.expand(len);
+        let mut wi = from / 64;
+        let mut mask = u64::MAX.checked_shl((from % 64) as u32).unwrap_or(0);
+        while let Some(w) = self.bits.get_mut(wi) {
+            let hit = *w & mask;
+            if hit != 0 {
+                let b = hit.trailing_zeros() as usize;
+                *w &= !(1 << b);
+                return Some(wi * 64 + b);
+            }
+            wi += 1;
+            mask = u64::MAX;
+        }
+        None
+    }
+}
+
+/// Whether [`Kernel::stabilize`] runs the full scan of every node and checks that each node it
+/// would have skipped changed nothing, panicking otherwise. On in debug builds unless the
+/// environment sets `OAL_SETTLE_CHECK=0`; never in release builds.
+pub(crate) fn settle_check() -> bool {
+    #[cfg(debug_assertions)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("OAL_SETTLE_CHECK").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
 }
 
 impl Kernel {
@@ -244,6 +338,7 @@ impl Kernel {
     /// Commits one event.
     pub(crate) fn dispatch(&mut self, event: Event) {
         self.cycle_note_event(&event);
+        self.mark_touched(&event);
         self.stats.events += 1;
         match event {
             Event::WorkDone { node, worker, gen } => self.on_work_done(node, worker, gen),
@@ -309,23 +404,121 @@ impl Kernel {
         self.w.index.get(&asset).copied()
     }
 
-    /// Runs the stable-state iteration until no cell changes.
+    /// Marks the nodes an event touches for the stable-state iteration: its node, or both
+    /// ends of its link.
+    fn mark_touched(&mut self, event: &Event) {
+        match *event {
+            Event::WorkDone { node, .. }
+            | Event::Fault { node, .. }
+            | Event::Release { node, .. }
+            | Event::Timer { node, .. }
+            | Event::Apply { node, .. }
+            | Event::OpsApply { node, .. }
+            | Event::Sun { node, .. }
+            | Event::PowerEdge { node, .. }
+            | Event::HeatEdge { node, .. }
+            | Event::Dwell { node, .. }
+            | Event::Forecast { node, .. } => self.settle_set.mark(node),
+            Event::TxDone { link, .. }
+            | Event::WindowClose { link, .. }
+            | Event::SlotEdge { link, .. }
+            | Event::WindowOpen { link, .. }
+            | Event::Acquired { link, .. }
+            | Event::Arrive { link, .. } => {
+                let (a, b) = (self.w.links[link].a, self.w.links[link].b);
+                self.settle_set.mark(a);
+                self.settle_set.mark(b);
+            }
+        }
+    }
+
+    /// Runs the stable-state iteration until no cell changes. Each pass visits, in ascending
+    /// node order, the nodes of [`SettleSet`]; a node marked during a pass is visited later in
+    /// the same pass if it comes after the node being visited, else in the next pass. That is
+    /// the full scan of every node with the no-op visits left out: the records, their order and
+    /// the number of passes are the full scan's. In debug builds the full scan itself runs and
+    /// every visit of an unmarked node is checked to be a no-op ([`settle_check`]).
     pub(crate) fn stabilize(&mut self) -> Result<(), EngineError> {
+        let len = self.w.nodes.len();
+        let check = settle_check();
         for _ in 0..self.sc.limits.stabilize_passes.max(1) {
             self.change_dirty = false;
-            for n in 0..self.w.nodes.len() {
-                // Power and heat latches first; a latch change causes the cell change.
-                let prev = self.cause;
-                if let Some(c) = self.settle_protection(n) {
-                    self.cause = Some(c);
+            if check {
+                for n in 0..len {
+                    let marked = self.settle_set.take(n, len);
+                    let acted = self.settle_node(n);
+                    assert!(
+                        marked || !acted,
+                        "settle check: node {n} ({}) changed at {} round {} without being marked",
+                        self.asset(n),
+                        self.now(),
+                        self.cur.round
+                    );
                 }
-                self.settle_cells(n);
-                self.cause = prev;
+            } else {
+                let mut from = 0;
+                while let Some(n) = self.settle_set.take_from(from, len) {
+                    self.settle_node(n);
+                    from = n + 1;
+                }
             }
             if !self.change_dirty {
                 return Ok(());
             }
         }
         Err(EngineError::Unstable { time: self.now() })
+    }
+
+    /// One visit of the stable-state iteration to node `n`. Returns whether it changed
+    /// anything: a draw picked up, latches evaluated, the compute scale set or a record logged.
+    fn settle_node(&mut self, n: NodeIx) -> bool {
+        let scale = self.w.nodes[n].compute.scale_ppm;
+        let records = self.ledger.appended();
+        // Power and heat latches first; a latch change causes the cell change.
+        let prev = self.cause;
+        let (first, acted) = self.settle_protection(n);
+        if let Some(c) = first {
+            self.cause = Some(c);
+        }
+        self.settle_cells(n);
+        self.cause = prev;
+        let acted = acted
+            || self.w.nodes[n].compute.scale_ppm != scale
+            || self.ledger.appended() != records;
+        if acted {
+            // The next pass picks up what this visit changed (a compute scale set here changes
+            // the draw only at the next visit), as the full scan would.
+            self.settle_set.mark(n);
+        }
+        acted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettleSet;
+
+    #[test]
+    fn the_settle_set_yields_marked_nodes_in_ascending_order_once() {
+        // A new set holds every node.
+        let mut s = SettleSet::default();
+        let all: Vec<_> = std::iter::from_fn(|| s.take_from(0, 130)).collect();
+        assert_eq!(all, (0..130).collect::<Vec<_>>());
+        assert_eq!(s.take_from(0, 130), None);
+        // Marks across word boundaries come back in order; a node below the cursor waits.
+        for n in [129, 3, 64, 63, 0] {
+            s.mark(n);
+        }
+        assert_eq!(s.take_from(4, 130), Some(63));
+        s.mark(5);
+        assert_eq!(s.take_from(64, 130), Some(64));
+        assert_eq!(s.take_from(65, 130), Some(129));
+        assert_eq!(s.take_from(130, 130), None);
+        let rest: Vec<_> = std::iter::from_fn(|| s.take_from(0, 130)).collect();
+        assert_eq!(rest, [0, 3, 5]);
+        s.mark(7);
+        assert!(!s.take(6, 130));
+        assert!(s.take(7, 130));
+        assert!(!s.take(7, 130));
     }
 }
