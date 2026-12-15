@@ -182,9 +182,20 @@ class DemoDataset:
 def _run_to_end(env, choose, batch: DecisionBatch, first_override: dict[int, int]) -> int:
     """Step until every slot is done. `first_override` maps a row of `batch` to a
     forced choice. Returns the number of decisions submitted."""
+    native_rule = (
+        choose.__self__.name
+        if hasattr(env, "run_to_end_with_rule")
+        and isinstance(getattr(choose, "__self__", None), EngineRule)
+        else None
+    )
+    use_native = hasattr(env, "run_to_end_with_rule") and isinstance(
+        getattr(choose, "__self__", None), EngineRule
+    )
     n = 0
     override = first_override
     while len(batch) > 0:
+        if not override and use_native:
+            return n + int(env.run_to_end_with_rule(native_rule))
         choices = np.asarray(choose(env, batch), np.int16).copy()
         for i, c in override.items():
             choices[i] = c
@@ -435,11 +446,16 @@ def fork_continuations(
     if not hasattr(env, "reseed_future"):
         raise NotImplementedError("fork-v1 needs reseed_future")
     choose = _chooser(continuation)
-    for j, (fi, _c, s) in enumerate(plan):
-        env.restore(j, focals[fi].blob)
-        env.reseed_future(j, int(s))
+    if hasattr(env, "restore_many"):
+        env.restore_many(
+            [f.blob for f in focals],
+            [(j, fi, int(s)) for j, (fi, _c, s) in enumerate(plan)],
+        )
+    else:
+        for j, (fi, _c, s) in enumerate(plan):
+            env.restore(j, focals[fi].blob)
+            env.reseed_future(j, int(s))
     batch = DecisionBatch.coerce(env.observe())
-    records = env.records_json()
     override: dict[int, int] = {}
     focal_row: dict[int, int] = {}
     for r in range(len(batch)):
@@ -453,11 +469,13 @@ def fork_continuations(
             override[r] = c
     if len(focal_row) != len(plan):
         raise RuntimeError("restored forks do not expose the sampled decision")
+    row_list = list(focal_row.values())
+    rec_list = env.records_json(row_list)
     seen: dict[int, tuple[str, str]] = {}
     identical = dict.fromkeys(range(len(focals)), True)
-    for j, r in focal_row.items():
+    for (j, r), rec_str in zip(focal_row.items(), rec_list, strict=True):
         fi = plan[j][0]
-        sig = (records[r], tensor_row_sha256(batch, r))
+        sig = (rec_str, tensor_row_sha256(batch, r))
         if fi in seen and seen[fi] != sig:
             identical[fi] = False
         seen.setdefault(fi, sig)
@@ -472,6 +490,51 @@ def fork_continuations(
         for j, r in focal_row.items()
     }
     n += _run_to_end(env, choose, batch, {})
+    if hasattr(env, "fork_outcomes"):
+        focal_keys = [(int(focals[fi].node), int(focals[fi].seq)) for fi, _c, _s in plan]
+        raw_rows = env.fork_outcomes(focal_keys)
+        if len(raw_rows) != len(plan):
+            raise RuntimeError(
+                f"{len(plan) - len(raw_rows)} continuations ended without an outcome"
+            )
+        fast_outs = {ep: (share, viol, dig, lbl) for ep, share, viol, dig, lbl in raw_rows}
+        result = []
+        for fi, f in enumerate(focals):
+            per_c = {
+                c: {
+                    "id": int(c),
+                    **{k: [] for k in FORK_OUTCOMES},
+                    "applied": [],
+                    "applied_as": [],
+                    "digest": [],
+                }
+                for c in f.candidates
+            }
+            for j, (pfi, c, _s) in enumerate(plan):
+                if pfi != fi:
+                    continue
+                share, viol, dig, lbl = fast_outs[j]
+                if lbl is None:
+                    raise RuntimeError(f"no decision label for {(f.node, f.seq)}")
+                receipt, trouble = lbl
+                e = per_c[c]
+                e["share"].append(float(share))
+                e["receipt"].append(int(bool(receipt)))
+                e["trouble"].append(int(bool(trouble)))
+                e["violation"].append(int(viol > 0))
+                e["applied"].append(applied[j] == c)
+                e["applied_as"].append(applied[j])
+                e["digest"].append(str(dig))
+            rec, tsha = seen[fi]
+            result.append(
+                {
+                    "candidates": [per_c[c] for c in f.candidates],
+                    "record_json": rec,
+                    "tensor_sha256": tsha,
+                    "prefork_identical": identical[fi],
+                }
+            )
+        return {"focals": result, "fork_transitions": n, "continuations": len(plan)}
     outs = {int(o["episode"]): o for o in outcome_rows(env.outcomes())}
     if len(outs) != len(plan):
         raise RuntimeError(f"{len(plan) - len(outs)} continuations ended without an outcome")

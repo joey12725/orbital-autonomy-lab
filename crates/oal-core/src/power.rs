@@ -230,7 +230,12 @@ impl Power {
 
     /// Converts store units to microjoules, rounding toward zero.
     pub fn to_uj(&self, su: i128) -> i128 {
-        su / (1_000_000_000 * self.eta_d())
+        let denom = 1_000_000_000u128 * self.params.discharge_eff_ppm as u128;
+        if su >= 0 {
+            (su as u128 / denom) as i128
+        } else {
+            -((su.unsigned_abs() / denom) as i128)
+        }
     }
 
     /// Sets the constant inputs of the next segment. Settle first.
@@ -293,20 +298,40 @@ impl Power {
         }
         // A protective level passed strictly inside the segment while its latch was clear
         // means the crossing event was scheduled late.
-        let p = self.threshold(self.params.payload_reserve_ppm);
-        if self.params.payload_reserve_ppm > 0 && !self.payload.on && e < p {
+        if self.params.payload_reserve_ppm > 0
+            && !self.payload.on
+            && e < self.threshold(self.params.payload_reserve_ppm)
+        {
             self.late += 1;
         }
-        let b = self.threshold(self.params.bus_reserve_ppm);
-        if self.params.bus_reserve_ppm > 0 && !self.bus.on && e < b {
+        if self.params.bus_reserve_ppm > 0
+            && !self.bus.on
+            && e < self.threshold(self.params.bus_reserve_ppm)
+        {
             self.late += 1;
         }
         self.stored = e;
     }
 
+    /// Store units per ppm of capacity (`cap / MEGA`).
+    ///
+    /// `configure` sets `cap = capacity_uj * 1_000_000_000 * eta_d`, an exact multiple of `MEGA`,
+    /// so threshold multiplication and `soc_ppm_at` cancel the factor of `MEGA` identically.
+    #[inline]
+    fn cap_per_ppm(&self) -> i128 {
+        if self.active {
+            self.params.capacity_uj as i128 * 1_000 * self.eta_d()
+        } else {
+            0
+        }
+    }
+
     /// A level in store units, `ppm` of capacity rounded up.
+    #[inline]
     pub fn threshold(&self, ppm: u32) -> i128 {
-        (self.cap * ppm as i128 + MEGA - 1) / MEGA
+        let exact = self.cap_per_ppm() * ppm as i128;
+        debug_assert_eq!(exact, (self.cap * ppm as i128 + MEGA - 1) / MEGA);
+        exact
     }
 
     /// The level a latch over `reserve_ppm` must reach to leave: `reserve + margin`, and above
@@ -360,15 +385,26 @@ impl Power {
     }
 
     /// Microseconds until a falling store reaches `t`, rounded down (protective).
-    fn fall_time(&self, t: i128) -> Option<i128> {
-        let r = self.rate();
-        (r < 0).then(|| ((self.stored - t).max(0)) / -r)
+    #[inline]
+    fn fall_time_at(&self, t: i128, r: i128) -> i128 {
+        if self.stored <= t {
+            0
+        } else {
+            ((self.stored - t) as u128 / (-r) as u128) as i128
+        }
     }
 
     /// Microseconds until a rising store reaches `t`, rounded up (beneficial).
-    fn rise_time(&self, t: i128) -> Option<i128> {
-        let r = self.rate();
-        (r > 0 && t <= self.cap).then(|| ((t - self.stored).max(0) + r - 1) / r)
+    #[inline]
+    fn rise_time_at(&self, t: i128, r: i128) -> Option<i128> {
+        if r <= 0 || t > self.cap {
+            return None;
+        }
+        if self.stored >= t {
+            Some(0)
+        } else {
+            Some(((t - self.stored) as u128).div_ceil(r as u128) as i128)
+        }
     }
 
     /// The next instant at which a latch may change with the inputs unchanged.
@@ -376,49 +412,71 @@ impl Power {
         if !self.active {
             return None;
         }
+        let r = self.rate();
         let mut best: Option<i128> = None;
-        let mut take = |d: Option<i128>| {
-            if let Some(d) = d {
-                best = Some(best.map_or(d, |b: i128| b.min(d)));
-            }
+        let mut take = |d: i128| {
+            best = Some(best.map_or(d, |b: i128| b.min(d)));
+        };
+        // `fall_time_at(t, r)` is monotonically non-increasing in `t`, so the earliest falling
+        // crossing across all active targets is achieved at the highest target `t` (one division).
+        let mut fall_target: Option<i128> = None;
+        let mut note_fall = |t: i128| {
+            fall_target = Some(fall_target.map_or(t, |cur: i128| cur.max(t)));
         };
         let p = &self.params;
-        if !self.payload.on && p.payload_reserve_ppm > 0 {
-            take(self.fall_time(self.threshold(p.payload_reserve_ppm)));
+        if r < 0 {
+            if !self.payload.on && p.payload_reserve_ppm > 0 {
+                note_fall(self.threshold(p.payload_reserve_ppm));
+            }
+            if !self.bus.on && p.bus_reserve_ppm > 0 {
+                note_fall(self.threshold(p.bus_reserve_ppm));
+            }
+            if !self.empty && self.stored > 0 {
+                note_fall(0);
+            }
         }
-        if !self.bus.on && p.bus_reserve_ppm > 0 {
-            take(self.fall_time(self.threshold(p.bus_reserve_ppm)));
-        }
-        if !self.empty && self.stored > 0 {
-            take(self.fall_time(0));
-        }
-        for (l, exit) in [
-            (&self.payload, self.payload_exit()),
-            (&self.bus, self.bus_exit()),
-        ] {
+        for which in [DWELL_PAYLOAD, DWELL_BUS] {
+            let l = match which {
+                DWELL_PAYLOAD => &self.payload,
+                _ => &self.bus,
+            };
             if !l.on {
                 continue;
             }
             if l.dwell_until.is_some() {
-                take(self.fall_time(exit));
+                if r < 0 {
+                    let exit = match which {
+                        DWELL_PAYLOAD => self.payload_exit(),
+                        _ => self.bus_exit(),
+                    };
+                    note_fall(exit);
+                }
             } else {
-                let d = if self.falls_below(exit) {
-                    self.rise_time(exit)
+                let exit = match which {
+                    DWELL_PAYLOAD => self.payload_exit(),
+                    _ => self.bus_exit(),
+                };
+                let falls = self.stored < exit || (r < 0 && self.stored + r < exit);
+                let d = if falls {
+                    self.rise_time_at(exit, r)
                 } else {
                     Some(0)
                 };
                 // An exit refused in the instant of entry waits one microsecond.
-                take(d.map(|d| {
-                    if d == 0 && l.changed == Some(now) {
+                if let Some(d) = d {
+                    take(if d == 0 && l.changed == Some(now) {
                         1
                     } else {
                         d
-                    }
-                }));
+                    });
+                }
             }
         }
+        if let Some(t) = fall_target {
+            take(self.fall_time_at(t, r));
+        }
         if self.recheck {
-            take(Some(1));
+            take(1);
         }
         let d = best?;
         let d = i64::try_from(d).unwrap_or(i64::MAX);
@@ -430,7 +488,10 @@ impl Power {
         if !self.active {
             return None;
         }
-        Some((self.stored_at(now) * MEGA / self.cap) as u32)
+        let s = self.stored_at(now);
+        let soc = (s as u128 / self.cap_per_ppm() as u128) as u32;
+        debug_assert_eq!(soc, (s * MEGA / self.cap) as u32);
+        Some(soc)
     }
 
     /// State of charge at the last settle, ppm, when sensed.
@@ -508,13 +569,17 @@ impl Kernel {
         // Dwells and exits.
         for which in [DWELL_PAYLOAD, DWELL_BUS] {
             let p = &self.w.nodes[n].power;
-            let (l, exit) = match which {
-                DWELL_PAYLOAD => (p.payload, p.payload_exit()),
-                _ => (p.bus, p.bus_exit()),
+            let l = match which {
+                DWELL_PAYLOAD => p.payload,
+                _ => p.bus,
             };
             if !l.on {
                 continue;
             }
+            let exit = match which {
+                DWELL_PAYLOAD => p.payload_exit(),
+                _ => p.bus_exit(),
+            };
             let dwell = p.params.dwell;
             let mut next = l;
             let mut leave = false;
@@ -921,5 +986,271 @@ mod tests {
         assert!(r.stored < r.payload_exit());
         r.advance_to(Time(16_666_667));
         assert!(r.stored >= r.payload_exit());
+    }
+
+    /// The expressions the division-free paths replaced, kept verbatim as the reference: the
+    /// threshold rounded up through a 128-bit division, the state of charge through
+    /// `stored * MEGA / cap`, `to_uj` through a signed division, and `next_edge` with one fall
+    /// and rise time per target. `None` where the old expression overflows `i128`.
+    mod old {
+        use super::super::*;
+
+        pub fn threshold(p: &Power, ppm: u32) -> Option<i128> {
+            Some(p.cap.checked_mul(ppm as i128)?.checked_add(MEGA - 1)? / MEGA)
+        }
+
+        pub fn soc_ppm_at(p: &Power, now: Time) -> Option<Option<u32>> {
+            if !p.active {
+                return Some(None);
+            }
+            Some(Some((p.stored_at(now).checked_mul(MEGA)? / p.cap) as u32))
+        }
+
+        pub fn to_uj(p: &Power, su: i128) -> i128 {
+            su / (1_000_000_000 * p.params.discharge_eff_ppm as i128)
+        }
+
+        fn exit_level(p: &Power, reserve_ppm: u32, margin_ppm: u32, extra_mw: u64) -> Option<i128> {
+            let t = threshold(p, reserve_ppm)?;
+            let level = threshold(p, reserve_ppm + margin_ppm)?.max(t + 1);
+            let r = p.rate_with(extra_mw);
+            Some(if r < 0 { level.max(t - r) } else { level })
+        }
+
+        pub fn payload_exit(p: &Power) -> Option<i128> {
+            let extra = if p.bus.on || p.cap_level >= 1 {
+                0
+            } else {
+                p.restore_mw
+            };
+            exit_level(
+                p,
+                p.params.payload_reserve_ppm,
+                p.params.payload_margin_ppm,
+                extra,
+            )
+        }
+
+        pub fn bus_exit(p: &Power) -> Option<i128> {
+            let extra = if p.payload.on || p.cap_level >= 1 {
+                0
+            } else {
+                p.restore_mw
+            };
+            exit_level(p, p.params.bus_reserve_ppm, p.params.bus_margin_ppm, extra)
+        }
+
+        fn fall_time(p: &Power, t: i128) -> Option<i128> {
+            let r = p.rate();
+            (r < 0).then(|| ((p.stored - t).max(0)) / -r)
+        }
+
+        fn rise_time(p: &Power, t: i128) -> Option<i128> {
+            let r = p.rate();
+            (r > 0 && t <= p.cap).then(|| ((t - p.stored).max(0) + r - 1) / r)
+        }
+
+        pub fn next_edge(p: &Power, now: Time) -> Option<Option<Time>> {
+            if !p.active {
+                return Some(None);
+            }
+            let mut best: Option<i128> = None;
+            let mut take = |d: Option<i128>| {
+                if let Some(d) = d {
+                    best = Some(best.map_or(d, |b: i128| b.min(d)));
+                }
+            };
+            let q = &p.params;
+            if !p.payload.on && q.payload_reserve_ppm > 0 {
+                take(fall_time(p, threshold(p, q.payload_reserve_ppm)?));
+            }
+            if !p.bus.on && q.bus_reserve_ppm > 0 {
+                take(fall_time(p, threshold(p, q.bus_reserve_ppm)?));
+            }
+            if !p.empty && p.stored > 0 {
+                take(fall_time(p, 0));
+            }
+            for (l, exit) in [(&p.payload, payload_exit(p)?), (&p.bus, bus_exit(p)?)] {
+                if !l.on {
+                    continue;
+                }
+                if l.dwell_until.is_some() {
+                    take(fall_time(p, exit));
+                } else {
+                    let d = if p.falls_below(exit) {
+                        rise_time(p, exit)
+                    } else {
+                        Some(0)
+                    };
+                    take(d.map(|d| {
+                        if d == 0 && l.changed == Some(now) {
+                            1
+                        } else {
+                            d
+                        }
+                    }));
+                }
+            }
+            if p.recheck {
+                take(Some(1));
+            }
+            let d = best?;
+            let d = i64::try_from(d).unwrap_or(i64::MAX);
+            Some(Some(Time(now.0.saturating_add(d))))
+        }
+    }
+
+    /// A random store in a random state: capacities from one microjoule to the top of `u64`
+    /// (beyond about 1.7e17 uJ the old threshold overflows), efficiencies at and inside their
+    /// bounds, reserves and margins with their sum at most one, the store anywhere from empty to
+    /// full, every latch, dwell and recheck combination, and supply and load from zero to large.
+    fn random_store(seed: &mut u64) -> Power {
+        let caps = [
+            1u64,
+            2,
+            999_999,
+            1_000_000,
+            1_000_001,
+            356_400_000_000_000, // 99 kWh
+            170_000_000_000_000_000,
+            171_000_000_000_000_000,
+            u64::MAX / 2,
+            u64::MAX,
+        ];
+        let k = mix(seed);
+        let cap_uj = match k % 4 {
+            0 => caps[(mix(seed) % caps.len() as u64) as usize],
+            1 => 1 + mix(seed) % 10_000_000_000,
+            2 => 1 + mix(seed) % 1_000_000_000_000_000,
+            _ => mix(seed).max(1),
+        };
+        let eta = |s: &mut u64| match mix(s) % 4 {
+            0 => PPM,
+            1 => 1,
+            _ => 1 + (mix(s) % PPM as u64) as u32,
+        };
+        let (eta_c, eta_d) = (eta(seed), eta(seed));
+        let init = match mix(seed) % 4 {
+            0 => 0,
+            1 => cap_uj,
+            _ => mix(seed) % cap_uj.saturating_add(1).max(1),
+        };
+        let mut p = store(cap_uj, init.min(cap_uj), eta_c, eta_d);
+        let ppm = |s: &mut u64, max: u32| match mix(s) % 5 {
+            0 => 0,
+            1 => max,
+            _ => (mix(s) % (max as u64 + 1)) as u32,
+        };
+        let pr = ppm(seed, PPM);
+        let pm = ppm(seed, PPM - pr);
+        let br = ppm(seed, pr);
+        let bm = ppm(seed, PPM - br);
+        p.params.payload_reserve_ppm = pr;
+        p.params.payload_margin_ppm = pm;
+        p.params.bus_reserve_ppm = br;
+        p.params.bus_margin_ppm = bm;
+        p.stored = match mix(seed) % 5 {
+            0 => 0,
+            1 => p.cap,
+            2 => p.cap / MEGA * pr as i128,
+            3 => p.cap / MEGA * pr as i128 + (mix(seed) % 3) as i128 - 1,
+            _ => ((mix(seed) >> 1) as i128 * (mix(seed) >> 1) as i128).rem_euclid(p.cap.max(1) + 1),
+        }
+        .clamp(0, p.cap);
+        let big = |s: &mut u64| match mix(s) % 4 {
+            0 => 0,
+            1 => mix(s) % 10,
+            2 => mix(s) % 10_000_000,
+            _ => mix(s) % 1_000_000_000_000,
+        };
+        p.solar_mw = big(seed);
+        let load = big(seed);
+        p.set_inputs(load, (mix(seed) % 2) as u32 * PPM);
+        p.restore_mw = big(seed);
+        let now = Time((mix(seed) % 1_000_000_000) as i64);
+        p.since = Time(now.0 - (mix(seed) % 1_000_000) as i64);
+        for l in [&mut p.payload, &mut p.bus] {
+            l.on = mix(seed) % 2 == 0;
+            l.changed = (mix(seed) % 3 == 0).then_some(now);
+            l.dwell_until = (mix(seed) % 3 == 0).then_some(Time(now.0 + 5));
+        }
+        p.cap_level = (mix(seed) % 3) as u8;
+        p.empty = mix(seed) % 4 == 0;
+        p.recheck = mix(seed) % 5 == 0;
+        p
+    }
+
+    /// The division-free threshold, state of charge, `to_uj` and single-division `next_edge`
+    /// equal the 128-bit expressions they replaced wherever those did not overflow; where the
+    /// old threshold or state of charge overflowed `i128` the new value is the exact one.
+    #[test]
+    fn division_free_paths_equal_the_wide_expressions() {
+        let mut seed = 0x5eed_u64;
+        let (mut compared, mut overflowed) = (0u64, 0u64);
+        for case in 0..200_000 {
+            let p = random_store(&mut seed);
+            assert_eq!(
+                p.cap % MEGA,
+                0,
+                "case {case}: capacity is a multiple of MEGA"
+            );
+            let now = Time(p.since.0 + (mix(&mut seed) % 2_000_000) as i64);
+            let ppms = [
+                0,
+                1,
+                p.params.payload_reserve_ppm,
+                p.params.bus_reserve_ppm,
+                PPM,
+            ];
+            let mut overflow = false;
+            for ppm in ppms {
+                let exact = p.cap / MEGA * ppm as i128;
+                match old::threshold(&p, ppm) {
+                    // Evaluated directly: in debug builds `threshold` itself evaluates the old
+                    // expression in a debug assertion and would panic on the overflow.
+                    Some(v) => assert_eq!(p.threshold(ppm), v, "case {case} ppm {ppm}"),
+                    None => {
+                        overflow = true;
+                        assert_eq!(
+                            p.cap_per_ppm() * ppm as i128,
+                            exact,
+                            "case {case} ppm {ppm}"
+                        );
+                    }
+                }
+            }
+            for su in [
+                0i128,
+                1,
+                -1,
+                p.stored,
+                -p.stored,
+                p.cap,
+                i128::MAX,
+                i128::MIN,
+                i128::MIN + 1,
+                (mix(&mut seed) >> 1) as i128 * (mix(&mut seed) >> 1) as i128,
+                -((mix(&mut seed) >> 1) as i128 * (mix(&mut seed) >> 1) as i128),
+            ] {
+                assert_eq!(p.to_uj(su), old::to_uj(&p, su), "case {case} su {su}");
+            }
+            match (old::soc_ppm_at(&p, now), old::next_edge(&p, now)) {
+                (Some(soc), Some(edge)) if !overflow => {
+                    assert_eq!(p.soc_ppm_at(now), soc, "case {case}");
+                    assert_eq!(p.next_edge(now), edge, "case {case}: {p:?}");
+                    compared += 1;
+                }
+                _ => {
+                    overflowed += 1;
+                    let s = p.stored_at(now);
+                    let soc = (s as u128 / (p.cap / MEGA) as u128) as u32;
+                    assert!(soc <= PPM, "case {case}");
+                }
+            }
+        }
+        assert!(
+            compared > 100_000 && overflowed > 1_000,
+            "{compared} {overflowed}"
+        );
     }
 }

@@ -57,9 +57,9 @@ pub fn parents(o: &Opts, build: &Build) -> Result<Vec<serde_json::Value>, String
         let f = &fams[u.family];
         let digest = f.digest.to_string();
         let fp = provenance::fingerprint(build, &schema, &[("family_digest", &digest)]);
-        let mut line = match f.episode(&u.regime, u.seed) {
+        let mut line = match f.episode_direct(&u.regime, u.seed) {
             Ok(ep) => {
-                let d = ep.manifest.digests();
+                let d = &ep.loaded.digests;
                 json!({
                     "scenario_family": f.name,
                     "family_digest": f.digest.to_string(),

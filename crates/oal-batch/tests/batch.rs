@@ -144,6 +144,64 @@ fn rule_choices_through_the_batch_reproduce_the_rule_run() {
             assert_eq!(o.split_delivered as usize, cap);
             assert_eq!(o.fallbacks, 0);
         }
+        // Native run_to_end_with_rule must produce the exact same digests and decision counts.
+        let mut e2 = env(split24(30, p), 2, Controlled::All, 2);
+        let b2 = e2.reset(&[1, 2]).unwrap();
+        assert!(b2.rows > 0);
+        let n_dec = e2.run_to_end_with_rule(Some(p)).unwrap();
+        assert!(n_dec > 0);
+        for o in e2.outcomes() {
+            let want = run_seeded(&split24_with(30, 95, 600), o.seed, p);
+            assert_eq!(
+                o.digest,
+                want.digest().to_string(),
+                "native {p} seed {}",
+                o.seed
+            );
+            assert_eq!(o.split_delivered as usize, cap);
+            assert_eq!(o.decisions, n_dec / 2);
+        }
+    }
+}
+
+/// `run_to_end_with_rule` answers as `rule_choices` + `step` do: a fresh rule instance per
+/// request. The incident rules remember queried jobs inside an instance, so one instance kept
+/// across requests (or shared between nodes) would decide differently.
+#[test]
+fn native_run_to_end_answers_like_rule_choices_for_stateful_rules() {
+    let path = oal_scenario::scenarios_dir().join("job42.toml");
+    for p in [
+        "query_first",
+        "query_deadline",
+        "retry_immediately",
+        "trust",
+    ] {
+        for hidden in ["receipt", "lost", "late"] {
+            let sets = [format!("hidden={hidden}"), format!("policy.default={p}")];
+            let load = || load_manifest(path.to_str().unwrap(), &sets).unwrap();
+            let seeds = [3u64, 4, 5];
+            let mut a = env(load(), 3, Controlled::All, 2);
+            let mut b = a.reset(&seeds).unwrap();
+            let mut rows = 0u64;
+            while b.rows > 0 {
+                let c = a.rule_choices(Some(p)).unwrap();
+                rows += c.len() as u64;
+                b = a.step(&c).unwrap();
+            }
+            let mut n = env(load(), 3, Controlled::All, 2);
+            n.reset(&seeds).unwrap();
+            assert_eq!(
+                n.run_to_end_with_rule(Some(p)).unwrap(),
+                rows,
+                "{p}/{hidden}"
+            );
+            let key = |o: &oal_batch::EpisodeOutcome| (o.episode, o.digest.clone(), o.decisions);
+            let mut want: Vec<_> = a.outcomes().iter().map(key).collect();
+            let mut got: Vec<_> = n.outcomes().iter().map(key).collect();
+            want.sort();
+            got.sort();
+            assert_eq!(got, want, "{p}/{hidden}");
+        }
     }
 }
 

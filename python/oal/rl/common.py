@@ -57,7 +57,7 @@ class RLPolicy:
         self.deterministic = greedy  # greedy rows depend only on their own observation
         self.rng = np.random.default_rng(seed)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def act(self, batch: DecisionBatch) -> np.ndarray:
         if len(batch) == 0:
             return np.zeros(0, np.int16)
@@ -182,7 +182,7 @@ class Trainer:
             return np.asarray(self.seed_stream(wave, n), np.uint64)
         return derive_seeds(self.seed, wave, n)
 
-    def collect(self, act_fn) -> Rollout:
+    def collect(self, act_fn, *, include_next_obs: bool = True) -> Rollout:
         seeds = self.episode_seeds(self.wave)
         prefetch = getattr(self.env, "prefetch", None)
         if prefetch is not None:  # generate the next wave's parents while this one runs
@@ -196,7 +196,7 @@ class Trainer:
             return out
 
         t0 = time.perf_counter()
-        ro = collect_episodes(self.env, timed, seeds)
+        ro = collect_episodes(self.env, timed, seeds, include_next_obs=include_next_obs)
         total = time.perf_counter() - t0
         self.timing["inference"] += spent[0]
         self.timing["environment"] += total - spent[0]
