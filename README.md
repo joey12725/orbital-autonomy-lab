@@ -130,7 +130,7 @@ Three of the commands need a note:
 - `run_d.sh dev` is a cost calibration. Its weights are discarded.
 - `run_e.sh dev` without `--parents` runs every development parent. Each arm keeps only the ledger records its scores read: an E1 arm peaked at 118 MiB in a development run on this build (measured), against about 2.4 GiB with `oal-mission run --full-ledger`. The runner measures that peak first and admits only as many arms at once as the free memory, less 5 GiB for the host, allows.
 
-`experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. On this build, `run_all.sh dev --parents 2 --workers 10` ran all six experiments end to end in about four minutes (measured) and built a report in which each of A to F is *development only* and C is also labelled pilot. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
+`experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. On this build, `run_all.sh dev --parents 2 --workers 10` ran all six experiments end to end in two to four minutes (measured over two runs; E admits fewer arms at once when free memory is low) and built a report in which each of A to F is *development only* and C is also labelled pilot. [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
 
 ## How results are kept honest
 
