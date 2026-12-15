@@ -718,3 +718,15 @@ def test_an_unmeasured_e_cold_start_cost_is_none_not_zero(tmp_path):
     measured = pl.measured_cost(tmp_path / "program", "e")
     assert measured["cold_cpu_s"] == measured["cpu_s_per_unit"]
     assert measured["cold_measured"] is False
+
+
+def test_scored_rows_and_engine_runs_are_distinct_counts():
+    """Ruling I: a cut condition's executed twin and the baseline are engine runs, not rows;
+    the cost record and the report keep the two counts apart."""
+    from oal.program import a_rules
+
+    manifest = {"throughput_measured": {"wall_s": 6.0}, "engine_runs": 3, "workers": 1}
+    c = a_rules.cost_from_manifest(manifest, rows=1)
+    assert c["rows"] == 1 and c["engine_runs"] == 3
+    assert c["worker_seconds_per_engine_run"] == pytest.approx(2.0)
+    assert c["worker_seconds_per_scored_row"] == pytest.approx(6.0)

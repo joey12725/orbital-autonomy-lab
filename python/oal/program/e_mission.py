@@ -1237,7 +1237,7 @@ def summary(a: Mapping) -> str:
         )
         lines.append(f"{c.label}: {p['status']} ({p['reason']}){tail}")
     lines.append(f"-- {EXPLORATORY_LABEL}")
-    lines.append(f"   {a.get('transient_warning', TRANSIENT_WARNING)}; {service_note(a)}")
+    lines.append(f"   {a.get('transient_warning', TRANSIENT_WARNING)}. {service_note(a)}")
     for c in CONFIRMATORY:
         e = a["unconditional"].get(c.name)
         if e is None:
