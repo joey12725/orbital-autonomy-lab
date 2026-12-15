@@ -263,6 +263,16 @@ class DecisionBatch:
         """Wrap any object exposing the six arrays as attributes (e.g. a native batch)."""
         if isinstance(obj, DecisionBatch):
             return obj
+        if type(obj).__module__ == "oal_engine":
+            return cls(
+                keys=obj.keys,
+                self_job=obj.self_job,
+                peers=obj.peers,
+                history=obj.history,
+                candidates=obj.candidates,
+                valid=obj.valid,
+                time_us=obj.time_us,
+            )
         arrays = {}
         for name in BLOCKS:
             arrays[name] = np.ascontiguousarray(
@@ -689,7 +699,9 @@ def outcome_rows(out: dict[str, np.ndarray]) -> list[dict[str, Any]]:
     return rows
 
 
-def collect_episodes(env: BatchEnv, act_fn: ActFn, seeds: Sequence[int]) -> Rollout:
+def collect_episodes(
+    env: BatchEnv, act_fn: ActFn, seeds: Sequence[int], *, include_next_obs: bool = True
+) -> Rollout:
     """Run one episode per slot of `env` to the end and return per-node transitions.
 
     `act_fn(batch)` returns `(choices i16[B], extras)` where each extras array has
@@ -715,27 +727,35 @@ def collect_episodes(env: BatchEnv, act_fn: ActFn, seeds: Sequence[int]) -> Roll
                 del open_[key]
             ended.append(row)
 
-    close_finished()
+    if bool(np.any(env.done)):
+        close_finished()
     while len(batch) > 0:
+        b_len = len(batch)
         choices, extras = act_fn(batch)
         choices = np.asarray(choices, np.int16)
-        if choices.shape != (len(batch),):
+        if choices.shape != (b_len,):
             raise ValueError("policy must return one choice per row")
         t_row = (
             batch.time_us.astype(np.float64)
             if batch.time_us is not None
-            else np.full(len(batch), np.nan)
+            else np.full(b_len, np.nan)
         )
         start = len(next_idx)  # global index of this batch's first row
-        for i in range(len(batch)):
-            key = (int(batch.keys[i, 0]), int(batch.keys[i, 1]))
+        next_idx.extend([-1] * b_len)
+        k_ep = batch.keys[:, 0].tolist()
+        k_nd = batch.keys[:, 1].tolist()
+        for i in range(b_len):
+            key = (k_ep[i], k_nd[i])
             t = start + i
-            if key in open_:
-                next_idx[open_[key]] = t
+            prev = open_.get(key)
+            if prev is not None:
+                next_idx[prev] = t
             open_[key] = t
-            next_idx.append(-1)
-        for k in OBS_FIELDS:
-            obs_lists[k].append(getattr(batch, k))
+        obs_lists["self_job"].append(batch.self_job)
+        obs_lists["peers"].append(batch.peers)
+        obs_lists["history"].append(batch.history)
+        obs_lists["candidates"].append(batch.candidates)
+        obs_lists["valid"].append(batch.valid)
         proposed.append(choices)
         times.append(t_row)
         ep_l.append(batch.keys[:, 0].astype(np.int64))
@@ -746,7 +766,9 @@ def collect_episodes(env: BatchEnv, act_fn: ActFn, seeds: Sequence[int]) -> Roll
         batch = DecisionBatch.coerce(env.step(choices))
         app = getattr(env, "last_applied", None)
         applied.append(choices.copy() if app is None else np.asarray(app, np.int16))
-        close_finished()
+        if int(np.count_nonzero(env.done)) > len(returns):
+            close_finished()
+    close_finished()
     if not bool(np.all(env.done)):
         raise RuntimeError("environment returned an empty batch before every episode ended")
 
@@ -763,25 +785,29 @@ def collect_episodes(env: BatchEnv, act_fn: ActFn, seeds: Sequence[int]) -> Roll
     n = len(nxt)
     done = nxt < 0
     reward = np.zeros(n, np.float32)
-    elapsed = np.full(n, np.nan)
-    for t in range(n):
-        slot = int(episode_a[t])
-        if done[t]:
-            if slot not in returns:
-                raise RuntimeError(f"episode slot {slot} ended without an outcome")
-            reward[t] = returns[slot]
-            elapsed[t] = (end_time.get(slot, np.nan) - times_a[t]) / 1e6
-        else:
-            elapsed[t] = (times_a[nxt[t]] - times_a[t]) / 1e6
+    num_ep = len(seeds)
+    missing_slots = set(episode_a[done].tolist()) - set(returns)
+    if missing_slots:
+        raise RuntimeError(f"episode slot {min(missing_slots)} ended without an outcome")
+    ret_arr = np.zeros(num_ep, np.float32)
+    end_arr = np.full(num_ep, np.nan, np.float64)
+    for slot, r_val in returns.items():
+        ret_arr[slot] = r_val
+        end_arr[slot] = end_time.get(slot, np.nan)
+    reward[done] = ret_arr[episode_a[done]]
     safe = np.where(done, 0, nxt)
-    next_obs = {k: v[safe].copy() for k, v in obs.items()}
-    for k, v in next_obs.items():
-        v[done] = 0
-    chain_keys = {}
+    elapsed = np.where(done, (end_arr[episode_a] - times_a) / 1e6, (times_a[safe] - times_a) / 1e6)
+    if include_next_obs:
+        next_obs = {k: v[safe].copy() for k, v in obs.items()}
+        for v in next_obs.values():
+            v[done] = 0
+    else:
+        next_obs = {k: np.zeros((0, *v.shape[1:]), v.dtype) for k, v in obs.items()}
+    chain_keys: dict[tuple[int, int], int] = {}
     chain = np.array(
         [
-            chain_keys.setdefault((int(e), int(nd)), len(chain_keys))
-            for e, nd in zip(episode_a, node_a)
+            chain_keys.setdefault(pair, len(chain_keys))
+            for pair in zip(episode_a.tolist(), node_a.tolist())
         ],
         np.int64,
     )
@@ -829,21 +855,35 @@ def nstep_targets(tr: Transitions, n: int, gamma: float = 1.0, extend_past_no_ch
     skipped: the window extends through it, adding its rewards, to the next
     observation of the chain that offers a choice, or to the end of the chain.
     """
+    total = len(tr)
     by_chain: dict[int, list[int]] = {}
-    for t in range(len(tr)):
-        by_chain.setdefault(int(tr.chain[t]), []).append(t)
-    g = np.zeros(len(tr), np.float64)
-    boot = np.full(len(tr), -1, np.int64)
-    disc = np.zeros(len(tr), np.float64)
+    for t, c in enumerate(tr.chain.tolist()):
+        by_chain.setdefault(c, []).append(t)
+    g = np.zeros(total, np.float64)
+    boot = np.full(total, -1, np.int64)
+    disc = np.zeros(total, np.float64)
+    has_choice = tr.next_valid.any(axis=1).tolist() if extend_past_no_choice else None
+    done_l = tr.done.tolist()
+    rew_l = tr.reward.tolist()
+    unit_gamma = gamma == 1.0
     for idxs in by_chain.values():
         m = len(idxs)
         for j, t in enumerate(idxs):
             last = min(j + n, m) - 1
-            if extend_past_no_choice:
-                while last < m - 1 and not tr.next_valid[idxs[last]].any():
+            if has_choice is not None:
+                while last < m - 1 and not has_choice[idxs[last]]:
                     last += 1
-            g[t] = sum(gamma**i * float(tr.reward[idxs[j + i]]) for i in range(last - j + 1))
-            if not tr.done[idxs[last]]:
-                boot[t] = idxs[last]
-                disc[t] = gamma ** (last - j + 1)
+            if unit_gamma:
+                s = 0.0
+                for k in range(j, last + 1):
+                    s += rew_l[idxs[k]]
+                g[t] = s
+                if not done_l[idxs[last]]:
+                    boot[t] = idxs[last]
+                    disc[t] = 1.0
+            else:
+                g[t] = sum(gamma**i * float(rew_l[idxs[j + i]]) for i in range(last - j + 1))
+                if not done_l[idxs[last]]:
+                    boot[t] = idxs[last]
+                    disc[t] = gamma ** (last - j + 1)
     return g, boot, disc

@@ -230,8 +230,9 @@ impl Slot {
         let profile = e.scenario().decision.clone();
         let mark = e.ledger().len();
         let pending = e.pending();
-        let mut watch = Vec::with_capacity(self.rows.len());
-        let mut responses = Vec::with_capacity(self.rows.len());
+        let n_rows = self.rows.len();
+        let mut watch = Vec::with_capacity(n_rows);
+        let mut responses = Vec::with_capacity(n_rows);
         for (&i, &c) in self.rows.iter().zip(choices) {
             let r = &pending[i];
             let choice = if c < 0 {
@@ -239,35 +240,69 @@ impl Slot {
             } else {
                 Choice::pick(c as u8)
             };
-            let menu: Vec<_> = r.record.candidates.iter().map(|c| c.action).collect();
             let prov = provisional(&r.record, choice, &profile);
-            watch.push((r.key.node, r.key.seq, prov, menu));
+            let mut menu = [oal_contract::Action::Defer; oal_contract::record::MAX_CANDIDATES];
+            let menu_len = r.record.candidates.len().min(menu.len());
+            for (dst, cand) in menu[..menu_len].iter_mut().zip(&r.record.candidates) {
+                *dst = cand.action;
+            }
+            watch.push((r.key.node, r.key.seq, prov, menu, menu_len));
             responses.push((r.key, choice));
         }
         e.submit(&responses).map_err(|x| x.to_string())?;
         self.advance(sh)?;
         let e = self.engine.as_ref().expect("engine present");
-        let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
-        for r in e.ledger().records().slice(mark..) {
-            if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
-                (r.kind, r.subject, r.actor)
-            {
-                seen.insert((actor, seq), r.outcome);
+        let terminal = e.is_terminal();
+        self.applied.clear();
+        self.applied.resize(n_rows, ABSTAIN);
+        if n_rows <= 4 {
+            let mut found = [false; 4];
+            for r in e.ledger().records().slice(mark..) {
+                if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
+                    (r.kind, r.subject, r.actor)
+                {
+                    for (idx, (node, wseq, _, menu, menu_len)) in watch.iter().enumerate() {
+                        if *node == actor && *wseq == seq {
+                            found[idx] = true;
+                            self.applied[idx] = match r.outcome {
+                                Outcome::Applied(a) | Outcome::Fallback(a, _) => menu[..*menu_len]
+                                    .iter()
+                                    .position(|m| *m == a)
+                                    .map_or(ABSTAIN, |i| i as i16),
+                                _ => ABSTAIN,
+                            };
+                        }
+                    }
+                }
+            }
+            if !terminal {
+                for (idx, (_, _, prov, _, _)) in watch.iter().enumerate() {
+                    if !found[idx] {
+                        self.applied[idx] = *prov;
+                    }
+                }
+            }
+        } else {
+            let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
+            for r in e.ledger().records().slice(mark..) {
+                if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
+                    (r.kind, r.subject, r.actor)
+                {
+                    seen.insert((actor, seq), r.outcome);
+                }
+            }
+            for (idx, (node, seq, prov, menu, menu_len)) in watch.into_iter().enumerate() {
+                self.applied[idx] = match seen.get(&(node, seq)) {
+                    Some(Outcome::Applied(a) | Outcome::Fallback(a, _)) => menu[..menu_len]
+                        .iter()
+                        .position(|m| m == a)
+                        .map_or(ABSTAIN, |i| i as i16),
+                    Some(_) => ABSTAIN,
+                    None if terminal => ABSTAIN,
+                    None => prov,
+                };
             }
         }
-        let terminal = e.is_terminal();
-        self.applied = watch
-            .into_iter()
-            .map(|(node, seq, prov, menu)| match seen.get(&(node, seq)) {
-                Some(Outcome::Applied(a) | Outcome::Fallback(a, _)) => menu
-                    .iter()
-                    .position(|m| m == a)
-                    .map_or(ABSTAIN, |i| i as i16),
-                Some(_) => ABSTAIN,
-                None if terminal => ABSTAIN,
-                None => prov,
-            })
-            .collect();
         Ok(())
     }
 
@@ -575,19 +610,31 @@ impl BatchEnv {
     pub fn observe(&mut self) -> Batch {
         self.stale = false;
         let counts: Vec<usize> = self.slots.iter().map(|s| s.rows.len()).collect();
-        let mut batch = Batch::zeroed(counts.iter().sum());
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            return Batch::default();
+        }
+        let mut batch = Batch::zeroed(total);
         let outs = batch.split_by(&counts);
-        self.pool.install(|| {
-            self.slots
-                .par_iter_mut()
-                .zip(outs.into_par_iter())
-                .enumerate()
-                .for_each(|(i, (slot, mut out))| {
-                    for (j, r) in slot.requests().enumerate() {
-                        out.fill(j, i, r);
-                    }
-                });
-        });
+        if total <= 16 || self.pool.current_num_threads() <= 1 {
+            for (i, (slot, mut out)) in self.slots.iter().zip(outs.into_iter()).enumerate() {
+                for (j, r) in slot.requests().enumerate() {
+                    out.fill(j, i, r);
+                }
+            }
+        } else {
+            self.pool.install(|| {
+                self.slots
+                    .par_iter_mut()
+                    .zip(outs.into_par_iter())
+                    .enumerate()
+                    .for_each(|(i, (slot, mut out))| {
+                        for (j, r) in slot.requests().enumerate() {
+                            out.fill(j, i, r);
+                        }
+                    });
+            });
+        }
         batch
     }
 
@@ -667,6 +714,14 @@ impl BatchEnv {
 
     /// Scores of episodes that ended since the last call, by slot.
     pub fn outcomes(&mut self) -> Vec<EpisodeOutcome> {
+        let ready = self.slots.iter().any(|slot| {
+            !slot.reported
+                && slot.failed.is_none()
+                && slot.engine.as_ref().is_some_and(Engine::is_terminal)
+        });
+        if !ready {
+            return Vec::new();
+        }
         self.pool.install(|| {
             self.slots
                 .par_iter_mut()

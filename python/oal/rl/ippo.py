@@ -131,7 +131,7 @@ class IPPOTrainer(Trainer):
 
     def iteration(self) -> dict[str, Any]:
         c = self.config
-        ro = self.collect(self.act)
+        ro = self.collect(self.act, include_next_obs=False)
         tr = ro.transitions
         keep = tr.proposed >= 0
         ret = returns_to_go(tr, 1.0)[keep].astype(np.float32)

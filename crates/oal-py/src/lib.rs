@@ -128,6 +128,11 @@ fn int_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Ve
 }
 
 fn seed_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, u64>>() {
+        return Ok(ro
+            .as_slice()
+            .map_or_else(|_| ro.as_array().to_vec(), |s| s.to_vec()));
+    }
     let np = py.import("numpy")?;
     let a = np.call_method1("asarray", (obj,))?;
     let size: usize = a.getattr("size")?.extract()?;
@@ -164,6 +169,11 @@ fn seed_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 }
 
 fn choice_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<i16>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, i16>>() {
+        return Ok(ro
+            .as_slice()
+            .map_or_else(|_| ro.as_array().to_vec(), |s| s.to_vec()));
+    }
     int_vector(py, obj, "choices")?
         .into_iter()
         .enumerate()
@@ -176,6 +186,16 @@ fn choice_vector(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<i16>> {
 }
 
 fn index_vector(py: Python<'_>, obj: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<usize>> {
+    if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, i64>>() {
+        return ro
+            .as_array()
+            .iter()
+            .map(|&i| {
+                usize::try_from(i)
+                    .map_err(|_| PyValueError::new_err(format!("{what}: {i} is negative")))
+            })
+            .collect();
+    }
     int_vector(py, obj, what)?
         .into_iter()
         .map(|i| {
