@@ -349,3 +349,9 @@ def _row_problems(run_dir, doc, manifest, rows, tensors, split) -> list[str]:
         if hit:
             out.append(f"{hit} parents are in the {name} namespace")
     return out
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(F.library_only_main("f_export", sys.argv[1:]))

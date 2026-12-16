@@ -142,7 +142,7 @@ def test_the_author_fixed_tiers(tier, rows):
     assert sum(v for (s, _), v in q.items() if s.startswith("holdout-")) == rows[3]
     assert F.profile_tier(cfg, "production", None) == "full"
     assert F.profile_tier(cfg, "production", tier) == tier
-    with pytest.raises(SystemExit):
+    with pytest.raises(F.Refused):
         F.profile_tier(cfg, "production", "smoke")  # below quarter is harness only
     assert cfg["profiles"]["production"]["stop"] == 100000  # the index cap
 
@@ -267,7 +267,7 @@ def test_the_judgment_stratum_refuses_a_binary_built_for_another_rstar():
     cfg = F.load_config()
     F.check_judgment_binary(cfg, F.oal_binary())
     cfg["_rules"] = cfg["_rules"] | {"rstar": "greedy_pull"}
-    with pytest.raises(SystemExit, match="judgment"):
+    with pytest.raises(F.Refused, match="judgment"):
         F.check_judgment_binary(cfg, F.oal_binary())
 
 
@@ -665,6 +665,102 @@ def test_the_selected_barrier_probe_reads_parents_apart_from_the_generator(corpu
         probe = f_audit.selected_barrier_probe(_audit_task(cfg, out, rows, parent), barriers, keys)
         assert probe["swap_identical"] and probe["salt0_identity"], parent
         assert probe["scenario_name_invariant"] and probe["rows"] > 0, parent
+
+
+def _wrong_run_to_end(monkeypatch):
+    """A multi-slot continuation that runs another rule (the bug class of a rule instance
+    shared across slots): single-slot engines are spared, as the behaviour replay is."""
+    import oal.env as E
+
+    def bad(self, rule):
+        other = "greedy_pull" if self.num_episodes > 1 else rule
+        return self._inner.run_to_end_with_rule(other)
+
+    monkeypatch.setattr(E.NativeEnv, "run_to_end_with_rule", bad, raising=False)
+
+
+def _wrong_restore_many(monkeypatch):
+    """Batched restores that re-key every slot with the next salt (a reseed-order bug)."""
+    import oal.env as E
+
+    def bad(self, blobs, plan):
+        return self._inner.restore_many(blobs, [(j, fi, int(s) + 1) for j, fi, s in plan])
+
+    monkeypatch.setattr(E.NativeEnv, "restore_many", bad, raising=False)
+
+
+def _wrong_fork_outcomes(monkeypatch):
+    """Native fork outcomes read back under the neighbouring slot (a slot-to-focal bug)."""
+    import oal.env as E
+
+    def bad(self, keys):
+        rows = list(self._inner.fork_outcomes(keys))
+        n = len(rows)
+        return [(rows[(j + 1) % n][0], *rows[j][1:]) for j in range(n)]
+
+    monkeypatch.setattr(E.NativeEnv, "fork_outcomes", bad, raising=False)
+
+
+def _wrong_episode(monkeypatch):
+    """An in-process episode built for the wrong parent."""
+    real = F._generate_episode
+
+    def bad(binary, family_file, family, regime, seed, rule):
+        return real(binary, family_file, family, regime, seed + 1, rule)
+
+    monkeypatch.setattr(F, "_generate_episode", bad)
+
+
+@pytest.mark.parametrize(
+    "mutate", [_wrong_run_to_end, _wrong_restore_many, _wrong_fork_outcomes, _wrong_episode]
+)
+def test_the_regeneration_catches_a_wrong_generator_fast_path(corpus, monkeypatch, mutate):
+    """The audit's regeneration task runs the reference path, which shares none of
+    the generator's fast paths. With a fast path made wrong in the very process that runs both
+    (so the generator and the regeneration see the same defect), the generator's rows change,
+    the regeneration still reproduces the correct stored rows, and the comparison reports the
+    generator's rows as mismatches."""
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+    mutate(monkeypatch)
+    # The first parent (in index order) whose rows the defect changes.
+    for parent in sorted({r["parent"] for r in rows}, key=int):
+        stored = [r for r in rows if r["parent"] == parent]
+        task = _audit_task(cfg, out, rows, parent)
+        wrong = [r["row"] for r in F._process_parent(task)["rows"]]
+        if f_audit.regen_mismatches(stored, wrong):
+            break
+    else:
+        pytest.fail("the mutation must change the generator's rows of some parent")
+    regen = f_audit._regen_task(task)
+    assert f_audit.regen_mismatches(stored, regen["rows"]) == []
+    assert f_audit.regen_mismatches(wrong, regen["rows"])
+    assert regen["probe"]["swap_identical"] and regen["probe"]["salt0_identity"]
+
+
+def test_the_reference_path_uses_no_generator_fast_path(corpus, monkeypatch):
+    """The regeneration's reference rows come from the binaries' text manifests, one restored
+    slot per continuation and Python stepping: every fast path forbidden, they still equal the
+    stored rows on a parent of every stratum."""
+    import oal.env as E
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    rows = F.read_jsonl(out / "rows.jsonl")
+
+    def forbidden(*_a, **_k):
+        raise AssertionError("the reference path used a generator fast path")
+
+    for name in ("_generate_episode", "_split_families", "_judgment_family", "_process_parent"):
+        monkeypatch.setattr(F, name, forbidden)
+    for name in ("restore_many", "run_to_end_with_rule", "fork_outcomes"):
+        monkeypatch.setattr(E.NativeEnv, name, forbidden, raising=False)
+    for parent in _one_parent_per_stratum(rows).values():
+        stored = [r for r in rows if r["parent"] == parent]
+        ref = f_audit.reference_parent(_audit_task(cfg, out, rows, parent))
+        assert f_audit.regen_mismatches(stored, ref["rows"]) == [], parent
 
 
 def test_in_process_episodes_match_the_generator_binaries(corpus):
@@ -1187,3 +1283,216 @@ def test_the_assembly_refuses_a_split_that_is_not_fs_assignment(corpus, tmp_path
     F._write_jsonl(run / "rows.jsonl", moved)
     with pytest.raises(RuntimeError, match="not F's assignment"):
         F.assemble(run, run / "assembly-x", cfg)
+
+
+# ----------------------------------------------------------------------------
+# Resuming F, progress output and exit codes
+# ----------------------------------------------------------------------------
+
+
+def _generation_copy(corpus, dest: Path) -> Path:
+    """The corpus fixture's generation (outputs and record) alone, in a directory of its own."""
+    import shutil
+
+    out = corpus[1]
+    dest.mkdir(parents=True)
+    for name in (*F.GENERATED, F.GENERATION):
+        shutil.copy2(out / name, dest / name)
+        (dest / name).chmod(0o600)
+    return dest
+
+
+def _fixture_run(d: Path, **kw):
+    """F.run with the corpus fixture's own arguments (so the same binding)."""
+    kw.setdefault("log", lambda *a, **k: None)
+    return F.run(F.load_config(), "development", d, jobs=2, max_parents=12, **kw)
+
+
+def test_a_complete_generation_resumes_and_an_interrupted_one_restarts(
+    corpus, tmp_path, monkeypatch
+):
+    """Resuming F. A rerun with the same binding skips generation and leaves every
+    file as it was; a directory whose generation did not finish (no record, a partial rows file,
+    a temporary file, a stale audit output) restarts from nothing and gives the same bytes."""
+    d = _generation_copy(corpus, tmp_path / "run")
+    before = {name: (d / name).read_bytes() for name in F.GENERATED}
+
+    def no_generation(*_a, **_k):
+        raise AssertionError("a bound, complete generation was generated again")
+
+    monkeypatch.setattr(F, "ProcessPoolExecutor", no_generation)
+    res = _fixture_run(d)
+    assert res["resumed"] and res["tier"] == "smoke"
+    assert {name: (d / name).read_bytes() for name in F.GENERATED} == before
+    monkeypatch.undo()
+
+    (d / F.GENERATION).unlink()
+    (d / "rows.jsonl").write_bytes(before["rows.jsonl"][:100])
+    (d / ".ledger.jsonl.tmp").write_bytes(b"partial")
+    (d / "assembly-a").mkdir()
+    (d / "freeze-binding.json").write_text("{}")
+    res = _fixture_run(d)
+    assert not res.get("resumed")
+    # The data reproduce byte for byte (run.json and run_sealed.json also hold wall times).
+    for name in ("rows.jsonl", "ledger.jsonl", "tensors.npz"):
+        assert (d / name).read_bytes() == before[name], name
+    assert sorted(p.name for p in d.iterdir()) == sorted(
+        [*F.GENERATED, F.GENERATION, "freeze-binding.json"]
+    )
+    assert F.generation_problems(d, F.generation_binding(F.load_config(), "development",
+                                                         "smoke", 12, d)) == []  # fmt: skip
+
+
+def test_a_generation_killed_midway_restarts_and_reproduces_the_same_bytes(corpus, tmp_path):
+    """A generation killed with SIGKILL (its own process group: the run and its workers) while
+    it runs leaves no generation record; the rerun gives the fixture's bytes."""
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    d = tmp_path / "killed"
+    code = (
+        "import pathlib, sys\n"
+        "from oal.program import f_corpus as F\n"
+        "F.run(F.load_config(), 'development', pathlib.Path(sys.argv[1]), jobs=2,\n"
+        "      max_parents=12, progress_s=0.2)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code, str(d)],
+        cwd=F.REPO / "python",
+        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        line = proc.stderr.readline()  # the first progress line: generation is under way
+        assert json.loads(line) == {"elapsed_s": 0.2}, line
+        assert not (d / F.GENERATION).exists()
+    finally:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        proc.stderr.close()
+    assert proc.returncode == -signal.SIGKILL
+    assert not (d / F.GENERATION).exists()
+    _fixture_run(d)
+    for name in ("rows.jsonl", "ledger.jsonl", "tensors.npz"):
+        assert (d / name).read_bytes() == (corpus[1] / name).read_bytes(), name
+
+
+def test_another_binding_restarts_development_and_is_refused_in_production(corpus, tmp_path):
+    """A development directory generated under another binding starts over; a production one is
+    refused (exit 2 from the command line) and left untouched, as is any directory whose
+    sealed contents were locked or opened. Nothing here generates a production parent:
+    `prepare_generation` decides before any parent is processed."""
+    cfg = F.load_config()
+    d = _generation_copy(corpus, tmp_path / "run")
+    binding = F.generation_binding(cfg, "development", "smoke", 12, d)
+    assert F.prepare_generation(d, binding) == "resume"
+    keep = {p.name: p.read_bytes() for p in d.iterdir()}
+
+    # Production: another configuration, a changed output or another tier is refused.
+    rec = json.loads((d / F.GENERATION).read_text())
+    prod = binding | {"profile": "production", "tier": "full", "max_parents": None}
+    (d / F.GENERATION).write_text(json.dumps(rec | {"binding": prod}))
+    keep[F.GENERATION] = (d / F.GENERATION).read_bytes()
+    assert F.prepare_generation(d, prod) == "resume"
+    for other in (prod | {"config_sha256": "0" * 64}, prod | {"tier": "half"}):
+        with pytest.raises(F.Refused, match="generated once"):
+            F.prepare_generation(d, other)
+    (d / "rows.jsonl").write_bytes(keep["rows.jsonl"] + b"\n")
+    with pytest.raises(F.Refused, match="rows.jsonl is not the file"):
+        F.prepare_generation(d, prod)
+    (d / "rows.jsonl").write_bytes(keep["rows.jsonl"])
+    assert {p.name: p.read_bytes() for p in d.iterdir()} == keep
+
+    # A used corpus is refused in every profile.
+    for name in F.USED:
+        (d / name).parent.mkdir(exist_ok=True)
+        (d / name).write_text("{}")
+        for b in (prod, binding):
+            with pytest.raises(F.Refused, match="never regenerated"):
+                F.prepare_generation(d, b)
+        (d / name).unlink()
+
+    # Development: another binding starts over (the program freeze binding stays).
+    (d / F.GENERATION).write_text(json.dumps(rec))
+    (d / "freeze-binding.json").write_text("{}")
+    assert F.prepare_generation(d, binding | {"config_sha256": "0" * 64}) == "generate"
+    assert [p.name for p in d.iterdir()] == ["freeze-binding.json"]
+
+
+def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):
+    """The sealed builder runs on a complete generation bound to its own configuration and
+    program freeze only; anything else is refused (exit 2), as is a used corpus."""
+    from oal.program import f_audit
+
+    d = _generation_copy(corpus, tmp_path / "run")
+    other = tmp_path / "other.toml"
+    other.write_text(F.CONFIG.read_text().replace("seed = 20261214", "seed = 1"))
+    with pytest.raises(F.Refused, match="config_sha256"):
+        f_audit.audit_and_freeze(d, F.load_config(other), jobs=1)
+    assert F.main(["audit", str(d), "--config", str(other), "--jobs", "1"]) == 2
+    (d / "freeze-binding.json").write_text(json.dumps({"fingerprint": "f" * 64}))
+    with pytest.raises(F.Refused, match="program_freeze_fingerprint"):
+        f_audit.audit_and_freeze(d, F.load_config(), jobs=1)
+    (d / "freeze-binding.json").unlink()
+    (d / "model_lock.json").write_text("{}")
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 2
+    (d / "model_lock.json").unlink()
+    (d / "rows.jsonl").write_bytes(b"")
+    with pytest.raises(F.Refused, match="rows.jsonl is not the file"):
+        f_audit.audit_and_freeze(d, F.load_config(), jobs=1)
+    assert not (d / "freeze.json").exists()
+
+
+def test_progress_is_elapsed_time_on_a_wall_clock_cadence(tmp_path):
+    """Progress lines come from a clock, never from the batch loop: none at all for
+    a run shorter than the cadence, whatever the number of parents and batches, and with a
+    short cadence each line carries the nominal elapsed time and nothing else."""
+    _need_native()
+    cfg = F.load_config()
+    logs = {}
+    for name, n, cadence in (("a", 8, 1e9), ("b", 4, 1e9), ("c", 8, 0.05)):
+        lines: list[str] = []
+        F.run(cfg, "development", tmp_path / name, jobs=1, max_parents=n,
+              log=lambda *a, _l=lines, **k: _l.append(a[0]), progress_s=cadence)  # fmt: skip
+        logs[name] = lines
+    assert logs["a"] == logs["b"] == []
+    assert logs["c"], "a run of several batches outlasts a 0.05 s cadence"
+    for i, line in enumerate(logs["c"], start=1):
+        assert json.loads(line) == {"elapsed_s": round(i * 0.05, 3)}, line
+
+
+def test_refusals_exit_2_and_checks_exit_3_never_a_bare_system_exit(tmp_path, capsys):
+    """The program's exit codes: a refused input exits 2 with its reason, never as
+    SystemExit(str) (exit 1, an infrastructure failure the launcher would retry)."""
+    out = tmp_path / "run"
+    rc = F.main(["run", "--profile", "production", "--out", str(out), "--tier", "smoke"])
+    assert rc == 2 and "not allowed" in capsys.readouterr().err
+    assert not out.exists() or not any(out.iterdir())
+    bad = tmp_path / "bad.toml"
+    bad.write_text("schema = 1\n")
+    assert F.main(["verify", str(out), "--config", str(bad)]) == 2
+    assert F.main(["audit", str(tmp_path / "nothing")]) == 2
+    assert issubclass(F.Refused, ValueError) and not issubclass(F.Refused, SystemExit)
+
+
+@pytest.mark.parametrize("module", ["f_audit", "f_check8", "f_export"])
+def test_an_f_library_module_has_no_command_line_that_could_read_as_a_pass(module):
+    """`python -m oal.program.f_audit verify RUN` used to print nothing and exit 0.
+    Every F module without a command line of its own refuses (exit 2) and names the real
+    commands."""
+    import subprocess
+    import sys
+
+    r = subprocess.run(
+        [sys.executable, "-m", f"oal.program.{module}", "verify", "somewhere"],
+        cwd=F.REPO / "python",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert r.returncode == 2, r.stderr
+    assert "python -m oal.program.f_corpus verify RUN" in r.stderr and r.stdout == ""
