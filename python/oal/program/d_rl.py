@@ -85,9 +85,14 @@ def order_methods(*_args, **_kwargs):
 
 
 def _jsonl(path: Path) -> list[dict]:
-    if not path.is_file():
-        return []
-    return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    """A last line cut short by a killed trainer (no newline after it) is skipped; a line
+    that does not parse anywhere else is refused."""
+    from oal.rl.pilot import read_jsonl
+
+    try:
+        return read_jsonl(path)
+    except ValueError as e:
+        raise AnalysisRefused(str(e)) from None
 
 
 def _json(path: Path) -> dict | None:

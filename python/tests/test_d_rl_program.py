@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from oal.program import d_rl
+from oal.program import d_rl, report
 from oal.rl import TRAINERS
 from oal.rl import pilot as P
 
@@ -297,6 +297,29 @@ def test_an_incomplete_pilot_never_uses_the_registered_caption(tmp_path):
     assert row["n_parents"] == 0 and "never evaluated" in row["note"]
     reduced = d_rl.analyze(make_pilot(tmp_path / "q", tier="3101", seeds=(3101,)), resamples=200)
     assert reduced["caption"] != d_rl.CAPTION
+
+
+def test_a_trainer_killed_mid_line_leaves_an_analysable_pilot_and_a_bad_line_is_refused(
+    tmp_path,
+):
+    """A trainer killed while it wrote a metrics row, and never resumed, leaves that row cut
+    short: the analysis and the report read the run without it, exactly as if the kill had
+    come just before the row. A line that does not parse anywhere else is refused."""
+    whole = make_pilot(tmp_path / "w", incomplete={("ippo", 3103)})
+    root = make_pilot(tmp_path / "eval" / "pilot", incomplete={("ippo", 3103)})
+    path = root / "runs" / "ippo-3103" / "metrics.jsonl"
+    with path.open("a") as fh:
+        fh.write('{"wave": 99, "algo": "ip')
+    a = d_rl.analyze(whole, resamples=200)
+    b = d_rl.analyze(root, resamples=200)
+    assert json.dumps(a, sort_keys=True, default=str).replace(str(whole), "") == json.dumps(
+        b, sort_keys=True, default=str
+    ).replace(str(root), "")
+    assert report.DStudy().status(root.parent).state == "incomplete"
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text('{"wave": 1, "al\n' + "".join(lines[1:]))
+    with pytest.raises(d_rl.AnalysisRefused, match="line 1 "):
+        d_rl.analyze(root, resamples=200)
 
 
 def test_the_analysis_refuses_mock_rows_broken_pairing_and_mixed_provenance(tmp_path):

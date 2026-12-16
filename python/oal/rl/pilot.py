@@ -378,12 +378,22 @@ def evaluate_policy(policy, parents: list[int], source) -> list[dict]:
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    """Every row of a JSON-lines file. A last line cut short by a kill (no newline after it)
+    is skipped; a line that does not parse anywhere else is refused."""
     if not path.is_file():
         return []
+    text = path.read_text()
+    lines = text.splitlines()
     out = []
-    for line in path.read_text().splitlines():
-        if line.strip():
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
             out.append(json.loads(line))
+        except json.JSONDecodeError:
+            if i == len(lines) - 1 and not text.endswith("\n"):
+                continue
+            raise ValueError(f"{path} line {i + 1} is not JSON") from None
     return out
 
 
@@ -489,7 +499,8 @@ def train_run(
             )
             raise PilotRefused(f"{out}: refusing to resume, the fingerprint differs in {diff}")
         trainer = cls.from_checkpoint(latest, factory)
-        progress = json.loads(progress_path.read_text())
+        # Missing only after a kill between the first checkpoint and its progress file.
+        progress = json.loads(progress_path.read_text()) if progress_path.is_file() else {}
         progress["restarts"] = int(progress.get("restarts", 0)) + 1
         kept = [r for r in read_jsonl(out / "metrics.jsonl") if r["wave"] <= trainer.wave]
         write_jsonl(out / "metrics.jsonl", kept)
@@ -585,7 +596,8 @@ def train_run(
     complete = status == "trained"
     train_wall = wall0 + time.perf_counter() - t_start
     if complete and not (out / "checkpoints" / "final.pt").is_file():
-        shutil.copyfile(latest, out / "checkpoints" / "final.pt")
+        shutil.copyfile(latest, out / "checkpoints" / "final.pt.tmp")
+        (out / "checkpoints" / "final.pt.tmp").replace(out / "checkpoints" / "final.pt")
 
     evaluation: dict[str, Any] = {}
     eval_s = 0.0
