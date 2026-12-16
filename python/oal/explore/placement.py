@@ -71,6 +71,17 @@ SPLIT_SEED = 20261214
 BOOTSTRAP = {"resamples": 50_000, "seed": 20261214, "generator": "PCG64", "confidence": 0.95}
 PASS_GAIN_PP = 5.0
 EXPECTED_RULE = "edf_pull"
+# Mean CPU seconds of one task by (cut, depth) and family, measured on integration parents
+# (docs/placement-screen.md, Cost). Used only to start the longest tasks first; depth 0 is
+# R* and the cue replays.
+TASK_CPU_HINT = {
+    ("c30", 2): {"prereg_a1": 600.0, "prereg_a2": 1450.0, "prereg_a3": 2300.0},
+    ("c10", 2): {"prereg_a1": 19.0, "prereg_a2": 45.0, "prereg_a3": 37.0},
+    ("c30", 1): {"prereg_a1": 1.7, "prereg_a2": 3.0, "prereg_a3": 3.8},
+    ("c10", 1): {"prereg_a1": 0.26, "prereg_a2": 0.41, "prereg_a3": 0.51},
+    ("c02", 2): {"prereg_a1": 0.12, "prereg_a2": 0.39, "prereg_a3": 0.33},
+    ("c02", 1): {"prereg_a1": 0.02, "prereg_a2": 0.12, "prereg_a3": 0.11},
+}
 
 
 # ----------------------------------------------------------------------------
@@ -156,6 +167,15 @@ def eligible_assets(manifest: str) -> list[int]:
     from oal.program.f_corpus import role_assets
 
     return sorted(int(a) for r, a in role_assets(manifest).items() if r in ROLES)
+
+
+def manifest_sha256(manifest: str) -> str:
+    """The manifest's SHA-256 with the checkout's root written as ``<repo>``: the generated
+    manifest names the fleet file by absolute path, which differs between checkouts of the
+    same commit and changes no outcome."""
+    from oal.program.f_corpus import REPO
+
+    return sha256_bytes(manifest.replace(str(REPO), "<repo>").encode())
 
 
 def manifest_for(family: str, cut: str, parent: int) -> str:
@@ -390,10 +410,84 @@ def traj_path(out: Path, policy: str, family: str, cut: str, parent: int) -> Pat
 
 
 def write_npz(path: Path, **arrays) -> None:
+    """Written whole or not at all: a temporary file of this process, then a rename."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp.npz")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp.npz")
     np.savez_compressed(tmp, **arrays)
     os.replace(tmp, path)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """``path`` holds either its old content or all of ``text``, whenever the run is killed."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def repair_rows(rows_path: Path) -> int:
+    """Drops a torn last line (a run killed while appending it) so a resume reruns that task;
+    returns the bytes dropped. Every complete line must be a row: anything else is refused."""
+    if not rows_path.exists():
+        return 0
+    data = rows_path.read_bytes()
+    keep = data.rfind(b"\n") + 1
+    for line in data[:keep].splitlines():
+        if line.strip():
+            try:
+                json.loads(line)
+            except ValueError as e:
+                raise SystemExit(f"{rows_path} holds a damaged complete line: {e}") from e
+    if keep < len(data):
+        with rows_path.open("r+b") as fh:
+            fh.truncate(keep)
+            fh.flush()
+            os.fsync(fh.fileno())
+    return len(data) - keep
+
+
+def lock_out(out: Path):
+    """An exclusive lock on the output directory for the life of a run, so that two runners
+    never append the same task twice. The kernel releases it when the process dies."""
+    import fcntl
+
+    out.mkdir(parents=True, exist_ok=True)
+    fh = (out / ".lock").open("w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        raise SystemExit(f"another runner holds {out}; one runner per output directory") from None
+    return fh
+
+
+def _worker_init(runner: int) -> None:
+    """A worker never outlives its runner (pid ``runner``): on Linux it is killed when the
+    runner dies, so a killed run leaves no orphan finishing a task behind a resume."""
+    for k in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ[k] = "1"
+    if sys.platform.startswith("linux"):
+        import ctypes
+        import signal
+
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        except (OSError, AttributeError):
+            pass
+        if os.getppid() != runner:  # the runner died before the signal was armed
+            os._exit(1)
+
+
+def peak_rss_mib() -> int:
+    """This process's peak resident memory, MiB (resource accounting, not an outcome)."""
+    import resource
+
+    kib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(kib / (1024 * 1024 if sys.platform == "darwin" else 1024))
 
 
 def run_task(task: dict) -> dict:
@@ -441,7 +535,7 @@ def run_task(task: dict) -> dict:
         "depth": depth,
         "rule": task["rule"],
         "plan_sha256": task["plan_sha256"],
-        "manifest_sha256": sha256_bytes(manifest.encode()),
+        "manifest_sha256": manifest_sha256(manifest),
         "choices_sha256": sha256_bytes(flat.astype("<i2").tobytes() + offsets.tobytes()),
         "replay_ok": rep["digest"] == res["digest"] and rep["split_share"] == res["split_share"],
         "inner_replay_ok": inner_ok,
@@ -449,6 +543,7 @@ def run_task(task: dict) -> dict:
         "seconds": seconds,
         "cpu_seconds": cpu,
         "task_cpu_seconds": task_cpu,
+        "worker_peak_rss_mib": peak_rss_mib(),
     }
     row |= {k: v for k, v in res.items() if k not in ("choices", "last_plan")}
     if kind == "cue":
@@ -457,14 +552,18 @@ def run_task(task: dict) -> dict:
 
 
 def read_keys(rows_path: Path) -> set[str]:
-    """The (parent, cell, policy) keys already written, read without any outcome field."""
+    """The (parent, cell, policy) keys already written, read without any outcome field. A key
+    written twice is refused: a resume never duplicates a row, so a duplicate means damage."""
     if not rows_path.exists():
         return set()
-    keys = set()
+    keys: set[str] = set()
     for line in rows_path.read_text().splitlines():
         if line.strip():
             r = json.loads(line)
-            keys.add(task_key(r["parent"], r["family"], r["cut"], r["policy"]))
+            k = task_key(r["parent"], r["family"], r["cut"], r["policy"])
+            if k in keys:
+                raise SystemExit(f"{rows_path} holds {k} twice")
+            keys.add(k)
     return keys
 
 
@@ -518,7 +617,7 @@ def bind_plan(out: Path, plan: dict) -> str:
                 "a matrix is never resumed across builds or plans"
             )
     else:
-        path.write_text(json.dumps(plan, indent=1, sort_keys=True) + "\n")
+        write_text_atomic(path, json.dumps(plan, indent=1, sort_keys=True) + "\n")
     return sha256_bytes(canonical(plan))
 
 
@@ -580,9 +679,11 @@ def bind_cue(out: Path, plan: dict, block: str) -> dict:
     path = out / "cue" / f"{block}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(cue, indent=1, sort_keys=True) + "\n"
-    if path.exists() and path.read_text() != text:
-        raise SystemExit(f"{path} differs from a refit on the same rows")
-    path.write_text(text)
+    if path.exists():
+        if path.read_text() != text:
+            raise SystemExit(f"{path} differs from a refit on the same rows")
+    else:
+        write_text_atomic(path, text)
     return cue
 
 
@@ -591,17 +692,43 @@ def bind_cue(out: Path, plan: dict, block: str) -> dict:
 # ----------------------------------------------------------------------------
 
 
+def expected_cpu(family: str, cut: str, policy: str) -> float:
+    """The measured mean CPU seconds of a task of this kind (``TASK_CPU_HINT``); R* and the
+    cue replays (depth 0) cost well under a second."""
+    _, _, depth = parse_policy(policy)
+    return TASK_CPU_HINT.get((cut, depth), {}).get(family, 0.0)
+
+
 def _cost_rank(t: dict) -> tuple:
-    _, _, depth = parse_policy(t["policy"])
-    return (-int(t["cut"][1:]), -depth, t["parent"], t["family"], t["policy"])
+    """Longest first: the expected cost of the task's kind, then a fixed order."""
+    exp = expected_cpu(t["family"], t["cut"], t["policy"])
+    return (-exp, -int(t["cut"][1:]), t["parent"], t["family"], t["policy"])
 
 
 def run_matrix(out: Path, plan: dict, workers: int, progress=None) -> bool:
     """Runs every missing (parent, cell, policy) of ``plan``; returns whether it is complete.
-    Prints counts only."""
+
+    Safe to kill at any point and rerun with the same arguments: a row is appended (and
+    fsynced) only after its task finished and wrote its trajectory, a torn last line is
+    dropped on resume, the plan and cue files are replaced atomically, workers die with the
+    runner and one runner holds the directory. A rerun skips every key written, so nothing is
+    lost or written twice. Tasks start longest first. Prints counts, elapsed minutes and the
+    peak worker memory only, never an outcome."""
     progress = progress or sys.stderr
+    lock = lock_out(out)
+    try:
+        return _run_matrix(out, plan, workers, progress)
+    finally:
+        lock.close()
+
+
+def _run_matrix(out: Path, plan: dict, workers: int, progress) -> bool:
+    t0 = time.monotonic()
     plan_sha = bind_plan(out, plan)
     rows_path = out / "rows.jsonl"
+    torn = repair_rows(rows_path)
+    if torn:
+        print(f"[{LABEL}] dropped a torn last line ({torn} bytes); its task reruns", file=progress)
     done = read_keys(rows_path)
     base = {
         "screen": plan["screen"],
@@ -626,9 +753,16 @@ def run_matrix(out: Path, plan: dict, workers: int, progress=None) -> bool:
         if not tasks:
             return
         # Spawned workers: the parent may hold native threads, and fork() under threads can
-        # deadlock a child hours into a run.
+        # deadlock a child hours into a run. Tasks are submitted longest first and a pool
+        # starts them in submission order.
         ctx = mp.get_context("spawn")
-        with ProcessPoolExecutor(workers, mp_context=ctx) as pool, rows_path.open("a") as fh:
+        rss = 0
+        with (
+            ProcessPoolExecutor(
+                workers, mp_context=ctx, initializer=_worker_init, initargs=(os.getpid(),)
+            ) as pool,
+            rows_path.open("a") as fh,
+        ):
             futs = [pool.submit(run_task, t) for t in tasks]
             for n, fut in enumerate(as_completed(futs), 1):
                 row = fut.result()
@@ -636,8 +770,14 @@ def run_matrix(out: Path, plan: dict, workers: int, progress=None) -> bool:
                 fh.flush()
                 os.fsync(fh.fileno())
                 done.add(task_key(row["parent"], row["family"], row["cut"], row["policy"]))
+                rss = max(rss, int(row["worker_peak_rss_mib"]))
                 if n % 10 == 0 or n == len(tasks):
-                    print(f"  {phase}: {n}/{len(tasks)} done", file=progress)
+                    mins = int((time.monotonic() - t0) // 60)
+                    print(
+                        f"  {phase}: {n}/{len(tasks)} done, {mins} min elapsed, "
+                        f"peak worker memory {rss} MiB",
+                        file=progress,
+                    )
 
     search = [p for p in plan["policies"] if parse_policy(p)[0] != "cue"]
     execute(todo(search), "search")
@@ -864,22 +1004,40 @@ def lpt_wall(durations: Sequence[float], threads: int) -> float:
     return max(loads) if loads else 0.0
 
 
-def project_cost(rows: list[dict], threads: Sequence[int] = (8, 16, 22)) -> dict:
+def project_cost(rows: list[dict], threads: Sequence[int] = (8, 12, 16, 22)) -> dict:
     """Projects the fixed matrix (30 parents x 9 cells x 7 policies) from trial rows: each
     (cell, policy) task of the matrix takes the CPU time of a trial parent's same task (the
     episode and its replay checks), cycling through the measured parents; cue replays are
     costed as their trial rows or, without them, as R*'s. One task runs on one thread. Rows
     may come from several trial runs; a (parent, cell, policy) measured twice counts once (the
-    first row)."""
+    first row). A search task a measured parent lacks while the other block's task of the same
+    parent, cell and depth was measured takes that block's time (listed in ``substituted``):
+    the two blocks do the same work on other salts."""
     for r in rows:
         check_trial_parent(r["parent"])
     first: dict[str, dict] = {}
     for r in rows:
         first.setdefault(task_key(r["parent"], r["family"], r["cut"], r["policy"]), r)
+    cpu_of = {
+        (r["parent"], r["family"], r["cut"], r["policy"]): float(
+            r["task_cpu_seconds"] if "task_cpu_seconds" in r else r["cpu_seconds"]
+        )
+        for r in first.values()
+    }
+    substituted = []
+    for parent in sorted({k[0] for k in cpu_of}):
+        for f, c in CELLS:
+            for pol in SEARCH:
+                kind, blk, depth = parse_policy(pol)
+                if kind != "search" or (parent, f, c, pol) in cpu_of:
+                    continue
+                other = f"d{depth}_{'B' if blk == 'A' else 'A'}"
+                if (parent, f, c, other) in cpu_of:
+                    cpu_of[(parent, f, c, pol)] = cpu_of[(parent, f, c, other)]
+                    substituted.append(f"{task_key(parent, f, c, pol)} <- {other}")
     meas: dict[tuple, list[float]] = {}
-    for r in sorted(first.values(), key=lambda r: r["parent"]):
-        cpu = r.get("task_cpu_seconds", r["cpu_seconds"])
-        meas.setdefault((r["family"], r["cut"], r["policy"]), []).append(float(cpu))
+    for (_parent, f, c, pol), cpu in sorted(cpu_of.items()):
+        meas.setdefault((f, c, pol), []).append(cpu)
     tasks, by_cut, missing = [], {}, []
     for f, c in CELLS:
         for pol in POLICIES:
@@ -897,12 +1055,16 @@ def project_cost(rows: list[dict], threads: Sequence[int] = (8, 16, 22)) -> dict
         "evidence": "simulated, development, exploratory: cost measured on integration parents",
         "measured_parents": sorted({r["parent"] for r in rows}),
         "measured_tasks": len(first),
+        "substituted": substituted,
         "missing": missing,
         "per_cut_policy_cpu_hours": {
             c: {p: v / 3600 for p, v in pols.items()} for c, pols in sorted(by_cut.items())
         },
         "per_task_mean_cpu_seconds": {
             f"{f}/{c}/{p}": float(np.mean(v)) for (f, c, p), v in sorted(meas.items())
+        },
+        "per_task_max_cpu_seconds": {
+            f"{f}/{c}/{p}": float(np.max(v)) for (f, c, p), v in sorted(meas.items())
         },
         "total_cpu_hours": total / 3600,
         "longest_task_hours": max(tasks) / 3600 if tasks else 0.0,
@@ -923,7 +1085,7 @@ def cmd_run(args) -> int:
     plan = make_plan("development", SCREEN_PARENTS, CELLS, POLICIES)
     if run_matrix(out, plan, args.workers):
         rep = analyse(load_rows(out / "rows.jsonl"), plan, rec)
-        (out / "analysis.json").write_text(json.dumps(rep, indent=1) + "\n")
+        write_text_atomic(out / "analysis.json", json.dumps(rep, indent=1) + "\n")
         print(f"[{LABEL}] matrix complete; analysis written to {out / 'analysis.json'}")
     else:
         print(f"[{LABEL}] matrix incomplete; rerun the same command to resume", file=sys.stderr)
@@ -935,7 +1097,7 @@ def cmd_analyse(args) -> int:
     plan = json.loads((out / "plan.json").read_text())
     _, rec = frozen_rule()
     rep = analyse(load_rows(out / "rows.jsonl"), plan, rec)
-    (out / "analysis.json").write_text(json.dumps(rep, indent=1) + "\n")
+    write_text_atomic(out / "analysis.json", json.dumps(rep, indent=1) + "\n")
     print(json.dumps(rep, indent=1))
     return 0
 
@@ -984,7 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
     t.set_defaults(fn=cmd_trial)
     c = sub.add_parser("cost", help="project the matrix's cost from trial rows")
     c.add_argument("--rows", required=True, nargs="+", help="rows.jsonl of one or more trials")
-    c.add_argument("--threads", default="8,16,22")
+    c.add_argument("--threads", default="8,12,16,22")
     c.set_defaults(fn=cmd_cost)
     args = p.parse_args(argv)
     return args.fn(args)

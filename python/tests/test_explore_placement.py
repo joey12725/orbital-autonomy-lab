@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -397,6 +398,201 @@ def test_the_cost_projection_reads_trial_rows_only_and_schedules_longest_first()
     assert again["measured_tasks"] == len(rows)
     with pytest.raises(ValueError, match="not an integration parent"):
         pl.project_cost([dict(rows[0], parent=10001)])
+
+
+def test_a_search_task_a_trial_lacks_takes_the_other_blocks_time():
+    rows = [
+        {"parent": p, "family": f, "cut": c, "policy": pol, "task_cpu_seconds": 10.0 * (p - 999)}
+        for p in (1000, 1001)
+        for f, c in pl.CELLS
+        for pol in pl.POLICIES
+    ]
+    full = pl.project_cost(rows)
+    assert full["substituted"] == [] and sorted(full["wall_hours"]) == ["12", "16", "22", "8"]
+    gone = ("prereg_a3", "c30", "d2_A")
+    lacking = [
+        r
+        for r in rows
+        if not (r["parent"] == 1001 and (r["family"], r["cut"], r["policy"]) == gone)
+    ]
+    cost = pl.project_cost(lacking)
+    assert cost["substituted"] == ["1001/prereg_a3/c30/d2_A <- d2_B"]
+    assert cost["missing"] == []
+    # Block B's time of the same parent and cell stands in, so the total is unchanged here.
+    assert cost["total_cpu_hours"] == pytest.approx(full["total_cpu_hours"])
+    # Without the other block's row nothing is invented: the task cycles through the others.
+    alone = [
+        r
+        for r in lacking
+        if not (
+            r["parent"] == 1001
+            and r["cut"] == "c30"
+            and r["family"] == "prereg_a3"
+            and r["policy"] == "d2_B"
+        )
+    ]
+    assert pl.project_cost(alone)["substituted"] == []
+
+
+def test_tasks_start_longest_first():
+    base = {"parent": 1000}
+    tasks = [
+        base | {"family": f, "cut": c, "policy": pol} for f, c in pl.CELLS for pol in pl.POLICIES
+    ]
+    order = sorted(tasks, key=pl._cost_rank)
+    exp = [pl.expected_cpu(t["family"], t["cut"], t["policy"]) for t in order]
+    assert exp == sorted(exp, reverse=True)
+    assert (order[0]["cut"], pl.parse_policy(order[0]["policy"])[2]) == ("c30", 2)
+    assert {t["policy"] for t in order[:6]} == {"d2_A", "d2_B"}
+    # Depth 2 at ten minutes comes before depth 1 at thirty, which comes before depth 2 at two.
+    first = {
+        (t["cut"], pl.parse_policy(t["policy"])[2]): n for n, t in reversed(list(enumerate(order)))
+    }
+    assert first[("c10", 2)] < first[("c30", 1)] < first[("c02", 2)] < first[("c02", 0)]
+
+
+def test_the_manifest_hash_does_not_depend_on_the_checkout():
+    import hashlib
+
+    from oal.program.f_corpus import REPO
+
+    text = 'fleet = "{}/experiments/fleet/mixed.toml"\n'
+    here = pl.manifest_sha256(text.format(REPO))
+    assert here == hashlib.sha256(text.format("<repo>").encode()).hexdigest()
+    assert here != pl.manifest_sha256(text.format("/another/checkout"))
+    assert here != pl.manifest_sha256(text.format(REPO).replace("mixed", "uniform"))
+
+
+def test_a_torn_last_line_is_dropped_and_damage_is_refused(tmp_path):
+    rows = tmp_path / "rows.jsonl"
+    good = [
+        json.dumps({"parent": 1000, "family": "prereg_a1", "cut": "c02", "policy": p}) + "\n"
+        for p in ("rstar", "d1_A")
+    ]
+    rows.write_text("".join(good) + '{"parent": 1000, "family": "pre')
+    assert pl.repair_rows(rows) > 0
+    assert rows.read_text() == "".join(good)
+    assert pl.read_keys(rows) == {"1000/prereg_a1/c02/rstar", "1000/prereg_a1/c02/d1_A"}
+    assert pl.repair_rows(rows) == 0
+    rows.write_text(good[0] + good[0])
+    with pytest.raises(SystemExit, match="twice"):
+        pl.read_keys(rows)
+    rows.write_text(good[0] + "not a row\n" + good[1])
+    with pytest.raises(SystemExit, match="damaged"):
+        pl.repair_rows(rows)
+
+
+def test_one_runner_per_output_directory(tmp_path):
+    held = pl.lock_out(tmp_path)
+    try:
+        with pytest.raises(SystemExit, match="another runner"):
+            pl.run_matrix(tmp_path, {"screen": "trial"}, 1)
+    finally:
+        held.close()
+    pl.lock_out(tmp_path).close()
+
+
+def _children(pid: int) -> list[int]:
+    kids = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rsplit(")", 1)[1].split()
+        except OSError:
+            continue
+        if int(fields[1]) == pid:
+            kids.append(int(stat.parent.name))
+    return kids
+
+
+def _alive(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return False
+    return state != "Z"
+
+
+@native
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_killed_run_resumes_without_loss_or_duplication(tmp_path):
+    """The runner is killed (SIGKILL, its own PID only) while its workers are busy, with a row
+    half appended; its workers die with it, and the same command resumed completes the matrix
+    with every row once, the rows written before the kill untouched, and the same outcomes as
+    an uninterrupted run. The test kills only the process it started itself."""
+    import os
+    import signal
+    import subprocess
+    import time
+
+    parents, cells = [1000, 1001], [("prereg_a2", "c02"), ("prereg_a3", "c02")]
+    policies = list(pl.SEARCH)
+    out = tmp_path / "killed"
+    cmd = [sys.executable, "-m", "oal.explore.placement", "trial"]
+    cmd += [
+        "--parents",
+        ",".join(map(str, parents)),
+        "--cells",
+        ",".join(f"{f}/{c}" for f, c in cells),
+    ]
+    cmd += ["--policies", ",".join(policies), "--out", str(out), "--workers", "2"]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    log = (tmp_path / "killed.log").open("w")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=Path(pl.__file__).parents[2],
+        env=env,
+        stdout=log,
+        stderr=log,
+        start_new_session=True,
+    )
+    rows_path = out / "rows.jsonl"
+    try:
+        deadline = time.monotonic() + 300
+        while not (rows_path.exists() and rows_path.read_text().count("\n") >= 1):
+            assert proc.poll() is None, (tmp_path / "killed.log").read_text()
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        workers = _children(proc.pid)
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=60)
+        # Its workers do not outlive it.
+        deadline = time.monotonic() + 30
+        while any(_alive(w) for w in workers) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert workers and not any(_alive(w) for w in workers)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # the test's own process group, if anything is left
+        except ProcessLookupError:
+            pass
+        log.close()
+    total = len(parents) * len(cells) * len(policies)
+    before = rows_path.read_text()
+    assert 1 <= before.count("\n") < total
+    # A row half appended when the runner died.
+    with rows_path.open("a") as fh:
+        fh.write('{"evidence": "simulated, development, exploratory", "parent": 10')
+    plan = pl.make_plan("trial", parents, cells, policies)
+    assert pl.run_matrix(out, plan, 2)
+    after = rows_path.read_text()
+    assert after.startswith(before)
+    rows = pl.load_rows(rows_path)
+    keys = [pl.task_key(r["parent"], r["family"], r["cut"], r["policy"]) for r in rows]
+    assert len(keys) == len(set(keys)) == total
+    assert all(r["replay_ok"] and r["inner_replay_ok"] for r in rows)
+    assert all(0 < r["worker_peak_rss_mib"] < 1024 for r in rows)
+    # The same outcomes as a run that was never interrupted.
+    straight = tmp_path / "straight"
+    assert pl.run_matrix(straight, plan, 2)
+    timing = {"seconds", "cpu_seconds", "task_cpu_seconds", "worker_peak_rss_mib"}
+    ref = {
+        pl.task_key(r["parent"], r["family"], r["cut"], r["policy"]): r
+        for r in pl.load_rows(straight / "rows.jsonl")
+    }
+    for r, k in zip(rows, keys, strict=True):
+        assert {f: v for f, v in r.items() if f not in timing} == {
+            f: v for f, v in ref[k].items() if f not in timing
+        }
 
 
 # ----------------------------------------------------------------------------
