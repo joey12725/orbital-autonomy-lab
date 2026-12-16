@@ -1,0 +1,136 @@
+"""What a sceptical reader of the program evidence report needs to see (oal.program.report):
+F's sealed values after the model lock, D's intervals, C's validity conditions, readable
+figures and tables, labelled engineering measurements and interrupted launches. Every row and
+number here is a synthetic test fixture; none is a result."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from oal.program import report as rp
+
+FIXTURE = "synthetic test fixture, not a result"
+DRYRUN_TEXT = "weighted 20 versus fresh-process 10+10 exact resume on the frozen rows (dryrun.json)"
+DATASET = "a" * 64
+
+
+def _text(html: str) -> str:
+    t = re.sub(r"<svg.*?</svg>|<style>.*?</style>", " ", html, flags=re.DOTALL)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
+
+
+# ---------------------------------------------------------------------------------- F
+
+
+def _f_run(d: Path, *, gate_value: int = 4321, baseline_rows: int = 777) -> dict:
+    """A frozen production F run directory with a sealed document (fixture values)."""
+    from oal.program import f_audit, f_seal
+
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "rows.jsonl").write_text(json.dumps({"evidence": FIXTURE}) + "\n")
+    stats = {"rows": baseline_rows, "parents": 11, "strict": 0.25, "set": 0.5}
+    stats |= {"rule_agree": 0.125, "share_regret": 0.0625, "receipt_regret": 0.03125}
+    stats |= {"unsafe": 0.0, "missing": 0.0, "invalid": 0.0}
+    sealed_doc = {
+        "rental_gates": {
+            "checks": {"test_decisive": {"min": 150, "pass": True, "value": gate_value}}
+        },
+        "baselines": {
+            "majority_type": "defer",
+            "table": {"test": {"decisive": {b: dict(stats) for b in ("majority", "rule")}}},
+        },
+    }
+    freeze = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "frozen",
+        "profile": "production",
+        "tier": "full",
+        "quotas_met": {"all": True, "cells": {}},
+        "exports": {"qwen": {"dataset_sha256": DATASET}},
+        "rental": {
+            "decision": "no-go",
+            "scope": "a pass permits consideration for imitation research alone",
+            "corpus_gates": {"checks": {"test_decisive": {"min": 150, "pass": True}}, "pass": True},
+            "conditions": {"production_status_frozen": True},
+            "unverified": [DRYRUN_TEXT, "fresh quote within the ceilings"],
+        },
+        "sealed": f_seal.write_sealed(d, sealed_doc),
+    }
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    return freeze
+
+
+def _contenders() -> dict:
+    from oal.program import f_corpus, f_seal
+
+    names = f_seal.planned_contenders(f_corpus.load_config())
+    locked = {k: {"fixture": FIXTURE} for k in f_seal.LOCKED_FIELDS}
+    out = {names[0]: {"status": "locked", "seeds": [1, 2, 3], **locked}}
+    for n in names[1:]:
+        out[n] = {"status": "withdrawn", "irrevocable": True, "reason": FIXTURE}
+    return out
+
+
+def test_f_publishes_its_sealed_values_only_after_the_lock_and_a_logged_unsealing(tmp_path):
+    """Ruling C: pass/fail only until the model lock; after the lock and a logged unsealing the
+    report verifies the commitment and publishes the gate values, the contenders and the
+    four-baseline table, and its caption says which state it is in."""
+    from oal.program import f_corpus, f_seal
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    s = rp.FStudy("")
+
+    def page() -> tuple[str, str]:
+        frags = s.tables(d)
+        return " ".join(f.html for f in frags), " ".join(f.caption for f in frags)
+
+    html, cap = page()
+    assert "4321" not in html and "777" not in html and "no model lock" in cap
+    assert "baseline" not in html
+    f_seal.write_lock(d, _contenders())
+    html, cap = page()
+    assert "4321" not in html and "777" not in html
+    assert "no unsealing is logged" in cap
+    f_seal.unseal(d, f_corpus.load_config(), command="baselines")
+    html, cap = page()
+    assert "4321" in html and "777" in html and "Values unsealed after the model lock" in cap
+    assert "withdrawn" in html and FIXTURE in html  # every contender, with its reason
+    assert "sealed until the model lock" not in cap
+    # Contents that no longer match the released commitment are never shown.
+    sealed = d / f_seal.SEALED_FILE
+    sealed.write_bytes(sealed.read_bytes().replace(b"4321", b"4322"))
+    html, cap = page()
+    assert "4322" not in html and "do not verify" in cap
+
+
+def test_f_reads_the_dry_run_and_keeps_the_scope_apart_from_the_decision(tmp_path):
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    s = rp.FStudy("")
+    row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
+    assert row[1] == "unverified"
+    doc = {
+        "passed": True,
+        "checks": {"resumed_in_fresh_process": True, "losses_bit_identical": True},
+    }
+    doc["dataset"] = {"dataset_sha256": DATASET}
+    (d / "dryrun.json").write_text(
+        json.dumps(doc, indent=2) + "\nPASS - pipeline correctness only\n"
+    )
+    row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
+    assert row[1] == "pass"
+    doc["dataset"] = {"dataset_sha256": "b" * 64}
+    (d / "dryrun.json").write_text(json.dumps(doc))
+    row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
+    assert row[1] == "unverified" and "other rows" in row[3]
+    doc |= {"dataset": {"dataset_sha256": DATASET}, "passed": False}
+    (d / "dryrun.json").write_text(json.dumps(doc))
+    row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
+    assert row[1] == "fail"
+    (claim,) = s.claims(d)
+    assert claim.outcome == "no-go"
+    assert claim.detail.startswith("4 checks: 2 pass, 1 failed, 1 unverified")
+    assert "Scope of any pass: a pass permits" in claim.detail

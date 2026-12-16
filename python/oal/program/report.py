@@ -1340,12 +1340,125 @@ class DStudy(_Base):
         }
 
 
+# Experiment F's disclosure state as the report reads it (ruling C): no lock, a refused lock, a lock
+# with no logged unsealing, or a verified unsealing. The report never unseals: it reads the sealed
+# document only after `f_score --unseal` has logged an unsealing under this freeze's lock.
+F_SEALED = "sealed"
+F_LOCKED = "locked, not unsealed"
+F_REFUSED = "lock refused"
+F_UNSEALED = "unsealed"
+
+
+@dataclass(frozen=True)
+class FDisclosure:
+    state: str
+    detail: str = ""
+    lock: Mapping | None = None
+    unsealed_utc: str = ""
+    sealed: Mapping | None = None
+
+
+def f_disclosure(run_dir: Path, freeze: Mapping) -> FDisclosure:
+    """Where F's sealed values stand: :data:`F_SEALED` (no model lock), :data:`F_REFUSED`
+    (a lock that cannot open this freeze, or a log under another lock), :data:`F_LOCKED` (a
+    complete lock bound to this freeze, no logged unsealing) or :data:`F_UNSEALED` (a logged
+    unsealing under that lock, and the sealed contents verify against the released
+    commitment)."""
+    from . import f_corpus, f_seal
+
+    lock_path = run_dir / f_seal.LOCK_FILE
+    if not lock_path.exists():
+        return FDisclosure(F_SEALED, "no model lock (model_lock.json)")
+    lock = _json(lock_path)
+    freeze_sha = sha256_file(run_dir / "freeze.json")
+    try:
+        problems = f_seal.lock_problems(lock, dict(freeze), freeze_sha, f_corpus.load_config())
+    except f_seal.SealError as e:
+        problems = [str(e)]
+    if problems:
+        return FDisclosure(F_REFUSED, "; ".join(problems), lock)
+    lock_sha = sha256_file(lock_path)
+    commit = (freeze.get("sealed") or {}).get("commitment")
+    log = run_dir / f_seal.UNSEAL_LOG
+    entries = read_rows(log) if log.exists() else []
+    if entries and entries[0].get("lock_sha256") != lock_sha:
+        return FDisclosure(
+            F_REFUSED, "the model lock differs from the one the first unsealing used", lock
+        )
+    ok = [
+        e
+        for e in entries
+        if e.get("lock_sha256") == lock_sha
+        and e.get("freeze_sha256") == freeze_sha
+        and e.get("commitment") == commit
+    ]
+    if not ok:
+        return FDisclosure(F_LOCKED, "no unsealing logged under this lock and freeze", lock)
+    try:
+        sealed = f_seal.read_sealed(run_dir, dict(freeze))
+    except (f_seal.SealError, ValueError) as e:
+        return FDisclosure(F_REFUSED, f"the sealed contents do not verify: {e}", lock)
+    return FDisclosure(F_UNSEALED, "", lock, str(ok[0].get("unsealed_utc", "")), sealed)
+
+
+def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
+    """The exact-resume dry run (``dryrun.json``, written by run_f.sh after the freeze record)
+    as ``(result, why)``: ``pass`` only when it passed, resumed in a fresh process and ran on
+    the frozen Qwen export; None when there is no file. A file that also holds the runner's
+    trailing verdict line is read up to the end of its JSON object."""
+    p = run_dir / "dryrun.json"
+    if not p.exists():
+        return None
+    try:
+        doc, _ = json.JSONDecoder().raw_decode(p.read_text(encoding="utf-8").lstrip())
+    except (OSError, ValueError):
+        return "fail", "dryrun.json holds no readable JSON object"
+    if not isinstance(doc, Mapping):
+        return "fail", "dryrun.json holds no JSON object"
+    frozen = ((freeze.get("exports") or {}).get("qwen") or {}).get("dataset_sha256")
+    used = (doc.get("dataset") or {}).get("dataset_sha256")
+    if not frozen or used != frozen:
+        return "unverified", "dryrun.json ran on other rows than the frozen Qwen export"
+    checks = doc.get("checks") or {}
+    bad = sorted(k for k, v in checks.items() if v is not True)
+    if doc.get("passed") is True and checks.get("resumed_in_fresh_process") is True and not bad:
+        return "pass", "dryrun.json: passed, resumed in a fresh process, on the frozen export"
+    return "fail", "dryrun.json: " + (", ".join(bad) + " failed" if bad else "not passed")
+
+
+def _gate_need(g: Mapping) -> str:
+    if "min" in g:
+        return f"at least {g['min']}"
+    if "max" in g:
+        return f"at most {g['max']}"
+    return str(g.get("required", ""))
+
+
+def _pct(v: object) -> str:
+    return f"{100 * v:.1f}%" if isinstance(v, float) else ("–" if v is None else str(v))
+
+
+def _num4(v: object) -> str:
+    return f"{v:.4f}" if isinstance(v, float) else ("–" if v is None else str(v))
+
+
+F_BASELINE_NAMES = {
+    "majority": "training majority action type",
+    "run_local": "always run_local",
+    "rule": "the stratum rule's own choice",
+    "uniform": "uniform over the valid menu (exact expectation)",
+}
+
+
 class FStudy(_Base):
     """Experiment F from ``run_f.sh`` output: ``freeze.json`` (schema ``oal.f.freeze/3``) as
     :func:`oal.program.f_audit.finalize` writes it. Ruling C: until the model lock the report
     shows pass or fail and the fixed thresholds only, never a gate value, a row count or a
     shortfall, on every profile; an older freeze schema counts as no freeze. Every value is in
-    the sealed document, opened only by a logged unsealing (``f_score --unseal``)."""
+    the sealed document, opened only by a logged unsealing (``f_score --unseal``). Once a
+    complete model lock bound to this freeze exists and an unsealing is logged under it, the
+    report verifies the commitment and publishes the gate values, the contenders' lock and the
+    four-baseline table (:func:`f_disclosure`); it never unseals by itself."""
 
     letter = "f"
 
@@ -1376,31 +1489,148 @@ class FStudy(_Base):
             return Status("complete", {}, f"production corpus, tier {f.get('tier')}", q)
         return Status("incomplete", {}, f"freeze status {f.get('status')}", q)
 
+    def _checks(self, run_dir: Path, f: Mapping) -> list[tuple[str, str, str, str]]:
+        """Every rental check as ``(check, result, required, note)``: the corpus gates, the
+        machine-checked conditions and the checks the freeze lists as unverified, with the dry
+        run read from ``dryrun.json`` (:func:`f_dryrun`)."""
+        rental = f.get("rental") or {}
+        out = []
+        for name, g in ((rental.get("corpus_gates") or {}).get("checks") or {}).items():
+            out.append((name, "pass" if g.get("pass") else "fail", _gate_need(g), "corpus gate"))
+        for name, ok in (rental.get("conditions") or {}).items():
+            out.append((name, "pass" if ok else "fail", "must hold", "condition"))
+        dry = f_dryrun(run_dir, f)
+        for u in rental.get("unverified") or []:
+            if "dryrun.json" in u and dry is not None:
+                out.append((u, dry[0], "must pass", dry[1]))
+            else:
+                out.append((u, "unverified", "must pass", "not attempted on this CPU host"))
+        return out
+
     def tables(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         f = self._freeze(run_dir)
         if not f:
             return []
         rental = f.get("rental") or {}
-        gates = ((rental.get("corpus_gates") or {}).get("checks")) or {}
+        disc = f_disclosure(run_dir, f)
+        values = {}
+        if disc.state == F_UNSEALED:
+            values = ((disc.sealed or {}).get("rental_gates") or {}).get("checks") or {}
         rows = []
-        for name, g in gates.items():
-            need = g.get("required", g.get("min", g.get("max", "")))
-            rows.append([name, "pass" if g.get("pass") else "fail", need])
-        for name, ok in (rental.get("conditions") or {}).items():
-            rows.append([name, "pass" if ok else "fail", ""])
-        for u in rental.get("unverified") or []:
-            rows.append([u, "unverified", ""])
+        for name, result, need, note in self._checks(run_dir, f):
+            row = [name, result, need]
+            if values:
+                v = values.get(name, {}).get("value")
+                row.append("" if v is None else (f"{v:.4f}" if isinstance(v, float) else v))
+            rows.append(row + [note])
+        head = ["check", "result", "required"] + (["value (unsealed)"] if values else []) + ["kind"]
+        commit = str((f.get("sealed") or {}).get("commitment") or "none")[:16]
+        sealing = {
+            F_SEALED: f"Gate values, counts and the four-baseline table are sealed (commitment "
+            f"{commit}…): no model lock has been written.",
+            F_REFUSED: f"Gate values, counts and the four-baseline table stay sealed: {disc.detail}.",
+            F_LOCKED: "A complete model lock bound to this freeze is recorded, but no unsealing "
+            "is logged under it: gate values, counts and the four-baseline table stay sealed.",
+            F_UNSEALED: f"Values unsealed after the model lock (logged {disc.unsealed_utc}); the "
+            f"sealed contents verify against the released commitment {commit}….",
+        }[disc.state]
         cap = (
-            f"Rental decision: {rental.get('decision', 'no-go')}. {rental.get('scope', '')} "
-            "Gate values, counts and the four-baseline table are sealed until the model lock."
+            f"Rental checks of section 7 (ruling C). Rental decision recorded in the freeze: "
+            f"{rental.get('decision', 'no-go')}. {sealing}"
         )
+        out = [
+            Fragment(
+                "table",
+                _table(head, rows, numeric={3} if values else ()),
+                cap,
+                "measured",
+                st,
+            )
+        ]
+        lock = disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
+        if lock:
+            crow = []
+            for name, c in sorted((lock.get("contenders") or {}).items()):
+                if c.get("status") == "locked":
+                    seeds = ", ".join(str(s) for s in c.get("seeds") or [])
+                    n_ck = len(c.get("checkpoints") or {})
+                    crow.append(
+                        [
+                            name,
+                            "locked",
+                            f"prediction seeds {seeds}; {n_ck} checkpoints hashed",
+                        ]
+                    )
+                else:
+                    crow.append([name, str(c.get("status")), str(c.get("reason", ""))])
+            out.append(
+                Fragment(
+                    "table",
+                    _table(("contender", "model lock", "seeds or reason"), crow),
+                    f"Model lock ({lock.get('created', '?')}): every planned contender locked "
+                    "or irrevocably withdrawn before any sealed value is shown. A withdrawn "
+                    "contender is never scored.",
+                    "measured",
+                    st,
+                )
+            )
+        if disc.state == F_UNSEALED:
+            out.extend(self._baselines(disc.sealed or {}, st))
+        return out
+
+    @staticmethod
+    def _baselines(sealed: Mapping, st: str) -> list[Fragment]:
+        base = sealed.get("baselines") or {}
+        table = base.get("table") or {}
+        rows = []
+        for split, subs in table.items():
+            for sub, preds in subs.items():
+                for name, s in preds.items():
+                    if not s.get("rows"):
+                        continue
+                    rows.append(
+                        [
+                            f"{split}, {sub.replace('_', '-')} rows",
+                            F_BASELINE_NAMES.get(name, name),
+                            s.get("rows"),
+                            s.get("parents"),
+                            _pct(s.get("strict")),
+                            _pct(s.get("set")),
+                            _num4(s.get("share_regret")),
+                            _num4(s.get("receipt_regret")),
+                            _pct(s.get("rule_agree")),
+                            _num4(s.get("unsafe")),
+                        ]
+                    )
+        if not rows:
+            return []
         return [
             Fragment(
                 "table",
-                _table(("gate or condition", "result", "required"), rows),
-                cap,
-                "measured",
+                _table(
+                    (
+                        "split and rows",
+                        "baseline",
+                        "rows",
+                        "parents",
+                        "strict accuracy",
+                        "set accuracy",
+                        "share regret",
+                        "receipt regret",
+                        "rule agreement",
+                        "unsafe choices",
+                    ),
+                    rows,
+                    numeric=set(range(2, 10)),
+                ),
+                "The four baselines, sealed before training and published after the model lock "
+                f"(training-majority type: {base.get('majority_type', '?')}). Accuracies are "
+                "shares of rows; regrets are the best surviving candidate's four-fork mean "
+                "minus the chosen action's (split-share units, 0 to 1). Decisive rows: the "
+                "outcome-optimal set is a proper subset of the menu; rule-out rows: the rule's "
+                "choice is not optimal.",
+                "simulated",
                 st,
             )
         ]
@@ -1412,7 +1642,17 @@ class FStudy(_Base):
         st = self.status(run_dir)
         if st.state != "complete":
             return not_available("f", st)
-        rental = (self._freeze(run_dir) or {}).get("rental") or {}
+        f = self._freeze(run_dir) or {}
+        rental = f.get("rental") or {}
+        checks = self._checks(run_dir, f)
+        failed = [c[0] for c in checks if c[1] == "fail"]
+        unverified = [c[0] for c in checks if c[1] == "unverified"]
+        why = [f"{len(checks)} checks: {len(checks) - len(failed) - len(unverified)} pass"]
+        if failed:
+            why.append(f"{len(failed)} failed")
+        if unverified:
+            why.append(f"{len(unverified)} unverified (each means no-go under G6)")
+        scope = str(rental.get("scope", ""))
         d, r = DECISIONS["f"][0]
         return [
             Claim(
@@ -1421,7 +1661,7 @@ class FStudy(_Base):
                 str(rental.get("decision", "no-go")),
                 "measured",
                 st.state,
-                str(rental.get("scope", "")),
+                ", ".join(why) + "." + (f" Scope of any pass: {scope}." if scope else ""),
             )
         ]
 
