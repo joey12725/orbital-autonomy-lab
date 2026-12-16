@@ -605,6 +605,31 @@ def test_cs_answers_for_the_sealed_examples_are_its_own_choices_and_f_scores_the
         for j, i in enumerate(sealed):
             want = rows[i]["local"]["candidates"][int(ch[j])]["id"]
             assert answers[example_id(rows[i])][seed] == want
+    # The same where the ranker itself chooses (the loosest grid triple, never falling back on
+    # disagreement or margin): the answers path equals the policy on the stored tensors.
+    loose = (0.10, 0.0, 1.0)
+    split_rows = [rows[i] for i in sealed]
+    for split in sorted({r["fork"]["audit"]["split"] for r in split_rows}):
+        at = [j for j, r in enumerate(split_rows) if r["fork"]["audit"]["split"] == split]
+        got = c.split_answers(
+            [split_rows[j] for j in at],
+            {k: v[at] for k, v in tens.items()},
+            split,
+            fit["rules"],
+            fit["models"],
+            loose,
+        )
+        for seed, ens in fit["models"].items():
+            keys = np.zeros((len(at), 3), np.uint64)
+            keys[:, 0] = np.arange(len(at))
+            fb = np.asarray([split_rows[j]["fork"]["rule_action"] for j in at])
+            pol = RankerPolicy(ens, *loose, fallback=c._Precomputed(fb))
+            ch, info = pol.act_with_info(
+                DecisionBatch(keys=keys, **{k: tens[k][at] for k in c.OBS})
+            )
+            assert (~info["policy_fallback"]).any()
+            want = [split_rows[j]["local"]["candidates"][int(x)]["id"] for j, x in zip(at, ch)]
+            assert [a["answer"] for a in got if a["seed"] == seed] == want
     # The same path on the development rows reproduces C's own threshold selection of the locked
     # triple seed by seed (its mean share and fallback rate on those views).
     dev = [i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == "dev"]
