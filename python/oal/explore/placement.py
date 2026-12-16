@@ -72,15 +72,15 @@ BOOTSTRAP = {"resamples": 50_000, "seed": 20261214, "generator": "PCG64", "confi
 PASS_GAIN_PP = 5.0
 EXPECTED_RULE = "edf_pull"
 # Mean CPU seconds of one task by (cut, depth) and family, measured on integration parents
-# (docs/placement-screen.md, Cost). Used only to start the longest tasks first; depth 0 is
-# R* and the cue replays.
+# 1000-1003 with the merged engine (docs/placement-screen.md, Cost). Used only to start the
+# longest tasks first; depth 0 is R* and the cue replays.
 TASK_CPU_HINT = {
-    ("c30", 2): {"prereg_a1": 600.0, "prereg_a2": 1450.0, "prereg_a3": 2300.0},
-    ("c10", 2): {"prereg_a1": 19.0, "prereg_a2": 45.0, "prereg_a3": 37.0},
-    ("c30", 1): {"prereg_a1": 1.7, "prereg_a2": 3.0, "prereg_a3": 3.8},
-    ("c10", 1): {"prereg_a1": 0.26, "prereg_a2": 0.41, "prereg_a3": 0.51},
-    ("c02", 2): {"prereg_a1": 0.12, "prereg_a2": 0.39, "prereg_a3": 0.33},
-    ("c02", 1): {"prereg_a1": 0.02, "prereg_a2": 0.12, "prereg_a3": 0.11},
+    ("c30", 2): {"prereg_a1": 570.0, "prereg_a2": 1450.0, "prereg_a3": 1760.0},
+    ("c10", 2): {"prereg_a1": 24.0, "prereg_a2": 39.0, "prereg_a3": 37.0},
+    ("c30", 1): {"prereg_a1": 1.7, "prereg_a2": 3.1, "prereg_a3": 3.5},
+    ("c10", 1): {"prereg_a1": 0.26, "prereg_a2": 0.38, "prereg_a3": 0.49},
+    ("c02", 2): {"prereg_a1": 0.10, "prereg_a2": 0.29, "prereg_a3": 0.28},
+    ("c02", 1): {"prereg_a1": 0.02, "prereg_a2": 0.11, "prereg_a3": 0.11},
 }
 
 

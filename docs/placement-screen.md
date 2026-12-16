@@ -71,9 +71,43 @@ Depth 2 costs roughly the square of depth 1 per episode: every candidate of ever
 
 `reuse=False` switches both shortcuts off; tests and the per-row inner replay check that every value, pick and logical count is the same. The rows count logical continuations (`continuations`, `rule_rollouts`) separately from the ones that were not executed (`reused`, `shadowed`).
 
+## The merged engine gives the same rows
+
+The screen runs on the build that carries the sealed corpus and the two reviewed optimization passes of the engine (ledger encoding, power settling, sweep retention, direct episode generation). Those passes must not change a digest. Before the merge and after it, the same trial tasks ran on integration parents with the same code: parent 1002 in all nine cells (every family and cut, including six depth-2 tasks at 30 minutes that each took under ten minutes), and parents 1000, 1001 and 1003 at 2 and 10 minutes in all three families, seven policies each. That is 189 rows.
+
+- Every field of every row is identical apart from the plan hash (it carries the build identity) and the timing fields. That includes the split share, digest, hard violations, the choices' hash, the decision, change, exclusion and empty-menu counts at both levels, the continuation counts, the shortcut counts, the salts and re-keys, and both replay checks.
+- The 189 trajectory files (choices and the depth-2 candidate logs with features and gains) are equal array by array, and the four cue trees are equal byte for byte.
+- The build identity differs in exactly three entries: `oal`, the compiled `oal_engine` and `rstar.json`. The last changed only in its `rows_sha256` pin (the refrozen rule rows name the new binaries). Its rule and its 0.6795267 are unchanged.
+- The manifest hash differed too, because the second run read the code from another directory and the generated manifest names the fleet file by absolute path. The merged `oal`, run from the first run's directory, reproduces all 189 manifest hashes. Since then the rows hash the manifest with the checkout's root replaced (`manifest_sha256`), so the field no longer depends on where the code lives.
+
+## Interruption and resume
+
+`run` (and `trial`) can be killed at any moment and resumed by repeating the same command. Nothing is lost or written twice:
+
+- A task's row is appended to `rows.jsonl` and flushed to disk only after the task has finished and written its trajectory file. A rerun skips every key already written. A row half-written at the moment of the kill is dropped on resume and its task reruns. A complete line that is not a row, or a key written twice, is refused.
+- `plan.json`, the cue trees and `analysis.json` are replaced atomically, and a resume under another plan or build is refused. One runner at a time holds the output directory (an exclusive lock that the kernel releases if the runner dies).
+- The workers are spawned processes that die with the runner, so no orphan finishes a task behind a resume.
+- Tasks start longest first, ordered by the measured mean cost of their kind (`TASK_CPU_HINT`: depth 2 at 30 minutes, A3 then A2 then A1, before depth 2 at 10 minutes, and so on). The longest tasks therefore do not start last and stretch the tail.
+- Each row records its worker's peak resident memory. Progress lines show counts, elapsed whole minutes and that memory, never a share or any other outcome. The analysis is written only when every one of the 1,890 rows is present.
+
+**Shown on trial parents.** The trial of parents 1000, 1001 and 1003 at 2 and 10 minutes, all seven policies, has 126 tasks. Each attempt ran in a cgroup of its own and was crashed by SIGKILL to the whole group, runner and workers at once. The first kill came at 21 rows, in the search phase, while workers were inside 10-minute depth-2 tasks. After a resume, the second came at 102 rows, in the middle of the `cue_A` replays. A third attempt finished before its kill. A final rerun found the matrix complete and ran nothing. The result has 126 rows, each once, all replaying. Compared with an uninterrupted run of the same matrix, it is identical in every field except timing and memory, and so are all 126 trajectory files and both cue trees. No temporary file was left behind. The repository test kills the runner alone and checks that its workers die with it.
+
 ## Cost
 
-COST_SECTION
+Measured on integration parents only, with the merged build, by `python -m oal.explore.placement cost` over the trial rows: parent 1002 in all nine cells, parents 1000, 1001 and 1003 at 2 and 10 minutes, and parents 1000 and 1001 at 30 minutes, all five search policies. That is 218 tasks. Each task of the matrix takes the CPU time of the same (cell, policy) task of a measured parent, cycling through the measured parents. The cue replays cost what they cost in the trial. One task runs on one thread, and the wall time is that of longest-first scheduling.
+
+**One task was not measured and is not rerun.** The trial that measured parents 1000 to 1002 on the build before the merge stopped at its time limit with one task unfinished: parent 1001, `prereg_a3`, 30 minutes, depth 2, block A, then past 75 CPU-minutes. The projection uses block B's time for that task, the same parent and cell at the same depth (4,407 CPU-seconds on the merged build). The two blocks do the same work on other salts. The `cost` command lists the substitution (`substituted`) and substitutes only where the other block of the same parent and cell was measured. A run of that task alone on the build before the merge took 5,454 CPU-seconds against 4,296 for block B. If the merged build behaves alike, the substitution understates the projection by about 3 CPU-hours, since that parent stands for ten of the thirty.
+
+| Projection for 30 parents × 9 cells × 7 policies (1,890 tasks) | |
+|---|---|
+| CPU time | 72.2 hours. Depth 2 at 30 minutes is 70.3 of them (34.8 block A, 35.5 block B), depth 2 at 10 minutes 1.7, everything else under 0.2 |
+| Wall time at 8 / 12 / 16 / 22 threads | 9.0 / 6.0 / 4.5 / 3.3 hours |
+| Longest single task | 1.22 hours (parent 1001, `prereg_a3`, 30 minutes, depth 2, block B: 4,407 CPU-seconds) |
+| Peak memory per worker | 48 MiB on the heaviest tasks, at most 53 MiB for any process of any trial run |
+
+**The merged engine costs the same here.** The same method over the rows measured before the merge gives 70.6 CPU-hours. To separate the engine from the load of the shared machine, the old engine (commit 639977b, the same source rebuilt) and the merged one ran six depth-2 tasks side by side on the same manifests, two rounds (10- and 30-minute cells of parents 1001 to 1003). The merged engine took 1.004 times the old one's CPU time (0.99 to 1.02 per task), with the same digests and continuation counts. The two optimization passes made ledger encoding, power settling, the sweep's retention and episode generation cheaper. The planner spends its time cloning and stepping engines in memory, which those passes did not change.
+
+**Uncertainty.** Depth 2 at 30 minutes is 97% of the cost and varies tenfold between parents. If all 30 screen parents cost what parent 1002 does, the matrix would take 13 CPU-hours. Like parent 1000 it would take 61, and like parent 1001 it would take 142. A screen parent's longest task can exceed 1.22 hours. The measurements come from a shared machine with load averages between 5 and 30 on 24 cores. The same task's CPU time varied by up to about 15% between runs.
 
 ## Tests
 
@@ -85,6 +119,8 @@ COST_SECTION
 - **Unsafe exclusion and the tie rule,** in Python and in Rust, including an unsafe rule choice on a tie and an empty safe menu.
 - **Shortcuts.** Salt agreement and the rule's own path change no value and no logical count at either depth.
 - **Cue model.** Each tree is replayed only on parents it was not fitted on, the halves are the keyed split of the sorted parents, a tree fitted on the replayed parent is refused, and a closed-loop replay continues from its own choices.
+- **Interruption.** A trial runner started by the test is killed by its own PID while its workers are busy, with a row half-appended. Its workers die with it. The resumed matrix has every row once, keeps the rows written before the kill unchanged and equals an uninterrupted run in every field except timing. A torn last line is dropped, a damaged or duplicate row is refused, a second runner on the same directory is refused, tasks start longest first, and the manifest hash does not depend on the checkout.
+- **Cost.** A search task a trial lacks takes the other block's time for the same parent and cell, and is listed.
 - **Refusals.** The analysis refuses an incomplete matrix, a duplicate, another plan or build, an unlabelled row, a parent outside 10000–10029 and trial rows; the screen refuses every other parent; trial runs refuse every parent outside 1000–1999; the development plan is the fixed matrix only; a resume under another plan or build is refused.
 - **Verdict logic.** Both blocks must pass; one block below five points, a local replay interval reaching 0, any scored hard violation, empty safe menu, replay failure, salt outside its block or unreconciled R\* level fails the screen.
 
@@ -95,7 +131,7 @@ From `python/`, with the private wheel's `oal_engine` first on the import path a
 ```sh
 # Trial runs and the cost estimate: integration parents only.
 python -m oal.explore.placement trial --parents 1000,1001 --out ../runs/placement-trial --workers 6
-python -m oal.explore.placement cost --rows ../runs/placement-trial/rows.jsonl --threads 8,16,22
+python -m oal.explore.placement cost --rows ../runs/placement-trial/rows.jsonl --threads 8,12,16,22
 
 # The fixed matrix, once. Rerun the same command to resume after an interruption; it prints
 # counts only, writes rows.jsonl first and analysis.json only when the matrix is complete.
