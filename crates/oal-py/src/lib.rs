@@ -431,6 +431,77 @@ impl PyBatchEnv {
             .map_err(to_py)
     }
 
+    /// Values every candidate of one eligible row of slot `episode` by forks and picks one,
+    /// without changing the slot (`oal_batch::placement`). `row` indexes the slot's own rows of
+    /// the current batch; `fixed` is a list of (row, choice) of earlier rows of the barrier;
+    /// `salts` is the block (never 0); `eligible` lists the asset IDs whose rows are planned;
+    /// `depth` 1 values candidates by the rule to the end, 2 by one-step lookahead to the end;
+    /// `reuse=False` runs every continuation even when another salt's run stands for it (the
+    /// values are the same; it exists to check that). Returns a dict: `candidates`, `rule`, `shares` and `hard` ([candidate][salt]),
+    /// `digests`, `means`, `unsafe`, `pick`, `empty_safe` and `stats`.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (episode, row, fixed, rule, salts, eligible, depth, reuse = true))]
+    fn plan_row<'py>(
+        &self,
+        py: Python<'py>,
+        episode: usize,
+        row: usize,
+        fixed: Vec<(usize, i16)>,
+        rule: &str,
+        salts: Vec<u64>,
+        eligible: Vec<u32>,
+        depth: u8,
+        reuse: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let rule = rule.to_string();
+        let (plan, stats) = self
+            .detached(py, move |e| {
+                e.plan_row(episode, row, &fixed, &rule, &salts, &eligible, depth, reuse)
+            })?
+            .map_err(to_py)?;
+        let d = PyDict::new(py);
+        d.set_item("candidates", plan.candidates.clone())?;
+        d.set_item("rule", plan.rule)?;
+        let shares: Vec<Vec<f64>> = plan
+            .leaves
+            .iter()
+            .map(|v| v.iter().map(|l| l.split_share).collect())
+            .collect();
+        let hard: Vec<Vec<u64>> = plan
+            .leaves
+            .iter()
+            .map(|v| v.iter().map(|l| l.hard_violations).collect())
+            .collect();
+        let digests: Vec<Vec<String>> = plan
+            .leaves
+            .iter()
+            .map(|v| v.iter().map(|l| l.digest.clone()).collect())
+            .collect();
+        d.set_item("shares", shares)?;
+        d.set_item("hard", hard)?;
+        d.set_item("digests", digests)?;
+        d.set_item("means", plan.means.clone())?;
+        d.set_item("unsafe", plan.unsafe_.clone())?;
+        d.set_item("pick", plan.pick)?;
+        d.set_item("empty_safe", plan.empty_safe)?;
+        let st = PyDict::new(py);
+        st.set_item("rule_rollouts", stats.rule_rollouts)?;
+        st.set_item("continuations", stats.continuations)?;
+        st.set_item("inner_decisions", stats.inner_decisions)?;
+        st.set_item("inner_changed", stats.inner_changed)?;
+        st.set_item("inner_unsafe", stats.inner_unsafe)?;
+        st.set_item("inner_empty_safe", stats.inner_empty_safe)?;
+        st.set_item("hard_violation_forks", stats.hard_violation_forks)?;
+        st.set_item("reused", stats.reused)?;
+        st.set_item("shadowed", stats.shadowed)?;
+        st.set_item(
+            "reseeds",
+            stats.reseeds.into_iter().collect::<Vec<(u64, u64)>>(),
+        )?;
+        d.set_item("stats", st)?;
+        Ok(d)
+    }
+
     /// bool[E]: the slot has ended, failed, or was never reset.
     #[getter]
     fn done(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

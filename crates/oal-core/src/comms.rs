@@ -659,12 +659,13 @@ impl Kernel {
             };
             let p = inj.probability_ppm;
             if p >= oal_contract::PPM
-                || self.exogenous_ppm(
+                || self.exogenous_below(
                     "injection",
                     msg.sender.0 as u64,
                     injection_key(inj),
                     index as u64,
-                ) < p
+                    p,
+                )
             {
                 return Some(inj.effect);
             }

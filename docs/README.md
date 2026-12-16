@@ -50,6 +50,7 @@ Section 12 of the protocol, the deviation log, points to the two amendment pages
 | Page | Kind | What it is |
 |---|---|---|
 | [headroom-map.md](headroom-map.md) | Exploratory | Whether any decision family has five points of development oracle headroom over its tuned rule, the bar the Experiment F rulings set before a GPU rental. None of the four measured did; mission scheduling could not be measured. Simulated, development parents only. Code: `python/oal/explore/`. |
+| [placement-screen.md](placement-screen.md) | Exploratory | The one development screen of deeper placement search (depth-2 lookahead on salt blocks, a local cue model replayed closed-loop) with its stop rule, the reconciliation of R\*'s level between the headroom map and the development sweep, the exact savings and the measured cost. Designed, not run. Code: `python/oal/explore/placement.py`, `crates/oal-batch/src/placement.rs`. |
 
 ### How the code cites the protocol
 
