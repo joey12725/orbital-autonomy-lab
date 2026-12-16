@@ -285,8 +285,16 @@ def _synthetic_run(n_parents=12, seeds=c.TRAIN_SEEDS):
     return rows, prows
 
 
-def _synthetic_analysis(split="eval", corpus=None, prows=None, lock_verified=True):
-    rows, prows0 = _synthetic_run()
+def _synthetic_analysis(
+    split="eval",
+    corpus=None,
+    prows=None,
+    lock_verified=True,
+    rows=None,
+    age_over=None,
+    registered_parents=None,
+):
+    rows0, prows0 = _synthetic_run()
     prows = prows0 if prows is None else prows
     corpus = corpus or c.private_corpus(1000, {"train": 700, "dev": 150})
     th = {
@@ -300,10 +308,11 @@ def _synthetic_analysis(split="eval", corpus=None, prows=None, lock_verified=Tru
         }
         for t in c.TREATMENTS
     }
-    extra = {"rstar_age": c.age_comparison(rows, "edf_pull")}
+    extra = {"rstar_age": c.age_comparison(rows0, "edf_pull")}
     extra["rstar_age"]["age_capable"] = True
+    extra["rstar_age"] |= age_over or {}
     return c.analyse(
-        rows,
+        rows0 if rows is None else rows,
         prows,
         split,
         "rstar_age",
@@ -315,6 +324,7 @@ def _synthetic_analysis(split="eval", corpus=None, prows=None, lock_verified=Tru
         extra,
         corpus,
         lock_verified=lock_verified,
+        registered_parents=registered_parents,
     )
 
 
@@ -415,14 +425,450 @@ def test_exclusion_needs_exact_coverage_and_an_invalid_simulation_voids_its_cont
     assert a["exclusion_rule"]["unmet"] == ["learner_lock_verified"]
 
 
-def test_the_eval_guard_refuses_private_demonstrations():
-    with pytest.raises(SystemExit) as e:
-        c.main(["run", "--split", "eval", "--out", "x", "--bin", "x", "--demo-parents", "64"])
-    msg = str(e.value)
+def test_the_registered_interval_is_the_two_sided_99_percent_paired_bootstrap():
+    """Section 4 under ruling D: two-sided 99% percentile intervals (the 0.005 and 0.995
+    quantiles) of 50,000 paired-parent bootstrap resamples, PCG64 seeded 20261214. Pinned
+    literally, so no edit of the constants or the level passes."""
+    from oal.stats.paired import bootstrap_means
+
+    assert (c.RESAMPLES, c.BOOT_SEED, c.CONFIDENCE) == (50_000, 20261214, 0.99)
+    rng = np.random.default_rng(7)
+    x = rng.normal(1.0, 3.0, 40)
+    y = rng.normal(-0.5, 2.0, 40)
+    got = c.intervals({"a": x, "b": y})
+    boot = bootstrap_means(np.column_stack([x, y]), 50_000, 20261214)
+    lo, hi = np.quantile(boot, [0.005, 0.995], axis=0)
+    for i, k in enumerate(("a", "b")):
+        assert got[k]["lower"] == pytest.approx(lo[i], rel=1e-12, abs=1e-12), k
+        assert got[k]["upper"] == pytest.approx(hi[i], rel=1e-12, abs=1e-12), k
+        assert got[k]["estimate"] == pytest.approx(np.mean((x, y)[i]))
+        assert got[k]["n"] == 40 and got[k]["confidence"] == 0.99
+    # Contrasts on different parent counts: each exactly as a lone call on its own parents.
+    per = c.intervals({"a": x, "short": y[:30]})
+    assert per["a"] == got["a"]
+    lone = bootstrap_means(y[:30], 50_000, 20261214)
+    assert (per["short"]["lower"], per["short"]["upper"]) == pytest.approx(
+        tuple(np.quantile(lone, [0.005, 0.995])), rel=1e-12, abs=1e-12
+    )
+    assert c.intervals({"empty": np.asarray([])}) == {}
+
+
+def _independent_contrasts(prows, parents, rule="rstar_age"):
+    """Contrasts 1-5 and the uniform-cell 1-3 recomputed from the policy rows: training seeds
+    averaged within parent and cell, the section 4 weights for 1-3, plain means of the
+    mismatch cells for 4 and 5."""
+    w = {}
+    for cell in c.CELLS:
+        age, adv, act = c.parse_cell(cell)
+        acc = 0.9 if age == 2 else 0.5
+        w[cell] = (acc if adv == act else 1 - acc) / 4
+    acc = {}
+    for p in prows:
+        acc.setdefault((p.policy, p.parent, p.cell), []).append(p.share)
+    m = {k: float(np.mean(v)) for k, v in acc.items()}
+    stale = [x for x in c.CELLS if x.startswith("age90") and ("adv_busy" in x) != ("act_busy" in x)]
+    fresh = [x for x in c.CELLS if x.startswith("age2") and ("adv_busy" in x) == ("act_busy" in x)]
+
+    def wt(pol, p):
+        return sum(w[x] * m[(pol, p, x)] for x in c.CELLS)
+
+    def un(pol, p):
+        return np.mean([m[(pol, p, x)] for x in c.CELLS])
+
+    def mean(pol, p, cells):
+        return np.mean([m[(pol, p, x)] for x in cells])
+
+    out = {
+        c.C1: [wt("ranker_full", p) - wt(rule, p) for p in parents],
+        "c2_full_minus_no_fresh_weighted": [
+            wt("ranker_full", p) - wt("ranker_no_fresh", p) for p in parents
+        ],
+        "c3_full_minus_no_msgs_weighted": [
+            wt("ranker_full", p) - wt("ranker_no_msgs", p) for p in parents
+        ],
+        "c4_full_minus_rule_stale_misleading": [
+            mean("ranker_full", p, stale) - mean(rule, p, stale) for p in parents
+        ],
+        "c5_advantage_stale_misleading_minus_fresh_accurate": [
+            (mean("ranker_full", p, stale) - mean(rule, p, stale))
+            - (mean("ranker_full", p, fresh) - mean(rule, p, fresh))
+            for p in parents
+        ],
+        "c1_full_minus_rule_uniform": [un("ranker_full", p) - un(rule, p) for p in parents],
+    }
+    return {k: 100 * float(np.mean(v)) for k, v in out.items()}
+
+
+def test_contrasts_average_the_seeds_within_parent_and_cell_and_weight_contrast_1():
+    """Seeds averaged within parent and cell (never one seed), contrast 1 on the section 4
+    weights (never uniform), on a fixture where the seeds and the cells differ."""
+    rows, prows = _synthetic_run()
+    seeds_differ = {(p.parent, p.cell): set() for p in prows if p.policy == "ranker_full"}
+    for p in prows:
+        if p.policy == "ranker_full":
+            seeds_differ[(p.parent, p.cell)].add(p.share)
+    assert any(len(v) > 1 for v in seeds_differ.values())
+    a = _synthetic_analysis("eval", _f_corpus(), prows)
+    want = _independent_contrasts(prows, sorted({r["parent"] for r in rows}))
+    for k, v in a["contrasts"].items():
+        assert v["estimate"] == pytest.approx(want[k], abs=1e-9), k
+    uni = a["contrasts_uniform_cells"]["c1_full_minus_rule_uniform"]["estimate"]
+    assert uni == pytest.approx(want["c1_full_minus_rule_uniform"], abs=1e-9)
+    assert abs(uni - want[c.C1]) > 1e-3  # the weights matter on this fixture
+    first_seed = [p for p in prows if p.seed in (None, c.TRAIN_SEEDS[0])]
+    one = _independent_contrasts(first_seed, sorted({r["parent"] for r in rows}))
+    assert abs(one[c.C1] - want[c.C1]) > 1e-3  # and so does averaging the seeds
+
+
+def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_flag():
+    """Ruling D: a contrast voided by an invalid simulation (a hard violation in R*age as much
+    as in the ranker) or computed on fewer than the registered parents gets no endpoint
+    sentence, no containment flag and no exclusion, in analysis.json, report.md and the program
+    report alike; it gives its reasons and n."""
+    _rows, prows = _synthetic_run()
+    clean = _synthetic_analysis("eval", _f_corpus(), prows)
+    assert clean["exclusion_rule"]["c1_reading"].startswith("upper endpoint")
+    assert clean["exclusion_rule"]["void"] == NO_VOID
+    rule_bad = [
+        c.replace(p, hard_violations=1)
+        if p.policy == "rstar_age" and p.parent == 300003 and p.cell == c.CELLS[0]
+        else p
+        for p in prows
+    ]
+    missing = [p for p in prows if not (p.policy == "ranker_full" and p.parent == 300001)]
+    for name, pr, why in (
+        ("rule hard violation", rule_bad, "1 hard violations in rstar_age"),
+        ("incomplete", missing, "computed on 11 of 12 registered parents"),
+    ):
+        a = _synthetic_analysis("eval", _f_corpus(), pr)
+        ex = a["exclusion_rule"]
+        assert ex["void"][c.C1], name
+        assert why in ex["void_reasons"][c.C1], name
+        assert ex["reading"] == c.NOT_EXCLUDED, name
+        assert ex["c1_upper_strictly_below_five"] is None, name
+        assert ex["within_two_points"][c.C1] is None, name
+        line = next(ln for ln in c.render(a).splitlines() if ln.startswith("Contrast 1:"))
+        for text in (ex["c1_reading"], line):
+            assert "upper endpoint" not in text and "strictly below" not in text, name
+            assert "lies within [-2, +2]" not in text, name
+        assert ex["c1_reading"].startswith("void (") and why in ex["c1_reading"], name
+        assert a["contrasts"][c.C1]["void"] and why in a["contrasts"][c.C1]["void_reasons"]
+        row = next(ln for ln in c.render(a).splitlines() if ln.startswith(f"| {c.C1} "))
+        cols = [x.strip() for x in row.strip("|").split("|")]
+        assert cols[5] == "-" and cols[6].startswith("yes: ") and why in cols[6], (name, cols)
+    # R*age's violation voids every contrast that reads R*age, and only those.
+    void = _synthetic_analysis("eval", _f_corpus(), rule_bad)["exclusion_rule"]["void"]
+    assert void == NO_VOID | {
+        c.C1: True,
+        "c4_full_minus_rule_stale_misleading": True,
+        "c5_advantage_stale_misleading_minus_fresh_accurate": True,
+    }
+    inc = _synthetic_analysis("eval", _f_corpus(), missing)
+    assert inc["contrasts"][c.C1]["n"] == 11 and "n = 11" in inc["exclusion_rule"]["c1_reading"]
+    assert all(inc["exclusion_rule"]["void"].values())
+    # On every parent, but one ranker_no_fresh seed missing or duplicated in one cell: contrast
+    # 2 averages the wrong seeds there and is void; contrasts that do not read it are not.
+    i = next(i for i, p in enumerate(prows) if p.policy == "ranker_no_fresh" and p.seed == 2103)
+    for pr in ([p for j, p in enumerate(prows) if j != i], [*prows, prows[i]]):
+        a = _synthetic_analysis("eval", _f_corpus(), pr)
+        ex = a["exclusion_rule"]
+        assert ex["void"] == NO_VOID | {"c2_full_minus_no_fresh_weighted": True}
+        assert ex["void_reasons"]["c2_full_minus_no_fresh_weighted"] == [
+            "1 policy-parent-cells without exactly one row per applicable training seed"
+        ]
+        assert a["contrasts"]["c2_full_minus_no_fresh_weighted"]["n"] == 12
+        assert ex["within_two_points"]["c2_full_minus_no_fresh_weighted"] is None
+        assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+
+
+def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(tmp_path):
+    """The program report's C caption and contrast table (report.CStudy) follow ruling D too:
+    an endpoint sentence only for a valid contrast 1 on the registered parents, a void column
+    with the reasons, and n of the registered parents. An analysis written before the void
+    reasons existed is checked again on its n."""
+    from oal.program import report as rp
+
+    _rows, prows = _synthetic_run()
+    rule_bad = [
+        c.replace(p, hard_violations=1) if p.policy == "rstar_age" and p.parent == 300003 else p
+        for p in prows
+    ]
+    missing = [p for p in prows if not (p.policy == "ranker_full" and p.parent == 300001)]
+    cases = {
+        "clean": _synthetic_analysis("eval", _f_corpus(), prows),
+        "void": _synthetic_analysis("eval", _f_corpus(), rule_bad),
+        "incomplete": _synthetic_analysis("eval", _f_corpus(), missing),
+    }
+    legacy = json.loads(json.dumps(cases["incomplete"], default=c._json_default))
+    legacy["exclusion_rule"]["void"] = NO_VOID
+    legacy["exclusion_rule"].pop("void_reasons")
+    legacy["exclusion_rule"]["c1_reading"] = "upper endpoint -0.47 points is strictly below +5"
+    for v in legacy["contrasts"].values():
+        v.pop("void"), v.pop("void_reasons")
+    cases["legacy"] = legacy
+    for name, a in cases.items():
+        d = tmp_path / name / "eval"
+        d.mkdir(parents=True)
+        (d / "eval_rows.jsonl").write_text("{}\n")
+        a = json.loads(json.dumps(a, default=c._json_default))
+        a["eval_rows_sha256"] = rp.sha256_file(d / "eval_rows.jsonl")
+        (d / "analysis.json").write_text(json.dumps(a))
+        frag = rp.CStudy("").tables(d)[1]
+        if name == "clean":
+            assert "Contrast 1: upper endpoint" in frag.caption and "yes:" not in frag.html
+            assert "12 of 12" in frag.html
+            continue
+        assert "upper endpoint" not in frag.caption and "strictly below" not in frag.caption
+        assert "[-2, +2]" not in frag.caption, name
+        assert "Contrast 1: void (" in frag.caption and "n = " in frag.caption, name
+        assert "yes: " in frag.html, name
+        if name in ("incomplete", "legacy"):
+            assert "11 of 12" in frag.html and "computed on 11 of 12" in frag.caption, name
+
+
+def test_an_invalid_ablation_voids_its_contrast():
+    """amendments.md row C and ruling D: a failed forbidden-change check voids the contrast of
+    that ablation (and an actual-load leak in the full record every contrast), besides failing
+    its requirement."""
+    rows, prows = _synthetic_run()
+    leaks = {
+        "no_fresh": (lambda age, adv, act: f"{age}{adv}", "c2_full_minus_no_fresh_weighted"),
+        "no_msgs": (lambda age, adv, act: f"{age}{adv}", "c3_full_minus_no_msgs_weighted"),
+        "full": (lambda age, adv, act: f"{age}{adv}{act}", None),
+    }
+    for view, (digest, contrast) in leaks.items():
+        leaky = json.loads(json.dumps(rows))
+        for r in leaky:
+            r["focal"]["record_digest"][view] = digest(*c.parse_cell(r["cell"]))
+        val = c.ablation_validity(leaky)
+        key = {
+            "no_fresh": "no_fresh_age_invariant",
+            "no_msgs": "no_msgs_advert_invariant",
+            "full": "record_blind_to_actual_load",
+        }[view]
+        assert val[key] is False and sum(v is False for v in val.values()) == 1, view
+        a = _synthetic_analysis("eval", _f_corpus(), prows, rows=leaky)
+        ex = a["exclusion_rule"]
+        want = NO_VOID | ({contrast: True} if contrast else dict.fromkeys(NO_VOID, True))
+        assert ex["void"] == want, view
+        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"], view
+        for k, v in ex["void"].items():
+            if v:
+                assert ex["within_two_points"][k] is None
+                assert any("invalid" in w or "actual load" in w for w in ex["void_reasons"][k])
+    assert all(v is True for v in c.ablation_validity(rows).values())
+
+
+def test_the_comparator_must_be_age_capable_and_reproduce_rstar_at_zero_penalty():
+    _rows, prows = _synthetic_run()
+    for over in ({"age_capable": False}, {"zero_penalty_reproduces_rstar": False}):
+        a = _synthetic_analysis("eval", _f_corpus(), prows, age_over=over)
+        assert a["exclusion_rule"]["unmet"] == ["age_capable_comparator"], over
+        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+        assert not a["validity"]["age_capable_comparator"]
+    assert _synthetic_analysis("eval", _f_corpus(), prows)["exclusion_rule"]["unmet"] == []
+
+
+def test_a_hard_violation_in_any_salt_marks_the_policy_row():
+    r = _row(300000, c.CELLS[0], {}, [0.7, 0.8, 0.75, 0.6])
+    r["outcomes"]["1"] = [
+        {"salt": 0, "share": 0.8, "equal_share": 0.8, "focal_qualifying": 1.0},
+        {
+            "salt": 1,
+            "share": 0.6,
+            "equal_share": 0.6,
+            "focal_qualifying": 1.0,
+            "hard_violations": 2,
+        },
+    ]
+    assert c._policy_row(r, "rstar_age", None, None, 1).hard_violations == 2
+    assert c._policy_row(r, "rstar_age", None, None, 0).hard_violations == 0
+
+
+def test_threshold_scores_are_equal_means_over_the_training_seeds(monkeypatch):
+    """Ruling A: each triple's validation mean is the equal mean over the three training seeds of
+    the decision means, violations are summed over seeds, the fallback rate averaged."""
+    from types import SimpleNamespace
+
+    share = np.asarray([[0.1, 0.9], [0.5, 0.3], [0.2, 0.4]], np.float32)
+    viol = np.asarray([[False, True], [False, False], [True, False]])
+    picks = {"a": np.asarray([0, 0, 0]), "b": np.asarray([1, 1, 1]), "c": np.asarray([1, 0, 1])}
+    fb = {"a": np.asarray([True, False, False]), "b": np.zeros(3, bool), "c": np.ones(3, bool)}
+    monkeypatch.setattr(
+        c,
+        "ranker_act_blocks",
+        lambda ens, blocks, fallback, triple: {"choices": picks[ens], "fallback": fb[ens]},
+    )
+
+    class _Val(SimpleNamespace):
+        def __len__(self):
+            return 3
+
+    val = _Val(
+        views={"full": {}},
+        fallback={"full": None},
+        forked=np.ones((3, 2), bool),
+        targets={"share": share},
+        violation=viol,
+    )
+    table = c.threshold_table({2101: "a", 2102: "b", 2103: "c"}, val, "full")
+    assert len(table) == 18
+    row = table[0]
+    means = [np.mean(share[np.arange(3), picks[s]]) for s in "abc"]
+    assert row["mean_share"] == pytest.approx(np.mean(means))
+    assert abs(row["mean_share"] - means[0]) > 1e-3
+    assert row["violations"] == sum(int(viol[np.arange(3), picks[s]].sum()) for s in "abc") == 3
+    assert row["fallback_rate"] == pytest.approx(np.mean([np.mean(fb[s]) for s in "abc"]))
+    assert set(row["per_seed"]) == {"2101", "2102", "2103"}
+
+
+def test_rejected_or_errored_cells_void_the_contrasts_they_enter_and_are_published():
+    """A rejected parent-cell or an engine error in any candidate run is recorded with its
+    reason, voids the contrasts that read that cell and is listed; the analysis, the report and
+    the headroom are still produced."""
+    rows, prows = _synthetic_run()
+    # A fresh, inaccurate cell (read by contrasts 1-3 only) rejected on one parent, and an
+    # engine error in a stale misleading cell (read by every contrast) on another.
+    fresh_wrong = c.cell_label(2, True, False)
+    stale = c.STALE_MISLEADING[0]
+    rows = json.loads(json.dumps(rows))
+    rows = [
+        {"parent": r["parent"], "cell": r["cell"], "rejected": "no release at T"}
+        if (r["parent"], r["cell"]) == (300002, fresh_wrong)
+        else r
+        for r in rows
+    ]
+    for r in rows:
+        if (r["parent"], r["cell"]) == (300005, stale):
+            r["outcomes"]["3"] = [{"salt": 0, "error": "engine panicked"}]
+    bad = {(300002, fresh_wrong), (300005, stale)}
+    pr = [p for p in prows if (p.parent, p.cell) not in bad]
+    a = _synthetic_analysis("eval", _f_corpus(), pr, rows=rows)
+    cells = {(b["parent"], b["cell"]): b["reason"] for b in a["evaluation_cell_problems"]}
+    assert cells[(300002, fresh_wrong)] == "rejected: no release at T"
+    assert "engine error in candidate 3" in cells[(300005, stale)]
+    ex = a["exclusion_rule"]
+    assert ex["void"] == dict.fromkeys(NO_VOID, True)
+    assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+    assert "2 rejected or errored evaluation parent-cells" in ex["void_reasons"][c.C1]
+    assert (
+        "1 rejected or errored evaluation parent-cells"
+        in ex["void_reasons"]["c4_full_minus_rule_stale_misleading"]
+    )
+    assert a["contrast_parents"][c.C1] == 10
+    assert a["contrast_parents"]["c4_full_minus_rule_stale_misleading"] == 11
+    assert a["headroom"]["parents"] == 10
+    text = c.render(a)
+    assert "## Evaluation cells not scored (2" in text
+    assert f"parent 300002 {fresh_wrong}: rejected: no release at T" in text
+    # Only the rejected cell: contrasts 4 and 5 do not read it and stay on the registered set,
+    # but exact coverage still fails.
+    rows2 = [
+        r
+        if (r["parent"], r["cell"]) != (300005, stale)
+        else next(x for x in _synthetic_run()[0] if (x["parent"], x["cell"]) == (300005, stale))
+        for r in rows
+    ]
+    pr2 = [p for p in prows if (p.parent, p.cell) != (300002, fresh_wrong)]
+    a2 = _synthetic_analysis("eval", _f_corpus(), pr2, rows=rows2)
+    assert a2["exclusion_rule"]["void"] == NO_VOID | {
+        c.C1: True,
+        "c2_full_minus_no_fresh_weighted": True,
+        "c3_full_minus_no_msgs_weighted": True,
+    }
+    assert a2["contrasts"]["c4_full_minus_rule_stale_misleading"]["n"] == 12
+    assert not a2["exclusion_rule"]["requirements"]["exact_coverage"]
+    # A parent the rows never mention at all is missing from the registered set.
+    a3 = _synthetic_analysis(
+        "eval", _f_corpus(), prows, registered_parents=[*range(300000, 300012), 300099]
+    )
+    assert a3["parents"] == 13 and all(a3["exclusion_rule"]["void"].values())
+    assert "computed on 12 of 13 registered parents" in a3["exclusion_rule"]["void_reasons"][c.C1]
+
+
+def test_headroom_is_labelled_descriptive_in_sample_and_bounds_no_contrast():
+    a = _synthetic_analysis("eval", _f_corpus())
+    text = c.render(a)
+    assert "gaps bound" not in text and "bound what" not in text
+    head = next(ln for ln in text.splitlines() if ln.startswith("## Headroom"))
+    assert "descriptive" in head and "in-sample" in head and "not a bound on any contrast" in head
+    assert a["headroom"]["label"] == c.HEADROOM_LABEL and "not a bound" in c.HEADROOM_LABEL
+    assert "bound contrasts" not in (c.headroom.__doc__ or "")
+
+
+def test_the_eval_guard_refuses_private_demonstrations(capsys):
+    """A refusal exits 2 with its reason on stderr (never SystemExit(str), which exits 1)."""
+    code = c.main(["run", "--split", "eval", "--out", "x", "--bin", "x", "--demo-parents", "64"])
+    assert code == c.EXIT_REFUSED == 2
+    msg = capsys.readouterr().err
     assert "protocol's demonstrations" not in msg
     assert "no private demonstration set" in msg and "ruling A" in msg
     with pytest.raises(c.Refused, match="ruling A"):
         c.demonstration_parents("eval", None)
+
+
+def test_refusals_exit_2_and_blocking_checks_exit_3_never_1(monkeypatch, capsys, tmp_path):
+    """The program's exit codes: 2 refused before doing anything, 3 a registered check failed
+    or a gate blocks (never retried). An exit of 1 would read as an infrastructure failure the
+    launcher retries."""
+    from oal.program import c_lock
+
+    args = ["run", "--split", "dev", "--out", str(tmp_path / "o"), "--bin", "x"]
+    for exc, code, word in (
+        (c.Refused("a stale pin"), 2, "refused"),
+        (c_lock.LockRefused("a changed lock"), 2, "refused"),
+        (c.Blocked("an empty eligible grid"), 3, "blocked"),
+    ):
+
+        def boom(_args, exc=exc):
+            raise exc
+
+        monkeypatch.setattr(c, "run", boom)
+        assert c.main(args) == code, exc
+        err = capsys.readouterr().err
+        assert f"c_judgment {word}: {exc}" in err
+    assert c.main(["contender", str(tmp_path)]) == 2
+    assert "no learner_lock.json" in capsys.readouterr().err
+    assert c.main([*args, "--f-corpus", "d", "--demo-parents", "3"]) == 2
+    with pytest.raises(c.Refused, match="eval tiers"):
+        c._split_parents("eval", 100)
+    # Through the interpreter, as the launcher sees it.
+    import subprocess
+    import sys
+
+    r = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "oal.program.c_judgment",
+            "run",
+            "--split",
+            "eval",
+            "--out",
+            str(tmp_path / "e"),
+            "--bin",
+            "x",
+            "--epochs",
+            "3",
+        ],
+        capture_output=True,
+        text=True,
+        cwd=REPO / "python",
+        check=False,
+    )
+    assert r.returncode == 2 and "c_judgment refused" in r.stderr, (r.returncode, r.stderr)
+
+
+def test_a_run_that_cannot_resume_from_its_lock_says_which_directory_to_archive(tmp_path):
+    """run_c.sh dev --f-corpus over an earlier pilot's lock: refused (exit 2), naming the run
+    directory to archive and both runs' inputs."""
+    out = tmp_path / "c" / "dev"
+    lock = {"source": {"source": c.PRIVATE_SOURCE, "demo_parents": 60}}
+    src = {"source": c.F_CORPUS_SOURCE, "profile": "development"}
+    msg = c.resume_refusal(out, lock, src, ["the lock's source is not this run's"])
+    assert str(out / "learner_lock.json") in msg and "refusing to resume" in msg
+    assert f"Archive the run directory {out}" in msg
+    assert "development pilot" in msg and "Experiment F corpus (development profile)" in msg
 
 
 def _identity(**over):
@@ -702,7 +1148,17 @@ def test_the_program_freeze_record_must_hold_this_oal_judgment():
     assert "evaluation freeze" in c.program_freeze_problems(dev, ident, "eval")[0]
 
 
-def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path):
+def _refused(capsys, argv, match):
+    """``c.main(argv)`` refuses: exit 2 with ``match`` in its stderr."""
+    import re
+
+    code = c.main(argv)
+    err = capsys.readouterr().err
+    assert code == c.EXIT_REFUSED, (code, err)
+    assert re.search(match, err), err
+
+
+def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path, capsys):
     """C refuses by itself, before it builds or scores anything: the program freeze record holds
     this binary, but F's corpus is missing, or development, or unsealed."""
     from oal.program import freeze as fz
@@ -714,23 +1170,19 @@ def test_the_held_out_run_refuses_to_start_without_a_sealed_f_corpus(tmp_path):
     (tmp_path / "freeze.json").write_text(json.dumps(rec))
     base = ["run", "--split", "eval", "--scored", "--bin", str(b), "--threads", "1"]
     base += ["--freeze", str(tmp_path / "freeze.json"), "--out", str(tmp_path / "out")]
-    with pytest.raises(SystemExit, match="sealed production corpus: no Experiment F"):
-        c.main(base)
+    _refused(capsys, base, "sealed production corpus: no Experiment F")
     f = tmp_path / "f"
     f.mkdir()
     (f / "freeze.json").write_text(
         json.dumps(_f_freeze(profile="development", status="development"))
     )
-    with pytest.raises(SystemExit, match="development corpus"):
-        c.main([*base, "--f-corpus", str(f)])
+    _refused(capsys, [*base, "--f-corpus", str(f)], "development corpus")
     (f / "freeze.json").write_text(json.dumps(_f_freeze(sealed={})))
-    with pytest.raises(SystemExit, match="not sealed"):
-        c.main([*base, "--f-corpus", str(f)])
+    _refused(capsys, [*base, "--f-corpus", str(f)], "not sealed")
     # Another build's record is refused first.
     rec["binaries_sha256"]["oal-judgment"] = "0" * 64
     (tmp_path / "freeze.json").write_text(json.dumps(rec))
-    with pytest.raises(SystemExit, match="not this binary"):
-        c.main([*base, "--f-corpus", str(f)])
+    _refused(capsys, [*base, "--f-corpus", str(f)], "not this binary")
     assert not (tmp_path / "out" / "eval_rows.jsonl").exists()
 
 
