@@ -462,15 +462,39 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
+- **The exact-resume dry run** (`oal.qwen.dryrun` on `RUN/exports/qwen`) runs after the freeze.
+  Its JSON result, alone, is `RUN/dryrun.json` (`f_corpus dryrun-record`, which refuses output
+  that is not one JSON object and its verdict line; the verdict goes to stderr). It is then read
+  back as the rental condition "weighted 20 versus fresh-process 10+10 exact resume on the
+  frozen rows" (`f_audit.dryrun_condition`): pass only when it passed with every check true,
+  resumed in a fresh process and ran on the frozen Qwen export (the freeze record's
+  `exports.qwen.dataset_sha256`); `run_f.sh` exits 3 otherwise. The freeze record, written
+  before the dry run, still lists the condition as unverified; `dryrun.json` settles it.
 - **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
   shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
   manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per
   (candidate, salt) continuation restored with `restore` and re-keyed with `reseed_future`,
-  Python stepping with `rule_choices`, and outcomes read from `outcomes()`. It compares records,
-  r, O, labels, weights, every continuation's outcomes and digest, the applied actions, the
-  physics digest and the barrier's snapshot, record and tensor hashes. A wrong multi-slot
-  continuation, batched restore, fork-outcome mapping or in-process episode changes the
-  generator's rows and is reported (`test_the_regeneration_catches_a_wrong_generator_fast_path`).
+  Python stepping with `rule_choices`, and outcomes read from `outcomes()`. The sample is drawn
+  from every parent the generation considered, whatever it decided for them, by the parent's
+  keyed hash (`oal.f.regen/2`, the rule stated in the sealed record as `regeneration.rule`):
+  the shortest prefix of the hash order holding 1% of the parents considered, 1% of the parents
+  processed and one parent with a row. First the whole ledger's bookkeeping is replayed
+  (`ledger_replay`): the parents considered, their assignment, the order in which the quotas
+  closed (which parents and decisions met a full quota or a repeated state) and the accepted
+  decisions against `rows.jsonl`. Then, for every sampled parent the generator processed or
+  rejected, every selected decision is recomputed with its status and reason (accepted, all
+  candidates violating, oversize, ...) and compared with the ledger's entry field by field
+  (records, r, O, labels, weights, every continuation's outcomes and digest, the applied
+  actions, the physics digest and the barrier's snapshot, record and tensor hashes), as are the
+  parent entry and the stored rows: a decision rejected, missing or extra, or a parent with no
+  row, is a mismatch. A wrong multi-slot continuation, batched restore, fork-outcome mapping or
+  in-process episode changes the generator's rows and is reported
+  (`test_the_regeneration_catches_a_wrong_generator_fast_path`), and so is a defect that only
+  rejects (`test_the_regeneration_catches_a_defect_that_only_rejects`). Every detail of the
+  regeneration, rejections included, is sealed; only its pass or fail is released.
+- **Tensors.** The builder and `f_corpus verify` recompute, for every row, the SHA-256 of its
+  stored tensor blocks in `tensors.npz` and the contract encoding of its stored record, and
+  compare both with the row (`f_audit.tensor_check`, integrity `tensors_match_rows`).
 - The teacher (`fork_v1_label`, revision `fork-v1/2`) forks each focal barrier into every valid
   action under salts 1-4 (salt 0 is the identity, kept for the identity check). It continues
   with R* and keeps, in order: no hard violation, best share, best receipt, least reserve

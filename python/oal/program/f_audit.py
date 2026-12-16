@@ -2159,6 +2159,64 @@ def rental_conditions(status, info, checks, regen, double, gates, stoch) -> dict
     }
 
 
+DRYRUN_FILE = "dryrun.json"
+
+
+def record_dryrun(run_dir: Path, text: str) -> dict:
+    """Write `RUN/dryrun.json` from the exact-resume dry run's standard output
+    (`oal.qwen.dryrun`): the one JSON object it prints, alone, so the file is JSON a reader can
+    load. Anything after the object other than the dry run's own verdict line is refused, as is
+    output without an object."""
+    try:
+        doc, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError as e:
+        raise F.Refused(f"the dry run printed no JSON object: {e}") from e
+    if not isinstance(doc, dict):
+        raise F.Refused("the dry run printed no JSON object")
+    rest = [line for line in text.lstrip()[end:].splitlines() if line.strip()]
+    if any(not line.startswith(("PASS ", "FAIL ")) for line in rest) or len(rest) > 1:
+        raise F.Refused(f"the dry run printed more than its result and verdict: {rest[:2]}")
+    path = Path(run_dir) / DRYRUN_FILE
+    F._atomic_write(
+        path, lambda f: f.write((json.dumps(doc, indent=2, sort_keys=True) + "\n").encode())
+    )
+    return doc
+
+
+def dryrun_condition(run_dir: Path, freeze: dict | None = None) -> tuple[str, str]:
+    """The rental condition "weighted 20 versus fresh-process 10+10 exact resume on the frozen
+    rows" read from `RUN/dryrun.json`, as (result, why): `pass` only when the file is one JSON
+    object that passed, with every check true, resumed in a fresh process and ran on the frozen
+    Qwen export (its dataset SHA-256 is the freeze record's `exports.qwen.dataset_sha256`);
+    `unverified` without a file or on other rows; `fail` otherwise."""
+    run_dir = Path(run_dir)
+    if freeze is None:
+        freeze = _read_json(run_dir / "freeze.json")
+    path = run_dir / DRYRUN_FILE
+    if not path.exists():
+        return "unverified", f"{DRYRUN_FILE}: no dry run on this corpus"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "fail", f"{DRYRUN_FILE} is not one JSON object"
+    if not isinstance(doc, dict):
+        return "fail", f"{DRYRUN_FILE} is not one JSON object"
+    frozen = ((freeze.get("exports") or {}).get("qwen") or {}).get("dataset_sha256")
+    used = (doc.get("dataset") or {}).get("dataset_sha256")
+    if not frozen or used != frozen:
+        return "unverified", f"{DRYRUN_FILE} ran on other rows than the frozen Qwen export"
+    checks = doc.get("checks") or {}
+    bad = sorted(k for k, v in checks.items() if v is not True)
+    if (
+        doc.get("passed") is True
+        and checks
+        and checks.get("resumed_in_fresh_process") is True
+        and not bad
+    ):
+        return "pass", f"{DRYRUN_FILE}: passed, resumed in a fresh process, on the frozen export"
+    return "fail", f"{DRYRUN_FILE}: " + (", ".join(bad) + " failed" if bad else "not passed")
+
+
 def verify_freeze(run_dir: Path, cfg: dict) -> bool:
     """Recompute the assembly and the exports from the stored inputs, check the sealed
     commitment and compare with freeze.json. Refuses an older freeze schema. Prints only

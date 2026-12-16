@@ -1720,6 +1720,52 @@ def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):
     assert not (d / "freeze.json").exists()
 
 
+def test_the_dry_run_result_is_json_alone_and_read_back_as_its_rental_condition(tmp_path, capsys):
+    """run_f.sh keeps the dry run's JSON object alone in dryrun.json (its verdict line goes to
+    stderr) and reads it back: pass only when it passed, resumed in a fresh process and ran on
+    the frozen Qwen export; exit 3 otherwise."""
+    from oal.program import f_audit
+
+    d = tmp_path / "run"
+    d.mkdir()
+    frozen = "d" * 64
+    (d / "freeze.json").write_text(json.dumps({"exports": {"qwen": {"dataset_sha256": frozen}}}))
+    good = {
+        "passed": True,
+        "checks": {"resumed_in_fresh_process": True, "weighted_loss_matches": True},
+        "dataset": {"dataset_sha256": frozen},
+    }
+    out = tmp_path / "dryrun.out"
+
+    def record(doc, tail="PASS - pipeline correctness only\n"):
+        out.write_text(json.dumps(doc, indent=2) + "\n" + tail)
+        return F.main(["dryrun-record", str(d), str(out)])
+
+    assert record(good) == 0
+    assert json.loads((d / "dryrun.json").read_text()) == good  # JSON alone
+    assert f_audit.dryrun_condition(d)[0] == "pass"
+    assert '"dryrun": "pass"' in capsys.readouterr().err
+    failed = good | {"passed": False, "checks": good["checks"] | {"weighted_loss_matches": False}}
+    assert record(failed, "FAIL - pipeline correctness only\n") == 3
+    assert f_audit.dryrun_condition(d) == ("fail", "dryrun.json: weighted_loss_matches failed")
+    not_fresh = good | {"checks": {"resumed_in_fresh_process": False}}
+    assert record(not_fresh) == 3
+    other = good | {"dataset": {"dataset_sha256": "e" * 64}}
+    assert record(other) == 3 and f_audit.dryrun_condition(d)[0] == "unverified"
+    # Output that is not one object and its verdict is refused, and nothing is written.
+    (d / "dryrun.json").unlink()
+    assert record(good, "PASS - pipeline correctness only\nmore\n") == 2
+    out.write_text("Traceback (most recent call last):\n")
+    assert F.main(["dryrun-record", str(d), str(out)]) == 2
+    assert not (d / "dryrun.json").exists()
+    assert f_audit.dryrun_condition(d)[0] == "unverified"
+    # A file holding the verdict line after the object (the old runner's) is not JSON: fail.
+    (d / "dryrun.json").write_text(json.dumps(good) + "\nPASS - pipeline correctness only\n")
+    assert f_audit.dryrun_condition(d)[0] == "fail"
+    runner = (F.PROGRAM / "run_f.sh").read_text()
+    assert '>"$OUT/dryrun.json"' not in runner and "f_corpus dryrun-record" in runner
+
+
 def test_progress_is_elapsed_time_on_a_wall_clock_cadence(tmp_path):
     """Progress lines come from a clock, never from the batch loop: none at all for
     a run shorter than the cadence, whatever the number of parents and batches, and with a
