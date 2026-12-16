@@ -268,12 +268,7 @@ def blocked_final(steps: Path, name: str, freeze: Path) -> dict | None:
     fp = freeze_fingerprint(freeze)
     if not fp or not steps.exists():
         return None
-    rows = []
-    for line in steps.read_text().splitlines():
-        try:
-            rows.append(json.loads(line))
-        except ValueError:
-            continue
+    rows = _read_rows(steps)
     ended = [r for r in rows if r.get("name") == name and r.get("status") != "started"]
     if not ended:
         return None
@@ -413,11 +408,13 @@ def _read_rows(steps: Path) -> list[dict]:
         lines = steps.read_text().splitlines()
     except OSError:
         return out
-    for line in lines:
+    for i, line in enumerate(lines):
         try:
             r = json.loads(line)
         except json.JSONDecodeError:
-            continue  # a line cut short by the crash itself
+            if i < len(lines) - 1:  # only the last line is cut short by a crash
+                raise ValueError(f"{steps} line {i + 1} is not JSON") from None
+            continue
         if isinstance(r, dict):
             out.append(r)
     return out

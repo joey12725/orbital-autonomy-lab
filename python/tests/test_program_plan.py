@@ -1254,6 +1254,22 @@ def test_a_line_cut_short_by_a_crash_is_removed_before_the_next_append(tmp_path)
     assert _all_rows(steps)[-1]["launch_id"] == row["launch_id"]
 
 
+def test_a_bad_steps_line_before_the_last_is_refused_not_skipped(tmp_path):
+    """Only the last line of the steps file is cut short by a kill (every append removes a cut
+    line first). A bad line before it is no crash: reconcile and the blocked check refuse it
+    instead of reading past it, as the report does, so no end row is silently lost."""
+    from oal.program import report as rp
+
+    steps = tmp_path / "steps.jsonl"
+    freeze = tmp_path / "freeze.json"
+    freeze.write_text(json.dumps({"fingerprint": "fp"}))
+    end = {"name": "f", "exit": 3, "status": "failed", "classification": "blocked"}
+    steps.write_text(json.dumps({**end, "freeze_fingerprint": "fp"})[:40] + "\n" + "{}\n")
+    for read in (ln.reconcile, lambda s: ln.blocked_final(s, "f", freeze), rp.read_rows):
+        with pytest.raises(ValueError, match=r"[ :]1:? (is )?not JSON"):
+            read(steps)
+
+
 def test_run_all_records_a_launch_killed_with_its_run_and_counts_the_restart(tmp_path):
     """The launcher of E dies with no end line (as when the whole run is killed); the next
     run_all records the crashed attempt before launching anything, reruns E, and the timings
