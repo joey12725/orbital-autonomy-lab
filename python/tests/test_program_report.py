@@ -344,7 +344,9 @@ def test_f_freeze_report_shows_pass_fail_only_and_is_development(tmp_path):
     (t,) = s.tables(d)
     assert "test_decisive" in t.html and "150" in t.html and "no-go" in t.caption
     assert "58" not in t.html and "32" not in t.html + " ".join(st.qualifiers)
-    assert s.cost(d)["seconds_per_unit"] == 12.5 and "decision" not in s.cost(d)["unit"]
+    # Quotas not met: no cost is derived (a rate over accepted decisions would release a
+    # sealed count; one over planned decisions would be wrong).
+    assert s.cost(d) is None
     # An older schema is no freeze at all.
     (d / "freeze.json").write_text(json.dumps(freeze | {"schema": "oal.f.freeze/2"}))
     st = s.status(d)

@@ -189,6 +189,11 @@ def measured_cost(runs: Path, letter: str) -> dict | None:
             # R*age episode runs, and training plus Python, which runs serially.
             out["fixed_cpu_s"] = float(c.get("fixed_cpu_s") or 0.0)
             out["fixed_serial_s"] = float(c.get("fixed_serial_s") or 0.0)
+        if letter == "f":
+            # Per planned corpus decision (FStudy.cost: build and audit wall x workers over
+            # the tier's quota total); the exact-resume dry run is serial and fixed.
+            out["fixed_serial_s"] = float(c["fixed_serial_s"])
+            out["unit"] = c.get("unit")
         if letter == "e":
             # Cold-start arms not measured in development are priced as E1 arms (an upper
             # bound): an unmeasured cost is never taken as zero.

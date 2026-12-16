@@ -910,3 +910,45 @@ def test_a_study_counts_as_started_from_its_launch(tmp_path):
         json.dumps({"name": "e", "exit": None, "status": "started"}) + "\n"
     )
     assert pl.started(dev, "dev") == ["e"]  # a launch killed before it finished
+
+
+def test_fs_cost_reaches_the_plan_in_the_plans_unit(tmp_path):
+    """F's cost goes through FStudy.cost on an oal.f.freeze/3 record (not cost.json): the
+    build and audit wall times times the workers over the smoke tier's 208 planned decisions,
+    plus the dry run as a fixed serial part. The full tier at 20 threads is then projected from
+    the same rate, not from the whole smoke build's wall time per decision (which projected
+    15 minutes for a build that scales to under one)."""
+    from oal.program import f_audit
+
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    d = runs / "f" / "dev"
+    d.mkdir(parents=True)
+    smoke = {"train": 128, "dev": 32, "test": 32, "holdout": 16}
+    freeze = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "development",
+        "profile": "development",
+        "tier": "smoke",
+        "tier_quotas": smoke,
+        "quotas_met": {"all": True, "cells": {}},
+        "cost_measured": {"corpus_wall_s": 2.6959, "audit_wall_s": 1.3},
+    }
+    d.joinpath("freeze.json").write_text(json.dumps(freeze))
+    d.joinpath("run.json").write_text(
+        json.dumps({"tier": "smoke", "tier_quotas": smoke, "jobs": 6})
+    )
+    d.joinpath("wall.json").write_text(json.dumps({"corpus_s": 3, "audit_s": 2, "dryrun_s": 30}))
+    c = pl.measured_cost(runs, "f")
+    rate = (2.6959 + 1.3) * 6 / 208
+    assert c["cpu_s_per_unit"] == pytest.approx(rate) and c["fixed_serial_s"] == 30.0
+    assert "planned corpus decision" in c["unit"]
+    plan = pl.make_plan(runs, "dev", 20, mem_gib=64, root=root)
+    want = (5632 * rate / 20 + 30.0) * pl.HEADROOM / 60
+    assert plan["experiments"]["f"]["projected_minutes"] == pytest.approx(want, abs=0.01)
+    assert plan["experiments"]["f"]["projected_minutes"] < 2.0
+    # An unmet quota or an unmeasured part gives no cost: never a guess.
+    d.joinpath("freeze.json").write_text(json.dumps({**freeze, "quotas_met": {"all": False}}))
+    assert pl.measured_cost(runs, "f") is None
+    d.joinpath("freeze.json").write_text(json.dumps(freeze))
+    d.joinpath("wall.json").unlink()
+    assert pl.measured_cost(runs, "f") is None

@@ -1426,14 +1426,33 @@ class FStudy(_Base):
         ]
 
     def cost(self, run_dir: Path) -> dict | None:
-        # Wall time of the whole build only: a per-decision cost would release the row count.
-        c = (self._freeze(run_dir) or {}).get("cost_measured") or {}
-        if not c.get("corpus_wall_s"):
+        """F's measured development cost in the plan's unit, a planned corpus decision
+        (``plan.SPECS['f']``: the tier's quota total): the build's and the audit's wall time
+        times the worker processes that ran them (``run.json`` ``jobs``), over the tier's
+        planned decisions (the released ``tier_quotas``), plus the exact-resume dry run
+        (``wall.json`` ``dryrun_s``) as a fixed serial part that no tier or thread count
+        shrinks. Released only when every quota was met, so the accepted count is the planned
+        one and no sealed count is derived; otherwise, or when a part is unmeasured, None (an
+        unmeasured cost is never guessed)."""
+        f = self._freeze(run_dir) or {}
+        c = f.get("cost_measured") or {}
+        run = _json(run_dir / "run.json") or {}
+        wall = _json(run_dir / "wall.json") or {}
+        quotas = f.get("tier_quotas") or run.get("tier_quotas") or {}
+        planned = sum(int(v) for v in quotas.values()) if quotas else 0
+        met = (f.get("quotas_met") or {}).get("all") is True
+        jobs = run.get("jobs")
+        if not (c.get("corpus_wall_s") and planned and met and jobs):
             return None
+        if c.get("audit_wall_s") is None or wall.get("dryrun_s") is None:
+            return None
+        busy = (float(c["corpus_wall_s"]) + float(c["audit_wall_s"])) * int(jobs)
         return {
-            "seconds_per_unit": float(c["corpus_wall_s"]),
-            "unit": "corpus build (wall time)",
-            "threads": 0,
+            "seconds_per_unit": busy / planned,
+            "unit": "planned corpus decision (build and audit wall x workers)",
+            "threads": int(jobs),
+            "fixed_serial_s": float(wall["dryrun_s"]),
+            "tier": f.get("tier"),
             "label": "measured",
         }
 
