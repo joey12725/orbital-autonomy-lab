@@ -618,9 +618,9 @@ def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
     _, ev = tpr._e_runs(runs)
     s = rp.EStudy("")
     caps = [f.caption for f in s.tables(ev)]
-    assert [c.split(":")[0] for c in caps] == [
-        f"Table E{i}" for i in range(1, 6 + (len(caps) > 5))
-    ][: len(caps)]
+    # Table E4b is the full convergence matrix beside Table E4's counts; E6 is optional.
+    names = ["Table E1", "Table E2", "Table E3", "Table E4", "Table E4b", "Table E5", "Table E6"]
+    assert [c.split(":")[0] for c in caps] == names[: len(caps)] and len(caps) >= 6
     assert caps[1].startswith("Table E2: exploratory. No verdict.")
     assert "less of it is usable at larger factors" in caps[2]
     figs = s.figures(ev)
