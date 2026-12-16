@@ -2354,17 +2354,7 @@ def run(args) -> dict:
         if bad:
             raise Refused(resume_refusal(out, lock, lock_source, bad))
         models = c_lock.load_models(out, lock)
-        thresholds = {t: dict(lock["thresholds"][t]) for t in TREATMENTS}
-        for t in TREATMENTS:
-            chosen = [
-                r
-                for r in lock["selection_tables"][t]
-                if [r["std_max"], r["margin_min"], r["trouble_max"]]
-                == [thresholds[t][k] for k in ("std_max", "margin_min", "trouble_max")]
-            ]
-            thresholds[t] = chosen[0]
-        tables = lock["selection_tables"]
-        check = lock["check8_learner"]
+        thresholds, tables, check = locked_choices(lock)
         fit_cost = json.loads(fit_cost_path.read_text()) if fit_cost_path.exists() else {}
         timings.update(fit_cost)
         timings["resumed_from_lock"] = True
@@ -2453,6 +2443,10 @@ def run(args) -> dict:
             check8=check,
         )
         c_lock.write(out, lock)
+        # From here on the run reads its choices as the lock holds them, exactly as a run
+        # resumed from this lock does, so both write the same analysis bytes.
+        lock = c_lock.read(out)
+        thresholds, tables, check = locked_choices(lock)
         fit_cost_path.write_text(json.dumps(fit_cost, indent=1) + "\n")
         timings.update(fit_cost)
         timings["resumed_from_lock"] = False
@@ -2634,6 +2628,23 @@ def run_manifest(
         "selection_tables_sha256": lock["selection_tables_sha256"],
         "preprocessing_sha256": lock["preprocessing_sha256"],
     }
+
+
+def locked_choices(lock: Mapping) -> tuple[dict, dict, dict]:
+    """The thresholds (each view's chosen row of its selection table), the selection tables
+    and the learner pass of check 8, as the learner lock holds them. A fresh run reads them
+    back from the lock it has just written, as a run resumed from that lock does, so the two
+    write the same analysis, manifest and report bytes (the lock's JSON orders keys)."""
+    thresholds = {t: dict(lock["thresholds"][t]) for t in TREATMENTS}
+    for t in TREATMENTS:
+        chosen = [
+            r
+            for r in lock["selection_tables"][t]
+            if [r["std_max"], r["margin_min"], r["trouble_max"]]
+            == [thresholds[t][k] for k in ("std_max", "margin_min", "trouble_max")]
+        ]
+        thresholds[t] = chosen[0]
+    return thresholds, lock["selection_tables"], lock["check8_learner"]
 
 
 def write_manifest(out: Path, manifest: Mapping) -> Path:

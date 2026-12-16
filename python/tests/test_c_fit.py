@@ -524,6 +524,7 @@ def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_cha
     monkeypatch.setattr(c, "run_rows", rows_spy)
     a = c.run(_args(tmp_path))
     out = tmp_path / "out"
+    first = {n: (out / n).read_bytes() for n in ("analysis.json", "manifest.json", "report.md")}
     lock = c_lock.read(out)
     assert c_lock.problems(lock) == []
     ev = [o for o in order if o[0] == "eval_rows.jsonl"]
@@ -540,6 +541,23 @@ def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_cha
     again = c.run(_args(tmp_path))
     assert not trained and again["timings_measured"]["resumed_from_lock"] is True
     assert again["contrasts"] == a["contrasts"]
+    # The same bytes as the uninterrupted run apart from timing records: the manifest whole,
+    # the analysis without its measured timings and cost projection (in key order), and the
+    # report's learner check line. A fresh run used to keep its in-memory key order.
+    assert (out / "manifest.json").read_bytes() == first["manifest.json"]
+
+    def untimed(b: bytes) -> str:
+        d = json.loads(b)
+        return json.dumps(
+            {k: v for k, v in d.items() if k not in ("timings_measured", "projection")}
+        )
+
+    assert untimed((out / "analysis.json").read_bytes()) == untimed(first["analysis.json"])
+
+    def check_line(b: bytes) -> list[str]:
+        return [x for x in b.decode().splitlines() if "learner pass of check 8" in x]
+
+    assert check_line((out / "report.md").read_bytes()) == check_line(first["report.md"])
     # A changed lock is refused.
     text = (out / c_lock.LOCK_FILE).read_text()
     doc = json.loads(text)
