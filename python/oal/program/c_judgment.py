@@ -1242,10 +1242,10 @@ def exclusion(
         k: list((void_reasons or {}).get(k) or (["void"] if void.get(k) else [])) for k in void
     }
     why_unavailable = []
-    if c1 is None:
-        why_unavailable.append("contrast 1 is not computed")
-    elif C1 in voided:
+    if C1 in voided:  # a void contrast 1 often has no interval: name why it is void
         why_unavailable.append("contrast 1 is void: " + "; ".join(reasons.get(C1) or ["void"]))
+    elif c1 is None:
+        why_unavailable.append("contrast 1 is not computed")
     if unmet:
         why_unavailable.append("requirements not met: " + ", ".join(unmet))
     if C1 in voided:

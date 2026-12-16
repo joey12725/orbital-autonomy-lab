@@ -219,6 +219,10 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
     )
     assert ex["reading"] == c.EXCLUDED and ex["void"]["c2_full_minus_no_fresh_weighted"]
     assert _unavailable(c.exclusion(others, ALL_MET, NO_VOID)["reading"], "not computed")
+    # A void contrast 1 without an interval (a rejected or errored cell) names why it is void.
+    ex = c.exclusion(others, ALL_MET, NO_VOID | {c.C1: True}, {c.C1: ["rejected: test"]})
+    assert _unavailable(ex["reading"], "contrast 1 is void: rejected: test")
+    assert "not computed" not in ex["reading"]
     # The verdict: development and pilot runs have none; a scored run has one of the two.
     ok = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID)
     assert c.verdict("dev", 1024, ok, _f_corpus()).startswith("no verdict")
