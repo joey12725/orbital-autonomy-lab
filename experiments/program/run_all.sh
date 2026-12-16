@@ -12,9 +12,11 @@
 # needs F's full production run (the F-to-C dependency). A runner that is absent is skipped
 # and the reason recorded. Every step resumes: rerun the same command after an interruption;
 # finished steps are skipped (--fresh reruns them; the runners themselves skip work already
-# written). An infrastructure failure is retried at most twice with identical inputs; a
-# refusal or a blocked check is not (python -m oal.program.launch), and a study blocked under
-# this freeze is never launched again (development --fresh reruns it).
+# written). An infrastructure failure is retried at most twice with identical inputs, counted
+# over every launch of the same frozen work (the gates or a study, under the same freeze
+# fingerprint and tier), crashed attempts of a killed run included; a refusal or a blocked
+# check is not retried (python -m oal.program.launch), and a study blocked under this freeze is
+# never launched again (development --fresh reruns it and starts the count again).
 #
 #   --workers N          the cap on each study's configured threads, every native and math
 #                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
@@ -98,6 +100,9 @@ if [[ $PREPARE == 1 && -n $BUDGET ]]; then
     exit 2
 fi
 [[ $MODE == eval ]] && GATES=1
+# --fresh resets the launcher's retry count too, in development only.
+LFRESH=()
+[[ $FRESH == 1 && $MODE == dev ]] && LFRESH=(--fresh)
 RUNS=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
 export OAL_RUNS=${RUNS%/program}
 SUFFIX=$([[ $MODE == eval ]] && echo "" || echo "-$MODE")
@@ -183,7 +188,8 @@ if [[ $GATES == 1 ]]; then
         echo "-- gates: the record of this freeze is complete and final ($GATES_RECORD)" >&2
     else
         program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
-            --tier "G0-G6" --reason "entry gates G0-G6" -- \
+            --tier "G0-G6" --reason "entry gates G0-G6" --freeze "$FREEZE_RECORD" \
+            "${LFRESH[@]+"${LFRESH[@]}"}" -- \
             "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
     fi
 fi
@@ -337,7 +343,10 @@ launch() {
     program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
         --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
         --freeze "$FREEZE_RECORD" "${report[@]}" ${until:+--until-epoch "$until"} \
-        -- "${cmd[@]}" || code=$?
+        "${LFRESH[@]+"${LFRESH[@]}"}" -- "${cmd[@]}" || code=$?
+    # Exit 2: refused (by the runner, or by the launcher before it started anything: the work's
+    # retries are used or it ended for good); nothing was capped.
+    [[ $code == 2 ]] && return 0
     status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
     if [[ $status == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true

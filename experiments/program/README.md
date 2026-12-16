@@ -31,7 +31,8 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
   2 refused before doing anything (a bad argument, a missing or stale input, a dirty tree for
   `eval`, another build), with the reason on stderr; 3 a registered check failed or a gate
   blocks; anything else is an infrastructure failure, which `run_all.sh` retries at most twice
-  with identical inputs. A refusal or a failed check is never retried. D's pilot exits 1 when a
+  with identical inputs, counted over every launch of the same frozen work. A refusal or a
+  failed check is never retried. D's pilot exits 1 when a
   trainer crashed (the retry resumes it from its checkpoint), apart from a budget stop. The
   binaries the runners call (`oal`, `oal-judgment`, `oal-mission`) exit 2 on every error they
   report and 101 on a panic, and the dry run `oal.qwen.dryrun` exits 3 when it fails; no
@@ -830,7 +831,16 @@ python -m oal.program.checklist --runs runs/program                  # the freez
 4. A, B, F, E, C, D, one after another (ruling G). Each launch goes through
    `python -m oal.program.launch`, which retries an infrastructure failure (a crash, a kill, a
    missing program) at most twice with identical inputs, never a refusal (exit 2), a blocked
-   check (exit 3) or a policy result. A study whose last launch under this freeze ended
+   check (exit 3) or a policy result. The two retries are counted over every launch of the
+   same frozen work (the gates or a study: the same step name, freeze fingerprint and planned
+   tier), crashed attempts of a run killed whole included, so at most three attempts are ever
+   made: a launch after the third refuses before it runs anything (exit 2, nothing appended),
+   says what is recorded, and the work stays incomplete under that freeze; a crash inside the
+   first attempt leaves two. A launch of work whose earlier launch ended refused, blocked or
+   done refuses the same way. An operator's SIGINT or SIGTERM that the launcher itself
+   receives (SIGTERM is passed on to the command's process tree) is recorded on the attempt as
+   `operator_signal`, ends the launch with its end line and spends no retry; development
+   `--fresh` starts the count again. A study whose last launch under this freeze ended
    blocked (exit 3) is final: every line records the freeze fingerprint, and a resumed
    `run_all.sh` does not launch it again for that freeze (`python -m oal.program.launch
    blocked`; development `--fresh` does). It appends a `started` line before the first attempt (a
