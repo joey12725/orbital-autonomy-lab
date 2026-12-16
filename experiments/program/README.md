@@ -771,6 +771,43 @@ is present and equivalent, whose tree was clean and whose runs are all pilot-mod
 registered budget; otherwise the output is labelled a harness check and says why. It refuses
 mixed provenance across the plan, the R* rows, the restart check and the runs.
 
+## The execution profile (section 8)
+
+`run_profile.sh [--dry-run]` runs the engineering profile of section 8 of the
+pre-registration (`python -m oal.program.profile`). It builds the release binaries and the
+native module the program's one way, then runs the same workloads at 1, 6, 12 and 24 workers,
+three warmed repetitions each. It uses the first 64 parents of the `integration` namespace and
+refuses any other namespace (exit 2). It writes `runs/program/profile/profile.json` (schema
+`oal.program.profile/1`, evidence **measured**) and `profile.md`, both bound to the commit
+and to the SHA-256 of every binary and of the native module.
+
+| Workload | Runner | What runs |
+| --- | --- | --- |
+| `a_sweep` | `oal sweep` | A's evaluation matrix: 36 conditions, six policies, uncut twins |
+| `b_incident` | `oal gaps episode`, then one `oal run` per episode | both workloads, relays and deadline modes, gaps 0, 30 and 240 min, four incident rules |
+| `c_judgment` | `oal-judgment rows` | every cell, salts 0 to 4 |
+| `d_batch` | native batch path (`MixtureEnv`) | one slot per parent, R*'s choices submitted from Python |
+| `e_cold` | `oal-mission run` | the six cold-start arms |
+| `e_warm` | `oal-mission run` | one warmed arm, `E1-nominal-1.00`, first 4 parents |
+
+What was sized down, and why. The whole profile should take about 15 minutes or less on 24
+threads, and the single-worker repetitions take most of that time. A warmed E arm costs about a
+hundred times a cold arm, so E's warmed work is one arm on 4 parents, not six arms on 64. B
+runs each episode as its own process, because `oal gaps run` accepts only B's own namespaces;
+process start-up dominates, so B uses three of the six gaps. On a busy development host the
+plan came to about 15 minutes (a **development** estimate, not a profile result).
+
+Each record lists, per run, episodes, submitted decisions and simulated seconds per wall second;
+process CPU time per parent and peak resident memory from `wait4`; written bytes; median and
+p95 episode wall time; and the time breakdown. Where a runner does not measure a number, the
+record says so ("not instrumented" or "not reported"). The first parents run again with capture
+off and with a full trace (`oal run --trace`; E: `--full-ledger`). Event digests must be
+identical across worker counts, repetitions, capture settings and between the batch path and
+`oal sweep`. If any differs, the record is still written and the exit status is 3. Other load is
+sampled for one second before every run. If it exceeds two cores, the record is labelled not
+quiet and the exit status stays 0. The worker recommendation is advisory: the fastest stable
+count no larger than the physical cores, with room left. It changes no frozen setting.
+
 ## The whole program and the evidence report
 
 ```sh
