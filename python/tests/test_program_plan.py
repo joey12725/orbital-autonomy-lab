@@ -90,7 +90,7 @@ def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_p
     for x, unit in (("c", 10.0), ("d", 1.0), ("f", 100.0)):
         _cost_json(runs, x, unit)
     plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)
-    assert plan["schema"] == "oal.program.plan/2" and plan["kind"] == "registered"
+    assert plan["schema"] == "oal.program.plan/3" and plan["kind"] == "registered"
     assert plan["order"] == ["a", "b", "f", "e", "c", "d"]
     assert plan["uncapped"] is True
     assert plan["outer_timeout"] is None and plan["trainer_deadline"] is None
@@ -109,21 +109,34 @@ def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_p
     assert exps["d"]["env"] == {"OAL_D_SEEDS": "3101,3102,3103"}
     for e in exps.values():
         assert "cap_minutes" not in e and "start_minutes" not in e and "window_end_epoch" not in e
-        assert e["compute_threads"] <= 20
+        assert e["thread_total"] <= 20 and "over_thread_ceiling" not in e
         assert e["reason"] == "registered full allocation, uncapped"
     th = {x: e["threads"] for x, e in exps.items()}
-    assert th == {"a": 20, "b": 20, "f": 20, "e": 8, "c": 20, "d": 6}
-    assert exps["d"]["thread_total"] == 15  # three trainers x (2 torch + 2 step + 1 eval)
-    # Every pool is counted: C's torch pool (at most eight) beside its twenty native workers,
-    # so C holds more than the ceiling and the plan says so instead of claiming it; F's dry run
-    # (two processes x three threads) after its generation.
-    assert exps["c"]["thread_total"] == 28 and exps["c"]["compute_threads"] == 20
-    assert "more than the 20-thread ceiling" in exps["c"]["over_thread_ceiling"]
-    assert [x for x, e in exps.items() if "over_thread_ceiling" in e] == ["c"]
+    assert th == {"a": 20, "b": 20, "f": 20, "e": 8, "c": 12, "d": 6}
+    # Ruling G's ceiling read literally: every configured pool counts, idle or busy. D: three
+    # trainers x (2 torch + 2 step + 1 + 1 manifest) and the orchestrator's 2 torch threads.
+    from oal.rl import pilot
+
+    assert exps["d"]["thread_total"] == 20 == pilot.thread_layout()["total"]
+    # C's twelve evaluation workers beside its eight-thread torch pool; F's dry run (two
+    # processes x three threads) after its generation.
+    assert exps["c"]["thread_total"] == 20 and exps["c"]["pools"]["OMP_NUM_THREADS"] == "8"
     assert exps["f"]["thread_total"] == 20
-    small = pl.make_plan(runs, "dev", 4, mem_gib=64, root=root)["experiments"]
-    assert small["c"]["thread_total"] == 8 and small["f"]["thread_total"] == 6
-    assert small["a"]["thread_total"] == 4
+    # A cap below a planned study's layout is refused, naming the study and its need.
+    with pytest.raises(ValueError, match="D's configured pools sum to 20 threads, above --workers"):
+        pl.make_plan(runs, "dev", 19, mem_gib=64, root=root)
+    no_d = _root_with_runners(tmp_path / "no_d", "abcef")
+    with pytest.raises(
+        ValueError, match="F's configured pools sum to 6 threads, above --workers 4"
+    ):
+        pl.make_plan(runs, "dev", 4, mem_gib=64, root=no_d)
+    small = pl.make_plan(
+        runs, "dev", 4, mem_gib=64, root=_root_with_runners(tmp_path / "s", "abce")
+    )
+    small = small["experiments"]
+    assert small["c"]["threads"] == 2 and small["c"]["thread_total"] == 4
+    assert small["a"]["thread_total"] == 4 and small["e"]["threads"] == 4
+    assert small["d"]["tier"] == small["f"]["tier"] == "not run"
     assert exps["a"]["pools"]["OMP_NUM_THREADS"] == "1" == exps["f"]["pools"]["RAYON_NUM_THREADS"]
     assert exps["c"]["pools"]["OMP_NUM_THREADS"] == "8"
     assert exps["d"]["pools"]["OMP_NUM_THREADS"] == "2"
@@ -133,7 +146,6 @@ def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_p
     assert exps["e"]["measured"]["solo_arm_cpu_s"] == 5000.0
     assert exps["e"]["measured"]["analysis_wall_s"] == 30.0
     assert exps["e"]["memory"]["host_reserve_gib"] == 5.0
-    assert pl.make_plan(runs, "dev", 4, mem_gib=64, root=root)["experiments"]["e"]["threads"] == 4
     with pytest.raises(ValueError, match="thread ceiling"):
         pl.make_plan(runs, "eval", 21, mem_gib=64, root=root)
     # Without measured costs the registered plan is still full: nothing is sized from them.
@@ -298,7 +310,8 @@ def test_the_contingency_uses_cs_own_projection(tmp_path):
     c.joinpath("analysis.json").write_text(
         json.dumps({"schema": "oal.program.c/1", "projection": proj})
     )
-    plan = pl.make_plan(runs, "eval", 6, mem_gib=64, root=root)
+    plan = pl.make_plan(runs, "eval", 12, mem_gib=64, root=root)
+    assert plan["experiments"]["c"]["threads"] == 6  # six workers beside a torch pool of six
     cost = plan["experiments"]["c"]["measured"]
     for t in pl.SPECS["c"].tiers:
         n = int(t.env["OAL_C_PARENTS"])
@@ -586,9 +599,17 @@ def test_run_all_refuses_a_budget_without_a_constraint_and_threads_over_the_ceil
         ["dev", "--budget-minutes", "60"],
         ["dev", "--constraint", "host reclaimed"],
         ["dev", "--workers", "21"],
+        # Below D's configured pools while D is planned (ruling G read literally): refused
+        # before the build, the freeze or any study.
+        ["dev", "--workers", "19"],
+        ["eval", "--workers", "6"],
     ):
         r = _run_all(root, runs, *args)
         assert r.returncode == 2, (args, r.stderr)
+        assert not (runs / "program" / "freeze-dev.json").exists(), args
+        assert not (runs / "program" / "freeze.json").exists(), args
+    r = _run_all(root, runs, "dev", "--workers", "19")
+    assert "D's configured pools sum to 20 threads, above --workers 19" in r.stderr
     assert not (tmp_path / "calls.log").exists()
 
 
@@ -598,10 +619,13 @@ def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
     step measured."""
     root = _tree(tmp_path)
     runs = tmp_path / "out"
-    r = _run_all(root, runs, "dev", "--workers", "4")
+    r = _run_all(root, runs, "dev")  # the default cap: the registered 20
     assert r.returncode == 0, r.stderr[-3000:]
     calls = (tmp_path / "calls.log").read_text().splitlines()
     assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abfecd"]
+    assert next(c for c in calls if c.startswith("run_c.sh")).startswith(
+        "run_c.sh dev --workers 12"
+    )
     assert all("parent=timeout" not in c for c in calls), calls
     d = next(c for c in calls if c.startswith("run_d.sh"))
     assert "--cap-min" not in d and d.startswith("run_d.sh dev --workers 6")
@@ -619,10 +643,18 @@ def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
     assert t["schema"] == "oal.program.timings/2" and t["contingency"] is None
     assert t["per_study"]["e"]["launches"] == 1 and t["per_study"]["e"]["restarts"] == 0
     plan = json.loads((runs / "program/plan-dev.json").read_text())
-    assert plan["uncapped"] and plan["workers"] == 4
+    assert plan["uncapped"] and plan["workers"] == 20
+    assert {x: e["thread_total"] for x, e in plan["experiments"].items()} == {
+        "a": 20,
+        "b": 20,
+        "f": 20,
+        "e": 8,
+        "c": 20,
+        "d": 20,
+    }
     # A rerun skips what is done.
     (tmp_path / "calls.log").unlink()
-    r = _run_all(root, runs, "dev", "--workers", "4")
+    r = _run_all(root, runs, "dev", "--workers", "20")
     assert r.returncode == 0 and not (tmp_path / "calls.log").exists(), r.stderr[-2000:]
 
 
@@ -706,15 +738,16 @@ def test_both_reduced_mission_launches_run_through_a_real_timeout(tmp_path, budg
         cold_cpu_s=30.0,
         rss_mib=1.0,
         analysis_s=30.0,
-        a_s=0.0001,
-        b_s=0.0001,
+        # A and B's windows give E the launch overhead's slack at twenty threads.
+        a_s=0.00025,
+        b_s=0.00025,
     )
     r = _run_all(
         root,
         runs,
         "dev",
         "--workers",
-        "8",
+        "20",  # E runs at most eight
         "--budget-minutes",
         str(budget),
         "--constraint",
@@ -740,7 +773,7 @@ def test_both_reduced_mission_launches_run_through_a_real_timeout(tmp_path, budg
         runs,
         "dev",
         "--workers",
-        "8",
+        "20",  # E runs at most eight
         "--budget-minutes",
         "999",
         "--constraint",
@@ -758,11 +791,12 @@ def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
     runs = tmp_path / "out"
     # A and B cost next to nothing; F, E and C have no measured cost, so the contingency
     # omits them; D is sized from its cost.
-    _dev_costs(runs / "program", a_s=0.0001, b_s=0.0001)
+    # A and B's windows give D the launch overhead's slack at twenty threads.
+    _dev_costs(runs / "program", a_s=0.00025, b_s=0.00025)
     shutil.rmtree(runs / "program" / "e")
     _cost_json(runs / "program", "d", 0.0000001)
     r = _run_all(
-        root, runs, "dev", "--workers", "4", "--budget-minutes", "60", "--constraint", "synthetic"
+        root, runs, "dev", "--workers", "20", "--budget-minutes", "60", "--constraint", "synthetic"
     )
     assert r.returncode == 0, r.stderr[-3000:]
     d = [c for c in (tmp_path / "calls.log").read_text().splitlines() if c.startswith("run_d")]
@@ -777,7 +811,7 @@ def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
     steps = runs / "program/steps-dev.jsonl"
     steps.write_text("".join(json.dumps(s) + "\n" for s in _steps(steps) if s["name"] != "d"))
     (tmp_path / "calls.log").unlink()
-    r = _run_all(root, runs, "dev", "--workers", "4")  # resumes under the recorded contingency
+    r = _run_all(root, runs, "dev", "--workers", "20")  # resumes under the recorded contingency
     assert r.returncode == 0, r.stderr[-3000:]
     assert not (tmp_path / "calls.log").exists()
     d = {s["name"]: s for s in _steps(steps)}["d"]
@@ -807,7 +841,7 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
     threads, CPU, peak memory, restarts and failures recorded by the launcher."""
     from oal.program import report as rp
 
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abce")
     pl.write_plan(runs, pl.make_plan(runs, "dev", 7, mem_gib=64, root=root))
     step = {
         "name": "a",
@@ -994,7 +1028,7 @@ def test_the_launcher_records_the_tier_the_runner_ran_and_flags_threads_over_the
     busy = ["sh", "-c", "sleep 3 & sleep 3 & sleep 3 & wait"]
     row = ln.launch(busy, steps=steps, name="a", threads=1, tier="full", thread_total=1)
     assert row["thread_total"] == 1 and row["peak_threads_sampled"] > 1
-    assert "exceeds the plan's 1 compute threads" in row["threads_over_plan"]
+    assert "exceeds the plan's 1 configured threads" in row["threads_over_plan"]
     row = ln.launch(["true"], steps=steps, name="a", threads=1, tier="full", thread_total=64)
     assert "threads_over_plan" not in row
 
@@ -1010,17 +1044,18 @@ def test_only_a_b_and_e_carry_the_parent_count_in_their_step_name(tmp_path):
     )
     root = _tree(tmp_path, body={"f": f_rec, "c": c_rec})
     runs = tmp_path / "out"
-    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "2")
+    r = _run_all(root, runs, "dev", "--workers", "20", "--parents", "2")
     assert r.returncode == 0, r.stderr[-3000:]
     by = {s["name"]: s for s in _steps(runs / "program/steps-dev.jsonl")}
     assert set(by) == {"a@2-parents", "b@2-parents", "e@2-parents", "f", "c", "d"}
     assert by["f"]["tier"] == "smoke" and by["f"]["tier_planned"] == "full"
     assert by["c"]["tier"] == "32-parents" and by["c"]["tier_planned"] == "1024-parents"
     assert by["d"]["tier"] == "calibration (development)"
-    assert by["c"]["thread_total"] == 8 and by["f"]["thread_total"] == 6
+    assert by["c"]["thread_total"] == 20 and by["c"]["threads"] == 12
+    assert by["f"]["thread_total"] == 20 and by["d"]["thread_total"] == 20
     # Another parent count reruns A, B and E only.
     (tmp_path / "calls.log").unlink()
-    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "3")
+    r = _run_all(root, runs, "dev", "--workers", "20", "--parents", "3")
     assert r.returncode == 0, r.stderr[-3000:]
     calls = (tmp_path / "calls.log").read_text().splitlines()
     assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abe"]

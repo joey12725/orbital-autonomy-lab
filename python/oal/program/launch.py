@@ -198,8 +198,8 @@ def launch(
     """Run ``cmd`` as one launch of study ``name`` and append its measured row. ``tier`` is the
     plan's; ``tier_report`` names the record in which the runner states the tier it actually
     ran (F's freeze.json, C's manifest.json, D's plan.json), read when the launch wrote it.
-    ``thread_total`` is the plan's count of compute threads, which the sampled peak is
-    compared with."""
+    ``thread_total`` is the plan's sum of the study's configured pools (ruling G's ceiling read
+    literally); the sampled peak of the process tree is recorded beside it, separately."""
     t_launch = time.time()
     steps.parent.mkdir(parents=True, exist_ok=True)
     with steps.open("a") as fh:
@@ -258,8 +258,9 @@ def launch(
     peak = row["peak_threads_sampled"]
     if thread_total is not None and peak is not None and peak > thread_total:
         row["threads_over_plan"] = (
-            f"sampled peak of {peak} threads exceeds the plan's {thread_total} compute threads "
-            "(the sample counts every thread of the process tree, idle pool threads included)"
+            f"sampled peak of {peak} threads exceeds the plan's {thread_total} configured threads "
+            "(the sample counts every thread of the process tree, the interpreters' own and "
+            "idle pool threads included)"
         )
     row["tier_planned"] = tier
     reported = reported_tier(tier_report, since=t_launch) if tier_report else None

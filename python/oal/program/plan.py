@@ -13,10 +13,15 @@ each at its full allocation (A 1,024 x 216, B 640 x 192, F 3,584/768/768/512, E 
 C 1,024 parents, D three matched blocks of nine runs at 1,000,000 decisions), with no outer
 timeout and no implicit trainer deadline. It is written to ``<runs>/plan.json``
 (``plan-dev.json`` for development) before the first scored row and never re-planned once
-held-out rows exist. Threads: at most 20 in total for whatever runs, native and math pools
-included (each experiment runs alone; its worker processes get single-threaded math pools,
-except C's serial training and D's three trainers x two torch threads); E at most eight
-workers, admitted by ``oal-mission`` from its measured peak memory within what is available
+held-out rows exist. Threads: ruling G's 20-thread total ceiling, read literally: every
+study's configured pools together (its worker processes or threads plus each process's math
+pool, idle or busy) stay at or below ``--workers``, itself at most 20. Each experiment runs
+alone; its worker processes get single-threaded math pools, except C, whose evaluation workers
+run beside the torch pool of its serial training (12 beside 8 at 20 threads), and D, whose
+fixed layout (three trainers of six threads and the orchestrator's torch pool) needs all 20.
+The plan states each study's sum (``thread_total``) and refuses a layout above ``--workers``
+or the ceiling; the launcher records the sampled peak of the process tree separately. E at
+most eight workers, admitted by ``oal-mission`` from its measured peak memory within what is available
 less the 5 GiB host reserve and any measured concurrent demand. Each study has its own entry
 gates; C additionally needs F's full production run (the F-to-C dependency). ``run_all.sh``
 retries an infrastructure failure at most twice with identical inputs, never a refusal or a
@@ -64,20 +69,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-SCHEMA = "oal.program.plan/2"
+SCHEMA = "oal.program.plan/3"
 CONTINGENCY_SCHEMA = "oal.program.contingency/1"
 E_LOCK_SCHEMA = "oal.program.e.tier-lock/1"
 HEADROOM = 1.2
 GIB = 1 << 30
 HOST_RESERVE_GIB = 5.0
-THREAD_CEILING = 20  # every thread of whatever runs, native and math pools included
+THREAD_CEILING = 20  # every configured pool of whatever runs, native and math pools included
 E_MAX_WORKERS = 8
 MAX_RETRIES = 2  # an infrastructure failure, identical inputs
 D_RESERVE_MINUTES = 3.0  # of D's remaining window, for checkpointing and the analysis
-# D: three trainers at once, two torch threads each (the protocol's thread budget for D);
-# each trainer also runs two native step workers and one evaluation worker.
+# D: three trainers at once, two torch threads each (the protocol's thread budget for D):
+# the busy threads the step row records. Its configured pools are oal.rl.pilot.thread_layout.
 D_TORCH_THREADS = 6
-D_THREAD_TOTAL = 3 * (2 + 2 + 1)
+C_TORCH_MAX = 8  # C's torch pool: min(evaluation workers, 8) (c_judgment.run)
 
 
 @dataclass(frozen=True)
@@ -308,7 +313,8 @@ def runner_present(letter: str, root: Path = REPO) -> bool:
 def pools(letter: str, threads: int) -> dict[str, str]:
     """Math and native thread pools of one study's processes, so that the study's threads in
     total stay within its allocation: worker processes run single-threaded pools; C trains
-    serially with up to eight math threads; D sets its own (two torch threads per trainer)."""
+    serially with a torch pool of min(threads, 8) beside its ``threads`` evaluation workers; D
+    sets its own (two torch threads per trainer)."""
     single = {
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
@@ -316,7 +322,7 @@ def pools(letter: str, threads: int) -> dict[str, str]:
         "RAYON_NUM_THREADS": "1",
     }
     if letter == "c":
-        m = str(min(threads, 8))
+        m = str(min(threads, C_TORCH_MAX))
         return {**single, "OMP_NUM_THREADS": m, "MKL_NUM_THREADS": m, "OPENBLAS_NUM_THREADS": m}
     if letter == "d":
         return {
@@ -331,29 +337,69 @@ def pools(letter: str, threads: int) -> dict[str, str]:
 F_DRYRUN_THREADS = 6  # F's exact-resume dry run after the freeze: two processes x three threads
 
 
+def d_thread_total() -> int:
+    """D's configured pools, from the pilot's own constants (``oal.rl.pilot.thread_layout``)."""
+    from oal.rl.pilot import thread_layout
+
+    return int(thread_layout()["total"])
+
+
 def thread_total(letter: str, threads: int) -> int:
-    """The most threads the study's processes hold at once, every native and math pool
-    included, idle or busy: D's three trainers (two torch threads, two step workers and one
-    evaluation worker each); C's episode runs (``threads``) beside the torch pool of its
-    training (at most eight), which outlives the training in the same process; F's generation
-    and audit (``threads``), or its two-process dry run (six) after them. The launcher's
-    sampled peak also counts the interpreters' own threads and flags a launch whose peak
-    exceeds this."""
+    """The study's configured pools together, every native and math pool included, idle or
+    busy (ruling G read literally): D's fixed layout (``d_thread_total``); C's evaluation
+    workers (``threads``) beside the torch pool of its training (``min(threads, 8)``), which
+    outlives the training in the same process; F's generation and audit (``threads``), or its
+    two-process dry run (six) after them; otherwise the worker processes, each with a
+    single-threaded math pool. The launcher's sampled peak, recorded separately, also counts
+    the interpreters' own threads."""
     if letter == "d":
-        return D_THREAD_TOTAL
+        return d_thread_total()
     if letter == "c":
-        return threads + min(threads, 8)
+        return threads + min(threads, C_TORCH_MAX)
     if letter == "f":
         return max(threads, F_DRYRUN_THREADS)
     return threads
 
 
-def compute_threads(letter: str, threads: int) -> int:
-    """The most threads the study keeps busy at once: C trains and runs episodes one after
-    the other, so its torch pool and its native workers never compute together."""
+def study_threads(letter: str, workers: int) -> int:
+    """The ``threads`` a study is launched with under a cap of ``workers`` configured threads:
+    E at most eight workers; D its fixed torch threads; C the most evaluation workers whose sum
+    with the torch pool stays within the cap (12 beside 8 at 20); every other study the cap."""
+    if letter == "e":
+        return min(workers, E_MAX_WORKERS)
+    if letter == "d":
+        return D_TORCH_THREADS
     if letter == "c":
-        return threads
-    return thread_total(letter, threads)
+        return max(t for t in range(workers + 1) if thread_total("c", t) <= workers)
+    return workers
+
+
+def layout_problems(plan: Mapping) -> list[str]:
+    """Why a plan's thread layout breaks ruling G: a study that runs (any tier but not run or
+    omit) whose configured pools exceed the plan's ``workers`` or the 20-thread ceiling, or a
+    study that would run with no thread at all."""
+    cap = plan.get("workers")
+    out = []
+    if not isinstance(cap, int) or not 1 <= cap <= THREAD_CEILING:
+        return [f"the plan's --workers {cap!r} is not 1 to {THREAD_CEILING}"]
+    for letter, e in (plan.get("experiments") or {}).items():
+        if e.get("tier") in SKIPPED:
+            continue
+        total, threads = e.get("thread_total"), e.get("threads")
+        if not isinstance(total, int) or not isinstance(threads, int) or threads < 1:
+            out.append(f"{letter.upper()} states no thread layout")
+        elif total > min(cap, THREAD_CEILING):
+            out.append(
+                f"{letter.upper()}'s configured pools sum to {total} threads, above "
+                + (
+                    f"--workers {cap}"
+                    if cap < THREAD_CEILING
+                    else f"the {THREAD_CEILING}-thread ceiling"
+                )
+                + f" (ruling G counts every native and math pool); {letter.upper()} needs "
+                f"--workers {total} or more"
+            )
+    return out
 
 
 def make_plan(
@@ -373,23 +419,22 @@ def make_plan(
     exps: dict[str, dict] = {}
     for letter in ORDER:
         spec = SPECS[letter]
-        threads = {"e": min(workers, E_MAX_WORKERS), "d": D_TORCH_THREADS}.get(letter, workers)
+        threads = study_threads(letter, workers)
         entry: dict = {
             "threads": threads,
             "thread_total": thread_total(letter, threads),
-            "compute_threads": compute_threads(letter, threads),
             "pools": pools(letter, threads),
             "protected": spec.protected,
             "unit": spec.unit,
             "gates": list(GATES[letter]),
             "depends_on": list(DEPENDS.get(letter, ())),
         }
-        if entry["thread_total"] > THREAD_CEILING:
-            entry["over_thread_ceiling"] = (
-                f"holds {entry['thread_total']} threads with its idle pools, more than the "
-                f"{THREAD_CEILING}-thread ceiling, of which at most {entry['compute_threads']} "
-                "compute at once: no claim that it stayed within the ceiling"
+        if letter == "c":
+            entry["layout"] = (
+                f"{threads} evaluation workers beside a torch pool of {min(threads, C_TORCH_MAX)}"
             )
+        elif letter == "d":
+            entry["layout"] = "three trainers x (2 torch + 2 step + 1 + 1 manifest) + 2 torch"
         if not runner_present(letter, root):
             entry.update(tier="not run", reason=f"runner absent (run_{letter}.sh)", env={})
             exps[letter] = entry
@@ -417,7 +462,7 @@ def make_plan(
         else:
             entry["projected_minutes"] = None
         exps[letter] = entry
-    return {
+    plan = {
         "schema": SCHEMA,
         "kind": "registered",
         "mode": mode,
@@ -440,7 +485,13 @@ def make_plan(
         "note": "uncapped sequential plan at full allocation (ruling G); the measured "
         "development costs are frozen here for a documented contingency only; no held-out "
         "value read",
+        "threads_counted": "every configured pool of a study, native and math, idle or busy, "
+        "at or below workers (ruling G's 20-thread total ceiling read literally)",
     }
+    bad = layout_problems(plan)
+    if bad:
+        raise ValueError("; ".join(bad))
+    return plan
 
 
 # ----------------------------------------------------------------------------- contingency
@@ -813,6 +864,18 @@ def write_plan(runs: Path, plan: dict, *, replan: bool = False) -> tuple[Path, s
     path = plan_path(runs, plan["mode"])
     if plan["mode"] == "eval":
         if path.exists() and not replan:
+            kept = _json(path) or {}
+            bad = (
+                [f"schema {kept.get('schema')!r} is not {SCHEMA}"]
+                if kept.get("schema") != SCHEMA
+                else layout_problems(kept)
+            )
+            if bad:
+                raise PlanError(
+                    f"the kept evaluation plan {path} breaks ruling G's thread ceiling or "
+                    f"predates its literal reading: {'; '.join(bad)}; move it aside before the "
+                    "first scored row (never after)"
+                )
             return path, "kept"
         rows = held_out_rows_exist(runs)
         if rows:
@@ -887,7 +950,8 @@ def _print_plan(plan: Mapping, cont: Mapping | None, how: str, path: Path) -> No
         e = effective(plan, cont, letter)
         win = f"  window to {e['window_end_utc']}" if e.get("window_end_utc") else ""
         print(
-            f"  {letter.upper()}: {e['tier']:>14}  threads {e['threads']:>2}  "
+            f"  {letter.upper()}: {e['tier']:>14}  threads {e['threads']:>2} "
+            f"(pools {e.get('thread_total', '?'):>2})  "
             f"projected {e.get('projected_minutes')} min{win}  ({e['reason']})"
         )
 

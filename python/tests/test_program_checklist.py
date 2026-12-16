@@ -190,10 +190,12 @@ def test_the_evaluation_plan_needs_all_six_studies_at_full_tier_and_this_freeze(
 
     ctx = _ctx(tmp_path)
     ctx.runs.mkdir(parents=True)
-    plan = {"schema": pl.SCHEMA, "uncapped": True, "experiments": {}}
+    plan = {"schema": pl.SCHEMA, "uncapped": True, "workers": 20, "experiments": {}}
     (ctx.runs / "plan.json").write_text(json.dumps(plan))
     assert cl.eval_plan(ctx).status == cl.FAIL  # an empty plan is no full plan
-    plan["experiments"] = {x: {"tier": pl.SPECS[x].tiers[0].name} for x in pl.ORDER}
+    plan["experiments"] = {
+        x: {"tier": pl.SPECS[x].tiers[0].name, "threads": 12, "thread_total": 20} for x in pl.ORDER
+    }
     (ctx.runs / "plan.json").write_text(json.dumps(plan))
     assert cl.eval_plan(ctx).status == cl.MISSING  # not bound to a freeze of this commit
     (ctx.runs / "freeze.json").write_text(json.dumps({"git_revision": HEAD, "fingerprint": "fp"}))
@@ -203,6 +205,12 @@ def test_the_evaluation_plan_needs_all_six_studies_at_full_tier_and_this_freeze(
     plan["freeze_fingerprint"] = "fp"
     (ctx.runs / "plan.json").write_text(json.dumps(plan))
     assert cl.eval_plan(ctx).status == cl.PASS
+    # Ruling G read literally: C's 20 evaluation workers beside its torch pool of 8 break it.
+    plan["experiments"]["c"] |= {"threads": 20, "thread_total": 28}
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    check = cl.eval_plan(ctx)
+    assert check.status == cl.FAIL and "C's configured pools sum to 28" in check.detail
+    plan["experiments"]["c"] |= {"threads": 12, "thread_total": 20}
     plan["experiments"]["e"]["tier"] = "64x6-E1"
     (ctx.runs / "plan.json").write_text(json.dumps(plan))
     assert cl.eval_plan(ctx).status == cl.FAIL

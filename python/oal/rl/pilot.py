@@ -83,6 +83,25 @@ CHECKPOINT_EVERY = 50  # waves
 # Threads stepping the per-parent engines of a wave (they release the GIL). The trainer's
 # torch threads idle while the engines step, so a trainer stays near two busy cores.
 STEP_WORKERS = 2
+# Prefetch threads of each trainer's training and evaluation manifest sources.
+MANIFEST_WORKERS = 1
+EVAL_MANIFEST_WORKERS = 1
+
+
+def thread_layout() -> dict[str, int]:
+    """Every thread pool the pilot configures, idle or busy (ruling G's 20-thread total ceiling
+    counts them all): per trainer process its torch pool (the main thread included), its engine
+    step workers and the prefetch threads of its two manifest sources; the orchestrating process
+    keeps the torch pool of its in-process restart check while the three trainers run."""
+    per = TORCH_THREADS + STEP_WORKERS + MANIFEST_WORKERS + EVAL_MANIFEST_WORKERS
+    return {
+        "trainers": len(METHODS),
+        "per_trainer": per,
+        "orchestrator": TORCH_THREADS,
+        "total": len(METHODS) * per + TORCH_THREADS,
+    }
+
+
 EVAL_NAMESPACE = "rl_eval_pilot"
 # The build every pilot artifact is bound to (amendment 1: "Bind rows, manifests and invocation
 # histories to frozen inputs. Only matching rows usable."). R* rows carry these fields, the
@@ -453,8 +472,8 @@ def train_run(
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
     cpu_start = _cpu_seconds()
-    source = ManifestSource(oal_bin, workers=1)
-    eval_source = ManifestSource(oal_bin, workers=1, cache_dir=eval_cache)
+    source = ManifestSource(oal_bin, workers=MANIFEST_WORKERS)
+    eval_source = ManifestSource(oal_bin, workers=EVAL_MANIFEST_WORKERS, cache_dir=eval_cache)
     fp = fingerprint(algo, trainer_seed, mode, budget, eval_parents, source)
     cls = TRAINERS[algo]
     factory = mixture_factory(source, rule=rstar_spec(), step_workers=STEP_WORKERS)
@@ -811,9 +830,11 @@ def calibrate(root: Path, decisions: int, oal_bin, trainer_seed: int) -> dict:
         "threads": {
             "torch_per_trainer": TORCH_THREADS,
             "trainers": len(METHODS),
-            "manifest_workers_per_trainer": 1,
+            "manifest_workers_per_trainer": MANIFEST_WORKERS,
+            "eval_manifest_workers_per_trainer": EVAL_MANIFEST_WORKERS,
             "engine_step_threads_per_trainer": STEP_WORKERS,
             "engine_workers_per_parent": 1,
+            "configured_pools_total": thread_layout()["total"],
         },
         "block_wall_s": wall,
         "load_average": os.getloadavg(),
@@ -875,11 +896,13 @@ def print_calibration(report: dict) -> None:
             f"{v['eval_s'] / 60:.1f} min for 1,000,000 decisions"
         )
     print(
-        f"projected nine-run matrix, three at a time (8 threads): "
+        f"projected nine-run matrix, three at a time "
+        f"({thread_layout()['total']} configured threads): "
         f"{p['matrix_three_at_a_time_s'] / 60:.1f} min"
     )
     print(
-        f"if all nine ran at once (about 20 threads; a departure from 'three concurrent', "
+        f"if all nine ran at once ({9 * thread_layout()['per_trainer']} configured threads, "
+        "above the 20-thread ceiling; a departure from 'three concurrent', "
         f"contention unmeasured): {p['matrix_nine_at_once_s_unmeasured'] / 60:.1f} min"
     )
 

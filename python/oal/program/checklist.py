@@ -237,17 +237,25 @@ def eval_plan(ctx: Context) -> Check:
     rec = _json(path)
     if rec is None:
         return Check(what, MISSING, "no evaluation plan", f"recorded: {path}")
-    from oal.program.plan import ORDER, SPECS
+    from oal.program.plan import ORDER, SPECS, layout_problems
     from oal.program.plan import SCHEMA as PLAN_SCHEMA
 
     exps = rec.get("experiments") or {}
     short = [x for x in ORDER if (exps.get(x) or {}).get("tier") != SPECS[x].tiers[0].name]
     fr = _eval_freeze(ctx)
     bound = fr is not None and rec.get("freeze_fingerprint") == fr.get("fingerprint")
-    ok = rec.get("schema") == PLAN_SCHEMA and rec.get("uncapped") is True and not short
+    # Ruling G's 20-thread total ceiling, every configured pool counted.
+    layout = layout_problems(rec)
+    ok = (
+        rec.get("schema") == PLAN_SCHEMA
+        and rec.get("uncapped") is True
+        and not short
+        and not layout
+    )
     detail = (
         f"schema {rec.get('schema')}, uncapped {rec.get('uncapped')}, "
         f"not at full tier: {', '.join(x.upper() for x in short) or 'none'}, "
+        f"thread layout: {'; '.join(layout) or 'every study within the ceiling'}, "
         f"bound to this commit's freeze: {bound}"
     )
     if not ok:

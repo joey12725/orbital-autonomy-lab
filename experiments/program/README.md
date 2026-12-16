@@ -692,7 +692,7 @@ mixed provenance across the plan, the R* rows, the restart check and the runs.
 ## The whole program and the evidence report
 
 ```sh
-experiments/program/run_all.sh dev  --workers 7                      # development, every runner present
+experiments/program/run_all.sh dev                                   # development, every runner present, 20 threads
 experiments/program/run_all.sh eval                                  # held-out: the registered plan, 20 threads, uncapped
 experiments/program/run_all.sh eval --budget-minutes 240 --constraint "host reclaimed at 18:00"  # documented contingency only
 experiments/program/run_all.sh eval --dry-run                        # print the plan, run nothing
@@ -743,24 +743,30 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    rewrites, so a launch that resumed F's generation still states its tier; C's
    `manifest.json`; D's `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
    smoke tier, development C its pilot and development D the calibration. `thread_total` is the
-   plan's count of threads with every pool; a sampled peak above it is flagged
-   (`threads_over_plan`; the sample also counts idle pool and interpreter threads). Only A, B
+   plan's sum of the study's configured pools; the sampled peak of the process tree is
+   recorded beside it, separately, and flagged when above it (`threads_over_plan`; the sample
+   also counts idle pool and interpreter threads). Only A, B
    and E take `--parents`, so only their step names carry it (`a@2-parents`). An absent runner
    is recorded as not run. Finished steps are skipped on a rerun (`--fresh` reruns them); every
    runner resumes its own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per
    study.
 5. The report.
 
-**The run plan** (`oal.program.plan/2`, ruling G). One uncapped, sequential plan at full
-allocation: no outer timeout, no window, no trainer deadline. At most 20 threads in total
-including native and math pools (`--workers`, default 20 for eval, more is refused); E at most
-8 workers, also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) / the
-measured peak RSS per concurrent arm; D three trainers with two torch threads each. Each
-study's `thread_total` counts every pool, idle or busy: C's torch pool (at most eight) beside
-its native workers, F's two-process dry run (six) after its generation, D's fifteen.
-`compute_threads` counts those busy at once. C at 20 workers holds 28 threads, of which at
-most 20 compute at once (its training and its episode runs are serial); the plan says so in
-`over_thread_ceiling` instead of claiming the ceiling held. The plan
+**The run plan** (`oal.program.plan/3`, ruling G). One uncapped, sequential plan at full
+allocation: no outer timeout, no window, no trainer deadline. Ruling G's "20-thread total
+ceiling including native and math pools" is read literally: every study's configured pools
+together (its worker processes or threads plus each process's math pool, idle or busy) stay
+at or below `--workers` (default 20, more is refused), and the plan states each sum
+(`thread_total`). C runs the most evaluation workers whose sum with its torch pool
+(`min(workers, 8)`) fits: 12 beside 8 at 20. F's generation and audit use `--workers`, and its
+two-process dry run (six) follows them. D's fixed layout needs all 20: three trainers, each
+with two torch threads, two engine step workers and one prefetch thread for each of its two
+manifest sources, and the orchestrator's two-thread torch pool (`oal.rl.pilot.thread_layout`).
+E at most 8 workers, also bounded by memory: (MemAvailable - 5 GiB host reserve -
+`--non-e-gib`) / the measured peak RSS per concurrent arm. A layout above `--workers` or the
+ceiling is refused (exit 2) before anything runs, so `--workers` below 20 is refused while D is
+planned, and below 6 while F is; a kept evaluation plan that breaks the ceiling (or an older
+schema) is refused too, and the checklist fails it. The plan
 records the frozen development costs it read (`measured`) and a projection for information;
 a projection never changes a tier. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the
 BLAS thread variables are set to the planned values for every runner.
@@ -885,7 +891,7 @@ Each step says what it must show before the next one starts.
    commit, then `experiments/program/run_e.sh dev --workers 8` on the clean tree: twelve arms
    on the eight development parents, whose analysis locks `runs/program/e/dev/eligibility.json`
    to this commit and this `oal-mission`. For the development costs the plan freezes for a
-   contingency, `experiments/program/run_all.sh dev --workers 8` then runs every study at
+   contingency, `experiments/program/run_all.sh dev` then runs every study at
    development scale (finished steps are skipped); `git status --short` must still print
    nothing.
 7. **Attestations.** For each checklist item no check observes, write

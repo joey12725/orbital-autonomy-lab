@@ -418,7 +418,12 @@ def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_
     assert "reused from an earlier invocation (no process time recorded here)" in eng
     assert "1 of 2 models trained in this invocation, 1 reused" in eng
     prov = _text(html.split("<section id=provenance>")[1])
-    assert "Thread cap 5 (plan); exceeded by D with 6 threads (three trainers" in prov
+    assert "Thread cap 5 (plan); exceeded by D with 6 configured threads" in prov
+    # A plan that states the sum of a study's pools is read by that sum (ruling G literally).
+    plan["experiments"]["d"]["thread_total"] = 20
+    (runs / "plan.json").write_text(json.dumps(plan))
+    prov = _text(rp.build_report(runs)[0].split("<section id=provenance>")[1])
+    assert "exceeded by D with 20 configured threads" in prov
     # C reused a model and a stage although no interrupted C launch is logged: said in the
     # engineering section and in the opening.
     unlogged = "No interrupted launch is logged, but C's held-out run resumed work from an "

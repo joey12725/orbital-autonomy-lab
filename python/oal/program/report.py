@@ -5052,25 +5052,35 @@ def thread_overruns(plan: Mapping, steps: Sequence[Mapping]) -> list[tuple[str, 
     return sorted(out.items())
 
 
+def _configured(r: Mapping) -> int | None:
+    """A plan entry's or launch record's configured threads: the sum of its pools
+    (``thread_total``, ruling G read literally) when stated, else its requested threads."""
+    for k in ("thread_total", "threads"):
+        if isinstance(r.get(k), int) and not isinstance(r.get(k), bool):
+            return int(r[k])
+    return None
+
+
 def _thread_exceptions(plan: Mapping, steps: Sequence[Mapping] = ()) -> str:
-    """Steps that run above the plan's thread cap, from the plan and from the launch records:
-    D trains three trainers with two threads each whatever the cap."""
+    """Steps whose configured pools exceed the plan's thread cap, from the plan and from the
+    launch records (every native and math pool counted, as ruling G reads literally)."""
     cap = plan.get("workers")
     if not isinstance(cap, int):
         return ""
     over: dict[str, int] = {}
     for x, p in (plan.get("experiments") or {}).items():
-        if isinstance(p.get("threads"), int) and p["threads"] > cap:
-            over[x] = p["threads"]
+        n = _configured(p)
+        if n is not None and n > cap and p.get("tier") not in ("omit", "not run"):
+            over[x] = n
     for r in steps:
         name = str(r.get("name", "")).split("@")[0]
-        if isinstance(r.get("threads"), int) and r["threads"] > cap and not _is_start(r):
-            over[name] = max(over.get(name, 0), r["threads"])
+        n = _configured(r)
+        if n is not None and n > cap and not _is_start(r):
+            over[name] = max(over.get(name, 0), n)
     if not over:
         return ""
     return "exceeded by " + ", ".join(
-        f"{x.upper() if x in LETTERS else x} with {n} threads"
-        + (" (three trainers, two threads each)" if x == "d" and n == 6 else "")
+        f"{x.upper() if x in LETTERS else x} with {n} configured threads"
         for x, n in sorted(over.items())
     )
 

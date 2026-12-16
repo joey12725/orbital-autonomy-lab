@@ -15,9 +15,14 @@
 # written). An infrastructure failure is retried at most twice with identical inputs; a
 # refusal or a blocked check is not (python -m oal.program.launch).
 #
-#   --workers N          threads for each study, native and math pools included (default 20
-#                        for eval, 8 for dev; at most 20). E runs at most 8 workers, admitted
-#                        by measured peak memory within what is available less 5 GiB.
+#   --workers N          the cap on each study's configured threads, every native and math
+#                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
+#                        literally; default and most 20). C runs the most evaluation workers
+#                        whose sum with its torch pool fits (12 beside 8 at 20); D's fixed
+#                        layout needs 20, so a smaller cap is refused while D is planned. E
+#                        runs at most 8 workers, admitted by measured peak memory within what
+#                        is available less 5 GiB. The plan states each study's sum and refuses
+#                        a layout above the cap before anything runs.
 #   --parents N          development only: the first N parents of A, B and E
 #   --gates              development only: run the entry gates too (always run for eval)
 #   --budget-minutes M --constraint TEXT
@@ -56,7 +61,7 @@ for a in "$@"; do [[ $a == --workers ]] && given_workers=1; done
 program_init all "" "$@"
 MODE=$PROGRAM_SPLIT
 WORKERS=$PROGRAM_WORKERS
-[[ $MODE == eval && $given_workers == 0 ]] && WORKERS=20
+[[ $given_workers == 0 ]] && WORKERS=20
 BUDGET=
 CONSTRAINT=
 GATES=0
@@ -123,6 +128,14 @@ done_before() {
     [[ $FRESH == 1 || ! -f $STEPS ]] && return 1
     grep -Eq "\"name\": \"$1\", \"exit\": 0, .*\"status\": \"(done|passed)\"" "$STEPS"
 }
+
+# Ruling G's ceiling, read literally, before anything runs: every study's configured pools at or
+# below --workers (python -m oal.program.plan make refuses a layout above it, exit 2).
+if ! why=$(plan make --mode "$MODE" --runs "$RUNS" --workers "$WORKERS" --non-e-gib "$NON_E" \
+    --dry-run 2>&1 >/dev/null); then
+    echo "$why" >&2
+    exit 2
+fi
 
 echo "== OAL-CPU-01 program, mode $MODE, $WORKERS threads${BUDGET:+, contingency of $BUDGET min}" >&2
 echo "   output $RUNS" >&2
