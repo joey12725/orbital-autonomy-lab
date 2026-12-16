@@ -1353,3 +1353,23 @@ def test_run_all_goes_on_when_a_launcher_dies_while_writing_its_end_row(tmp_path
     assert "recorded as a crashed attempt" in r.stderr
     e = [x for x in _all_rows(steps) if x["name"].startswith("e")]
     assert [x["status"] for x in e] == ["started", "crashed", "started", "done"]
+
+
+def test_done_before_takes_no_end_row_cut_by_a_kill_for_a_result(tmp_path):
+    """run_all's done_before reads the steps file with grep. An end row cut short after its
+    status (its launcher was killed while writing it) is no result: the study is not done."""
+    text = (PROGRAM / "run_all.sh").read_text()
+    body = re.search(r"^done_before\(\) \{.*?^\}", text, re.MULTILINE | re.DOTALL).group(0)
+    steps = tmp_path / "steps.jsonl"
+    row = {"name": "f", "exit": 0, "wall_s": 1.0, "threads": 1, "status": "done"}
+    row = json.dumps(row | {"reason": "tier full", "schema": "x"})
+
+    def done(content: str) -> bool:
+        steps.write_text(content)
+        script = f"set -euo pipefail; FRESH=0; STEPS={steps}\n{body}\ndone_before f"
+        return subprocess.run(["bash", "-c", script], check=False).returncode == 0
+
+    assert done(row + "\n")
+    assert not done(row[: row.index('"reason"')])
+    assert done(row + "\n" + row[:30])
+    assert not done("")

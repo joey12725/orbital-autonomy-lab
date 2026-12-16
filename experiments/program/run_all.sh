@@ -129,7 +129,9 @@ PY
 
 done_before() {
     [[ $FRESH == 1 || ! -f $STEPS ]] && return 1
-    grep -Eq "\"name\": \"$1\", \"exit\": 0, .*\"status\": \"(done|passed)\"" "$STEPS"
+    # A last line with no newline after it was cut short by a kill: it is no result.
+    if [[ -z $(tail -c 1 "$STEPS") ]]; then cat "$STEPS"; else sed '$d' "$STEPS"; fi |
+        grep -E "\"name\": \"$1\", \"exit\": 0, .*\"status\": \"(done|passed)\"" >/dev/null
 }
 
 # Ruling G's ceiling, read literally, before anything runs: every study's configured pools at or
