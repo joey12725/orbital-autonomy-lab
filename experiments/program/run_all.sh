@@ -116,12 +116,14 @@ calc() { awk "BEGIN { print $* }"; }
 # record NAME EXIT STATUS REASON: a step that did not run a command.
 record() {
     mkdir -p "$RUNS"
-    "$PROGRAM_PY" - "$STEPS" "$@" <<'PY'
-import json, sys
+    program_py - "$STEPS" "$@" <<'PY'
+import sys
+from pathlib import Path
+from oal.program.launch import append_rows
 path, name, code, status, reason = sys.argv[1:6]
 row = {"name": name, "exit": int(code), "wall_s": 0.0, "threads": 0, "status": status,
        "reason": reason, "evidence": "measured"}
-open(path, "a").write(json.dumps(row) + "\n")
+append_rows(Path(path), [row])  # after a final line a crash cut short, never glued onto it
 PY
 }
 
@@ -364,7 +366,15 @@ done
 "$PROGRAM_PY" - "$STEPS" "$RUNS/timings$SUFFIX.json" "$MODE" "$WORKERS" "$CONT" <<'PY'
 import json, os, sys
 steps_path, out, mode, workers, cont = sys.argv[1:6]
-rows = [json.loads(l) for l in open(steps_path) if l.strip()]
+lines = [l for l in open(steps_path).read().splitlines() if l.strip()]
+rows = []
+for i, l in enumerate(lines):
+    try:
+        rows.append(json.loads(l))
+    except ValueError:
+        if i < len(lines) - 1:
+            raise
+        # A final line cut short by a crash is skipped, as the report's read_rows does.
 # A launch's `started` line marks it started (plan.started); its measured line follows.
 starts = [s for s in rows if s.get("status") == "started"]
 steps = [s for s in rows if s.get("status") != "started"]

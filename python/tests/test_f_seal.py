@@ -194,6 +194,24 @@ def test_unsealing_is_logged_and_fixes_the_lock(tmp_path):
     assert len(log.read_text().splitlines()) == 2
 
 
+def test_an_unsealing_after_a_log_line_cut_short_by_a_crash_is_logged_whole(tmp_path):
+    """A crash while an unsealing was logged leaves the log's last line cut short (the report
+    skips it). The next unsealing removes it before logging its own line, so its scoring is
+    logged and read."""
+    from oal.program import report as rp
+
+    d = _run(tmp_path)
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(_lock(d, _all())))
+    f_seal.unseal(d, CFG, command="baselines")
+    log = d / f_seal.UNSEAL_LOG
+    with log.open("a") as fh:
+        fh.write('{"command": "score", "commitm')
+    f_seal.unseal(d, CFG, command="score", model="qwen3.5-2b")
+    entries = [json.loads(x) for x in log.read_text().splitlines()]
+    assert [e["command"] for e in entries] == ["baselines", "score"]
+    assert rp.read_rows(log) == entries and rp.f_scored(d, "qwen3.5-2b")
+
+
 def test_an_older_freeze_schema_is_never_unsealed(tmp_path):
     d = _run(tmp_path, schema="oal.f.freeze/2")
     (d / f_seal.LOCK_FILE).write_text(json.dumps(_lock(d, _all())))

@@ -125,6 +125,21 @@ def _write_atomic(path: Path, doc: dict) -> None:
     tmp.replace(path)
 
 
+def append_rows(path: Path, rows: Sequence[Mapping], **dumps) -> None:
+    """Append ``rows`` to the JSON-lines file ``path`` in one write. A final line cut short by
+    a crash (the text after the last newline) is removed first, as the Rust runners do on
+    resume and as every reader already skips it, so no row is glued onto it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as fh:
+        end = fh.seek(0, os.SEEK_END)
+        if end:
+            fh.seek(end - 1)
+            if fh.read(1) != b"\n":
+                fh.seek(0)
+                fh.truncate(fh.read().rfind(b"\n") + 1)
+        fh.write(b"".join(json.dumps(r, **dumps).encode() + b"\n" for r in rows))
+
+
 def heartbeat_path(steps: Path, launch_id: str) -> Path:
     return steps.parent / "launches" / f"{launch_id}.json"
 
@@ -309,8 +324,7 @@ def launch(
         "started_utc": _utc(t_launch),
         "evidence": "measured",
     }
-    with steps.open("a") as fh:
-        fh.write(json.dumps(start_row) + "\n")
+    append_rows(steps, [start_row])
     attempts: list[dict] = []
     alive = heartbeat_path(steps, launch_id)
 
@@ -384,9 +398,7 @@ def launch(
     if last["classification"] == "capped" and len(ran) == 0:
         row["status"] = "not run"
         row["reason"] = "window passed before it could start"
-    steps.parent.mkdir(parents=True, exist_ok=True)
-    with steps.open("a") as fh:
-        fh.write(json.dumps(row) + "\n")
+    append_rows(steps, [row])
     alive.unlink(missing_ok=True)
     return row
 
@@ -535,9 +547,7 @@ def reconcile(steps: Path) -> list[dict]:
                 beat = None
         out.append(crashed_row(start, beat, now))
     if out:
-        with steps.open("a") as fh:
-            for r in out:
-                fh.write(json.dumps(r) + "\n")
+        append_rows(steps, out)
         for r in out:
             if r.get("launch_id"):
                 heartbeat_path(steps, str(r["launch_id"])).unlink(missing_ok=True)

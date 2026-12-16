@@ -346,3 +346,27 @@ fn a_resume_after_an_interrupted_append_reruns_the_arm_without_duplicates() {
     }
     let _ = std::fs::remove_dir_all(&out);
 }
+
+/// An invocation killed while writing its end line or its measured cost leaves that last line
+/// cut short. The next invocation removes it before appending its own lines, so every line of
+/// `invocations.jsonl` and `batches.jsonl` still parses (the report reads them strictly).
+#[test]
+fn a_resume_after_a_cut_invocation_or_batch_line_keeps_every_line_whole() {
+    let out = out_dir("torn-logs");
+    let arms = ["--arms", "E2-nominal-1.00"];
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for name in ["invocations.jsonl", "batches.jsonl"] {
+        let text = std::fs::read_to_string(out.join(name)).unwrap();
+        std::fs::write(out.join(name), &text[..text.len() - 20]).unwrap();
+    }
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let events: Vec<String> = lines_of(&out.join("invocations.jsonl"))
+        .iter()
+        .map(|v| v["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(events, ["start", "start", "end"]);
+    assert_eq!(lines_of(&out.join("batches.jsonl")).len(), 1);
+    let _ = std::fs::remove_dir_all(&out);
+}

@@ -33,7 +33,7 @@
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
 //! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Each line is
 //! written with one write. A resume removes a final line cut short by an interrupted write from
-//! each of the three files (as the sweep does), and keeps one trajectory and one timing line per
+//! each of the three files and from the invocation and batch logs (as the sweep does), and keeps one trajectory and one timing line per
 //! finished row, so an arm interrupted before its row is run again without a duplicate. Every row
 //! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
 //! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
@@ -887,8 +887,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .collect();
     let rows = o.out.join("rows.jsonl");
     // An interrupted append leaves at most a final line cut short in each file; the arm it
-    // belonged to has no finished row and runs again.
-    for name in ["rows.jsonl", "trajectories.jsonl", "timing.jsonl"] {
+    // belonged to has no finished row and runs again. The invocation and batch logs lose only
+    // the cut line, so this invocation's lines are never glued onto it.
+    for name in [
+        "rows.jsonl",
+        "trajectories.jsonl",
+        "timing.jsonl",
+        "invocations.jsonl",
+        "batches.jsonl",
+    ] {
         drop_partial_tail(&o.out.join(name))?;
     }
     let done = finished(&rows, &fp, &cfg, &parents, &selected)?;

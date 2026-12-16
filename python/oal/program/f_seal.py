@@ -438,6 +438,7 @@ def unseal(
     event is logged, with the configuration's hash, before anything is returned. Returns
     (sealed document, lock). For `score`, `model` must be a locked contender."""
     from oal.program import f_audit
+    from oal.program.launch import append_rows
 
     run_dir = Path(run_dir)
     freeze_path = run_dir / "freeze.json"
@@ -486,8 +487,7 @@ def unseal(
         "commitment": freeze_doc["sealed"]["commitment"],
     }
     log = run_dir / UNSEAL_LOG
-    with open(log, "a") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
+    append_rows(log, [entry], sort_keys=True)
     restrict(log)
     return doc, lock
 

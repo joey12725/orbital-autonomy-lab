@@ -109,6 +109,27 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     assert json.loads((runs / "freeze.json").read_text())["fingerprint"] == rec["fingerprint"]
 
 
+def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
+    """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
+    evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under
+    its runs/ are held-out rows: no evaluation plan is written after them."""
+    runs = tmp_path / "program"
+    pilot = runs / "d" / "eval" / "pilot"
+    pilot.mkdir(parents=True)
+    (pilot / fz.BINDING).write_text(json.dumps({"fingerprint": "fp-d", "mode": "eval"}))
+    remedy = fz._stale_freeze_remedy(runs, {"fingerprint": "fp-d", "created_utc": "x"})
+    assert remedy.startswith("Held-out run directories are bound to it (d/eval/pilot)")
+    assert "aside" not in remedy
+    assert pl.held_out_rows_exist(runs) == []
+    for rows in (pilot / "rstar.jsonl", pilot / "runs" / "ippo-1" / "metrics.jsonl"):
+        rows.parent.mkdir(parents=True, exist_ok=True)
+        rows.write_text('{"seed": 1}\n')
+        assert pl.held_out_rows_exist(runs) == ["d"]
+        with pytest.raises(pl.PlanError, match="held-out rows already exist for d"):
+            pl.write_plan(runs, {"mode": "eval"})
+        rows.unlink()
+
+
 def test_the_freeze_binds_the_registration_and_its_decision_records(tmp_path, native):
     root = _repo(tmp_path)
     rec = fz.build_record("eval", root=root)

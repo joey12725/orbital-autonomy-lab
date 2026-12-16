@@ -849,7 +849,9 @@ def held_out_rows_exist(runs: Path) -> list[str]:
     out = []
     for letter in ORDER:
         d = runs / letter / "eval"
-        if d.is_dir() and any(p.stat().st_size > 0 for p in d.glob("*.jsonl")):
+        # D's held-out pilot writes under d/eval/pilot (R*'s rows; each trainer's under runs/).
+        found = d.rglob("*.jsonl") if letter == "d" else d.glob("*.jsonl")
+        if d.is_dir() and any(p.stat().st_size > 0 for p in found):
             out.append(letter)
     return out
 

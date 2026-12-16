@@ -1230,6 +1230,30 @@ def test_an_unmatched_start_becomes_a_crashed_attempt_that_counts_as_a_restart(t
     assert "measured before it ended: 135.0 s wall; CPU time unknown (at least 400.0 s" in text
 
 
+def test_a_line_cut_short_by_a_crash_is_removed_before_the_next_append(tmp_path):
+    """A kill during a write leaves the steps file's last line cut short. reconcile and the
+    next launch remove it before appending, so the crashed row is a line of its own, every
+    line parses, a second reconcile records nothing more and the report reads the file."""
+    from oal.program import report as rp
+
+    steps = tmp_path / "steps.jsonl"
+    dead = subprocess.Popen(["true"])
+    dead.wait()  # a pid that is no launcher now
+    start = {"name": "a", "exit": None, "status": "started", "launch_id": "L1", "pid": dead.pid}
+    end = {"name": "a", "exit": 0, "status": "done", "launch_id": "L1", "wall_s": 5.0}
+    steps.write_text(json.dumps(start) + "\n" + json.dumps(end)[:40])
+    (crash,) = ln.reconcile(steps)
+    assert [r["status"] for r in _all_rows(steps)] == ["started", "crashed"]
+    assert crash["launch_id"] == "L1" and ln.reconcile(steps) == []
+    assert [r["status"] for r in rp.read_rows(steps)] == ["started", "crashed"]
+    # The next launch's start line, after another cut line, is a line of its own too.
+    with steps.open("a") as fh:
+        fh.write(json.dumps(start)[:30])
+    row = ln.launch(["true"], steps=steps, name="b", threads=1, tier="full")
+    assert [r["status"] for r in _all_rows(steps)] == ["started", "crashed", "started", "done"]
+    assert _all_rows(steps)[-1]["launch_id"] == row["launch_id"]
+
+
 def test_run_all_records_a_launch_killed_with_its_run_and_counts_the_restart(tmp_path):
     """The launcher of E dies with no end line (as when the whole run is killed); the next
     run_all records the crashed attempt before launching anything, reruns E, and the timings
@@ -1255,3 +1279,36 @@ def test_run_all_records_a_launch_killed_with_its_run_and_counts_the_restart(tmp
     assert t["restarts_across_launches"] == 1 and t["cpu_s_complete"] is False
     report = (runs / "program/report.html").read_text()
     assert "crashed: the launch ended with no end record" in report
+
+
+def test_run_all_after_a_line_cut_short_by_a_crash_records_timings_and_the_report(tmp_path):
+    """E's end line cut short by the kill: the next run_all records the crash on a line of its
+    own, reruns E and the studies after it, and writes the timings and the report. A last line
+    cut short that nothing follows (a run killed while it wrote a start) is skipped by the
+    timings, as the report skips it."""
+    root = _tree(tmp_path)
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    steps = runs / "program/steps-dev.jsonl"
+    lines = steps.read_text().splitlines()
+    e_end = max(i for i, x in enumerate(lines) if json.loads(x)["name"].startswith("e"))
+    steps.write_text("\n".join(lines[:e_end]) + "\n" + lines[e_end][:40])
+    # The launcher removes its heartbeat only after the end line: the kill leaves it.
+    start = json.loads(lines[e_end - 1])
+    beat = {"name": "e", "launch_id": start["launch_id"], "attempts_done": [], "running": None}
+    beat |= {"alive_epoch": start["started_epoch"] + 1.0, "alive_utc": start["started_utc"]}
+    ln._write_atomic(ln.heartbeat_path(steps, start["launch_id"]), beat)
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "recorded as a crashed attempt" in r.stderr
+    e = [x for x in _all_rows(steps) if x["name"].startswith("e")]
+    assert [x["status"] for x in e] == ["started", "crashed", "started", "done"]
+    t = json.loads((runs / "program/timings-dev.json").read_text())["per_study"]
+    assert t["e"]["crashed_launches"] == 1 and t["d"]["launches"] == 1
+    with steps.open("a") as fh:
+        fh.write('{"name": "d", "exit": null, "sta')
+    (runs / "program/timings-dev.json").unlink()
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert json.loads((runs / "program/timings-dev.json").read_text())["per_study"] == t

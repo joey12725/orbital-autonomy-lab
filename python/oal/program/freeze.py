@@ -554,7 +554,8 @@ def _stale_freeze_remedy(runs: Path, old: dict) -> str:
     fp = old.get("fingerprint")
     bound = sorted(
         str(p.parent.relative_to(runs))
-        for p in runs.glob(f"*/eval/{BINDING}")
+        for pattern in (f"*/eval/{BINDING}", f"*/eval/*/{BINDING}")  # D binds d/eval/pilot
+        for p in runs.glob(pattern)
         if (binding(p.parent) or {}).get("fingerprint") == fp
     )
     if bound:
