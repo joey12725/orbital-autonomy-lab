@@ -570,6 +570,26 @@ def test_a_rejected_or_errored_evaluation_cell_is_published_not_fatal(tmp_path, 
     assert "## Evaluation cells not scored (2" in report and "rejected: test" in report
 
 
+def test_a_rejected_development_pair_cell_blocks_with_exit_3(tmp_path, monkeypatch, capsys):
+    """R*age and the learner pass of check 8 need every development parent in all eight cells:
+    a rejected one is a failed registered check (exit 3, never retried), not a crash."""
+    _need_native()
+    if _binary() is None:
+        pytest.skip("oal-judgment is not built")
+
+    def rows(binary, items, salts, threads, out, rules=None, rstar=None, bound=None):
+        Path(out).write_text("{}\n")
+        return [{"parent": 300000, "cell": c.CELLS[0], "rejected": "no release at T"}], {}
+
+    monkeypatch.setattr(c, "run_rows", rows)
+    with pytest.raises(c.Blocked, match="1 judgment development parent-cells were rejected"):
+        c.run(_args(tmp_path))
+    argv = ["run", "--split", "dev", "--out", str(tmp_path / "o"), "--bin", str(_binary())]
+    assert c.main([*argv, "--frozen-age", str(tmp_path / "age.json")]) == c.EXIT_BLOCKED == 3
+    assert "c_judgment blocked" in capsys.readouterr().err
+    assert not (tmp_path / "age.json").exists()
+
+
 def test_evaluation_rows_without_a_lock_are_never_fitted_after(tmp_path, monkeypatch):
     """A directory holding evaluation rows but no lock is refused before anything is fitted."""
     _need_native()
