@@ -192,6 +192,58 @@ def test_b_primary_reading_compares_each_comparator_and_gives_the_real_reason():
     assert rp.b_primary_regimes(both, regimes) == ["light/reserved"]
 
 
+def test_b_states_its_four_regimes_the_empty_prefix_convention_and_immediate_retry():
+    """Entry 128 as accepted: the reading names the four fixed-deadline regimes the rule uses,
+    shows both comparisons and immediate retry in each, and discloses that an empty prefix
+    ranks below zero alone, described as coverage of zero versus no demonstrated range with no
+    positive blackout duration; a regime that convention decides says so in the result."""
+    regimes = sorted({(w, r) for w in ("light", "heavy") for r in ("reserved", "shared")})
+    g = {
+        (p, w, r): None
+        for p in ("query_deadline", "trust", "query_first", "retry_immediately")
+        for w, r in regimes
+    }
+    g |= {
+        ("query_deadline", "light", "reserved"): 0.0,
+        ("retry_immediately", "light", "reserved"): 10.0,
+        ("query_deadline", "heavy", "shared"): 30.0,
+        ("trust", "heavy", "shared"): 10.0,
+        ("query_first", "heavy", "shared"): 60.0,
+    }
+    text = rp.b_primary_reading(g, regimes)
+    assert (
+        "The rule uses the 4 fixed-deadline regimes (workload/relay) heavy/reserved, "
+        "heavy/shared, light/reserved, light/shared." in text
+    )
+    assert (
+        "light/reserved: deadline-aware querying 0 minutes only, longer than trust (no "
+        "demonstrated range, coverage of zero versus no demonstrated range) and longer than "
+        "ordinary querying (no demonstrated range, coverage of zero versus no demonstrated "
+        "range); immediate retry 0 to 10 minutes" in text
+    )
+    assert (
+        "heavy/shared: deadline-aware querying 0 to 30 minutes, longer than trust (0 to 10 "
+        "minutes) and not longer than ordinary querying (0 to 60 minutes); immediate retry no "
+        "demonstrated range" in text
+    )
+    assert rp.B_EMPTY_PREFIX in text
+    assert "ranks below any policy with one, including a range of 0 minutes only" in text
+    assert "no positive blackout duration" in text
+    assert "Differing endpoints alone do not establish superiority" in text
+    assert rp.b_primary_outcome(g, regimes) == (
+        "longer demonstrated range in light/reserved (coverage of zero versus no demonstrated "
+        "range)"
+    )
+    g[("query_first", "heavy", "shared")] = 20.0
+    assert rp.b_primary_outcome(g, regimes).endswith(
+        ", light/reserved (coverage of zero versus no demonstrated range)"
+    )
+    assert "heavy/shared" in rp.b_primary_outcome(g, regimes)
+    none = {k: None for k in g}
+    assert rp.b_primary_outcome(none, regimes) == "not observed"
+    assert "immediate retry no demonstrated range" in rp.b_primary_reading(none, regimes)
+
+
 def test_b_design_notes_name_identical_relays_and_a_floor_set_by_the_deadline():
     cells = []
     for relay in ("reserved", "shared"):

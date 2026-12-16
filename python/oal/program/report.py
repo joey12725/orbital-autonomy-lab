@@ -977,8 +977,60 @@ def a_reading(s: Mapping) -> str:
 
 
 def _b_longer(a, b) -> bool:
-    """A demonstrated range ``a`` is longer than ``b`` (None: no demonstrated range)."""
+    """A demonstrated range ``a`` is longer than ``b`` (None: no demonstrated range). The
+    convention disclosed before opening (entry 128, :data:`B_EMPTY_PREFIX`): an empty
+    demonstrated prefix ranks below any nonempty one, including zero alone."""
     return a is not None and (b is None or a > b)
+
+
+B_EMPTY_PREFIX = (
+    "Convention (entry 128, disclosed before opening): a policy with no demonstrated range ranks "
+    "below any policy with one, including a range of 0 minutes only. Such a comparison is "
+    "coverage of zero versus no demonstrated range: it supplies no positive blackout duration "
+    "and no numerical difference from an undefined endpoint."
+)
+
+
+def _b_range(v: object) -> str:
+    """A demonstrated range in words: none, zero alone, or from zero to its last passing gap."""
+    if v is None:
+        return "no demonstrated range"
+    return "0 minutes only" if float(v) == 0 else f"0 to {float(v):g} minutes"
+
+
+def b_regime_comparisons(g: Mapping[tuple[str, str, str], object], regimes) -> str:
+    """The fixed-deadline regimes the rule uses and, in each, deadline-aware querying's range
+    against trust's and ordinary querying's (both comparisons, the edge of
+    :data:`B_EMPTY_PREFIX` named where it decides one) and immediate retry's range beside
+    them."""
+    out = []
+    for w, r in regimes:
+        qd = g.get(("query_deadline", w, r))
+        parts = []
+        for comp, label in (("trust", "trust"), ("query_first", "ordinary querying")):
+            c = g.get((comp, w, r))
+            edge = (
+                ", coverage of zero versus no demonstrated range"
+                if qd is not None and float(qd) == 0 and c is None
+                else ""
+            )
+            parts.append(
+                f"{'longer' if _b_longer(qd, c) else 'not longer'} than {label} "
+                f"({_b_range(c)}{edge})"
+            )
+        out.append(
+            f"{w}/{r}: deadline-aware querying {_b_range(qd)}, "
+            + " and ".join(parts)
+            + f"; immediate retry {_b_range(g.get(('retry_immediately', w, r)))}"
+        )
+    return (
+        f"The rule uses the {len(regimes)} fixed-deadline regimes (workload/relay) "
+        + ", ".join(f"{w}/{r}" for w, r in regimes)
+        + ". "
+        + "; ".join(out)
+        + ". "
+        + B_EMPTY_PREFIX
+    )
 
 
 def b_primary_regimes(g: Mapping[tuple[str, str, str], object], regimes) -> list[str]:
@@ -993,6 +1045,24 @@ def b_primary_regimes(g: Mapping[tuple[str, str, str], object], regimes) -> list
         if _b_longer(g.get(("query_deadline", w, r)), g.get(("trust", w, r)))
         and _b_longer(g.get(("query_deadline", w, r)), g.get(("query_first", w, r)))
     ]
+
+
+def b_primary_outcome(g: Mapping[tuple[str, str, str], object], regimes) -> str:
+    """B's primary result: the regimes where deadline-aware querying is longer than both
+    comparators, a regime decided by the empty-prefix convention named as coverage of zero
+    versus no demonstrated range; "not observed" when there is none."""
+    hits = b_primary_regimes(g, regimes)
+    if not hits:
+        return "not observed"
+    return "longer demonstrated range in " + ", ".join(
+        h
+        + (
+            " (coverage of zero versus no demonstrated range)"
+            if (v := g.get(("query_deadline", *h.split("/")))) is not None and float(v) == 0
+            else ""
+        )
+        for h in hits
+    )
 
 
 def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
@@ -1015,13 +1085,14 @@ def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
         return (
             "Not observed: deadline-aware querying, trust and ordinary querying all fail the 95% "
             f"target at gap 0 in all {len(regimes)} fixed-deadline regimes, so none has a range "
-            "to compare."
+            "to compare. " + b_regime_comparisons(g, regimes)
         )
     return (
         f"Deadline-aware querying is longer than trust in: {where('trust')}; longer than ordinary "
         f"querying in: {where('query_first')}. The verdict requires both in one regime: "
         '"or" in the registered rule is read as longer than each comparator, the reading that '
-        "can only withhold the claim. Differing endpoints alone do not establish superiority."
+        "can only withhold the claim. Differing endpoints alone do not establish superiority. "
+        + b_regime_comparisons(g, regimes)
     )
 
 
@@ -1264,13 +1335,12 @@ class BStudy(_Base):
         }
 
         regimes = sorted({(w, rel) for _, w, rel in g})
-        hits = b_primary_regimes(g, regimes)
         d2, r2 = DECISIONS["b"][1]
         out.append(
             Claim(
                 d2,
                 r2,
-                ("longer demonstrated range in " + ", ".join(hits)) if hits else "not observed",
+                b_primary_outcome(g, regimes),
                 "simulated",
                 st.state,
                 b_primary_reading(g, regimes),
