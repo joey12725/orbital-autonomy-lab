@@ -44,6 +44,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -558,6 +559,26 @@ def resolve_focal(focal: dict | None, manifest: str) -> dict | None:
     }
 
 
+_FLEET_LINE = re.compile(r'^fleet = "(/[^"\n]*)"$', re.MULTILINE)
+
+
+def portable_manifest(text: str) -> str:
+    """The manifest text with an absolute fleet path inside this checkout written relative to
+    the scenarios directory, as the family files write it (and as the engine hashes it,
+    `oal_scenario::portable_population`): what the ledger's `manifest_sha256` hashes, so it does
+    not depend on where the checkout is. Any other text is returned unchanged."""
+    repo = os.path.realpath(REPO)
+    base = os.path.realpath(REPO / "scenarios")
+
+    def sub(m: re.Match) -> str:
+        path = os.path.realpath(m.group(1))
+        if os.path.commonpath([path, repo]) != repo:
+            return m.group(0)
+        return f'fleet = "{Path(os.path.relpath(path, base)).as_posix()}"'
+
+    return _FLEET_LINE.sub(sub, text)
+
+
 def _sha(b: bytes | str) -> str:
     return hashlib.sha256(b.encode() if isinstance(b, str) else b).hexdigest()
 
@@ -926,7 +947,7 @@ def _process_parent(task: dict) -> dict:
         "index": task["index"],
         "status": "processed",
         "physics_digest": physics,
-        "manifest_sha256": _sha(manifest),
+        "manifest_sha256": _sha(portable_manifest(manifest)),
         "assets": assets,
         "behaviour": {
             "split_share": float(beh["split_share"]),

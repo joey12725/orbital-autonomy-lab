@@ -763,6 +763,44 @@ def test_the_reference_path_uses_no_generator_fast_path(corpus, monkeypatch):
         assert f_audit.regen_mismatches(stored, ref["rows"]) == [], parent
 
 
+def test_rows_and_the_ledger_do_not_depend_on_the_checkout_path(corpus, tmp_path, monkeypatch):
+    """The same parent generated from a second copy of the tree at another path: the manifest
+    texts differ only in the absolute fleet path, while the physics digest (stored in every split
+    row), the in-process episode's digest and the ledger's manifest hash are the same."""
+    import shutil
+
+    cfg, out, _ = corpus
+    copy = tmp_path / "elsewhere" / "checkout"
+    copy.mkdir(parents=True)
+    shutil.copy2(F.REPO / "Cargo.toml", copy / "Cargo.toml")
+    shutil.copytree(F.REPO / "scenarios", copy / "scenarios")
+    shutil.copytree(F.REPO / "experiments" / "fleet", copy / "experiments" / "fleet",
+                    ignore=shutil.ignore_patterns("target", "*.csv", "src", "tests"))  # fmt: skip
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = {e["parent"]: e for e in F.read_jsonl(out / "ledger.jsonl") if e["kind"] == "parent"}
+    for stratum in ("A1", "hardware"):
+        parent = next(r["parent"] for r in rows if r["stratum"] == stratum)
+        t = _audit_task(cfg, out, rows, parent)
+        family_file = Path(t["family_file"])
+        moved = copy / family_file.relative_to(F.REPO)
+        args = (t["family"], t["regime"], t["seed"])
+        here = F.generate_manifest(Path(t["oal_bin"]), str(family_file), *args)
+        monkeypatch.setenv("OAL_REPO", str(copy))
+        there = F.generate_manifest(Path(t["oal_bin"]), str(moved), *args)
+        assert here != there and str(copy) in there and str(F.REPO) not in there
+        d_there = str(F.factory_for(there, t["rule"], 1)(1).physics_digest)
+        monkeypatch.setenv("OAL_REPO", str(F.REPO))
+        d_here = str(F.factory_for(here, t["rule"], 1)(1).physics_digest)
+        assert d_here == d_there, stratum
+        stored = {r["fork"]["audit"]["physics_digest"] for r in rows if r["parent"] == parent}
+        assert stored == {d_here}, stratum
+        # The ledger hashes the text with the fleet written relative to scenarios/.
+        portable = F.portable_manifest(here)
+        assert str(F.REPO) not in portable and 'fleet = "../experiments/fleet/' in portable
+        assert ledger[parent]["manifest_sha256"] == F._sha(portable)
+    assert F.portable_manifest('fleet = "/elsewhere/x.toml"\n') == 'fleet = "/elsewhere/x.toml"\n'
+
+
 def test_in_process_episodes_match_the_generator_binaries(corpus):
     """The generator's in-process episodes are the binaries' manifests: the same text, role
     assets, focal job and physics, on one parent of every stratum in the corpus."""
