@@ -455,3 +455,11 @@ def test_running_text_in_a_table_keeps_a_readable_width_on_a_phone():
     html = rp._table(["policy", "n", "first failure"], [["trust", 640, why]], numeric=(1,))
     assert f"<td class=prose>{why}" in html.replace("&lt;", "<") and "<td>trust</td>" in html
     assert "td.prose{min-width:14em}" in rp.EXTRA_CSS
+
+
+def test_print_is_light_and_scales_every_font_together():
+    """Printed from a dark-scheme browser, the page keeps dark ink on white paper; and the
+    print size is set on the root, so text sized in rem shrinks with the body text."""
+    css = rp.EXTRA_CSS[rp.EXTRA_CSS.index("@media print") :]
+    assert "color-scheme:light" in css and "--ink:#191919" in css and "--surface:#fff" in css
+    assert "html,body{font-size:11px}" in css
