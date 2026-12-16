@@ -58,6 +58,18 @@ ablations, an age-capable comparator, a verified learner lock and F's production
 Anything else reads "five-point gain not excluded", whatever the estimate. Containment in
 [-2, +2] is described only when the whole interval fits. ``R*`` is read from ``frozen/rstar.json``
 without a default and must be the rule ``oal-judgment`` runs (``edf_pull``, :data:`AGE_BASE`).
+
+A contrast is **void** when a policy it compares has a hard violation, its ablation fails the
+forbidden-change check, the full record registers the actual load, a cell it reads was rejected
+or errored, its policies' rows are not exactly one per parent, cell and training seed, or it is
+not computed on exactly the registered parents. A void contrast is published with its estimate,
+reasons and n, but gets no endpoint sentence, no containment flag and no exclusion. A rejected
+or errored evaluation parent-cell is recorded and listed; the analysis is still written.
+
+Exit codes (the program's convention): 0 done; 2 refused before doing anything (a wrong or
+stale input, a lock this run cannot resume from); 3 a registered check failed or blocked
+(an empty eligible threshold grid, the learner pass of check 8, a rejected development pair
+cell). Anything else is an infrastructure failure.
 """
 
 from __future__ import annotations
@@ -2189,6 +2201,21 @@ def run(args) -> dict:
         )
     if args.split == "eval" and args.demo_parents is not None:
         raise Refused("the evaluation split generates no private demonstrations (ruling A)")
+    # A lock from a run on other fitting inputs (a development pilot's private demonstrations,
+    # or F's exports) can never be resumed: refuse before anything is generated or rewritten,
+    # frozen/rstar_age.json included. The full verification follows once the inputs are read.
+    early = c_lock.read(out)
+    this_source = (
+        {"source": F_CORPUS_SOURCE, "profile": f_record.get("profile")}
+        if f_dir is not None
+        else {"source": PRIVATE_SOURCE}
+    )
+    if early is not None and (early.get("source") or {}).get("source") != this_source["source"]:
+        raise Refused(
+            resume_refusal(
+                out, early, this_source, ["the lock's fitting inputs are not this run's"]
+            )
+        )
 
     # 1. R*age, and the development rows its learner check pairs.
     t0 = time.perf_counter()

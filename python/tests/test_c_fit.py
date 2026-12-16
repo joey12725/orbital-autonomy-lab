@@ -590,6 +590,29 @@ def test_a_rejected_development_pair_cell_blocks_with_exit_3(tmp_path, monkeypat
     assert not (tmp_path / "age.json").exists()
 
 
+def test_a_rehearsal_over_a_pilot_lock_is_refused_before_anything_runs(tmp_path, capsys):
+    """run_c.sh dev --f-corpus into the directory of an earlier pilot: exit 2 before any row is
+    generated or frozen/rstar_age.json rewritten, naming the directory to archive."""
+    if _binary() is None:
+        pytest.skip("oal-judgment is not built")
+    out = tmp_path / "c" / "dev"
+    out.mkdir(parents=True)
+    (out / c_lock.LOCK_FILE).write_text(json.dumps({"source": {"source": c.PRIVATE_SOURCE}}))
+    age = tmp_path / "rstar_age.json"
+    argv = ["run", "--split", "dev", "--out", str(out), "--bin", str(_binary())]
+    argv += ["--f-corpus", str(tmp_path / "f"), "--frozen-age", str(age)]
+    assert c.main(argv) == c.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert f"Archive the run directory {out}" in err
+    assert "development pilot" in err and "Experiment F corpus" in err
+    assert not age.exists() and sorted(p.name for p in out.iterdir()) == [c_lock.LOCK_FILE]
+    # And the other way round: a pilot run into an F rehearsal's directory.
+    (out / c_lock.LOCK_FILE).write_text(json.dumps({"source": {"source": c.F_CORPUS_SOURCE}}))
+    assert c.main(argv[:7] + ["--frozen-age", str(age)]) == c.EXIT_REFUSED
+    assert f"Archive the run directory {out}" in capsys.readouterr().err
+    assert not age.exists()
+
+
 def test_evaluation_rows_without_a_lock_are_never_fitted_after(tmp_path, monkeypatch):
     """A directory holding evaluation rows but no lock is refused before anything is fitted."""
     _need_native()

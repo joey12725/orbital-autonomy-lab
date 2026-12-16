@@ -28,7 +28,11 @@
 # F's assignment, labelled pilot on every row and table.
 #
 # The learner lock is written once, before any evaluation cell is generated. A rerun resumes from
-# it and refuses a changed lock, model file, source or build. Like every runner, C binds its run
+# it and refuses a changed lock, model file, source or build (exit 2, naming the run directory to
+# archive: for example a dev --f-corpus rehearsal over an earlier pilot's lock in the same
+# output directory). A registered check that fails or blocks exits 3; neither is retried. A
+# rejected or errored evaluation cell voids the contrasts that read it and is listed in the
+# analysis, which is still written. Like every runner, C binds its run
 # directory to the one program freeze record (program_freeze), which must hold this
 # oal-judgment's SHA-256; eval runs from a clean, committed tree with the registered training
 # seeds (2101-2103) and 60 epochs. The frozen R* (frozen/rstar.json) is passed to oal-judgment as
