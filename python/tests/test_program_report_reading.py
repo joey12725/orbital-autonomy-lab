@@ -134,3 +134,32 @@ def test_f_reads_the_dry_run_and_keeps_the_scope_apart_from_the_decision(tmp_pat
     assert claim.outcome == "no-go"
     assert claim.detail.startswith("4 checks: 2 pass, 1 failed, 1 unverified")
     assert "Scope of any pass: a pass permits" in claim.detail
+
+
+# ---------------------------------------------------------------------------------- D
+
+
+def test_d_shows_its_descriptive_intervals_and_a_figure_with_its_own_caption(tmp_path):
+    """Section 5 registers descriptive 95% intervals: the pilot table carries them with units,
+    the across-seed summary is published, and the training-curve figure has a caption true of
+    it (no intervals), a legend of trainer seeds and round ticks."""
+    from test_d_rl_program import make_pilot
+
+    from oal.program import d_rl
+
+    full = tmp_path / "eval"
+    d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
+    s = rp.DStudy("")
+    t1, t2 = s.tables(full)
+    assert "minus R* (pp)" in t1.html and "final minus initial (pp)" in t1.html
+    assert re.search(r"[+-]\d+\.\d\d \[[+-]\d+\.\d\d, [+-]\d+\.\d\d\]", t1.html)
+    assert "worst 5% mean" in t1.html and "5th percentile" in t1.html
+    assert "percentage points" in t1.caption and "95%" in t1.caption
+    assert "seed-averaged final minus R* (pp)" in t2.html and "SD across seeds" in t2.html
+    (fig,) = s.figures(full)
+    assert "Intervals" not in fig.caption and "no interval" in fig.caption
+    assert "trainer seed 3101" in fig.html and "class=legend" in fig.html
+    ticks = re.findall(r">([0-9.]+[kM]?)</text>", fig.html)
+    assert {"0", "250k", "500k", "750k", "1M"} <= set(ticks)
+    assert not any(re.fullmatch(r"\d+\.\d{3,}M", t) for t in ticks)
+    assert "(6 3)" not in fig.html

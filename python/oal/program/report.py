@@ -1200,6 +1200,29 @@ class CStudy(_Base):
         }
 
 
+def _f3(v: object) -> str:
+    return f"{v:.3f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+
+def _pp_ci(r: Mapping, key: str) -> str:
+    """``-4.03 [-5.05, -3.03]`` from ``{key}_pp``, ``{key}_lo95`` and ``{key}_hi95``."""
+    v, lo, hi = r.get(f"{key}_pp"), r.get(f"{key}_lo95"), r.get(f"{key}_hi95")
+    if not isinstance(v, (int, float)):
+        return ""
+    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+        return f"{v:+.2f} [{lo:+.2f}, {hi:+.2f}]"
+    return f"{v:+.2f}"
+
+
+def _d_policy(r: Mapping) -> str:
+    from . import d_rl
+
+    algo = r.get("algo")
+    if algo in d_rl.METHOD_NAMES and r.get("trainer_seed") is not None:
+        return f"{d_rl.METHOD_NAMES[algo]}, trainer seed {r['trainer_seed']}"
+    return str(r.get("policy", ""))
+
+
 class DStudy(_Base):
     """Experiment D from ``run_d.sh`` output, through :mod:`oal.program.d_rl`: the pilot is
     ``d/eval/pilot/``; development holds the harness check ``d/dev/harness/`` and the
@@ -1272,31 +1295,93 @@ class DStudy(_Base):
         if run_dir.name == "eval" and st != "complete":
             return []
         ev = self._evidence(run_dir, rep)
-        rows = rep.get("evaluation") or []
-        keys = [
-            k
-            for k in (
-                "policy",
-                "checkpoint",
-                "n_parents",
-                "mean_split_share",
-                "minus_init_pp",
-                "minus_rstar_pp",
-                "hard_violations",
-            )
-            if any(k in r for r in rows)
-        ]
         out = []
-
-        def fmt(v: object) -> str:
-            return f"{v:.3f}" if isinstance(v, float) else ("" if v is None else str(v))
-
-        if rows and keys:
+        boot = rep.get("bootstrap") or {}
+        how = (
+            f"Brackets: descriptive paired-parent {100 * float(boot.get('confidence', 0.95)):g}% "
+            f"bootstrap intervals over whole evaluation parents "
+            f"({int(boot.get('resamples', 0)):,} resamples)."
+        )
+        rows = rep.get("evaluation") or []
+        if rows:
+            body = [
+                [
+                    _d_policy(r),
+                    r.get("checkpoint", ""),
+                    r.get("n_parents", ""),
+                    _f3(r.get("mean_split_share")),
+                    _f3(r.get("worst5_mean")),
+                    _f3(r.get("p05")),
+                    _pp_ci(r, "minus_init"),
+                    _pp_ci(r, "minus_rstar"),
+                    r.get("applied_mismatch", ""),
+                    r.get("hard_violations", ""),
+                ]
+                for r in rows
+            ]
             out.append(
                 Fragment(
                     "table",
-                    _table(keys, [[fmt(r.get(k)) for k in keys] for r in rows]),
-                    str(rep.get("caption", "")) + " " + str(rep.get("no_ordering", "")),
+                    _table(
+                        (
+                            "policy",
+                            "checkpoint",
+                            "parents",
+                            "mean split share",
+                            "worst 5% mean",
+                            "5th percentile",
+                            "final minus initial (pp)",
+                            "minus R* (pp)",
+                            "applied mismatches",
+                            "hard violations",
+                        ),
+                        body,
+                        numeric=set(range(2, 10)),
+                    ),
+                    f"{rep.get('caption', '')} Greedy evaluation on the same "
+                    f"{rows[0].get('n_parents', '?')} evaluation parents for every policy. Split "
+                    "share is a fraction from 0 to 1; differences are percentage points (pp) of "
+                    f"split share. {how} {rep.get('no_ordering', '')}",
+                    ev,
+                    st,
+                )
+            )
+        seeds = rep.get("seeds") or []
+        if seeds:
+            body = [
+                [
+                    r.get("method", r.get("algo", "")),
+                    f"{r.get('seeds_evaluated', '?')} of {r.get('seeds_planned', '?')}",
+                    ", ".join(_f3(x) for x in r.get("final_mean_by_seed") or []),
+                    _f3(r.get("final_sd_across_seeds")),
+                    _pp_ci(
+                        {
+                            "x_pp": r.get("seed_averaged_minus_rstar_pp"),
+                            "x_lo95": r.get("seed_averaged_lo95"),
+                            "x_hi95": r.get("seed_averaged_hi95"),
+                        },
+                        "x",
+                    ),
+                ]
+                for r in seeds
+            ]
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        (
+                            "method",
+                            "trainer seeds evaluated",
+                            "final mean split share by seed",
+                            "SD across seeds",
+                            "seed-averaged final minus R* (pp)",
+                        ),
+                        body,
+                        numeric={3, 4},
+                    ),
+                    "Across trainer seeds (descriptive): each seed's final greedy mean split "
+                    "share, their standard deviation, and the seed-averaged final policy minus "
+                    f"R* in percentage points. {how} Not a ranking.",
                     ev,
                     st,
                 )
@@ -1304,18 +1389,26 @@ class DStudy(_Base):
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
+        from . import d_rl
+
         st = self.status(run_dir).state
         rep = self._report(run_dir) or {}
         if run_dir.name == "eval" and st != "complete":
             return []  # ruling H: no section 5 figure or caption for an incomplete pilot
-        ev = self._evidence(run_dir, rep)
-        f = _svg_fragment(
-            self._root(run_dir) / "report" / "training_curves.svg",
-            str(rep.get("caption", "Training curves against submitted decisions.")),
-            ev,
-            st,
+        root = self._root(run_dir)
+        try:
+            data = d_rl.load(root)
+            panels = d_rl.training_curve_panels(data)
+        except (d_rl.AnalysisRefused, OSError, KeyError, ValueError):
+            return []
+        seeds = data["plan"]["trainer_seeds"]
+        legend = "".join(
+            f"<li>{d_rl.seed_legend_swatch(j)}<span>trainer seed {s}</span></li>"
+            for j, s in enumerate(seeds)
         )
-        return [f] if f else []
+        html = f"<ul class=legend>{legend}</ul><div class=panels>{''.join(panels)}</div>"
+        ev = self._evidence(run_dir, rep)
+        return [Fragment("figure", html, d_rl.curve_caption(), ev, st)]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         from . import d_rl
@@ -1977,6 +2070,15 @@ EXTRA_CSS = """
 figure .chart-box{overflow-x:auto}figure svg{max-width:100%;height:auto}
 nav ol{margin:4px 0;padding-left:20px}
 details summary{cursor:pointer;color:var(--ink2)}
+td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
+.table-wrap td:first-child,.table-wrap th:first-child{position:sticky;left:0;
+background:var(--surface)}
+.panels{display:flex;flex-wrap:wrap;gap:8px 16px}.panels svg{flex:1 1 280px;max-width:420px}
+.line{fill:none}.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}.line.s3{stroke:var(--s3)}
+@media print{body{font-size:11px;background:#fff}main{max-width:none;padding:0}
+section,header{border:0;padding:0;margin:0 0 12px}.table-wrap{overflow:visible}
+table{font-size:9px}th,td{padding:2px 4px}figure,tr{break-inside:avoid}
+.table-wrap td:first-child,.table-wrap th:first-child{position:static}}
 """
 
 
