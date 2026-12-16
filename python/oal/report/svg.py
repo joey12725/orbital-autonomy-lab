@@ -21,9 +21,9 @@ from html import escape
 SHAPES = ("circle", "square", "triangle", "diamond", "down", "cross", "plus", "star")
 MAX_SERIES = 8
 # One dash pattern per series, so lines stay apart without colour (grey print, colour-blind
-# readers): solid, long dash, dot, dash-dot, short dash, dash-dot-dot, very long dash,
+# readers): solid, long dash, dot, dash-dot, even dash, dash-dot-dot, very long dash,
 # sparse dot.
-DASHES = ("", "8 4", "2 3", "9 3 2 3", "4 3", "10 3 2 3 2 3", "14 4", "1 4")
+DASHES = ("", "10 4", "2 3", "9 3 2 3", "5 5", "12 3 2 3 2 3", "18 5", "1 5")
 
 
 def series_dash(series: int) -> str:
