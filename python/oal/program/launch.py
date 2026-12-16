@@ -13,9 +13,18 @@ exit (a crash, a signal, an out-of-memory kill, exit 1) is an infrastructure fai
 With ``--until-epoch`` (a contingency window only; the registered plan has no outer timeout)
 each attempt runs under coreutils ``timeout --signal=INT --kill-after=60`` until that time.
 
-Before the first attempt it appends a ``started`` line (name, tier, threads, time): a study
-counts as started from its launch, so a contingency recorded after an interruption never
-treats it as unstarted work (ruling G: never reclassify a started matrix). When the launch
+Before the first attempt it appends a ``started`` line (name, tier, threads, time, the
+launcher's pid and a launch id): a study counts as started from its launch, so a contingency
+recorded after an interruption never treats it as unstarted work (ruling G: never reclassify a
+started matrix). While it runs it keeps a heartbeat, ``launches/<launch id>.json`` beside the
+steps file, rewritten every ten seconds with the time, the attempts already finished and a
+sampled lower bound of the running attempt's CPU time; it is removed once the end line is
+written. ``reconcile`` (``python -m oal.program.launch reconcile --steps PATH``, which
+``run_all.sh`` runs before any launch) turns each ``started`` line that no end line closes,
+and whose launcher is no longer running, into a ``crashed`` line: a crashed attempt whose wall
+time runs from its start to the last heartbeat (unknown without one) and whose CPU time is
+unknown (a sampled lower bound is kept apart); it counts as a restart, since the next launch
+restarts the study. When the launch
 ends it appends one JSON line to ``--steps``, measured on this machine: every attempt's exit,
 classification, wall time, CPU time (user + system of the command and every descendant it
 waited for, from ``wait4``), peak resident memory of the largest single process (``wait4``)
@@ -33,13 +42,16 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
 SCHEMA = "oal.program.step/2"
 REFUSED, BLOCKED, INTERRUPTED = 2, 3, 130
 SAMPLE_S = 0.5
+HEARTBEAT_S = 10.0
+CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
 
 def classify(code: int, *, windowed: bool, window_over: bool) -> str:
@@ -74,12 +86,21 @@ def _children() -> dict[int, list[int]]:
 
 def tree_sample(root: int) -> tuple[float, int, int]:
     """Resident MiB, threads and processes of ``root`` and its descendants, now."""
+    rss, threads, procs, _ = tree_sample_cpu(root)
+    return rss, threads, procs
+
+
+def tree_sample_cpu(root: int) -> tuple[float, int, int, float]:
+    """``tree_sample`` and the CPU seconds of the tree so far: user and system time of every
+    live process plus what each has reaped of its children. A lower bound: a process that
+    ended without a live ancestor reaping it is missing."""
     kids = _children()
-    todo, rss_kib, threads, procs = [root], 0, 0, 0
+    todo, rss_kib, threads, procs, ticks = [root], 0, 0, 0, 0
     while todo:
         pid = todo.pop()
         try:
             status = Path(f"/proc/{pid}/status").read_text()
+            stat = Path(f"/proc/{pid}/stat").read_text()
         except OSError:
             continue
         procs += 1
@@ -88,12 +109,31 @@ def tree_sample(root: int) -> tuple[float, int, int]:
                 rss_kib += int(line.split()[1])
             elif line.startswith("Threads:"):
                 threads += int(line.split()[1])
+        f = stat.rsplit(")", 1)[1].split()
+        ticks += sum(int(x) for x in f[11:15])  # utime, stime, cutime, cstime
         todo.extend(kids.get(pid, []))
-    return rss_kib / 1024, threads, procs
+    return rss_kib / 1024, threads, procs, ticks / CLK_TCK
 
 
-def attempt(cmd: Sequence[str], until: float | None, kill_after: int) -> dict:
-    """Run once; measure. ``exit`` is the command's status (negative for a signal)."""
+def _write_atomic(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc))
+    tmp.replace(path)
+
+
+def heartbeat_path(steps: Path, launch_id: str) -> Path:
+    return steps.parent / "launches" / f"{launch_id}.json"
+
+
+def attempt(
+    cmd: Sequence[str],
+    until: float | None,
+    kill_after: int,
+    beat: Callable[[dict], None] | None = None,
+) -> dict:
+    """Run once; measure. ``exit`` is the command's status (negative for a signal). ``beat``
+    receives the running attempt's measurements every ``HEARTBEAT_S`` seconds."""
     full = list(cmd)
     windowed = until is not None
     if windowed:
@@ -114,18 +154,31 @@ def attempt(cmd: Sequence[str], until: float | None, kill_after: int) -> dict:
     status = None
     ru = None
     interrupted = False
+    last_beat = 0.0
     while status is None:
         try:
             pid, st, usage = os.wait4(p.pid, os.WNOHANG)
             if pid:
                 status, ru = st, usage
                 break
-            rss, th, pr = tree_sample(p.pid)
+            now = time.time()
+            due = beat is not None and now - last_beat >= HEARTBEAT_S
+            rss, th, pr, cpu = tree_sample_cpu(p.pid) if due else (*tree_sample(p.pid), None)
             peak_rss, peak_threads, peak_procs = (
                 max(peak_rss, rss),
                 max(peak_threads, th),
                 max(peak_procs, pr),
             )
+            if due and beat is not None:
+                last_beat = now
+                beat(
+                    {
+                        "attempt_started_epoch": t0,
+                        "cpu_s_sampled_lower_bound": None if cpu is None else round(cpu, 3),
+                        "peak_rss_mib_tree_sampled": round(peak_rss, 1),
+                        "peak_threads_sampled": peak_threads,
+                    }
+                )
             time.sleep(SAMPLE_S)
         except KeyboardInterrupt:
             interrupted = True  # the operator's interrupt reached the child's group too
@@ -201,26 +254,43 @@ def launch(
     ``thread_total`` is the plan's sum of the study's configured pools (ruling G's ceiling read
     literally); the sampled peak of the process tree is recorded beside it, separately."""
     t_launch = time.time()
+    launch_id = uuid.uuid4().hex
     steps.parent.mkdir(parents=True, exist_ok=True)
+    start_row = {
+        "name": name,
+        "exit": None,
+        "status": "started",
+        "schema": SCHEMA,
+        "tier": tier,
+        "threads": threads,
+        "thread_total": thread_total,
+        "pid": os.getpid(),
+        "launch_id": launch_id,
+        "started_epoch": round(t_launch, 3),
+        "started_utc": _utc(t_launch),
+        "evidence": "measured",
+    }
     with steps.open("a") as fh:
-        fh.write(
-            json.dumps(
-                {
-                    "name": name,
-                    "exit": None,
-                    "status": "started",
-                    "schema": SCHEMA,
-                    "tier": tier,
-                    "threads": threads,
-                    "started_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    "evidence": "measured",
-                }
-            )
-            + "\n"
+        fh.write(json.dumps(start_row) + "\n")
+    attempts: list[dict] = []
+    alive = heartbeat_path(steps, launch_id)
+
+    def beat(running: dict | None = None) -> None:
+        now = time.time()
+        _write_atomic(
+            alive,
+            {
+                **{k: start_row[k] for k in ("name", "pid", "launch_id", "started_epoch")},
+                "alive_epoch": round(now, 3),
+                "alive_utc": _utc(now),
+                "attempts_done": attempts,
+                "running": running,
+            },
         )
-    attempts = []
+
     while True:
-        a = attempt(cmd, until, kill_after)
+        beat()
+        a = attempt(cmd, until, kill_after, beat)
         attempts.append(a)
         if a["classification"] != "infrastructure failure" or len(attempts) > retries:
             break
@@ -253,6 +323,8 @@ def launch(
         "restarts": len(attempts) - 1,
         "failures": [x["classification"] for x in attempts if x["exit"] != 0],
         "window_end_epoch": until,
+        "pid": start_row["pid"],
+        "launch_id": launch_id,
         "evidence": "measured",
     }
     peak = row["peak_threads_sampled"]
@@ -275,11 +347,176 @@ def launch(
     steps.parent.mkdir(parents=True, exist_ok=True)
     with steps.open("a") as fh:
         fh.write(json.dumps(row) + "\n")
+    alive.unlink(missing_ok=True)
     return row
+
+
+def _utc(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _read_rows(steps: Path) -> list[dict]:
+    out = []
+    try:
+        lines = steps.read_text().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # a line cut short by the crash itself
+        if isinstance(r, dict):
+            out.append(r)
+    return out
+
+
+def _launcher_running(pid: object) -> bool:
+    """Whether ``pid`` is a live launcher process (this module), so its start is not closed."""
+    if not isinstance(pid, int):
+        return False
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"oal.program.launch" in cmd
+
+
+def unmatched_starts(rows: Sequence[Mapping]) -> list[Mapping]:
+    """``started`` lines that no later line of the same launch closes: by launch id when the
+    start has one, else (older records) the latest open start of the same step name."""
+    ids = {r.get("launch_id") for r in rows if r.get("status") != "started"}
+    open_: dict[str, list[Mapping]] = {}
+    out = []
+    for r in rows:
+        if r.get("status") == "started":
+            if r.get("launch_id"):
+                if r["launch_id"] not in ids:
+                    out.append(r)
+            else:
+                open_.setdefault(str(r.get("name")), []).append(r)
+        elif not r.get("launch_id"):
+            starts = open_.get(str(r.get("name"))) or []
+            if starts:
+                starts.pop()
+    return out + [s for starts in open_.values() for s in starts]
+
+
+def crashed_row(start: Mapping, beat: Mapping | None, now: float) -> dict:
+    """The record of a launch that ended with no end line: a crashed attempt, with the wall
+    time from its start to its last heartbeat (unknown without one) and its CPU time unknown;
+    the attempts its heartbeat says had finished before it are kept with their measurements."""
+    done = list((beat or {}).get("attempts_done") or [])
+    running = (beat or {}).get("running") or {}
+    alive = (beat or {}).get("alive_epoch")
+    a_start = running.get("attempt_started_epoch")
+    if a_start is None and alive is not None and start.get("started_epoch") is not None:
+        # Between attempts: the next one had not started; count from the launch's start.
+        a_start = float(start["started_epoch"]) + sum(float(x.get("wall_s") or 0) for x in done)
+    crash_wall = (
+        round(max(0.0, float(alive) - float(a_start)), 3)
+        if alive is not None and a_start is not None
+        else None
+    )
+    crashed = {
+        "exit": None,
+        "classification": "crashed",
+        "wall_s": crash_wall,
+        "cpu_s": None,
+        "cpu_s_sampled_lower_bound": running.get("cpu_s_sampled_lower_bound"),
+        "peak_rss_mib_tree_sampled": running.get("peak_rss_mib_tree_sampled"),
+        "peak_threads_sampled": running.get("peak_threads_sampled"),
+        "started_utc": _utc(float(a_start)) if a_start is not None else start.get("started_utc"),
+    }
+    attempts = [*done, crashed]
+    walls = [x.get("wall_s") for x in attempts]
+    ran = [x for x in done if "peak_rss_mib_process" in x]
+    peaks = [x.get("peak_threads_sampled") for x in attempts if x.get("peak_threads_sampled")]
+    return {
+        "name": start.get("name"),
+        "exit": None,
+        "wall_s": round(sum(walls), 3) if all(isinstance(w, (int, float)) for w in walls) else None,
+        "threads": start.get("threads"),
+        "status": "crashed",
+        "reason": (
+            "the launch ended with no end record (power loss, a kill or an out-of-memory kill of "
+            "the whole run); wall time to its last heartbeat"
+            + (f" at {beat.get('alive_utc')}" if beat and beat.get("alive_utc") else ": none")
+            + ", CPU time of the crashed attempt unknown"
+        ),
+        "schema": SCHEMA,
+        "tier": start.get("tier"),
+        "classification": "crashed",
+        # Only what was recorded: the finished attempts' CPU; the crashed attempt's is unknown.
+        "cpu_s": None,
+        "cpu_s_recorded_attempts": round(sum(float(x.get("cpu_s") or 0) for x in done), 3),
+        "cpu_s_sampled_lower_bound": crashed["cpu_s_sampled_lower_bound"],
+        "peak_rss_mib_process": max((x["peak_rss_mib_process"] for x in ran), default=None),
+        "peak_rss_mib_tree_sampled": max(
+            (
+                x["peak_rss_mib_tree_sampled"]
+                for x in attempts
+                if x.get("peak_rss_mib_tree_sampled") is not None
+            ),
+            default=None,
+        ),
+        "peak_threads_sampled": max(peaks, default=None),
+        "thread_total": start.get("thread_total"),
+        "attempts": attempts,
+        # Each attempt is restarted: the retries within the launch and, for the crashed one,
+        # the next launch of the study.
+        "restarts": len(attempts),
+        "failures": [x.get("classification") for x in attempts if x.get("exit") != 0],
+        "pid": start.get("pid"),
+        "launch_id": start.get("launch_id"),
+        "started_utc": start.get("started_utc"),
+        "last_alive_utc": (beat or {}).get("alive_utc"),
+        "wall_source": "heartbeat" if alive is not None else "none recorded",
+        "reconciled_utc": _utc(now),
+        "evidence": "measured",
+    }
+
+
+def reconcile(steps: Path) -> list[dict]:
+    """Append a ``crashed`` line for every unmatched start whose launcher is gone; returns
+    them. Run before any new launch, so a crashed attempt is recorded and counted."""
+    rows = _read_rows(steps)
+    out = []
+    now = time.time()
+    for start in unmatched_starts(rows):
+        if _launcher_running(start.get("pid")):
+            continue
+        beat = None
+        if start.get("launch_id"):
+            path = heartbeat_path(steps, str(start["launch_id"]))
+            try:
+                beat = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError):
+                beat = None
+        out.append(crashed_row(start, beat, now))
+    if out:
+        with steps.open("a") as fh:
+            for r in out:
+                fh.write(json.dumps(r) + "\n")
+        for r in out:
+            if r.get("launch_id"):
+                heartbeat_path(steps, str(r["launch_id"])).unlink(missing_ok=True)
+    return out
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["reconcile"]:
+        ap = argparse.ArgumentParser(description="record crashed launches")
+        ap.add_argument("--steps", type=Path, required=True)
+        args = ap.parse_args(argv[1:])
+        for r in reconcile(args.steps):
+            print(
+                f"-- {r['name']}: launch {r.get('launch_id') or '?'} (pid {r.get('pid')}) ended "
+                "with no end record; recorded as a crashed attempt",
+                file=sys.stderr,
+            )
+        return 0
     if "--" not in argv:
         print("usage: python -m oal.program.launch [options] -- COMMAND ...", file=sys.stderr)
         return 2

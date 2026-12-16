@@ -40,6 +40,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from html import escape, unescape
 from pathlib import Path
 
@@ -4599,8 +4600,10 @@ def _is_start(r: Mapping) -> bool:
 
 
 def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
-    """Launches that did not end normally: a row with status ``crashed``, and a start row that
-    no later row of the same step closes (matched by pid when both record one)."""
+    """Launches that did not end normally: a row with status ``crashed`` (``python -m
+    oal.program.launch reconcile`` writes one for every start that a killed run left open), and a
+    start row that no later row of the same step closes (matched by launch id, else by pid,
+    when both record one)."""
     out: list[dict] = []
     open_: dict[str, list[Mapping]] = {}
     for r in rows:
@@ -4611,7 +4614,9 @@ def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
         starts = open_.get(name) or []
         start: Mapping = {}
         if starts:
-            same = [s for s in starts if r.get("pid") is not None and s.get("pid") == r.get("pid")]
+            same = [
+                s for s in starts if r.get("launch_id") and s.get("launch_id") == r.get("launch_id")
+            ] or [s for s in starts if r.get("pid") is not None and s.get("pid") == r.get("pid")]
             start = same[-1] if same else starts[-1]
             starts.remove(start)
         if str(r.get("status", "")).lower() == "crashed":
@@ -4626,9 +4631,16 @@ def _interrupted_html(rows: Sequence[Mapping], mode: str) -> str:
     for r in rows:
         when = r.get("started_utc") or r.get("utc") or r.get("created_utc") or "?"
         pid = f", pid {r['pid']}" if r.get("pid") is not None else ""
+        lb = r.get("cpu_s_sampled_lower_bound")
         cost = [
             f"{r['wall_s']:,.1f} s wall" if isinstance(r.get("wall_s"), (int, float)) else "",
             f"{r['cpu_s']:,.1f} s CPU" if isinstance(r.get("cpu_s"), (int, float)) else "",
+            (
+                "CPU time unknown"
+                + (f" (at least {lb:,.1f} s, sampled)" if isinstance(lb, (int, float)) else "")
+            )
+            if r["interruption"] == "crashed" and not isinstance(r.get("cpu_s"), (int, float))
+            else "",
         ]
         cost_s = "; ".join(c for c in cost if c)
         if r["interruption"] == "crashed":
@@ -4708,6 +4720,33 @@ def c_stage_origins(a: Mapping) -> list[list[str]]:
     return out
 
 
+def e_unended_invocations(runs: Path, mode: str) -> list[str]:
+    """``oal-mission`` invocations of E's run that recorded a start and never an end (killed),
+    one sentence each, from ``e/<mode>/invocations.jsonl``."""
+    path = runs / "e" / mode / "invocations.jsonl"
+    if not path.exists():
+        return []
+    rows = read_rows(path)
+    ended = {r.get("invocation") for r in rows if r.get("event") == "end"}
+    out = []
+    for r in rows:
+        if r.get("event") != "start" or r.get("invocation") in ended:
+            continue
+        t = r.get("started_unix_s")
+        when = (
+            datetime.fromtimestamp(float(t), UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if isinstance(t, (int, float))
+            else "?"
+        )
+        out.append(
+            f"E's {'held-out' if mode == 'eval' else 'development'} run: the oal-mission "
+            f"invocation started {when} (pid {r.get('pid', '?')}) to run "
+            f"{r.get('arms_to_run', '?')} arms, with {r.get('arms_done', '?')} already done, "
+            "recorded no end: it was killed, and its cost is in no record"
+        )
+    return out
+
+
 def unlogged_resumes(runs: Path) -> list[str]:
     """Resume evidence the step log does not explain: a C analysis that reused models or stages
     from an earlier invocation while no interrupted C launch is logged for that run. One sentence
@@ -4746,6 +4785,17 @@ def unlogged_resumes(runs: Path) -> list[str]:
             f"No interrupted launch is logged, but C's {run} run resumed work from an earlier "
             f"unlogged launch ({what})"
         )
+    for mode in SPLITS:
+        logged = [
+            r
+            for r in interrupted_launches(launch_records(runs, mode))
+            if str(r.get("name", "")).split("@")[0] == "e"
+        ]
+        if not logged:
+            out += [
+                "No interrupted launch is logged, but " + x
+                for x in e_unended_invocations(runs, mode)
+            ]
     return out
 
 
@@ -4866,7 +4916,14 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                     f"{step.get('wall_s', 0):,.1f} s wall",
                     _ev("measured" if mode == "eval" else "development"),
                     "; ".join(
-                        [f"exit {step.get('exit')}, {_threads_text(step, ceiling)}"]
+                        [
+                            (
+                                "no exit recorded (crashed)"
+                                if step.get("status") == "crashed"
+                                else f"exit {step.get('exit')}"
+                            )
+                            + f", {_threads_text(step, ceiling)}"
+                        ]
                         + [x for x in extra if x]
                     ),
                 ]
@@ -4913,8 +4970,13 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             "before launches logged their start cannot show a launch that was killed outright.)"
             "</p>"
         )
-    for note in unlogged_resumes(runs):
+    notes = unlogged_resumes(runs)
+    for note in notes:
         parts.append(f"<p><strong>{escape(note, quote=False)}.</strong></p>")
+    for mode in SPLITS:
+        for note in e_unended_invocations(runs, mode):
+            if not any(note in n for n in notes):
+                parts.append(f"<p>{escape(note, quote=False)}.</p>")
     for split in SPLITS:
         a = _json(runs / "c" / split / "analysis.json") or {}
         origin = c_stage_origins(a)

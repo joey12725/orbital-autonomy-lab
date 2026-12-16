@@ -528,3 +528,30 @@ def test_a_prebuilt_oal_mission_of_another_build_never_locks_this_trees_mask(tmp
 
     runner = (Path(__file__).resolve().parents[2] / "experiments/program/run_e.sh").read_text()
     assert '--lock-mask --binary "$tree_mission"' in runner
+
+
+def test_the_analysis_does_not_depend_on_the_order_arms_finished(tmp_path):
+    """x3r-reh-e-order: the same rows written in another order (the order workers finished, or a
+    crash and a resume) give the same analysis, every simulated number to the last bit; only the
+    file hash and the measured analysis time can differ, and oal-mission writes the final files
+    in canonical (seed, arm) order, so on a real run the hash matches too."""
+    rng = np.random.default_rng(7)
+    rows = _parents(DEV, {"E1-nominal-1.25": 0.2})
+    for r in rows:
+        r["split_share"] = float(rng.uniform(0.3, 0.9))
+        r["mission"]["reserve_time"]["island_cut_s"] = float(rng.uniform(0, 1)) / 3
+        r["mission"]["throttle_time"]["fleet_incident_s"] = float(rng.uniform(0, 1)) / 7
+        r["mission"]["energy_residual_max"] = float(rng.uniform(0, 1e-3))
+    order = list(range(len(rows)))
+    shuffled = [rows[i] for i in rng.permutation(order)]
+    a = em.analyse(_dir_with(tmp_path / "sorted", em.canonical(rows)), resamples=500)
+    b = em.analyse(_dir_with(tmp_path / "shuffled", shuffled), resamples=500)
+    for x in (a, b):
+        x.pop("rows_sha256")
+        x["cost"].pop("analysis_wall_s")
+    assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _dir_with(d, rows):
+    _write(d, rows, _run("dev", DEV))
+    return d

@@ -514,9 +514,9 @@ def thermal_explanation(rows: Sequence[Mapping]) -> tuple[bool, str]:
             x = x.get(k) if isinstance(x, Mapping) else None
         return float(x) if isinstance(x, (int, float)) else 0.0
 
-    throttle = sum(get(r, DIAGNOSTICS["thermal_throttle_s_island_run"]) for r in tight)
-    throttle += sum(get(r, DIAGNOSTICS["throttle_time_island_cut_s"]) for r in tight)
-    trips = sum(get(r, DIAGNOSTICS["thermal_trips"]) for r in tight)
+    throttle = math.fsum(get(r, DIAGNOSTICS["thermal_throttle_s_island_run"]) for r in tight)
+    throttle += math.fsum(get(r, DIAGNOSTICS["throttle_time_island_cut_s"]) for r in tight)
+    trips = math.fsum(get(r, DIAGNOSTICS["thermal_trips"]) for r in tight)
     if throttle > 0 or trips > 0:
         return True, (
             f"thermal explanation supported: {throttle:.0f} s of thermal throttling and "
@@ -536,7 +536,8 @@ def mean_by_arm(rows: Iterable[Mapping], path: Sequence[str]) -> dict[str, float
             v = v.get(p) if isinstance(v, Mapping) else None
         if isinstance(v, int | float) and not isinstance(v, bool):
             acc.setdefault(str(r["arm"]), []).append(float(v))
-    return {a: float(np.mean(v)) for a, v in acc.items()}
+    # An exactly rounded mean (math.fsum): independent of the order of the rows.
+    return {a: math.fsum(v) / len(v) for a, v in sorted(acc.items())}
 
 
 DIAGNOSTICS = {
@@ -660,11 +661,11 @@ def cost(timing: Sequence[Mapping], batches: Sequence[Mapping], arms: Sequence[s
     per_arm: dict[str, dict] = {}
     for a in sorted({str(x["arm"]) for x in timing}):
         t = [x for x in timing if x["arm"] == a]
-        cpu = [x["thread_cpu_s"] for x in t if x.get("thread_cpu_s") is not None]
+        cpu = [float(x["thread_cpu_s"]) for x in t if x.get("thread_cpu_s") is not None]
         solo = [x["solo_peak_rss_mib"] for x in t if x.get("solo_peak_rss_mib") is not None]
         per_arm[a] = {
             "runs": len(t),
-            "cpu_s_mean": float(np.mean(cpu)) if cpu else None,
+            "cpu_s_mean": math.fsum(cpu) / len(cpu) if cpu else None,
             "cpu_s_max": float(np.max(cpu)) if cpu else None,
             "solo_peak_rss_mib_max": float(np.max(solo)) if solo else None,
         }
@@ -941,8 +942,15 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
     )
 
 
+def canonical(items: Iterable[Mapping]) -> list:
+    """Rows (or trajectories, timing lines) in canonical (seed, arm) order, stable: every
+    aggregate of the analysis is computed in this order, whatever order the arms finished in,
+    so a resumed run and an uninterrupted one give the same numbers to the last bit."""
+    return sorted(items, key=lambda r: (int(r["seed"]), str(r["arm"])))
+
+
 def _load(directory: Path) -> tuple[dict, list[dict]]:
-    rows = read_jsonl(directory / "rows.jsonl")
+    rows = canonical(read_jsonl(directory / "rows.jsonl"))
     if not rows:
         raise MissionInputError(f"{directory}: no rows.jsonl")
     run_path = directory / "run.json"

@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -1087,3 +1089,125 @@ def test_prepare_writes_the_freeze_gates_and_plan_and_starts_no_study(tmp_path):
     # A contingency is the run's, never a preparation's.
     r = _run_all(root, runs, "eval", "--prepare", "--budget-minutes", "9", "--constraint", "x")
     assert r.returncode == 2
+
+
+# ----------------------------------------------------------------------------- crashed launches
+
+
+def _all_rows(path: Path) -> list[dict]:
+    return [json.loads(x) for x in path.read_text().splitlines()]
+
+
+def test_a_launch_records_its_launcher_and_keeps_a_heartbeat_until_its_end(tmp_path):
+    steps = tmp_path / "steps.jsonl"
+    seen = tmp_path / "seen"
+    # The command copies the heartbeat directory while it runs: the launch's own heartbeat.
+    cmd = ["sh", "-c", f"sleep 0.3; cp -r {tmp_path / 'launches'} {seen}"]
+    row = ln.launch(cmd, steps=steps, name="e", threads=1, tier="full", thread_total=1)
+    start, end = _all_rows(steps)
+    assert start["status"] == "started" and start["pid"] == os.getpid()
+    assert start["launch_id"] == end["launch_id"] == row["launch_id"] and end["pid"] == os.getpid()
+    beat = json.loads((seen / f"{start['launch_id']}.json").read_text())
+    assert beat["name"] == "e" and beat["alive_epoch"] >= start["started_epoch"]
+    # Gone once the end is written; nothing to reconcile.
+    assert not (tmp_path / "launches" / f"{start['launch_id']}.json").exists()
+    assert ln.reconcile(steps) == [] and len(_all_rows(steps)) == 2
+
+
+def test_an_unmatched_start_becomes_a_crashed_attempt_that_counts_as_a_restart(tmp_path):
+    """x3r-reh-crash-invisible: a whole run killed during a launch leaves a start and no end.
+    The next run_all records it as a crashed attempt: wall time from its start to the last
+    heartbeat, CPU time unknown (a sampled lower bound kept apart), one restart; the report
+    lists it with that cost."""
+    from oal.program import report as rp
+
+    steps = tmp_path / "steps.jsonl"
+    dead = subprocess.Popen(["true"])
+    dead.wait()  # a pid that is no launcher now
+    t0 = 1_800_000_000.0
+    start = {
+        "name": "e",
+        "exit": None,
+        "status": "started",
+        "tier": "64x12",
+        "threads": 8,
+        "thread_total": 8,
+        "pid": dead.pid,
+        "launch_id": "abc",
+        "started_epoch": t0,
+        "started_utc": "2027-01-15T08:00:00Z",
+    }
+    done = {"exit": 1, "classification": "infrastructure failure", "wall_s": 10.0, "cpu_s": 7.5}
+    steps.write_text(json.dumps(start) + "\n")
+    beat = {
+        "name": "e",
+        "launch_id": "abc",
+        "alive_epoch": t0 + 135.0,
+        "alive_utc": "2027-01-15T08:02:15Z",
+        "attempts_done": [done],
+        "running": {"attempt_started_epoch": t0 + 10.0, "cpu_s_sampled_lower_bound": 400.0},
+    }
+    ln._write_atomic(ln.heartbeat_path(steps, "abc"), beat)
+    # A start whose launcher still runs is not closed.
+    live = {**start, "launch_id": "live", "pid": os.getpid(), "name": "c"}
+    with steps.open("a") as fh:
+        fh.write(json.dumps(live) + "\n")
+    with mock.patch.object(ln, "_launcher_running", lambda pid: pid == os.getpid()):
+        (crash,) = ln.reconcile(steps)
+    assert crash["status"] == "crashed" and crash["launch_id"] == "abc"
+    assert crash["attempts"][0] == done
+    assert crash["attempts"][1]["wall_s"] == 125.0 and crash["attempts"][1]["cpu_s"] is None
+    assert crash["wall_s"] == 135.0 and crash["cpu_s"] is None
+    assert crash["cpu_s_recorded_attempts"] == 7.5 and crash["cpu_s_sampled_lower_bound"] == 400.0
+    assert crash["restarts"] == 2 and crash["failures"] == ["infrastructure failure", "crashed"]
+    assert not ln.heartbeat_path(steps, "abc").exists()
+    # Reconciling again records nothing more; the live launch stays open.
+    with mock.patch.object(ln, "_launcher_running", lambda pid: pid == os.getpid()):
+        assert ln.reconcile(steps) == []
+    # Without a heartbeat the wall time is unknown, never guessed.
+    steps2 = tmp_path / "two" / "steps.jsonl"
+    steps2.parent.mkdir()
+    steps2.write_text(json.dumps({**start, "launch_id": "nobeat"}) + "\n")
+    (crash2,) = ln.reconcile(steps2)
+    assert crash2["wall_s"] is None and crash2["wall_source"] == "none recorded"
+    # The report lists the crashed launch with what was measured.
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    (runs / "steps.jsonl").write_text(steps.read_text())
+    gone = rp.interrupted_launches(rp.read_rows(runs / "steps.jsonl"))
+    assert [(r["name"], r["interruption"]) for r in gone] == [
+        ("e", "crashed"),
+        ("c", "no end recorded"),
+    ]
+    html, _ = rp.build_report(runs)
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+    assert "Interrupted launches 2, listed under Engineering measurements" in text
+    assert "held-out step e , started 2027-01-15T08:00:00Z, pid" in text
+    assert "measured before it ended: 135.0 s wall; CPU time unknown (at least 400.0 s" in text
+
+
+def test_run_all_records_a_launch_killed_with_its_run_and_counts_the_restart(tmp_path):
+    """The launcher of E dies with no end line (as when the whole run is killed); the next
+    run_all records the crashed attempt before launching anything, reruns E, and the timings
+    count two attempts and the restart."""
+    marker = tmp_path / "killed-once"
+    # E's stand-in kills its own launcher (its parent, by exact pid) the first time only.
+    body = {"e": f'[ -e "{marker}" ] || {{ touch "{marker}"; kill -9 $PPID; sleep 1; }}'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    rows = _all_rows(runs / "program/steps-dev.jsonl")
+    assert [x["status"] for x in rows if x["name"].startswith("e")] == ["started"]
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "recorded as a crashed attempt" in r.stderr
+    rows = _all_rows(runs / "program/steps-dev.jsonl")
+    e = [x for x in rows if x["name"].startswith("e")]
+    assert [x["status"] for x in e] == ["started", "crashed", "started", "done"]
+    assert e[0]["launch_id"] == e[1]["launch_id"] != e[2]["launch_id"] == e[3]["launch_id"]
+    t = json.loads((runs / "program/timings-dev.json").read_text())["per_study"]["e"]
+    assert t["attempts"] == 2 and t["restarts"] == 1 and t["crashed_launches"] == 1
+    assert t["restarts_across_launches"] == 1 and t["cpu_s_complete"] is False
+    report = (runs / "program/report.html").read_text()
+    assert "crashed: the launch ended with no end record" in report

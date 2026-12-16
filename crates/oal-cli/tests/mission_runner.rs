@@ -52,11 +52,38 @@ fn rows_do_not_depend_on_the_worker_count_and_a_rerun_resumes() {
     let (ra, rb) = (rows(&a), rows(&b));
     assert_eq!(ra.len(), 24, "two parents x twelve arms");
     assert_eq!(ra, rb);
+    // The files themselves, not only their rows as sets: canonical (seed, arm) order, so the
+    // bytes and their hash do not depend on the worker count or the order arms finished.
+    for name in ["rows.jsonl", "trajectories.jsonl"] {
+        let (ta, tb) = (
+            std::fs::read(a.join(name)).unwrap(),
+            std::fs::read(b.join(name)).unwrap(),
+        );
+        assert_eq!(ta, tb, "{name} differs between one and three workers");
+    }
+    for name in ["rows.jsonl", "trajectories.jsonl", "timing.jsonl"] {
+        let k = file_keys(&a.join(name));
+        let mut sorted = k.clone();
+        sorted.sort();
+        assert_eq!(k, sorted, "{name} is not in (seed, arm) order");
+    }
+    // Each invocation records its start, then its end under the same id.
+    let inv = lines_of(&a.join("invocations.jsonl"));
+    assert_eq!(inv.len(), 2);
+    assert_eq!(inv[0]["event"], "start");
+    assert_eq!(inv[0]["arms_to_run"], 24);
+    assert_eq!(inv[1]["event"], "end");
+    assert_eq!(inv[0]["invocation"], inv[1]["invocation"]);
     assert!(ra.iter().all(|r| r["evidence"] == "simulated"));
     assert!(ra.iter().all(|r| r["study_status"] == "development"));
     // Resume: nothing left to run, nothing appended.
     run(&a, 2);
     assert_eq!(rows(&a), ra);
+    let inv = lines_of(&a.join("invocations.jsonl"));
+    assert_eq!(inv.len(), 4);
+    assert_eq!(inv[2]["event"], "start");
+    assert_eq!(inv[2]["arms_to_run"], 0);
+    assert_eq!(inv[2]["arms_done"], 24);
     let _ = std::fs::remove_dir_all(&a);
     let _ = std::fs::remove_dir_all(&b);
 }
@@ -137,9 +164,13 @@ fn every_row_carries_the_run_fingerprint_and_a_resume_refuses_another_run() {
         assert!(r["scenario_digest"].as_str().is_some());
         assert_eq!(r["placement"], fp["placement"]);
     }
-    // The first arm ran alone and its own peak memory was measured.
-    let timing = std::fs::read_to_string(out.join("timing.jsonl")).unwrap();
-    let first: Value = serde_json::from_str(timing.lines().next().unwrap()).unwrap();
+    // The first arm (the heavier, battery factor 1.00) ran alone and its own peak memory was
+    // measured (the files are in (seed, arm) order, so it is found by its arm).
+    let timing = lines_of(&out.join("timing.jsonl"));
+    let first = timing
+        .iter()
+        .find(|t| t["arm"] == "E2-nominal-1.00")
+        .unwrap();
     assert!(first["solo_peak_rss_mib"].as_f64().is_some());
     // Another selection in the same directory is refused.
     let o = run_with(&out, &["--arms", "E2-nominal-1.00"]);
@@ -242,6 +273,19 @@ fn lines_of(path: &Path) -> Vec<Value> {
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The (seed, arm) of every line of a file, in file order.
+fn file_keys(path: &Path) -> Vec<(u64, String)> {
+    lines_of(path)
+        .iter()
+        .map(|r| {
+            (
+                r["seed"].as_u64().unwrap(),
+                r["arm"].as_str().unwrap().to_string(),
+            )
+        })
         .collect()
 }
 

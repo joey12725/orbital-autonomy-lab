@@ -91,8 +91,19 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     assert len(json.loads((runs / "freeze.json").read_text())["resumes"]) == 1
     (root / "experiments/program/seeds.toml").write_text("changed\n")
     _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "change")
-    with pytest.raises(fz.FreezeError, match="never resumed against a different build"):
+    with pytest.raises(fz.FreezeError, match="never resumed against a different build") as e:
         fz.write_freeze(runs, fz.build_record("eval", root=root))
+    # x3r-reh-dev-dirs-after-commit: the refusal names the remedy. No held-out directory is
+    # bound to the old freeze, so its freeze, gates and plan are moved aside together ...
+    assert "No held-out run directory is bound to it" in str(e.value)
+    assert "freeze.json, gates.json and plan.json together aside" in str(e.value)
+    # ... but once one is bound, that freeze is final.
+    bound = runs / "a" / "eval"
+    bound.mkdir(parents=True)
+    (bound / fz.BINDING).write_text(json.dumps({"fingerprint": rec["fingerprint"]}))
+    with pytest.raises(fz.FreezeError, match=r"bound to it \(a/eval\): that freeze is final"):
+        fz.write_freeze(runs, fz.build_record("eval", root=root))
+    assert json.loads((runs / "freeze.json").read_text())["fingerprint"] == rec["fingerprint"]
 
 
 def test_freeze_refuses_a_native_schema_that_differs_from_the_layout(tmp_path, monkeypatch):

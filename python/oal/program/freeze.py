@@ -493,7 +493,7 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
                 raise FreezeError(
                     f"{path} was frozen with fingerprint {old.get('fingerprint', '?')[:16]}; "
                     f"this build differs ({', '.join(changed) or 'inputs'}). A held-out run is "
-                    "never resumed against a different build."
+                    "never resumed against a different build. " + _stale_freeze_remedy(runs, old)
                 )
         else:
             old.setdefault("resumes", []).append(_invocation(record, machine=True))
@@ -511,6 +511,29 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
 
 BINDING = "freeze-binding.json"
 BINDING_SCHEMA = "oal.program.freeze.binding/1"
+
+
+def _stale_freeze_remedy(runs: Path, old: dict) -> str:
+    """What the operator does about an evaluation freeze of another build: nothing when a
+    held-out run directory is bound to it (that freeze is final); otherwise it bound no
+    held-out row, and its freeze, gates and plan records are moved aside together."""
+    fp = old.get("fingerprint")
+    bound = sorted(
+        str(p.parent.relative_to(runs))
+        for p in runs.glob(f"*/eval/{BINDING}")
+        if (binding(p.parent) or {}).get("fingerprint") == fp
+    )
+    if bound:
+        return (
+            f"Held-out run directories are bound to it ({', '.join(bound)}): that freeze is "
+            "final, and this build cannot run them."
+        )
+    stamp = str(old.get("created_utc", "old")).replace(":", "")
+    return (
+        "No held-out run directory is bound to it, so it froze no held-out row: move "
+        f"{runs}/freeze.json, gates.json and plan.json together aside (for example to "
+        f"{runs}/attic/{stamp}/) and rerun; never once a held-out row exists."
+    )
 
 
 def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path, str]:

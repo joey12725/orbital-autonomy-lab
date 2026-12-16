@@ -151,6 +151,10 @@ if [[ $DRY == 1 ]]; then
         "then the report)" >&2
     exit 0
 fi
+# A launch that started and never wrote its end (the whole run was killed: power loss, an
+# out-of-memory kill of its cgroup, an operator's kill) is recorded now, before any new launch,
+# as a crashed attempt that counts as a restart (python -m oal.program.launch reconcile).
+program_py -m oal.program.launch reconcile --steps "$STEPS"
 # The build: eval always builds from the clean tree (a given OAL_BIN must be byte-identical);
 # development keeps a given OAL_BIN. The native module is always this tree's private build
 # (program_native), so the freeze record, the gates and every study load the same oal_engine.
@@ -363,6 +367,7 @@ for s in steps:
     p = per.setdefault(name, {})
     for k, v in {"launches": 0, "attempts": 0, "restarts": 0, "failures": [], "wall_s": 0.0,
                  "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None, "peak_threads_sampled": None,
+                 "crashed_launches": 0, "cpu_s_complete": True, "wall_s_complete": True,
                  "last_status": None}.items():
         p.setdefault(k, v)
     p["launches"] += 1
@@ -371,13 +376,23 @@ for s in steps:
     p["failures"] += list(s.get("failures") or [])
     p["wall_s"] += float(s.get("wall_s") or 0)
     p["cpu_s"] += float(s.get("cpu_s") or 0)
+    # A crashed launch (python -m oal.program.launch reconcile): wall time to its last
+    # heartbeat, CPU time unknown, so the sums are lower bounds.
+    if s.get("status") == "crashed":
+        p["crashed_launches"] += 1
+        p["cpu_s"] += float(s.get("cpu_s_recorded_attempts") or 0)
+        p["cpu_s_complete"] = False
+    if s.get("wall_s") is None:
+        p["wall_s_complete"] = False
     for k in ("peak_rss_mib_tree_sampled", "peak_threads_sampled"):
         if s.get(k) is not None:
             p[k] = max(p[k] or 0, s[k])
     p["last_status"] = s.get("status")
 # A resumed run_all adds a launch: every launch after the first that ran is a restart.
+# A study whose only launch has no end yet (its launcher died; the next run_all records it as
+# crashed) has a start and no measured row.
 for p in per.values():
-    p["restarts_across_launches"] = max(0, p["attempts"] - 1)
+    p["restarts_across_launches"] = max(0, p.get("attempts", 0) - 1)
 json.dump({"schema": "oal.program.timings/2", "mode": mode, "workers": int(workers),
            "contingency": json.load(open(cont)) if os.path.exists(cont) else None,
            "evidence": "measured", "per_study": per, "steps": steps}, open(out, "w"), indent=2)

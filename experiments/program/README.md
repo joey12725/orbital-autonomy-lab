@@ -438,6 +438,14 @@ still pending at the cut start and less jobs released exactly at the cut end
   measures its peak and admits at most `budget / peak` arms at once (`--max-rss-gb`, never more
   than the memory available at start less 5 GiB for the host).
 - **Provenance.** Every row carries the run fingerprint; a resume refuses a row of another run.
+- **Order and invocations.** Once an invocation's arms are done, `oal-mission` rewrites
+  `rows.jsonl`, `trajectories.jsonl` and `timing.jsonl` in canonical (seed, arm) order (each
+  line unchanged, through a temporary file and a rename), and `e_mission` aggregates rows in
+  that order with exactly rounded sums: an interrupted and resumed run and an uninterrupted one
+  give the same files, the same `rows_sha256` and the same analysis, apart from the measured
+  cost. `invocations.jsonl` holds a `start` line when an invocation begins (id, pid, time,
+  arms to run and already done) and an `end` line with the same id when it finishes; a start
+  without an end is an invocation that was killed, and the report lists it.
 
 ## Experiment F (the frozen fork-v1/2 demonstration corpus)
 
@@ -738,7 +746,15 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    check (exit 3) or a policy result. It appends a `started` line before the first attempt (a
    study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
-   a sampled process-tree peak), peak threads, attempts, restarts and failures. The tier is
+   a sampled process-tree peak), peak threads, attempts, restarts and failures. Both lines
+   carry the launcher's pid and a launch id; while it runs the launcher rewrites a heartbeat,
+   `launches/<launch id>.json`, every ten seconds. A run killed whole (power loss, an
+   out-of-memory kill of its cgroup, an operator's kill) leaves a start with no end: the next
+   `run_all.sh` records it, before launching anything, as a `crashed` line (`python -m
+   oal.program.launch reconcile`): a crashed attempt with the wall time from its start to its
+   last heartbeat (unknown without one), its CPU time unknown (a sampled lower bound kept apart
+   as `cpu_s_sampled_lower_bound`), and the attempts its heartbeat had recorded; it counts as a
+   restart. The report lists every crashed launch with that cost. The tier is
    the one the runner states it ran when it says so (F's `freeze.json`, which every audit
    rewrites, so a launch that resumed F's generation still states its tier; C's
    `manifest.json`; D's `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
@@ -749,7 +765,8 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    and E take `--parents`, so only their step names carry it (`a@2-parents`). An absent runner
    is recorded as not run. Finished steps are skipped on a rerun (`--fresh` reruns them); every
    runner resumes its own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per
-   study.
+   study, with `crashed_launches` and `cpu_s_complete: false` when a crashed launch's CPU time
+   is missing from the sum.
 5. The report.
 
 **The run plan** (`oal.program.plan/3`, ruling G). One uncapped, sequential plan at full
@@ -878,7 +895,11 @@ Each step says what it must show before the next one starts.
    another `oal` (a resume refuses them); C's when its learner lock names another build or
    source or other fitting inputs (`run_c.sh dev` refuses it with exit 2 before anything runs
    and names the directory to move, for example a `--f-corpus` rehearsal over a pilot's lock).
-   Nothing reads a moved directory again.
+   An evaluation freeze of another build (`runs/program/freeze.json` from an earlier
+   `--prepare`) is refused too; when no held-out run directory is bound to it (the refusal says
+   which), move `freeze.json`, `gates.json` and `plan.json` together aside, for example to
+   `runs/program/attic/<UTC>/`; once a held-out directory is bound to it, that freeze is final.
+   Nothing reads a moved directory or record again.
 4. **Refreeze R\*.** `experiments/program/run_a.sh dev --workers 8 --refreeze`, all 30
    parents (a `--parents` run never freezes). In `git diff experiments/program/frozen/rstar.json`
    only the rows' hash may move: another `rstar`, grid or contender list is a changed result,
