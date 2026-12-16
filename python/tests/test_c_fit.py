@@ -361,6 +361,59 @@ def test_cs_contender_entry_opens_f_only_with_every_other_contender_settled(tmp_
         c_lock.contender(broken)
 
 
+def test_the_model_lock_recomputes_cs_entry_from_cs_own_learner_lock(tmp_path):
+    """F's model lock takes C's entry from C's own learner lock (`f_seal lock --c-run`): a
+    locked c_ranker without C's run, an entry that differs from the lock's, or a learner lock
+    fitted on another freeze is refused; and unsealing re-derives the entry, so a learner lock
+    changed after the model lock opens nothing."""
+    from oal.program import f_seal
+    from tests.test_f_seal import CFG, WITHDRAWN, _run
+
+    d = _run(tmp_path / "f")
+    freeze = json.loads((d / "freeze.json").read_text())
+    source = {
+        "source": "f_frozen_corpus",
+        "freeze_sha256": f_seal.file_sha256(d / "freeze.json"),
+        "sealed_commitment": freeze["sealed"]["commitment"],
+    }
+    crun = tmp_path / "c"
+    crun.mkdir()
+    lock = _lock(crun, source=source)
+    c_lock.write(crun, lock)
+    entry = c_lock.contender(lock)
+    qwen = {n: WITHDRAWN for n in f_seal.planned_contenders(CFG) if n != "c_ranker"}
+    out = tmp_path / "trial.json"
+    with pytest.raises(f_seal.SealError, match="names no learner lock"):
+        f_seal.write_lock(d, qwen | {"c_ranker": entry}, out, cfg=CFG)
+    junk = {"status": "locked", "seeds": [1]} | {k: "junk" for k in f_seal.LOCKED_FIELDS}
+    with pytest.raises(f_seal.SealError, match="differs from C's own learner lock"):
+        f_seal.write_lock(d, qwen | {"c_ranker": junk}, out, cfg=CFG, c_run=crun)
+    elsewhere = tmp_path / "c-elsewhere"
+    elsewhere.mkdir()
+    c_lock.write(elsewhere, _lock(elsewhere, source=source | {"freeze_sha256": "a" * 64}))
+    with pytest.raises(f_seal.SealError, match="not fitted on this freeze"):
+        f_seal.write_lock(d, qwen, out, cfg=CFG, c_run=elsewhere)
+    assert not out.exists()
+    # Omitted from the contenders file, the entry is C's own; the lock opens the corpus.
+    path = f_seal.write_lock(d, qwen, cfg=CFG, c_run=crun)
+    written = json.loads(path.read_text())
+    assert written["contenders"]["c_ranker"] == entry
+    assert written["c_ranker_source"]["learner_lock_sha256"] == lock["lock_sha256"]
+    f_seal.unseal(d, CFG, command="baselines")
+    # A learner lock rewritten after the model lock is refused at the next unsealing.
+    text = (crun / c_lock.LOCK_FILE).read_text()
+    (crun / c_lock.LOCK_FILE).write_text(json.dumps(json.loads(text)) + "\n")
+    with pytest.raises(f_seal.SealError, match="changed after the model lock"):
+        f_seal.unseal(d, CFG, command="baselines")
+    # A hand-written lock that names no C run cannot open the corpus either.
+    (crun / c_lock.LOCK_FILE).write_text(text)
+    bare = dict(written)
+    del bare["c_ranker_source"]
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(bare))
+    with pytest.raises(f_seal.SealError, match="names no learner lock"):
+        f_seal.unseal(d, CFG, command="baselines")
+
+
 # ----- the learner pass of check 8 ----------------------------------------------------------
 
 

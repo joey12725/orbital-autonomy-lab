@@ -436,11 +436,16 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
     assert set(rep["splits"]) == {"train", "dev"} and rep["label_statistics"] == "sealed"
     assert not (out / "audit" / "leakage.json").exists()
     assert f_audit.verify_freeze(out, cfg)
-    # The verifier refuses an older schema.
+    # The verifier refuses an older schema, and a record whose planned contenders are not the
+    # frozen configuration's.
     old = out / "freeze.json"
     keep = old.read_text()
     old.write_text(json.dumps(json.loads(keep) | {"schema": "oal.f.freeze/2"}))
     try:
+        assert not f_audit.verify_freeze(out, cfg)
+        edited = json.loads(keep)
+        edited["model_lock"]["planned_contenders"] = ["c_ranker"]
+        old.write_text(json.dumps(edited))
         assert not f_audit.verify_freeze(out, cfg)
     finally:
         old.write_text(keep)

@@ -2187,6 +2187,9 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
             problems.append("tensors.npz does not match the rows")
         if F.config_sha256(cfg) != freeze["config"]["sha256"]:
             problems.append("config")
+        # The planned contenders the record released, recomputed from the configuration.
+        if f_seal.contender_plan_problems(freeze, cfg):
+            problems.append("model_lock.planned_contenders")
         if _sha_file(run_dir / "ledger.jsonl") != freeze["inputs"]["ledger_sha256"]:
             problems.append("ledger")
         if _sha_file(run_dir / "parents.json") != freeze["inputs"]["parents_sha256"]:

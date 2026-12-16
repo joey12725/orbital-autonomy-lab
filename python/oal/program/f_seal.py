@@ -22,15 +22,21 @@ cannot be recovered from the commitment by trying candidate values (the nonce is
 Large files (rows, tensors, ledger) are committed by their plain SHA-256. Sealed files, raw rows
 and their assemblies are owner-only (mode 0600, directories 0700).
 
-**Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock`): before any
-sealed value is shown, every planned contender has either its final checkpoints, preprocessing,
-thresholds, decoding and scoring choices and its declared prediction seed set recorded, or an
-irrevocable withdrawal. The planned contenders are the ones the freeze record released
+**Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock RUN
+CONTENDERS.json --c-run C_RUN`): before any sealed value is shown, every planned contender has
+either its final checkpoints, preprocessing, thresholds, decoding and scoring choices and its
+declared prediction seed set recorded (`{"status": "locked", "checkpoints", "preprocessing",
+"thresholds", "decoding", "scoring", "seeds": [distinct seeds]}`), or an irrevocable withdrawal
+(`{"status": "withdrawn", "irrevocable": true, "reason": "..."}`). CONTENDERS.json maps each
+name to its entry. The planned contenders are the ones the freeze record released
 (`model_lock.planned_contenders` of freeze.json, written from `[model_lock] contenders` of
 experiments/program/f_corpus.toml when the corpus was frozen: the full section 4 ranker and
-every planned Qwen size), never a list a caller supplies later. The lock names the freeze record
-it belongs to (its SHA-256 and the sealed commitment). Experiment C's own lock alone does not
-open F while another contender is pending.
+every planned Qwen size), never a list a caller supplies later, and they must be the frozen
+configuration's (`contender_plan_problems`), so an edited record opens nothing. The lock names
+the freeze record it belongs to (its SHA-256 and the sealed commitment). Experiment C's entry
+(`c_ranker`) is recomputed from C's own learner lock (`--c-run`, `c_entry_problems`), at the
+lock and at every unsealing, and must have been fitted on this freeze. Experiment C's own lock
+alone does not open F while another contender is pending.
 
 **Unsealing** (`unseal`, used by `oal.program.f_score` for both scoring and baseline display)
 requires that lock and the frozen configuration (the configuration file must hash to the
@@ -65,6 +71,8 @@ LOCK_FILE = "model_lock.json"
 # What a locked contender records (ruling C: "final checkpoints, preprocessing, thresholds,
 # decoding and scoring choices"), plus its declared prediction seed set.
 LOCKED_FIELDS = ("checkpoints", "preprocessing", "thresholds", "decoding", "scoring")
+# Experiment C's section 4 ranker: its entry is recomputed from C's own learner lock.
+C_CONTENDER = "c_ranker"
 
 
 class SealError(RuntimeError):
@@ -234,7 +242,10 @@ def lock_problems(
             continue
         if c.get("status") == "withdrawn":
             if c.get("irrevocable") is not True or not str(c.get("reason") or "").strip():
-                out.append(f"contender {name}: a withdrawal must be irrevocable with a reason")
+                out.append(
+                    f"contender {name}: a withdrawal must be irrevocable with a reason "
+                    '(needs "irrevocable": true and a non-empty "reason")'
+                )
         elif c.get("status") == "locked":
             missing = [k for k in LOCKED_FIELDS if not c.get(k)]
             if missing:
@@ -254,10 +265,103 @@ def lock_problems(
     return out
 
 
-def write_lock(run_dir: Path, contenders: dict, out: Path | None = None) -> Path:
+def contender_plan_problems(freeze_doc: dict, cfg: Any) -> list[str]:
+    """Why the configuration and the freeze record do not plan the same contenders. Unsealing
+    and the lock compare them after `frozen_config_problems` passes, so a record whose
+    `model_lock.planned_contenders` was edited after the freeze opens nothing."""
+    try:
+        planned = frozen_contenders(freeze_doc)
+    except SealError as e:
+        return [str(e)]
+    try:
+        want = planned_contenders(cfg if isinstance(cfg, dict) else {})
+    except SealError as e:
+        return [f"the frozen configuration: {e}"]
+    if want != planned:
+        why = (
+            "the freeze record's planned contenders are not the frozen configuration's "
+            f"({list(planned)} released, {list(want)} frozen)"
+        )
+        return [why]
+    return []
+
+
+def c_contender_entry(c_run: Path) -> tuple[dict, dict]:
+    """Experiment C's entry recomputed from C's own learner lock in `c_run`
+    (`c_lock.contender`), and that lock."""
+    from oal.program import c_lock
+
+    try:
+        doc = c_lock.read(Path(c_run))
+    except c_lock.LockRefused as e:
+        raise SealError(str(e)) from e
+    if doc is None:
+        raise SealError(f"{c_run}: no {c_lock.LOCK_FILE} (C's learner lock)")
+    try:
+        return c_lock.contender(doc), doc
+    except c_lock.LockRefused as e:
+        raise SealError(str(e)) from e
+
+
+def c_entry_problems(lock: Any, freeze_doc: dict, freeze_sha: str) -> list[str]:
+    """Why the lock's `c_ranker` entry is not Experiment C's own: a locked entry must equal the
+    entry recomputed from the learner lock the model lock names (`c_ranker_source`), and that
+    learner lock must have been fitted on this freeze's corpus. Nothing for a withdrawn or
+    absent entry."""
+    from oal.program import c_lock
+
+    if not isinstance(lock, dict):
+        return []
+    entry = (lock.get("contenders") or {}).get(C_CONTENDER)
+    if not isinstance(entry, dict) or entry.get("status") != "locked":
+        return []
+    src = lock.get("c_ranker_source") or {}
+    path = src.get("learner_lock")
+    if not path:
+        why = (
+            f"contender {C_CONTENDER}: the lock names no learner lock of Experiment C to "
+            "recompute its entry from (f_seal lock --c-run DIR)"
+        )
+        return [why]
+    try:
+        want, doc = c_contender_entry(Path(path).parent)
+    except SealError as e:
+        return [f"contender {C_CONTENDER}: {e}"]
+    out = []
+    if src.get("learner_lock_file_sha256") != c_lock.file_sha256(Path(path)):
+        out.append(f"contender {C_CONTENDER}: C's learner lock changed after the model lock")
+    diff = sorted(
+        k for k in set(want) | set(entry) if canonical(want.get(k)) != canonical(entry.get(k))
+    )
+    if diff:
+        out.append(
+            f"contender {C_CONTENDER}: the entry differs from C's own learner lock in {diff}"
+        )
+    source = doc.get("source") or {}
+    if source.get("freeze_sha256") != freeze_sha or source.get("sealed_commitment") != (
+        (freeze_doc.get("sealed") or {}).get("commitment")
+    ):
+        out.append(
+            f"contender {C_CONTENDER}: C's learner lock was not fitted on this freeze's corpus"
+        )
+    return out
+
+
+def write_lock(
+    run_dir: Path,
+    contenders: dict,
+    out: Path | None = None,
+    *,
+    cfg: dict | None = None,
+    c_run: Path | None = None,
+) -> Path:
     """Bind a contenders record to this corpus's freeze and write the lock (refusing an
-    incomplete one). The planned contenders are the freeze record's."""
-    from oal.program import f_audit
+    incomplete one). The planned contenders are the freeze record's, which must be the frozen
+    configuration's (`cfg`, default the configuration file, which must hash to the record's
+    `config.sha256`). C's entry is recomputed from C's own learner lock in `c_run`: an entry
+    the contenders file gives must equal it, and one it omits is taken from it."""
+    from oal.program import c_lock, f_audit
+    from oal.program import f_corpus as F
 
     run_dir = Path(run_dir)
     freeze_path = run_dir / "freeze.json"
@@ -267,18 +371,38 @@ def write_lock(run_dir: Path, contenders: dict, out: Path | None = None) -> Path
             f"freeze schema {freeze_doc.get('schema')!r} is refused: {f_audit.FREEZE_SCHEMA} "
             "is required"
         )
+    if cfg is None:
+        try:
+            cfg = F.load_config()
+        except (ValueError, KeyError, OSError) as e:
+            raise SealError(f"the frozen configuration: {e}") from e
+    contenders = dict(contenders)
+    freeze_sha = file_sha256(freeze_path)
     lock = {
         "schema": LOCK_SCHEMA,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "corpus": {
-            "freeze_sha256": file_sha256(freeze_path),
+            "freeze_sha256": freeze_sha,
             "sealed_commitment": (freeze_doc.get("sealed") or {}).get("commitment"),
             "profile": freeze_doc.get("profile"),
             "tier": freeze_doc.get("tier"),
         },
         "contenders": contenders,
     }
-    problems = lock_problems(lock, freeze_doc, file_sha256(freeze_path))
+    problems = frozen_config_problems(freeze_doc, cfg)
+    if not problems:
+        problems += contender_plan_problems(freeze_doc, cfg)
+    if c_run is not None:
+        entry, _doc = c_contender_entry(Path(c_run))
+        contenders.setdefault(C_CONTENDER, entry)
+        path = (Path(c_run) / c_lock.LOCK_FILE).resolve()
+        lock["c_ranker_source"] = {
+            "learner_lock": str(path),
+            "learner_lock_sha256": _doc.get("lock_sha256"),
+            "learner_lock_file_sha256": c_lock.file_sha256(path),
+        }
+    problems += lock_problems(lock, freeze_doc, freeze_sha, cfg)
+    problems += c_entry_problems(lock, freeze_doc, freeze_sha)
     if problems:
         raise SealError("model lock refused: " + "; ".join(problems))
     out = Path(out) if out else run_dir / LOCK_FILE
@@ -332,7 +456,13 @@ def unseal(
     except (OSError, json.JSONDecodeError):
         lock = None
     problems = frozen_config_problems(freeze_doc, cfg)
-    problems += lock_problems(lock, freeze_doc, file_sha256(freeze_path))
+    if not problems:
+        # The frozen configuration's contenders, against the record's: an edited record opens
+        # nothing.
+        problems += contender_plan_problems(freeze_doc, cfg)
+    freeze_sha = file_sha256(freeze_path)
+    problems += lock_problems(lock, freeze_doc, freeze_sha, cfg)
+    problems += c_entry_problems(lock, freeze_doc, freeze_sha)
     lock_sha = file_sha256(lock_path) if lock is not None else None
     first = _first_lock_sha(run_dir)
     if first is not None and lock_sha != first:
@@ -369,12 +499,23 @@ def main(argv: list[str] | None = None) -> int:
     lk.add_argument("dir", type=Path)
     lk.add_argument("contenders", type=Path, help="JSON {name: {status, ...}} for every contender")
     lk.add_argument("--out", type=Path, default=None)
+    lk.add_argument(
+        "--c-run",
+        type=Path,
+        default=None,
+        help="Experiment C's run directory: c_ranker's entry is recomputed from its "
+        "learner_lock.json (taken from it when CONTENDERS omits c_ranker; any difference is "
+        "refused)",
+    )
     v = sub.add_parser("verify", help="check the sealed contents against the commitment")
     v.add_argument("dir", type=Path)
     args = ap.parse_args(argv)
     try:
         if args.cmd == "lock":
-            path = write_lock(args.dir, json.loads(args.contenders.read_text()), args.out)
+            doc = json.loads(args.contenders.read_text())
+            if not isinstance(doc, dict):
+                raise SealError(f"{args.contenders}: a JSON object {{name: entry}} is needed")
+            path = write_lock(args.dir, doc, args.out, c_run=args.c_run)
             print(json.dumps({"lock": str(path), "sha256": file_sha256(path)}))
             return 0
         freeze_doc = json.loads((args.dir / "freeze.json").read_text())
