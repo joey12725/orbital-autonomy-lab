@@ -135,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         sizes = check(reg)
     except ValueError as e:
         print(f"seed registry: {e}", file=sys.stderr)
-        return 1
+        return 3
     total = sum(sizes.values())
     for n, k in sizes.items():
         print(f"{n:18s} {k:>10,d}")

@@ -1426,14 +1426,33 @@ class FStudy(_Base):
         ]
 
     def cost(self, run_dir: Path) -> dict | None:
-        # Wall time of the whole build only: a per-decision cost would release the row count.
-        c = (self._freeze(run_dir) or {}).get("cost_measured") or {}
-        if not c.get("corpus_wall_s"):
+        """F's measured development cost in the plan's unit, a planned corpus decision
+        (``plan.SPECS['f']``: the tier's quota total): the build's and the audit's wall time
+        times the worker processes that ran them (``run.json`` ``jobs``), over the tier's
+        planned decisions (the released ``tier_quotas``), plus the exact-resume dry run
+        (``wall.json`` ``dryrun_s``) as a fixed serial part that no tier or thread count
+        shrinks. Released only when every quota was met, so the accepted count is the planned
+        one and no sealed count is derived; otherwise, or when a part is unmeasured, None (an
+        unmeasured cost is never guessed)."""
+        f = self._freeze(run_dir) or {}
+        c = f.get("cost_measured") or {}
+        run = _json(run_dir / "run.json") or {}
+        wall = _json(run_dir / "wall.json") or {}
+        quotas = f.get("tier_quotas") or run.get("tier_quotas") or {}
+        planned = sum(int(v) for v in quotas.values()) if quotas else 0
+        met = (f.get("quotas_met") or {}).get("all") is True
+        jobs = run.get("jobs")
+        if not (c.get("corpus_wall_s") and planned and met and jobs):
             return None
+        if c.get("audit_wall_s") is None or wall.get("dryrun_s") is None:
+            return None
+        busy = (float(c["corpus_wall_s"]) + float(c["audit_wall_s"])) * int(jobs)
         return {
-            "seconds_per_unit": float(c["corpus_wall_s"]),
-            "unit": "corpus build (wall time)",
-            "threads": 0,
+            "seconds_per_unit": busy / planned,
+            "unit": "planned corpus decision (build and audit wall x workers)",
+            "threads": int(jobs),
+            "fixed_serial_s": float(wall["dryrun_s"]),
+            "tier": f.get("tier"),
             "label": "measured",
         }
 
@@ -1562,6 +1581,19 @@ def _gate_ok(
         return False, "no gate record (gates.json)"
     if freeze and gates.get("git_revision") != freeze.get("git_revision"):
         return False, "the gate record is not for the frozen commit"
+    if freeze and (
+        gates.get("complete") is not True
+        or gates.get("freeze_fingerprint") != freeze.get("fingerprint")
+        or (
+            # A freeze without a native module is no production freeze (freeze_problem).
+            freeze.get("native_module_sha256")
+            and gates.get("native_module_sha256") != freeze.get("native_module_sha256")
+        )
+    ):
+        return False, (
+            "the gate record is not a complete record of the frozen build (freeze fingerprint "
+            "and native module)"
+        )
     res = gates.get("gates") or {}
     bad = [g for g in names if (res.get(g) or {}).get("status") != "passed"]
     if bad:
@@ -1888,6 +1920,10 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             f"{step['restarts']} restarts" if step.get("restarts") else None,
             f"{len(step['failures'])} failures" if step.get("failures") else None,
             step.get("status"),
+            f"ran tier {step['tier']}, planned {step['tier_planned']}"
+            if step.get("tier_planned") not in (None, step.get("tier"))
+            else None,
+            step.get("threads_over_plan"),
         ]
         rows.append(
             [
@@ -2105,7 +2141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _, sections = build_report(args.runs, out, protocol=args.protocol)
     except MockRowsError as e:
         print(f"report refused: {e}", file=sys.stderr)
-        return 3
+        return 2
     for s in sections:
         print(f"{s.letter.upper()}: {STATE_TEXT[s.status.state]} — {s.status.reason}")
     print(f"wrote {out}")

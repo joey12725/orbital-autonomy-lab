@@ -27,6 +27,12 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 - `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
   committed tree. `--workers` defaults to 8. `--parents N` (development only) runs the first N
   development parents.
+- Exit status, the same for every runner, `run_all.sh` and the `oal.program` modules: 0 done;
+  2 refused before doing anything (a bad argument, a missing or stale input, a dirty tree for
+  `eval`, another build), with the reason on stderr; 3 a registered check failed or a gate
+  blocks; anything else is an infrastructure failure, which `run_all.sh` retries at most twice
+  with identical inputs. A refusal or a failed check is never retried. D's pilot exits 1 when a
+  trainer crashed (the retry resumes it from its checkpoint), apart from a budget stop.
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
   (`crates/oal-scenario/src/seed_registry.rs`).
@@ -384,12 +390,19 @@ still pending at the cut start and less jobs released exactly at the cut end
   `mission_dev` parents) locks its per-contrast mask in `runs/program/e/dev/eligibility.json`
   (`oal.program.e.eligibility/1`: mask, reasons, build fingerprint, rows, trajectories and
   run-record hashes, convergence matrix). `run_e.sh dev` locks it after its analysis; a relock
-  over other rows never turns a failed contrast eligible. `run_e.sh eval` refuses to run any arm
+  over other rows never turns a failed contrast eligible. The lock also compares the run's
+  `oal-mission` with this tree's build (`--lock-mask --binary`), so a prebuilt `OAL_BIN` of
+  another build never locks this tree's mask. Every development row records the commit: after
+  any new commit `run_e.sh dev` refuses its old directory ("records a different run (revision):
+  use a fresh directory"); move `runs/program/e/dev` aside and rerun (step 3 of "From a clean
+  commit to the report", below). `run_e.sh eval` refuses to run any arm
   without a current lock of this commit's clean `oal-mission`, and the eval analysis reads only
   the lock. An all-false mask is valid: the run then gives finite-duration and cold-start
   descriptions only. A thermal explanation also needs observed throttling or thermal trips.
 - **Tiers.** `--arms all|e1|E1-nominal-1.00,E1-nominal-1.25`: the drop order's tiers, the only
-  selections a scored run accepts. The three-contrast correction (98.33%) is kept in every tier.
+  selections a scored run accepts. A reduced selection needs ruling E's tier lock
+  (`tier-lock.json`, written at E's launch under a contingency); without a lock only `all`
+  runs (exit 2 otherwise). The three-contrast correction (98.33%) is kept in every tier.
 - **Memory.** Arms keep a lean ledger by default: an E1 arm peaked at 118 MiB, measured alone in
   a two-parent development run of this build (`per_arm_peak_mib` of `batches.jsonl`);
   `oal-mission run --full-ledger` keeps every record, about 2.4 GiB. `oal-mission` runs the heaviest arm alone,
@@ -609,6 +622,7 @@ experiments/program/run_all.sh dev  --workers 7                      # developme
 experiments/program/run_all.sh eval                                  # held-out: the registered plan, 20 threads, uncapped
 experiments/program/run_all.sh eval --budget-minutes 240 --constraint "host reclaimed at 18:00"  # documented contingency only
 experiments/program/run_all.sh eval --dry-run                        # print the plan, run nothing
+experiments/program/run_all.sh eval --prepare                        # freeze, gates and plan, then stop for the checklist
 python -m oal.program.report --runs runs/program --out runs/program/report.html   # from python/
 python -m oal.program.checklist --runs runs/program                  # the freeze checklist, item by item
 ```
@@ -623,31 +637,55 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    `oal.obs` schema digest (native must equal `layout.json`), the seed registry, the frozen
    policy and family files, the protocol hash, the analysis-code hash and the machine. The
    evaluation freeze refuses a dirty tree, another Rust release than the pinned one, and
-   a resume against a different fingerprint (amendment 1). `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
+   a resume against a different fingerprint (amendment 1). It also compares every frozen pin
+   with this tree's build: `frozen/rstar.json` must name A's development rows written by this
+   `oal`, `frozen/rstar_age.json` this `oal-judgment`, and E's mask this `oal-mission` on this
+   commit; a stale pin is refused (exit 2) with its refreeze command. `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
    (and the run's binding) then says `frozen: false`, also when only a resume was dirty, and the
    report gives no confirmatory verdict from it. `OAL_DECISION_RECORD` adds the decision
    record's hash.
 2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
-   and Python tests that demonstrate each) write `gates.json`. Always for `eval`; `--gates` for
-   `dev`. A held-out experiment whose gates did not pass on the frozen commit is **not run**;
-   each study has its own entry gates, and C also needs F complete at its full tier.
+   and Python tests that demonstrate each) write `gates.json` (`oal.program.gates/2`). Always
+   for `eval`; `--gates` for `dev`. They run with this tree's private native module, whose
+   SHA-256 must equal the freeze record's, and record it beside the freeze fingerprint and
+   `complete: true`. A gate passes only when its tests ran: a skipped test fails it, except the
+   documented `tests/test_env_mock.py`. A complete gates record of a freeze is final, pass or
+   fail: a resumed `run_all.sh` never reruns it, and an evaluation record is never overwritten
+   (development: `--fresh`); only a gates step that crashed before writing its verdict runs
+   again. `--only` is development only. A held-out experiment whose gates did not pass on the
+   frozen build is **not run**; each study has its own entry gates, and C also needs F
+   complete at its full tier.
 3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
-   scored row; an evaluation plan is never re-planned once held-out rows exist.
+   scored row; an evaluation plan needs the evaluation freeze record, records its fingerprint
+   and commit, and is never re-planned once held-out rows exist. `--prepare` stops here.
 4. A, B, F, E, C, D, one after another (ruling G). Each launch goes through
    `python -m oal.program.launch`, which retries an infrastructure failure (a crash, a kill, a
    missing program) at most twice with identical inputs, never a refusal (exit 2), a blocked
-   check (exit 3) or a policy result, and appends to `steps[-dev].jsonl` (`oal.program.step/2`)
-   its tier, threads, wall and CPU seconds, peak RSS (the process's and a sampled process-tree
-   peak), peak threads, attempts, restarts and failures. An absent runner is recorded as not
-   run. Finished steps are skipped on a rerun (`--fresh` reruns them); every runner resumes its
-   own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per study.
+   check (exit 3) or a policy result. It appends a `started` line before the first attempt (a
+   study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
+   (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
+   a sampled process-tree peak), peak threads, attempts, restarts and failures. The tier is
+   the one the runner states it ran when it says so (F's `run.json`, C's `manifest.json`, D's
+   `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
+   smoke tier, development C its pilot and development D the calibration. `thread_total` is the
+   plan's count of threads with every pool; a sampled peak above it is flagged
+   (`threads_over_plan`; the sample also counts idle pool and interpreter threads). Only A, B
+   and E take `--parents`, so only their step names carry it (`a@2-parents`). An absent runner
+   is recorded as not run. Finished steps are skipped on a rerun (`--fresh` reruns them); every
+   runner resumes its own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per
+   study.
 5. The report.
 
 **The run plan** (`oal.program.plan/2`, ruling G). One uncapped, sequential plan at full
 allocation: no outer timeout, no window, no trainer deadline. At most 20 threads in total
 including native and math pools (`--workers`, default 20 for eval, more is refused); E at most
 8 workers, also bounded by memory: (MemAvailable - 5 GiB host reserve - `--non-e-gib`) / the
-measured peak RSS per concurrent arm; D three trainers with two torch threads each. The plan
+measured peak RSS per concurrent arm; D three trainers with two torch threads each. Each
+study's `thread_total` counts every pool, idle or busy: C's torch pool (at most eight) beside
+its native workers, F's two-process dry run (six) after its generation, D's fifteen.
+`compute_threads` counts those busy at once. C at 20 workers holds 28 threads, of which at
+most 20 compute at once (its training and its episode runs are serial); the plan says so in
+`over_thread_ceiling` instead of claiming the ceiling held. The plan
 records the frozen development costs it read (`measured`) and a projection for information;
 a projection never changes a tier. `OAL_TIER`, `OMP_NUM_THREADS`, `RAYON_NUM_THREADS` and the
 BLAS thread variables are set to the planned values for every runner.
@@ -655,7 +693,8 @@ BLAS thread variables are set to the planned values for every runner.
 **A contingency** (`oal.program.contingency/1`, `contingency[-dev].json`) exists only for a
 documented loss of resources independent of outcomes: `--budget-minutes` and `--constraint`
 together (either alone is refused). It is written once, never recomputed on resume, and
-touches only studies not yet started. It applies the drop order one step at a time (E, then
+touches only studies not yet started (a launch, or in `eval` any held-out directory, marks a
+study started). It applies the drop order one step at a time (E, then
 D, then C, then F, each down one tier, twice) until the sequential projection fits, then omits
 in the order E, D, C, F; A and B are protected and run to the end of the window. A study with
 no measured development cost is omitted, never guessed. Reduced F blocks C. Each study runs
@@ -680,8 +719,13 @@ in `docs/amendments-before-freeze.md`. Each check observes something now (work t
 toolchain, private paths, seed registry, named tests) or reads a named record (gates, freeze
 record, plan, eligibility mask, the R*age pin); it reports pass, fail or missing, a pass of
 another commit is missing, and a requirement no check observes passes only through an
-attestation `runs/program/checklist/<item>.json` of this commit naming its evidence. It exits
-non-zero unless every item required before the freeze passes.
+attestation `runs/program/checklist/<item>.json` of this commit naming its evidence. It builds
+this tree's binaries (`--no-build` skips that) and compares every frozen pin with them, freeze
+or none; gates count only when bound to the evaluation freeze of this commit (its fingerprint
+and native module), and the plan only when it holds all six studies at their full tier bound
+to that freeze. It prints "all items before the freeze pass" and exits 0 only when every item
+required before the freeze was evaluated and passes; otherwise NOT READY, exit 3. `--only`
+prints PARTIAL and is never a go-ahead (exit 3).
 
 **The report** (`python/oal/program/report.py`) is one self-contained HTML file: no script, no
 network reference, system fonts, light and dark, phone width, tabular numerals (the stylesheet
@@ -691,7 +735,7 @@ order: status first, the question, the pre-registered decision rule and its resu
 and figures, and what it cannot establish (from the protocol). Then the engineering
 measurements (measured), the deviation log rendered from section 12 of the protocol, and
 everything not run. The loader refuses any run directory holding a row or run manifest whose
-`backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 3).
+`backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 2).
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
@@ -722,4 +766,76 @@ A to F are adapted by shims in `report.py` (`AStudy`, `BStudy`, `CStudy`, `DStud
 `b_gaps`, the `analysis.json` and `manifest.json` that `c_judgment` writes, `d_rl.load`/`completeness`,
 `e_mission.provenance_problems`/`diagnostics_table`, `f_audit`'s freeze record) over the
 files their runners write. A runner that wants a budgeted tier writes its measured development cost
-to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit.
+to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit. F's
+unit is a planned corpus decision (the sum of its tier's quotas): its rate is the build and
+audit wall times times the workers over the planned decisions of a development run that met
+all its quotas, with the dry run as fixed serial time; without such a run it has none.
+
+## From a clean commit to the report
+
+The operator sequence for the held-out run, in order. Commands run from the repository root;
+`py` stands for `(cd python && "$OAL_PYTHON" -m ...)` with the interpreter of "The runners".
+Each step says what it must show before the next one starts.
+
+1. **A clean commit.** Commit every change; `git status --short` prints nothing. Steps 4 and 5
+   add commits that change frozen files only; no other commit follows.
+2. **Find the stale pins.** `py oal.program.checklist --only a,age,e --no-tests` builds this
+   tree's binaries and compares each frozen pin with them: `frozen/rstar.json` must name A's
+   development rows written by this `oal`, `frozen/rstar_age.json` this `oal-judgment`, and
+   E's mask this `oal-mission` on this commit. Each stale pin is printed with its refreeze
+   command (steps 4 to 6). It prints PARTIAL and exits 3: a partial checklist is never a
+   go-ahead.
+3. **Set aside the development directories of another build.** No command archives a
+   development directory (`plan archive` keeps an interrupted held-out A or B as 64-parent
+   blocks and nothing else), so move it, never an `eval` directory:
+   `mv runs/program/e/dev runs/program/e/dev.$(date -u +%Y%m%dT%H%M%SZ)`. E's always (its rows
+   record the commit, and after any new commit `run_e.sh dev` refuses the old directory with
+   "records a different run (revision): use a fresh directory"); A's when its rows came from
+   another `oal` (a resume refuses them); C's when its learner lock names another build or
+   source. Nothing reads a moved directory again.
+4. **Refreeze R\*.** `experiments/program/run_a.sh dev --workers 8 --refreeze`, all 30
+   parents (a `--parents` run never freezes). In `git diff experiments/program/frozen/rstar.json`
+   only the rows' hash may move: another `rstar`, grid or contender list is a changed result,
+   not a refreeze, and stops the sequence. Commit the file.
+5. **Refreeze R\*age.** `experiments/program/run_c.sh dev --workers 8` on the clean tree of
+   step 4's commit rewrites `frozen/rstar_age.json`. Only `binary.sha256` may move (the
+   selected `rstar_age` and `rows_sha256` stay); anything else stops the sequence. Commit the
+   file. This is the frozen commit.
+6. **Relock E's mask.** Move `runs/program/e/dev` aside again if one was written before this
+   commit, then `experiments/program/run_e.sh dev --workers 8` on the clean tree: twelve arms
+   on the eight development parents, whose analysis locks `runs/program/e/dev/eligibility.json`
+   to this commit and this `oal-mission`. For the development costs the plan freezes for a
+   contingency, `experiments/program/run_all.sh dev --workers 8` then runs every study at
+   development scale (finished steps are skipped); `git status --short` must still print
+   nothing.
+7. **Attestations.** For each checklist item no check observes, write
+   `runs/program/checklist/<item>.json` of this commit naming its evidence.
+8. **Freeze, gates and plan.** `experiments/program/run_all.sh eval --prepare` builds this
+   tree's binaries and native module, writes `runs/program/freeze.json` (refused, exit 2, on a
+   dirty tree, another Rust release or a stale pin), runs the entry gates once on that build
+   (`gates.json`, final pass or fail) and writes `plan.json` bound to the freeze. It starts no
+   study.
+9. **The checklist.** `py oal.program.checklist` with every item must print "freeze checklist:
+   all items before the freeze pass" and exit 0. NOT READY (exit 3) names each failing or
+   missing item. A failed gate is final for this freeze: a fix is a new commit, and the
+   sequence starts again at step 1.
+10. **Run.** `experiments/program/run_all.sh eval`: the same freeze (another fingerprint is
+    refused), the final gates record and the kept plan, then A, B, F, E, C and D in order,
+    uncapped, and the report `runs/program/report.html`.
+11. **Resume after an interruption.** Rerun `experiments/program/run_all.sh eval` with nothing
+    added: finished steps are skipped, each runner resumes its own work against the same
+    freeze, the gates are not rerun, the plan is kept (its thread count decides) and a started
+    study keeps its tier. No `--fresh`, no new commit, no moved or edited `eval` directory.
+    Only a documented loss of resources independent of outcomes adds `--budget-minutes M
+    --constraint TEXT`, recorded once.
+12. **Model lock.** After C's evaluation, `py oal.program.c_judgment contender
+    ../runs/program/c/eval` prints C's entry (`c_ranker`); with every other contender planned in
+    `f_corpus.toml` locked or withdrawn in the same JSON file,
+    `py oal.program.f_seal lock ../runs/program/f/eval CONTENDERS.json` writes
+    `model_lock.json`, once.
+13. **Unsealing.** `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
+    `py oal.program.f_score score ../runs/program/f/eval ANSWERS --model NAME --unseal` for
+    each locked contender. Each unsealing is logged in `sealed/unsealed.jsonl` before anything
+    is shown.
+14. **The report.** `py oal.program.report --runs ../runs/program --out
+    ../runs/program/report.html` rebuilds the report with everything since step 10.

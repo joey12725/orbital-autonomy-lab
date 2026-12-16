@@ -58,6 +58,16 @@ program_cargo_env() {
             exit 2
         fi
     done
+    # A checkout inside the target directory or the cargo home would be remapped under /target
+    # or /cargo instead of /oal, so its binaries would differ from every other checkout's.
+    for from in "$target" "$home"; do
+        if [[ $root/ == "$from"/* || $PROGRAM_ROOT/ == "$from"/* ]]; then
+            echo "cannot build at '$root': the checkout lies inside '$from', so the build would" \
+                "not be the same as any other checkout's. Use a checkout outside the target" \
+                "directory (CARGO_TARGET_DIR) and the cargo home (CARGO_HOME)." >&2
+            exit 2
+        fi
+    done
     # rustc and gcc use the last prefix that matches, so the most specific comes last.
     local -a map=("$home=/cargo")
     [[ $PROGRAM_ROOT != "$root" ]] && map+=("$PROGRAM_ROOT=/oal")
@@ -199,6 +209,15 @@ program_build() {
     return 0
 }
 
+# program_tree_build: builds this tree's release binaries the program's one way and prints their
+# directory (what program_build compares a given OAL_BIN with).
+program_tree_build() {
+    [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
+    program_cargo_env
+    (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins) >&2
+    echo "$CARGO_TARGET_DIR/release"
+}
+
 # Builds the native module oal_engine (crates/oal-py) from this tree as a private wheel and puts
 # it first on PYTHONPATH, as check.sh does, so D and F run (and the freeze record hashes, as
 # native_module) the engine of this build rather than whatever the interpreter has installed.
@@ -236,6 +255,7 @@ PY
         mv -T "$tmp" "$CARGO_TARGET_DIR/program-pyext/$sha" 2>/dev/null || rm -rf "$tmp"
     fi
     export PYTHONPATH="$CARGO_TARGET_DIR/program-pyext/$sha${PYTHONPATH:+:$PYTHONPATH}"
+    export PROGRAM_NATIVE_SHA=$sha
 }
 
 # program_same_binary A B: succeeds when both files exist and have the same SHA-256.
@@ -254,9 +274,14 @@ program_rstar() {
     [[ -f $PROGRAM_FROZEN ]] || { echo "$PROGRAM_FROZEN is missing: run run_a.sh dev first" >&2; exit 2; }
     "$PROGRAM_PY" - "$PROGRAM_FROZEN" <<'PY'
 import json, sys
-d = json.load(open(sys.argv[1]))
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError) as e:
+    d = {"error": str(e)}
 if d.get("schema") != "oal.program.a.rstar/1" or not isinstance(d.get("rstar"), str):
-    sys.exit(f"{sys.argv[1]}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
+    print(f"{sys.argv[1]}: expected schema oal.program.a.rstar/1 with an `rstar` spec",
+          file=sys.stderr)
+    sys.exit(2)
 print(d["rstar"])
 PY
 }

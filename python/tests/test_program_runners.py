@@ -355,3 +355,26 @@ def test_a_build_path_with_whitespace_is_refused_clearly(tmp_path):
     fields = encoded.split("\x1f")
     assert all(f.startswith("--remap-path-prefix=") for f in fields), fields
     assert plain == "unset"
+
+
+def test_a_checkout_inside_the_target_directory_or_cargo_home_is_refused(tmp_path):
+    """Found while checking the operator sequence: a clone made inside CARGO_TARGET_DIR built
+    another oal-judgment than the same commit elsewhere, because the target directory's
+    remapping (the last, most specific prefix) matched the checkout first and named it
+    /target/... instead of /oal. A pin then never matches such a build; it is refused."""
+    target = tmp_path / "target"
+    prog = target / "out" / "clone" / "experiments" / "program"
+    prog.mkdir(parents=True)
+    (prog / "common.sh").write_text((PROGRAM / "common.sh").read_text())
+    script = f'source "{prog / "common.sh"}"; program_cargo_env; echo reached'
+    for var, value in (("CARGO_TARGET_DIR", target), ("CARGO_HOME", target)):
+        env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "elsewhere"), var: str(value)}
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+        )
+        assert r.returncode == 2, (var, r.stdout, r.stderr)
+        assert "reached" not in r.stdout and "lies inside" in r.stderr, r.stderr
+    # A target directory inside the checkout (the default, target/) is fine.
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(prog.parent.parent / "target")}
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0 and "reached" in r.stdout, r.stderr

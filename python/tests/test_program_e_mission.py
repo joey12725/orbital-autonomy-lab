@@ -476,10 +476,55 @@ def test_the_24_cycle_block_carries_a_transient_warning_and_needs_g5_as_service_
     html = (eval_dir / "report.html").read_text()
     assert "transient-state warning" in html and "not service evidence" in html
     gates = tmp_path / "program" / "gates.json"
-    gates.write_text(json.dumps({"gates": {"G5": {"status": "failed"}}}))
+    freeze = {"fingerprint": "fp", "native_module_sha256": "m"}
+    bound = {"complete": True, "freeze_fingerprint": "fp", "native_module_sha256": "m"}
+    (tmp_path / "program" / "freeze.json").write_text(json.dumps(freeze))
+    gates.write_text(json.dumps({**bound, "gates": {"G5": {"status": "failed"}}}))
     a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
     assert "G5 (physics, isolation and custody) is failed" in a["service_evidence"]["reason"]
-    gates.write_text(json.dumps({"gates": {"G5": {"status": "passed"}}}))
+    # A passed G5 counts only from a complete record of this freeze and its native module.
+    for other in (
+        {},
+        {**bound, "complete": False},
+        {**bound, "freeze_fingerprint": "another freeze"},
+        {**bound, "native_module_sha256": "another module"},
+    ):
+        gates.write_text(json.dumps({**other, "gates": {"G5": {"status": "passed"}}}))
+        a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+        assert a["service_evidence"]["granted"] is False, other
+        assert "not a complete record of this freeze" in a["service_evidence"]["reason"]
+    gates.write_text(json.dumps({**bound, "gates": {"G5": {"status": "passed"}}}))
     a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
     assert a["service_evidence"]["granted"] is True
+    (tmp_path / "program" / "freeze.json").unlink()
+    a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+    assert "no evaluation freeze record" in a["service_evidence"]["reason"]
     assert a["cost"]["analysis_wall_s"] > 0  # the plan reads the measured serial analysis time
+
+
+def test_a_prebuilt_oal_mission_of_another_build_never_locks_this_trees_mask(tmp_path):
+    """run_e.sh dev given a prebuilt OAL_BIN locked a 'clean HEAD' mask that run_e.sh eval
+    then refused (binary differs). The lock is taken only from a run of this tree's own
+    oal-mission (run_e.sh passes it as --binary)."""
+    dev_dir, _ = _locked_pair(tmp_path)
+    (dev_dir / em.MASK_FILE).unlink(missing_ok=True)
+    run = json.loads((dev_dir / "run.json").read_text())
+    tree = tmp_path / "oal-mission"
+    tree.write_bytes(b"this tree's build")
+    other = tmp_path / "other-oal-mission"
+    other.write_bytes(b"another build")
+    run["fingerprint"]["binary_sha256"] = em._sha256(other)
+    rows = [json.loads(x) for x in (dev_dir / "rows.jsonl").read_text().splitlines()]
+    for r in rows:
+        r["fingerprint"] = run["fingerprint"]
+    _write(dev_dir, rows, run)
+    with pytest.raises(em.MaskError, match="not by this tree's build"):
+        em.lock_mask(dev_dir, binary=tree)
+    assert em.main([str(dev_dir), "--lock-mask", "--binary", str(tree)]) == 2
+    assert not (dev_dir / em.MASK_FILE).exists()
+    m = em.lock_mask(dev_dir, binary=other)
+    assert m["fingerprint"]["binary_sha256"] == em._sha256(other)
+    from pathlib import Path
+
+    runner = (Path(__file__).resolve().parents[2] / "experiments/program/run_e.sh").read_text()
+    assert '--lock-mask --binary "$tree_mission"' in runner

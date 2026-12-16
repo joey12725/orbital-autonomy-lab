@@ -34,7 +34,8 @@
 # Eligibility mask (ruling F): a complete development run (all twelve arms on the eight
 # mission_dev parents) locks its per-contrast mask in e/dev/eligibility.json. eval refuses to
 # run any arm without a current lock of this commit's clean build, and refuses --arms other than
-# the tier recorded in e/eval/tier-lock.json (written once by run_all.sh, ruling E).
+# the tier recorded in e/eval/tier-lock.json (written once by run_all.sh, ruling E); without
+# that lock it runs only the registered tier (all), never a reduced one.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh.
@@ -65,6 +66,7 @@ eval)
 esac
 
 echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
+given_bin=${OAL_BIN:-}
 program_build
 if [[ $PROGRAM_SPLIT == eval ]]; then
     # Ruling E: the tier locked before the first arm is the only tier this run may take.
@@ -83,8 +85,11 @@ program_freeze
 
 program_py -m oal.program.e_mission "$PROGRAM_OUT" "${analysis[@]+"${analysis[@]}"}"
 if [[ $PROGRAM_SPLIT == dev ]]; then
-    # Only the complete eight-parent, twelve-arm run can be locked; any other says why not.
-    program_py -m oal.program.e_mission "$PROGRAM_OUT" --lock-mask ||
+    # Only the complete eight-parent, twelve-arm run of this tree's own oal-mission can be
+    # locked (a prebuilt OAL_BIN of another build never locks it); any other says why not.
+    tree_mission=$PROGRAM_MISSION_BIN
+    [[ -z $given_bin ]] || tree_mission=$(program_tree_build)/oal-mission
+    program_py -m oal.program.e_mission "$PROGRAM_OUT" --lock-mask --binary "$tree_mission" ||
         echo "== the eligibility mask was not locked (see above)" >&2
 fi
 echo "== done: $PROGRAM_OUT/report.html" >&2

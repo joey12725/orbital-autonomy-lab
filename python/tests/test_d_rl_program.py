@@ -766,3 +766,64 @@ def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
             assert parsed.cap_min is None
         else:
             assert args[args.index("--cap-min") + 1] == want
+
+
+# ---------------------------------------------------------------------------------------------
+# A crashed trainer is an infrastructure failure, never a result (ruling G; the exit codes of the
+# program: 0 done, 2 refused, 3 blocked, anything else retried by the launcher)
+# ---------------------------------------------------------------------------------------------
+
+
+def _block(seed: int, status: str, code: int | None, crash: str | None = None) -> list[dict]:
+    out = []
+    for algo in P.METHODS:
+        bad = algo == crash
+        out.append(
+            {
+                "algo": algo,
+                "trainer_seed": seed,
+                "status": "failed" if bad else status,
+                "exit_code": 137 if bad else code,
+            }
+        )
+    return out
+
+
+def test_a_crashed_trainer_makes_the_pilot_exit_for_a_retry_and_stops_later_blocks(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """An out-of-memory kill of one trainer in block 3101: the pilot exits 1 (retried by the
+    launcher with identical inputs, every run resuming from its checkpoint) and starts no later
+    block, so the blocks keep their order. A run stopped by a contingency's cap (incomplete,
+    exit 0) is not a crash; a trainer's own refusal (exit 2) is a refusal."""
+    seen = []
+
+    def blocks(seed, *a, **k):
+        seen.append(seed)
+        return _block(seed, "complete", 0, crash="ippo" if seed == 3101 else None)
+
+    monkeypatch.setattr(P, "run_block", blocks)
+    assert P.main(["pilot", "--out", str(tmp_path / "p"), "--tier", "full"]) == 1
+    assert seen == [3101]
+    runs = json.loads((tmp_path / "p" / "runs.json").read_text())
+    assert [r["exit_code"] for r in runs] == [0, 137, 0]
+    # The real run_block: a trainer that exits 1 without a summary is a failed run.
+    monkeypatch.setattr(P.subprocess, "Popen", lambda cmd, **k: _Exit(1))
+    res = _REAL_RUN_BLOCK(3101, "pilot", tmp_path / "b", P.BUDGET, None, None, None, tmp_path / "c")
+    assert len(P.crashed_runs(res)) == 3
+    # A cap that stops the training is not a crash.
+    seen.clear()
+    monkeypatch.setattr(P, "run_block", lambda seed, *a, **k: _block(seed, "incomplete", 0))
+    assert P.main(["pilot", "--out", str(tmp_path / "q"), "--tier", "full", "--cap-min", "60"]) == 0
+    monkeypatch.setattr(P, "run_block", lambda seed, *a, **k: _block(seed, "failed", 2))
+    assert P.main(["pilot", "--out", str(tmp_path / "r"), "--tier", "3101"]) == 2
+    # A refusal before anything is done exits 2, never as an uncaught exception.
+    assert P.main(["pilot", "--out", str(tmp_path / "s"), "--tier", "full", "--cap-min", "0"]) == 2
+
+
+class _Exit:
+    def __init__(self, code):
+        self.code = code
+
+    def wait(self):
+        return self.code

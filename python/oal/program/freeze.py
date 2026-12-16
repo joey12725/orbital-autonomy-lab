@@ -11,7 +11,7 @@ hash, the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel 
 
 Every run and resumed shard is bound to one fingerprint: the hash of everything above except
 the machine and the times. A second call with the same fingerprint records a resume; a call
-with a different fingerprint is refused (exit 3), so a run is never silently resumed against a
+with a different fingerprint is refused (exit 2), so a run is never silently resumed against a
 different build, schema, seed registry, policy or protocol. The fingerprint does not cover the
 dirty state, so a resume from a dirty tree is recorded with its paths and sets the record (and
 the run's binding) to ``frozen: false``: the report gives no confirmatory verdict from it.
@@ -231,6 +231,122 @@ def machine() -> dict:
     return info
 
 
+# ----- the frozen pins ---------------------------------------------------------------------
+# Three committed or locked records pin a build: frozen/rstar.json (the SHA-256 of A's
+# development rows, every one of which carries the `oal` that wrote it), frozen/rstar_age.json
+# (the `oal-judgment` that refitted R*age) and the E eligibility mask (the `oal-mission` and
+# the commit that locked it, e/dev/eligibility.json). Each must name the binaries this tree
+# builds; the evaluation freeze refuses otherwise, and the checklist reports it, each with the
+# command that refreezes it. Nothing here refreezes anything.
+PIN_REFREEZE = {
+    "rstar": "experiments/program/run_a.sh dev --workers 8 --refreeze, then commit "
+    "experiments/program/frozen/rstar.json",
+    "rstar_age": "experiments/program/run_c.sh dev --workers 8, then commit "
+    "experiments/program/frozen/rstar_age.json",
+    "mask": "experiments/program/run_e.sh dev --workers 8 on a clean tree of this commit "
+    "(move an e/dev directory of another commit aside first)",
+}
+PIN_WHAT = {
+    "rstar": "frozen/rstar.json names A's development rows written by this tree's oal",
+    "rstar_age": "frozen/rstar_age.json pins this tree's oal-judgment",
+    "mask": "the E eligibility mask was locked by this tree's oal-mission on this commit",
+}
+
+
+def _jsonl_field(path: Path, key: str) -> set:
+    out = set()
+    with path.open() as fh:
+        for line in fh:
+            if line.strip():
+                try:
+                    out.add(json.loads(line).get(key))
+                except (ValueError, AttributeError):
+                    out.add(None)
+    return out
+
+
+def pin_check(
+    name: str, root: Path, runs: Path, binaries: Mapping[str, str], head: str | None
+) -> tuple[str, str]:
+    """``(status, detail)`` of one frozen pin against ``binaries`` (``{name: sha256}`` of this
+    tree's build): ``pass``, ``fail`` (the pin names another build) or ``missing`` (it cannot
+    be verified here)."""
+    frozen = root / "experiments" / "program" / "frozen"
+    if name == "rstar_age":
+        try:
+            pin = (json.loads((frozen / "rstar_age.json").read_text()).get("binary") or {}).get(
+                "sha256"
+            )
+        except (OSError, ValueError):
+            pin = None
+        built = binaries.get("oal-judgment")
+        if not pin:
+            return "missing", "rstar_age.json holds no binary pin"
+        if not built:
+            return "missing", "no oal-judgment of this tree to compare"
+        if pin != built:
+            return "fail", f"pinned oal-judgment {pin[:12]}, this tree builds {built[:12]}"
+        return "pass", f"oal-judgment {pin[:12]}"
+    if name == "rstar":
+        try:
+            pin = json.loads((frozen / "rstar.json").read_text()).get("rows_sha256")
+        except (OSError, ValueError):
+            pin = None
+        rows = runs / "a" / "dev" / "rows.jsonl"
+        built = binaries.get("oal")
+        if not pin:
+            return "missing", "rstar.json holds no rows_sha256"
+        if not built:
+            return "missing", "no oal of this tree to compare"
+        if not rows.is_file():
+            return "missing", f"no development rows at {rows} to verify rows_sha256 against"
+        if _sha(rows) != pin:
+            return "missing", (
+                f"the development rows at {rows} are not the rows rstar.json was tuned on "
+                f"(rows_sha256 {pin[:12]})"
+            )
+        shas = _jsonl_field(rows, "binary_sha256")
+        if shas != {built}:
+            got = ", ".join(sorted(str(x)[:12] for x in shas))
+            return (
+                "fail",
+                f"the tuned rows were written by oal {got}, this tree builds {built[:12]}",
+            )
+        return "pass", f"rows {pin[:12]} written by oal {built[:12]}"
+    if name == "mask":
+        path = runs / "e" / "dev" / "eligibility.json"
+        try:
+            m = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return "missing", f"no eligibility mask at {path}"
+        fp = m.get("fingerprint") or {}
+        built = binaries.get("oal-mission")
+        if not built:
+            return "missing", "no oal-mission of this tree to compare"
+        if fp.get("binary_sha256") != built:
+            return "fail", (
+                f"locked by oal-mission {str(fp.get('binary_sha256'))[:12]}, this tree builds "
+                f"{built[:12]}"
+            )
+        if head is not None and fp.get("revision") != head:
+            return "fail", f"locked on commit {str(fp.get('revision'))[:12]}, not {head[:12]}"
+        if fp.get("tree_dirty", True):
+            return "fail", "locked from a dirty tree"
+        return "pass", f"oal-mission {built[:12]} on {str(fp.get('revision'))[:12]}"
+    raise ValueError(f"unknown pin {name!r}")
+
+
+def stale_pins(root: Path, runs: Path, binaries: Mapping[str, str], head: str | None) -> list[str]:
+    """Every frozen pin that does not name this build, each with the command that refreezes
+    it (empty when all three do)."""
+    out = []
+    for name, command in PIN_REFREEZE.items():
+        status, detail = pin_check(name, root, runs, binaries, head)
+        if status != "pass":
+            out.append(f"{PIN_WHAT[name]}: {status}: {detail}; refreeze: {command}")
+    return out
+
+
 def build_record(
     mode: str,
     *,
@@ -239,9 +355,11 @@ def build_record(
     allow_dirty: bool = False,
     decision_record: Path | None = None,
     workers: int | None = None,
+    runs: Path | None = None,
 ) -> dict:
     """The freeze record for ``mode`` (dev or eval). Raises :class:`FreezeError` when the
-    evaluation tree is dirty or the native schema differs from the committed layout."""
+    evaluation tree is dirty, the native schema differs from the committed layout, or (with
+    the built binaries and ``runs``) a frozen pin does not name this build (:func:`stale_pins`)."""
     if mode not in ("dev", "eval"):
         raise ValueError("mode is dev or eval")
     dirty = dirty_paths(root)
@@ -278,6 +396,13 @@ def build_record(
                 f"the evaluation freeze needs the pinned Rust toolchain: {TOOLCHAIN_FILE} "
                 f"channel {toolchain['pinned_channel']!r}, rustc release {release!r} "
                 "(the frozen binary pins reproduce only with the pinned compiler)"
+            )
+    if mode == "eval" and binaries and runs is not None:
+        stale = stale_pins(root, runs, binaries, git(root, "rev-parse", "HEAD"))
+        if stale:
+            raise FreezeError(
+                "the evaluation freeze refuses frozen pins that do not name this build:\n  "
+                + "\n  ".join(stale)
             )
     inputs = {
         "git_revision": git(root, "rev-parse", "HEAD"),
@@ -466,6 +591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_dirty=os.environ.get("OAL_ALLOW_DIRTY") == "1",
             decision_record=args.decision_record,
             workers=args.workers,
+            runs=args.runs,
         )
         if args.bind:
             path, how = bind_run(args.runs, rec, args.bind, args.run_dir)
@@ -473,7 +599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             path, how = write_freeze(args.runs, rec)
     except FreezeError as e:
         print(f"freeze refused: {e}", file=sys.stderr)
-        return 3
+        return 2
     print(
         f"{how} {path}: commit {rec['git_revision'][:12]}, fingerprint {rec['fingerprint'][:16]}",
         file=sys.stderr if args.bind else sys.stdout,

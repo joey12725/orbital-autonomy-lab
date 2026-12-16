@@ -38,19 +38,37 @@ def test_without_records_nothing_passes_and_the_command_is_not_ready(tmp_path):
     assert all(c.status == cl.MISSING for c in rep.checks)
 
 
+FREEZE = {"git_revision": HEAD, "fingerprint": "fp", "native_module_sha256": "m" * 64}
+BOUND = {"complete": True, "freeze_fingerprint": "fp", "native_module_sha256": "m" * 64}
+
+
 def test_a_gate_passes_only_when_its_record_passes_on_this_commit(tmp_path):
     ctx = _ctx(tmp_path)
     ctx.runs.mkdir(parents=True)
     path = ctx.runs / "gates.json"
     assert cl.gate(ctx, "G5").status == cl.MISSING
-    path.write_text(json.dumps({"git_revision": "b" * 40, "gates": {"G5": {"status": "passed"}}}))
+    (ctx.runs / "freeze.json").write_text(json.dumps(FREEZE))
+    rec = {"git_revision": "b" * 40, "gates": {"G5": {"status": "passed"}}, **BOUND}
+    path.write_text(json.dumps(rec))
     assert cl.gate(ctx, "G5").status == cl.MISSING  # another commit's pass is no pass
-    path.write_text(json.dumps({"git_revision": HEAD, "gates": {"G5": {"status": "failed"}}}))
+    rec = {"git_revision": HEAD, "gates": {"G5": {"status": "failed"}}, **BOUND}
+    path.write_text(json.dumps(rec))
     assert cl.gate(ctx, "G5").status == cl.FAIL
-    path.write_text(json.dumps({"git_revision": HEAD, "gates": {"G5": {"status": "passed"}}}))
+    rec["gates"]["G5"]["status"] = "passed"
+    path.write_text(json.dumps(rec))
     c = cl.gate(ctx, "G5")
     assert c.status == cl.PASS and c.source == f"recorded: {path}"
     assert cl.gate(ctx, "G4").status == cl.MISSING  # not attempted
+    # Only a complete record of this freeze, run with the native module the freeze holds.
+    path.write_text(json.dumps({**rec, "freeze_fingerprint": "another"}))
+    assert cl.gate(ctx, "G5").status == cl.MISSING
+    path.write_text(json.dumps({**rec, "complete": False}))
+    assert cl.gate(ctx, "G5").status == cl.MISSING
+    path.write_text(json.dumps({**rec, "native_module_sha256": "0" * 64}))
+    assert cl.gate(ctx, "G5").status == cl.FAIL
+    path.write_text(json.dumps(rec))
+    (ctx.runs / "freeze.json").unlink()
+    assert cl.gate(ctx, "G5").status == cl.MISSING  # no freeze to bind it to
 
 
 def test_an_attestation_counts_only_for_this_commit_with_its_evidence(tmp_path):
@@ -94,12 +112,36 @@ def test_the_exit_status_needs_every_item_before_the_freeze(tmp_path, monkeypatc
         ("later", "after freeze", "t", lambda c: gap),
     )
     monkeypatch.setattr(cl, "ITEMS", items)
-    args = ["--runs", str(tmp_path / "runs"), "--no-tests", "--json", str(tmp_path / "c.json")]
+    runs = ["--runs", str(tmp_path / "runs"), "--no-tests", "--no-build"]
+    args = [*runs, "--json", str(tmp_path / "c.json")]
     assert cl.main(args) == 0  # the after-freeze items do not decide readiness
     rec = json.loads((tmp_path / "c.json").read_text())
     assert rec["ready"] is True and rec["schema"] == cl.SCHEMA
+    # A partial run is never a go-ahead, even when every item it evaluated passes.
+    assert cl.main([*args, "--only", "one"]) == 3
+    rec = json.loads((tmp_path / "c.json").read_text())
+    assert rec["ready"] is False and rec["partial"] is True
+    assert not cl.ready(cl.evaluate(cl.Context(tmp_path, tmp_path, HEAD), ["one"]))
     monkeypatch.setattr(cl, "ITEMS", (*items[:1], ("two", "before freeze", "t", lambda c: gap)))
-    assert cl.main(args) == 1
+    assert cl.main(args) == 3
+
+
+def test_a_partial_checklist_prints_partial_and_never_ready(tmp_path, monkeypatch, capsys):
+    """A registry attestation alone used to print 'all items before the freeze pass' with
+    --only registry and exit 0."""
+    runs = tmp_path / "runs"
+    (runs / "checklist").mkdir(parents=True)
+    head = subprocess.run(
+        ["git", "-C", str(Path(cl.__file__).parents[3]), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    rec = {"status": "pass", "git_revision": head, "evidence": "archived inputs"}
+    (runs / "checklist" / "registry.json").write_text(json.dumps(rec))
+    code = cl.main(["--runs", str(runs), "--no-tests", "--no-build", "--only", "registry"])
+    out = capsys.readouterr().out
+    assert code == 3 and "PARTIAL" in out and "all items before the freeze pass" not in out
 
 
 def test_the_mask_and_the_plan_are_read_from_their_records(tmp_path):
@@ -121,9 +163,47 @@ def test_the_mask_and_the_plan_are_read_from_their_records(tmp_path):
     (d / em.MASK_FILE).write_text(json.dumps(rec))
     assert cl.mask(ctx).status == cl.MISSING  # locked on another commit
     rec["fingerprint"]["revision"] = HEAD
+    rec["fingerprint"]["binary_sha256"] = "5" * 64
     (d / em.MASK_FILE).write_text(json.dumps(rec))
+    # No binaries of this tree to compare (not built, no evaluation freeze): not a pass.
+    assert cl.mask(ctx).status == cl.MISSING
+    # Locked by another oal-mission than this tree builds: the evaluation would refuse it.
+    ctx.binaries = {"oal-mission": "6" * 64}
+    c = cl.mask(ctx)
+    assert c.status == cl.FAIL and "run_e.sh dev" in c.detail
+    ctx.binaries = {"oal-mission": "5" * 64}
     assert cl.mask(ctx).status == cl.PASS  # a valid all-false mask permits the descriptive run
+    # ... and the evaluation freeze of this commit must hold that oal-mission too.
+    frz = {"git_revision": HEAD, "fingerprint": "fp", "binaries_sha256": {"oal-mission": "7" * 64}}
+    (ctx.runs / "freeze.json").write_text(json.dumps(frz))
+    assert cl.mask(ctx).status == cl.FAIL
+    frz["binaries_sha256"]["oal-mission"] = "5" * 64
+    (ctx.runs / "freeze.json").write_text(json.dumps(frz))
+    assert cl.mask(ctx).status == cl.PASS
     plan = {"schema": "oal.program.plan/2", "uncapped": False, "experiments": {}}
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    assert cl.eval_plan(ctx).status == cl.FAIL
+
+
+def test_the_evaluation_plan_needs_all_six_studies_at_full_tier_and_this_freeze(tmp_path):
+    from oal.program import plan as pl
+
+    ctx = _ctx(tmp_path)
+    ctx.runs.mkdir(parents=True)
+    plan = {"schema": pl.SCHEMA, "uncapped": True, "experiments": {}}
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    assert cl.eval_plan(ctx).status == cl.FAIL  # an empty plan is no full plan
+    plan["experiments"] = {x: {"tier": pl.SPECS[x].tiers[0].name} for x in pl.ORDER}
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    assert cl.eval_plan(ctx).status == cl.MISSING  # not bound to a freeze of this commit
+    (ctx.runs / "freeze.json").write_text(json.dumps({"git_revision": HEAD, "fingerprint": "fp"}))
+    plan["freeze_fingerprint"] = "another"
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    assert cl.eval_plan(ctx).status == cl.MISSING
+    plan["freeze_fingerprint"] = "fp"
+    (ctx.runs / "plan.json").write_text(json.dumps(plan))
+    assert cl.eval_plan(ctx).status == cl.PASS
+    plan["experiments"]["e"]["tier"] = "64x6-E1"
     (ctx.runs / "plan.json").write_text(json.dumps(plan))
     assert cl.eval_plan(ctx).status == cl.FAIL
 
@@ -150,13 +230,21 @@ def test_the_tree_and_private_path_checks_observe_the_repository(tmp_path, dirty
 
 def test_the_command_runs_and_is_not_ready_on_an_empty_run_directory(tmp_path):
     r = subprocess.run(
-        [sys.executable, "-m", "oal.program.checklist", "--runs", str(tmp_path), "--no-tests"],
+        [
+            sys.executable,
+            "-m",
+            "oal.program.checklist",
+            "--runs",
+            str(tmp_path),
+            "--no-tests",
+            "--no-build",
+        ],
         capture_output=True,
         text=True,
         check=False,
         cwd=Path(cl.__file__).parents[2],
     )
-    assert r.returncode == 1, r.stderr
+    assert r.returncode == 3, r.stderr
     assert "NOT READY" in r.stdout and "[MISSING] freeze" in r.stdout
 
 
@@ -173,3 +261,48 @@ def test_the_age_rule_pin_must_equal_the_frozen_oal_judgment(tmp_path):
     rec["binaries_sha256"]["oal-judgment"] = "1" * 64
     (ctx.runs / "freeze.json").write_text(json.dumps(rec))
     assert cl.age_pin(ctx).status == cl.PASS
+
+
+def _pins(root: Path, runs: Path, bins: dict) -> None:
+    """Frozen pins naming ``bins``: rstar_age.json's oal-judgment, rstar.json's rows written by
+    that oal, and a mask locked by that oal-mission on HEAD from a clean tree."""
+    import hashlib
+
+    frozen = root / "experiments/program/frozen"
+    frozen.mkdir(parents=True, exist_ok=True)
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": bins["oal-judgment"]}}))
+    a = runs / "a/dev"
+    a.mkdir(parents=True, exist_ok=True)
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 10000, "binary_sha256": bins["oal"]}) + "\n")
+    sha = hashlib.sha256((a / "rows.jsonl").read_bytes()).hexdigest()
+    (frozen / "rstar.json").write_text(json.dumps({"rows_sha256": sha}))
+    e = runs / "e/dev"
+    e.mkdir(parents=True, exist_ok=True)
+    fp = {"revision": HEAD, "tree_dirty": False, "binary_sha256": bins["oal-mission"]}
+    (e / "eligibility.json").write_text(json.dumps({"fingerprint": fp}))
+
+
+def test_every_frozen_pin_is_compared_with_this_trees_build_without_a_freeze(tmp_path):
+    """The R*age pin of the merged tree named an oal-judgment the tree no longer built: the
+    checklist reports each stale pin with the command that refreezes it, from this tree's own
+    build and without an evaluation freeze."""
+    ctx = _ctx(tmp_path)
+    bins = {"oal": "1" * 64, "oal-mission": "2" * 64, "oal-judgment": "3" * 64}
+    _pins(ctx.root, ctx.runs, bins)
+    assert {cl.pin(ctx, n).status for n in ("rstar", "rstar_age", "mask")} == {cl.MISSING}
+    ctx.binaries = dict(bins)
+    for n in ("rstar", "rstar_age", "mask"):
+        assert cl.pin(ctx, n).status == cl.PASS, cl.pin(ctx, n)
+    commands = {"rstar": "run_a.sh dev", "rstar_age": "run_c.sh dev", "mask": "run_e.sh dev"}
+    for name, binary in (("rstar", "oal"), ("rstar_age", "oal-judgment"), ("mask", "oal-mission")):
+        ctx.binaries = {**bins, binary: "9" * 64}
+        c = cl.pin(ctx, name)
+        assert c.status == cl.FAIL and commands[name] in c.detail, c
+    ctx.binaries = dict(bins)
+    # A.dev rows that are not the rows rstar.json was tuned on cannot verify it.
+    (ctx.runs / "a/dev/rows.jsonl").write_text("{}\n")
+    assert cl.rstar_pin(ctx).status == cl.MISSING
+    # The items carry the pins.
+    items = {i.id: i for i in cl.evaluate(ctx, ["a", "age", "e"])}
+    assert any("rows written" in c.what for c in items["a"].checks)
+    assert any("oal-judgment" in c.what for c in items["age"].checks)

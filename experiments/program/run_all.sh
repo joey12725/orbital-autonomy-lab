@@ -3,7 +3,7 @@
 #
 #   experiments/program/run_all.sh dev|eval [--workers N] [--parents N] [--gates]
 #                                  [--budget-minutes M --constraint TEXT] [--non-e-gib G]
-#                                  [--fresh] [--dry-run]
+#                                  [--fresh] [--dry-run] [--prepare]
 #
 # The registered plan (ruling G of docs/amendments-before-freeze.md): freeze, entry gates, the
 # plan (persisted before the first scored row), then A, B, F, E, C and D one after another,
@@ -31,12 +31,21 @@
 #   --non-e-gib G        measured memory demand of other work beside E (default 0)
 #   --fresh              rerun finished steps (development also drops a recorded contingency)
 #   --dry-run            print the plan and the commands, run nothing
+#   --prepare            stop after the build, the freeze, the entry gates and the plan, before
+#                        any study: the freeze checklist (python -m oal.program.checklist) then
+#                        reads them, and the same command without --prepare runs the studies
+#                        against the same freeze, gates record and plan
 #
 # eval needs a clean committed tree, a passing G0 and the study's own gates; a failed gate
 # makes that study not run. A and B are protected: interrupted at a contingency's end they
 # archive complete consecutive 64-parent blocks (python -m oal.program.plan archive). Each step
 # is recorded in runs/program/steps[-dev].jsonl with its attempts, wall and CPU times, peak
 # memory, actual threads, failures and restarts (measured), gathered in timings[-dev].json.
+# The build and the native module are always this tree's (program_build, program_native), so
+# the freeze record, the gates and every study load the same binaries and oal_engine.
+# Exit status: 0 done (a study that did not run is recorded, not an error), 2 refused before
+# anything ran. The operator sequence from a clean commit to the report is in
+# experiments/program/README.md ("From a clean commit to the report").
 # Environment: see experiments/program/common.sh.
 set -euo pipefail
 # shellcheck source=experiments/program/common.sh
@@ -52,6 +61,7 @@ BUDGET=
 CONSTRAINT=
 GATES=0
 DRY=0
+PREPARE=0
 FRESH=0
 NON_E=0
 set -- "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"
@@ -63,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --non-e-gib) NON_E=$2; shift 2 ;;
     --fresh) FRESH=1; shift ;;
     --dry-run) DRY=1; shift ;;
+    --prepare) PREPARE=1; shift ;;
     *) program_usage ;;
     esac
 done
@@ -76,6 +87,10 @@ if [[ -n $BUDGET && -z $CONSTRAINT ]] || [[ -z $BUDGET && -n $CONSTRAINT ]]; the
         "registered plan runs uncapped" >&2
     exit 2
 fi
+if [[ $PREPARE == 1 && -n $BUDGET ]]; then
+    echo "--prepare records no contingency: give --budget-minutes and --constraint to the run" >&2
+    exit 2
+fi
 [[ $MODE == eval ]] && GATES=1
 RUNS=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
 export OAL_RUNS=${RUNS%/program}
@@ -84,6 +99,8 @@ STEPS=$RUNS/steps$SUFFIX.jsonl
 HERE=$PROGRAM_ROOT/experiments/program
 PARENTS=()
 KEY=${PROGRAM_PARENTS:+@$PROGRAM_PARENTS-parents} # a step is "done" only for the same parent count
+# step_name LETTER: the step's name; --parents applies to A, B and E only, so only theirs carry it.
+step_name() { case $1 in a | b | e) echo "$1$KEY" ;; *) echo "$1" ;; esac; }
 [[ -n $PROGRAM_PARENTS ]] && PARENTS=(--parents "$PROGRAM_PARENTS")
 
 plan() { program_py -m oal.program.plan "$@"; }
@@ -121,13 +138,36 @@ if [[ $DRY == 1 ]]; then
         "then the report)" >&2
     exit 0
 fi
-[[ -n ${OAL_BIN:-} ]] || program_build
-export OAL_BIN
+# The build: eval always builds from the clean tree (a given OAL_BIN must be byte-identical);
+# development keeps a given OAL_BIN. The native module is always this tree's private build
+# (program_native), so the freeze record, the gates and every study load the same oal_engine.
+program_build
+[[ -n ${PROGRAM_NATIVE_SHA:-} ]] || program_native
+export OAL_BIN PROGRAM_NATIVE_SHA
 "$HERE/freeze.sh" "$MODE" --workers "$WORKERS"
-if [[ $GATES == 1 ]] && ! done_before gates; then
-    program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
-        --tier "G0-G6" --retries 0 --reason "entry gates G0-G6" -- \
-        "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
+FREEZE_RECORD=$RUNS/freeze$SUFFIX.json
+GATES_RECORD=$RUNS/gates$SUFFIX.json
+
+# gates_final: the gates record of this freeze is complete. It is final, pass or fail: only a
+# gates step that crashed before writing its verdict runs again (development: --fresh reruns).
+gates_final() {
+    "$PROGRAM_PY" - "$GATES_RECORD" "$FREEZE_RECORD" <<'PY'
+import json, sys
+try:
+    g, f = (json.load(open(p)) for p in sys.argv[1:3])
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if g.get("complete") is True and g.get("freeze_fingerprint") == f.get("fingerprint") else 1)
+PY
+}
+if [[ $GATES == 1 ]]; then
+    if gates_final && ! [[ $FRESH == 1 && $MODE == dev ]]; then
+        echo "-- gates: the record of this freeze is complete and final ($GATES_RECORD)" >&2
+    else
+        program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
+            --tier "G0-G6" --reason "entry gates G0-G6" -- \
+            "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
+    fi
 fi
 replan=()
 [[ $MODE == dev ]] && replan=(--replan)
@@ -139,6 +179,13 @@ if [[ $PLANNED != "$WORKERS" ]]; then
     echo "   the plan was made for $PLANNED threads, not $WORKERS: following the plan" >&2
     WORKERS=$PLANNED
 fi
+if [[ $PREPARE == 1 ]]; then
+    echo "== prepared: $FREEZE_RECORD, $([[ $GATES == 1 ]] && echo "$GATES_RECORD, ")and the" \
+        "plan; no study started." >&2
+    echo "   next: python -m oal.program.checklist --runs $RUNS (from python/), then this" \
+        "command without --prepare" >&2
+    exit 0
+fi
 CONT=$RUNS/contingency$SUFFIX.json
 [[ $FRESH == 1 && $MODE == dev ]] && rm -f "$CONT" "$RUNS/e/dev/tier-lock.json"
 if [[ -n $BUDGET ]]; then
@@ -148,15 +195,21 @@ elif [[ -f $CONT ]]; then
     echo "   a contingency is recorded ($CONT): following it, its window end unchanged" >&2
 fi
 
-gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen commit
+gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen build
     [[ $MODE == dev ]] && return 0
-    "$PROGRAM_PY" - "$RUNS/gates.json" "$@" <<'PY'
+    "$PROGRAM_PY" - "$GATES_RECORD" "$FREEZE_RECORD" "$@" <<'PY'
 import json, sys
 try:
-    g = json.load(open(sys.argv[1]))["gates"]
+    rec, f = (json.load(open(p)) for p in sys.argv[1:3])
+    g = rec["gates"]
 except (OSError, KeyError, ValueError):
     sys.exit(1)
-sys.exit(0 if all(g.get(n, {}).get("status") == "passed" for n in sys.argv[2:]) else 1)
+same = (
+    rec.get("complete") is True
+    and rec.get("freeze_fingerprint") == f.get("fingerprint")
+    and rec.get("native_module_sha256") == f.get("native_module_sha256")
+)
+sys.exit(0 if same and all(g.get(n, {}).get("status") == "passed" for n in sys.argv[3:]) else 1)
 PY
 }
 
@@ -251,9 +304,19 @@ launch() {
             "${PARENTS[@]+"${PARENTS[@]}"}") ;;
     esac
     echo "-- $x: tier $tier, $threads threads${until:+, window ends $(date -d "@${until%.*}" '+%F %T')}: ${cmd[*]}" >&2
+    # What the runner reports it ran is recorded beside the plan's tier: development F runs its
+    # smoke tier, development C its pilot, development D the calibration.
+    local report=()
+    case $x in
+    f) report=(--tier-report "$RUNS/f/$MODE/run.json") ;;
+    c) report=(--tier-report "$RUNS/c/$MODE/manifest.json") ;;
+    d) [[ $MODE == eval ]] && report=(--tier-report "$RUNS/d/eval/pilot/plan.json") ||
+        tier="calibration (development)" ;;
+    esac
     local code=0 status
-    program_py -m oal.program.launch --steps "$STEPS" --name "$x$KEY" --threads "$threads" \
-        --tier "$tier" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
+    program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
+        --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
+        "${report[@]}" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
     status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
     if [[ $status == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
@@ -264,7 +327,7 @@ launch() {
 
 read -r -a ORDER <<<"$(pget order)" # the registered order: A, B, F, E, C, D
 for x in "${ORDER[@]}"; do
-    done_before "$x$KEY" && { echo "-- $x: done in an earlier run" >&2; continue; }
+    done_before "$(step_name "$x")" && { echo "-- $x: done in an earlier run" >&2; continue; }
     launch "$x"
 done
 
@@ -272,13 +335,21 @@ done
 "$PROGRAM_PY" - "$STEPS" "$RUNS/timings$SUFFIX.json" "$MODE" "$WORKERS" "$CONT" <<'PY'
 import json, os, sys
 steps_path, out, mode, workers, cont = sys.argv[1:6]
-steps = [json.loads(l) for l in open(steps_path) if l.strip()]
+rows = [json.loads(l) for l in open(steps_path) if l.strip()]
+# A launch's `started` line marks it started (plan.started); its measured line follows.
+starts = [s for s in rows if s.get("status") == "started"]
+steps = [s for s in rows if s.get("status") != "started"]
 per = {}
+for s in starts:
+    p = per.setdefault(s["name"].split("@")[0], {})
+    p["launches_started"] = p.get("launches_started", 0) + 1
 for s in steps:
     name = s["name"].split("@")[0]
-    p = per.setdefault(name, {"launches": 0, "attempts": 0, "restarts": 0, "failures": [],
-                              "wall_s": 0.0, "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None,
-                              "peak_threads_sampled": None, "last_status": None})
+    p = per.setdefault(name, {})
+    for k, v in {"launches": 0, "attempts": 0, "restarts": 0, "failures": [], "wall_s": 0.0,
+                 "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None, "peak_threads_sampled": None,
+                 "last_status": None}.items():
+        p.setdefault(k, v)
     p["launches"] += 1
     p["attempts"] += len(s.get("attempts") or [])
     p["restarts"] += int(s.get("restarts") or 0)

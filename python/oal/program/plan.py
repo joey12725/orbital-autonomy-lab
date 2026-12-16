@@ -189,6 +189,11 @@ def measured_cost(runs: Path, letter: str) -> dict | None:
             # R*age episode runs, and training plus Python, which runs serially.
             out["fixed_cpu_s"] = float(c.get("fixed_cpu_s") or 0.0)
             out["fixed_serial_s"] = float(c.get("fixed_serial_s") or 0.0)
+        if letter == "f":
+            # Per planned corpus decision (FStudy.cost: build and audit wall x workers over
+            # the tier's quota total); the exact-resume dry run is serial and fixed.
+            out["fixed_serial_s"] = float(c["fixed_serial_s"])
+            out["unit"] = c.get("unit")
         if letter == "e":
             # Cold-start arms not measured in development are priced as E1 arms (an upper
             # bound): an unmeasured cost is never taken as zero.
@@ -323,11 +328,32 @@ def pools(letter: str, threads: int) -> dict[str, str]:
     return single
 
 
+F_DRYRUN_THREADS = 6  # F's exact-resume dry run after the freeze: two processes x three threads
+
+
 def thread_total(letter: str, threads: int) -> int:
-    """The most threads the study runs at once, pools included."""
+    """The most threads the study's processes hold at once, every native and math pool
+    included, idle or busy: D's three trainers (two torch threads, two step workers and one
+    evaluation worker each); C's episode runs (``threads``) beside the torch pool of its
+    training (at most eight), which outlives the training in the same process; F's generation
+    and audit (``threads``), or its two-process dry run (six) after them. The launcher's
+    sampled peak also counts the interpreters' own threads and flags a launch whose peak
+    exceeds this."""
     if letter == "d":
         return D_THREAD_TOTAL
+    if letter == "c":
+        return threads + min(threads, 8)
+    if letter == "f":
+        return max(threads, F_DRYRUN_THREADS)
     return threads
+
+
+def compute_threads(letter: str, threads: int) -> int:
+    """The most threads the study keeps busy at once: C trains and runs episodes one after
+    the other, so its torch pool and its native workers never compute together."""
+    if letter == "c":
+        return threads
+    return thread_total(letter, threads)
 
 
 def make_plan(
@@ -351,12 +377,19 @@ def make_plan(
         entry: dict = {
             "threads": threads,
             "thread_total": thread_total(letter, threads),
+            "compute_threads": compute_threads(letter, threads),
             "pools": pools(letter, threads),
             "protected": spec.protected,
             "unit": spec.unit,
             "gates": list(GATES[letter]),
             "depends_on": list(DEPENDS.get(letter, ())),
         }
+        if entry["thread_total"] > THREAD_CEILING:
+            entry["over_thread_ceiling"] = (
+                f"holds {entry['thread_total']} threads with its idle pools, more than the "
+                f"{THREAD_CEILING}-thread ceiling, of which at most {entry['compute_threads']} "
+                "compute at once: no claim that it stayed within the ceiling"
+            )
         if not runner_present(letter, root):
             entry.update(tier="not run", reason=f"runner absent (run_{letter}.sh)", env={})
             exps[letter] = entry
@@ -414,10 +447,12 @@ def make_plan(
 
 
 def started(runs: Path, mode: str) -> list[str]:
-    """Studies that have started: a step record of any launch, or (evaluation) records in the
-    held-out run directory. A started study keeps its tier: the drop order only touches
-    unstarted work. A development run directory also holds the development costs, so in
-    development only the step records count."""
+    """Studies that have started: a step record of any launch (the launcher writes a
+    ``started`` line before the first attempt), or (evaluation) a held-out run directory at all
+    (a runner binds it to the freeze, ``freeze-binding.json``, before it writes anything else;
+    F writes no rows until its generation ends). A started study keeps its tier: the drop order
+    only touches unstarted work. A development run directory also holds the development costs,
+    so in development only the step records count."""
     split = "eval" if mode == "eval" else "dev"
     out = set()
     steps = runs / f"steps{'' if mode == 'eval' else '-' + mode}.jsonl"
@@ -434,7 +469,7 @@ def started(runs: Path, mode: str) -> list[str]:
         pass
     for letter in ORDER if split == "eval" else ():
         d = runs / letter / split
-        if d.is_dir() and any(p.stat().st_size > 0 for p in d.rglob("*.jsonl")):
+        if d.is_dir() and any(d.iterdir()):
             out.add(letter)
     return [x for x in ORDER if x in out]
 
@@ -715,9 +750,17 @@ def e_launch(
 
 
 def e_arms_refusal(lock: Path, arms: str) -> str | None:
-    """Why ``run_e.sh`` may not run ``arms`` (None when it may): an E tier lock exists and
-    names another tier, or omits E (ruling E: the tier fixed at launch is never changed)."""
+    """Why ``run_e.sh eval`` may not run ``arms`` (None when it may): an E tier lock exists and
+    names another tier, or omits E (ruling E: the tier fixed at launch is never changed); or no
+    lock exists and ``arms`` is a reduced tier, which only ruling E's recorded calculation
+    (``e-launch``, through run_all.sh) may choose."""
     if not lock.exists():
+        if arms != E_ARMS_ALL:
+            return (
+                f"refusing --arms {arms}: a reduced E tier runs only under the tier lock of "
+                f"ruling E ({lock}, written by run_all.sh through `plan e-launch`); without "
+                "one only the registered tier (all) runs"
+            )
         return None
     try:
         rec = json.loads(lock.read_text())
@@ -894,11 +937,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             _print_plan(plan, None, "would write", plan_path(args.runs, args.mode))
             return 0
+        # The plan is bound to the program freeze it was made under (the checklist and the
+        # report read a plan only for this freeze); the evaluation plan needs one.
+        freeze = _json(args.runs / ("freeze.json" if args.mode == "eval" else "freeze-dev.json"))
+        if freeze is None and args.mode == "eval":
+            print(
+                "plan refused: no evaluation freeze record; run experiments/program/freeze.sh "
+                "eval first",
+                file=sys.stderr,
+            )
+            return 2
+        plan["freeze_fingerprint"] = (freeze or {}).get("fingerprint")
+        plan["git_revision"] = (freeze or {}).get("git_revision")
         try:
             path, how = write_plan(args.runs, plan, replan=args.replan and args.mode == "dev")
         except PlanError as e:
             print(f"plan refused: {e}", file=sys.stderr)
-            return 3
+            return 2
         _print_plan(json.loads(path.read_text()), None, how, path)
         return 0
     if args.cmd == "contingency":

@@ -109,11 +109,21 @@ def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_p
     assert exps["d"]["env"] == {"OAL_D_SEEDS": "3101,3102,3103"}
     for e in exps.values():
         assert "cap_minutes" not in e and "start_minutes" not in e and "window_end_epoch" not in e
-        assert e["thread_total"] <= 20
+        assert e["compute_threads"] <= 20
         assert e["reason"] == "registered full allocation, uncapped"
     th = {x: e["threads"] for x, e in exps.items()}
     assert th == {"a": 20, "b": 20, "f": 20, "e": 8, "c": 20, "d": 6}
     assert exps["d"]["thread_total"] == 15  # three trainers x (2 torch + 2 step + 1 eval)
+    # Every pool is counted: C's torch pool (at most eight) beside its twenty native workers,
+    # so C holds more than the ceiling and the plan says so instead of claiming it; F's dry run
+    # (two processes x three threads) after its generation.
+    assert exps["c"]["thread_total"] == 28 and exps["c"]["compute_threads"] == 20
+    assert "more than the 20-thread ceiling" in exps["c"]["over_thread_ceiling"]
+    assert [x for x, e in exps.items() if "over_thread_ceiling" in e] == ["c"]
+    assert exps["f"]["thread_total"] == 20
+    small = pl.make_plan(runs, "dev", 4, mem_gib=64, root=root)["experiments"]
+    assert small["c"]["thread_total"] == 8 and small["f"]["thread_total"] == 6
+    assert small["a"]["thread_total"] == 4
     assert exps["a"]["pools"]["OMP_NUM_THREADS"] == "1" == exps["f"]["pools"]["RAYON_NUM_THREADS"]
     assert exps["c"]["pools"]["OMP_NUM_THREADS"] == "8"
     assert exps["d"]["pools"]["OMP_NUM_THREADS"] == "2"
@@ -402,8 +412,10 @@ def test_an_unmeasured_cold_start_cost_is_priced_as_an_e1_arm(tmp_path):
 # ----------------------------------------------------------------------------- launch
 
 
-def _steps(path: Path) -> list[dict]:
-    return [json.loads(x) for x in path.read_text().splitlines()]
+def _steps(path: Path, *, started: bool = False) -> list[dict]:
+    """The measured step rows (or, with ``started``, the launcher's ``started`` lines)."""
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    return [r for r in rows if (r.get("status") == "started") == started]
 
 
 def test_an_infrastructure_failure_is_retried_twice_with_identical_inputs(tmp_path):
@@ -433,6 +445,7 @@ def test_an_infrastructure_failure_is_retried_twice_with_identical_inputs(tmp_pa
     assert row["status"] == "failed" and len(row["attempts"]) == 3  # never a third retry
     assert len(_steps(steps)) == 2
     assert list(_steps(steps)[0])[:2] == ["name", "exit"]  # run_all.sh's done_before
+    assert [r["name"] for r in _steps(steps, started=True)] == ["f", "f"]  # one per launch
 
 
 @pytest.mark.parametrize(("code", "cls"), [(2, "refused"), (3, "blocked")])
@@ -459,7 +472,32 @@ def test_a_window_ends_an_attempt_through_a_real_timeout_and_is_not_retried(tmp_
 # ----------------------------------------------------------------------------- run_all.sh
 
 
-def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) -> Path:
+def _python_with(root: Path, modules: dict[str, str]) -> None:
+    """``root/python``: this checkout's python/ with stand-ins for some ``oal.program`` modules
+    (by file name), every other file a symlink to the real one."""
+    py = root / "python"
+    py.mkdir()
+    for e in (REPO / "python").iterdir():
+        if e.name != "oal":
+            (py / e.name).symlink_to(e)
+    (py / "oal").mkdir()
+    for e in (REPO / "python/oal").iterdir():
+        if e.name != "program":
+            (py / "oal" / e.name).symlink_to(e)
+    (py / "oal/program").mkdir()
+    for e in (REPO / "python/oal/program").iterdir():
+        if e.name not in modules and e.name != "__pycache__":
+            (py / "oal/program" / e.name).symlink_to(e)
+    for name, text in modules.items():
+        (py / "oal/program" / name).write_text(text)
+
+
+def _tree(
+    tmp_path: Path,
+    runners="abcdef",
+    body: dict[str, str] | None = None,
+    modules: dict[str, str] | None = None,
+) -> Path:
     """A copy of run_all.sh and common.sh beside stand-in runners that record how they were
     called and whether a `timeout` is their parent."""
     root = tmp_path / "root"
@@ -467,7 +505,10 @@ def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) 
     prog.mkdir(parents=True)
     for name in ("run_all.sh", "common.sh"):
         shutil.copy(PROGRAM / name, prog / name)
-    (root / "python").symlink_to(REPO / "python")
+    if modules:
+        _python_with(root, modules)
+    else:
+        (root / "python").symlink_to(REPO / "python")
     calls = tmp_path / "calls.log"
     for x in runners:
         extra = (body or {}).get(x, "")
@@ -476,10 +517,47 @@ def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) 
             f'echo "$(basename "$0") $* parent=$(cat /proc/$PPID/comm)" >> "{calls}"\n'
             f"{extra}\n"
         )
-    (prog / "freeze.sh").write_text("#!/bin/sh\nexit 0\n")
-    for p in prog.glob("*.sh"):
+    # A stand-in freeze: one record of this fixture's build, as freeze.sh writes it.
+    (prog / "freeze.sh").write_text(
+        "#!/bin/sh\n"
+        'r="$OAL_RUNS/program"; mkdir -p "$r"\n'
+        'f="$r/freeze.json"; [ "$1" = dev ] && f="$r/freeze-dev.json"\n'
+        f"echo '{json.dumps(FREEZE)}' > \"$f\"\n"
+    )
+    # Stand-ins for cargo and maturin: run_all.sh always builds (program_build) and always
+    # loads this tree's private native module (program_native).
+    fake = root / "fakebin"
+    fake.mkdir()
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    for p in [*prog.glob("*.sh"), *fake.iterdir()]:
         p.chmod(0o755)
     return root
+
+
+# The stand-in freeze record and a complete gates record bound to it.
+FREEZE = {"fingerprint": "fp-fixture", "native_module_sha256": "m-fixture", "git_revision": "r"}
+
+
+def _gates_record(prog: Path, gates: dict, **extra) -> None:
+    rec = {
+        "complete": True,
+        "freeze_fingerprint": FREEZE["fingerprint"],
+        "native_module_sha256": FREEZE["native_module_sha256"],
+        "gates": gates,
+        **extra,
+    }
+    (prog / "gates.json").write_text(json.dumps(rec))
 
 
 def _run_all(root: Path, runs: Path, *args: str, env: dict | None = None):
@@ -488,10 +566,12 @@ def _run_all(root: Path, runs: Path, *args: str, env: dict | None = None):
         capture_output=True,
         text=True,
         env={
-            **_HOST_ENV,
+            **{k: v for k, v in _HOST_ENV.items() if k != "PYTHONPATH"},
+            "HOME": str(root.parent),
+            "PATH": f"{root / 'fakebin'}:{os.environ['PATH']}",
+            "CARGO_TARGET_DIR": str(root.parent / "target"),
             "OAL_PYTHON": sys.executable,
             "OAL_RUNS": str(runs),
-            "OAL_BIN": "/bin/true",
             **(env or {}),
         },
         check=False,
@@ -568,7 +648,7 @@ def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_pa
         + "\n"
     )
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
-    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    _gates_record(prog, gates)
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
     calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
@@ -600,7 +680,7 @@ def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_pa
         + "\n"
     )
     gates["G5"] = {"status": "failed"}
-    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    _gates_record(prog, gates)
     (tmp_path / "calls.log").unlink()
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
@@ -707,7 +787,11 @@ def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
 def test_run_e_refuses_arms_other_than_the_locked_tier(tmp_path):
     """Ruling E: once run_all has locked E's tier, run_e.sh eval runs only that tier."""
     lock = tmp_path / "tier-lock.json"
-    assert pl.e_arms_refusal(lock, pl.E_ARMS_ALL) is None  # no lock yet: the runner's own tier
+    assert pl.e_arms_refusal(lock, pl.E_ARMS_ALL) is None  # no lock yet: the registered tier
+    # No lock: a reduced tier would run with no recorded ruling E calculation.
+    for reduced in (pl.E_ARMS_E1, pl.E_ARMS_TWO, "e1"):
+        assert "tier lock of ruling E" in pl.e_arms_refusal(lock, reduced)
+    assert pl.main(["check-e-arms", "--lock", str(lock), "--arms", pl.E_ARMS_TWO]) == 2
     lock.write_text(json.dumps({"tier": "64x6-E1", "arms": pl.E_ARMS_E1}))
     assert pl.e_arms_refusal(lock, pl.E_ARMS_E1) is None
     assert "locked tier is 64x6-E1" in pl.e_arms_refusal(lock, pl.E_ARMS_ALL)
@@ -736,8 +820,235 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
         "restarts": 1,
         "failures": [{"exit": 137, "classification": "infrastructure failure"}],
     }
-    (runs / "timings-dev.json").write_text(json.dumps({"steps": [step]}))
+    over = {
+        **step,
+        "name": "c",
+        "tier": "32-parents",
+        "tier_planned": "1024-parents",
+        "threads_over_plan": "sampled peak of 24 threads exceeds the plan's 8 compute threads",
+    }
+    (runs / "timings-dev.json").write_text(json.dumps({"steps": [step, over]}))
     html, _ = rp.build_report(runs)
     assert "uncapped and sequential at full allocation" in html
     assert "80.5 s CPU; peak 321 MiB; 1 restarts; 1 failures; done" in html
+    assert "done; ran tier 32-parents, planned 1024-parents; sampled peak of 24 threads" in html
     assert "cap (min)" not in html
+
+
+# A stand-in for the gates module: records each call; fails G0 on its first call and passes
+# every gate after; ``crash`` makes a call die before writing anything.
+_GATES_STANDIN = """
+import json, os, pathlib, sys
+runs = pathlib.Path(sys.argv[sys.argv.index("--runs") + 1])
+mode = sys.argv[sys.argv.index("--mode") + 1]
+log = pathlib.Path(os.environ["GATES_LOG"])
+calls = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open("a") as fh:
+    fh.write("gates\\n")
+if os.environ.get("GATES_CRASH_FIRST") and calls == 0:
+    os.kill(os.getpid(), 9)
+f = json.loads((runs / ("freeze.json" if mode == "eval" else "freeze-dev.json")).read_text())
+first = calls == 0 and not os.environ.get("GATES_CRASH_FIRST")
+gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+if first:
+    gates["G0"] = {"status": "failed"}
+rec = {"complete": True, "freeze_fingerprint": f["fingerprint"],
+       "native_module_sha256": f["native_module_sha256"], "gates": gates}
+(runs / ("gates.json" if mode == "eval" else "gates-dev.json")).write_text(json.dumps(rec))
+sys.exit(3 if first else 0)
+"""
+
+
+def test_a_completed_gates_record_of_the_freeze_is_final_pass_or_fail(tmp_path):
+    """G0 fails on the frozen build. A resumed run_all (the documented resume after any
+    interruption) never reruns the gates for the same freeze, so a later pass of a flaky test
+    cannot open the studies the failure blocked. Only a gates step that crashed before writing
+    its verdict runs again."""
+    root = _tree(tmp_path, modules={"gates.py": _GATES_STANDIN})
+    runs = tmp_path / "out"
+    log = tmp_path / "gates.log"
+    env = {"GATES_LOG": str(log)}
+    for _ in range(2):
+        r = _run_all(root, runs, "eval", env=env)
+        assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates"]  # run once, never rerolled
+    rec = json.loads((runs / "program/gates.json").read_text())
+    assert rec["gates"]["G0"]["status"] == "failed"
+    assert not (tmp_path / "calls.log").exists()  # G0 failed: no study runs
+    by = [s for s in _steps(runs / "program/steps.jsonl") if s["name"] == "a"]
+    assert by and all(s["status"] == "not run" and "G0" in s["reason"] for s in by)
+    assert "complete and final" in r.stderr
+
+    # A gates step that crashed wrote no verdict: it runs again (the launcher's retry), and
+    # its verdict, once written, decides.
+    root2 = _tree(tmp_path / "second", modules={"gates.py": _GATES_STANDIN})
+    runs2, log2 = tmp_path / "out2", tmp_path / "gates2.log"
+    r = _run_all(root2, runs2, "eval", env={"GATES_LOG": str(log2), "GATES_CRASH_FIRST": "1"})
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log2.read_text().splitlines() == ["gates", "gates"]
+    gates = [s for s in _steps(runs2 / "program/steps.jsonl") if s["name"] == "gates"]
+    assert gates[0]["restarts"] == 1 and gates[0]["status"] == "done"
+    calls = (tmp_path / "second/calls.log").read_text()
+    assert "run_a.sh" in calls
+
+    # A gates record of another freeze is not this freeze's record: the gates run.
+    rec = json.loads((runs / "program/gates.json").read_text())
+    rec["freeze_fingerprint"] = "another build"
+    (runs / "program/gates.json").write_text(json.dumps(rec))
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates", "gates"]
+
+
+def test_a_study_counts_as_started_from_its_launch(tmp_path):
+    """run_all killed hours into F's generation leaves no step row and no rows file, only the
+    held-out directory F bound to the freeze. A contingency recorded on resume must not treat
+    F as unstarted work (ruling G: never reclassify a started matrix)."""
+    runs = tmp_path / "runs"
+    for x in "ab":
+        (runs / x / "eval").mkdir(parents=True)
+        (runs / x / "eval" / "rows.jsonl").write_text('{"seed": 1}\n')
+    steps = runs / "steps.jsonl"
+    steps.write_text(
+        "".join(json.dumps({"name": x, "exit": 0, "status": "done"}) + "\n" for x in "ab")
+    )
+    (runs / "f/eval").mkdir(parents=True)
+    (runs / "f/eval/freeze-binding.json").write_text("{}")
+    assert pl.started(runs, "eval") == ["a", "b", "f"]
+    # The launcher marks the launch started before its first attempt: development too, and
+    # before the runner has created anything.
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    marker = dev / "started"
+    cmd = ["sh", "-c", f'test -s "{dev}/steps-dev.jsonl" && touch "{marker}"']
+    ln.launch(cmd, steps=dev / "steps-dev.jsonl", name="f", threads=2, tier="full")
+    assert marker.exists()  # the started line was there while the command ran
+    assert pl.started(dev, "dev") == ["f"]
+    (dev / "steps-dev.jsonl").write_text(
+        json.dumps({"name": "e", "exit": None, "status": "started"}) + "\n"
+    )
+    assert pl.started(dev, "dev") == ["e"]  # a launch killed before it finished
+
+
+def test_fs_cost_reaches_the_plan_in_the_plans_unit(tmp_path):
+    """F's cost goes through FStudy.cost on an oal.f.freeze/3 record (not cost.json): the
+    build and audit wall times times the workers over the smoke tier's 208 planned decisions,
+    plus the dry run as a fixed serial part. The full tier at 20 threads is then projected from
+    the same rate, not from the whole smoke build's wall time per decision (which projected
+    15 minutes for a build that scales to under one)."""
+    from oal.program import f_audit
+
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    d = runs / "f" / "dev"
+    d.mkdir(parents=True)
+    smoke = {"train": 128, "dev": 32, "test": 32, "holdout": 16}
+    freeze = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "development",
+        "profile": "development",
+        "tier": "smoke",
+        "tier_quotas": smoke,
+        "quotas_met": {"all": True, "cells": {}},
+        "cost_measured": {"corpus_wall_s": 2.6959, "audit_wall_s": 1.3},
+    }
+    d.joinpath("freeze.json").write_text(json.dumps(freeze))
+    d.joinpath("run.json").write_text(
+        json.dumps({"tier": "smoke", "tier_quotas": smoke, "jobs": 6})
+    )
+    d.joinpath("wall.json").write_text(json.dumps({"corpus_s": 3, "audit_s": 2, "dryrun_s": 30}))
+    c = pl.measured_cost(runs, "f")
+    rate = (2.6959 + 1.3) * 6 / 208
+    assert c["cpu_s_per_unit"] == pytest.approx(rate) and c["fixed_serial_s"] == 30.0
+    assert "planned corpus decision" in c["unit"]
+    plan = pl.make_plan(runs, "dev", 20, mem_gib=64, root=root)
+    want = (5632 * rate / 20 + 30.0) * pl.HEADROOM / 60
+    assert plan["experiments"]["f"]["projected_minutes"] == pytest.approx(want, abs=0.01)
+    assert plan["experiments"]["f"]["projected_minutes"] < 2.0
+    # An unmet quota or an unmeasured part gives no cost: never a guess.
+    d.joinpath("freeze.json").write_text(json.dumps({**freeze, "quotas_met": {"all": False}}))
+    assert pl.measured_cost(runs, "f") is None
+    d.joinpath("freeze.json").write_text(json.dumps(freeze))
+    d.joinpath("wall.json").unlink()
+    assert pl.measured_cost(runs, "f") is None
+
+
+def test_the_launcher_records_the_tier_the_runner_ran_and_flags_threads_over_the_plan(tmp_path):
+    """A step row keeps the plan's tier as ``tier_planned`` and, when the runner states what it
+    ran (F's run.json, C's manifest.json, D's plan.json), records that as the tier; a sampled
+    thread peak above the plan's count is flagged in the row."""
+    steps = tmp_path / "steps.jsonl"
+    rec = tmp_path / "run.json"
+    cmd = ["sh", "-c", f"""echo '{{"tier": "smoke", "profile": "dev"}}' > "{rec}" """]
+    row = ln.launch(cmd, steps=steps, name="f", threads=2, tier="full", tier_report=rec)
+    assert row["tier"] == "smoke (dev)" and row["tier_planned"] == "full"
+    assert row["tier_source"] == f"runner ({rec})"
+    # A record left by an earlier launch is not this launch's.
+    os.utime(rec, (time.time() - 3600, time.time() - 3600))
+    row = ln.launch(["true"], steps=steps, name="f", threads=2, tier="full", tier_report=rec)
+    assert row["tier"] == "full" and row["tier_source"] == "plan"
+    man = tmp_path / "manifest.json"
+    cmd = ["sh", "-c", f"""echo '{{"evaluation": {{"parents": 64}}}}' > "{man}" """]
+    row = ln.launch(cmd, steps=steps, name="c", threads=2, tier="1024-parents", tier_report=man)
+    assert row["tier"] == "64-parents" and row["tier_planned"] == "1024-parents"
+    # Threads: a tree of four sleeping shells against a plan of one.
+    busy = ["sh", "-c", "sleep 3 & sleep 3 & sleep 3 & wait"]
+    row = ln.launch(busy, steps=steps, name="a", threads=1, tier="full", thread_total=1)
+    assert row["thread_total"] == 1 and row["peak_threads_sampled"] > 1
+    assert "exceeds the plan's 1 compute threads" in row["threads_over_plan"]
+    row = ln.launch(["true"], steps=steps, name="a", threads=1, tier="full", thread_total=64)
+    assert "threads_over_plan" not in row
+
+
+def test_only_a_b_and_e_carry_the_parent_count_in_their_step_name(tmp_path):
+    """--parents applies to A, B and E only: F, C and D ignore it, so their steps are neither
+    named for it nor rerun when it changes; F's and C's steps carry the tier their runners
+    report, D's development step is the calibration."""
+    f_rec = 'mkdir -p "$OAL_RUNS/program/f/dev"; echo \'{"tier": "smoke"}\' > "$OAL_RUNS/program/f/dev/run.json"'
+    c_rec = (
+        'mkdir -p "$OAL_RUNS/program/c/dev"; '
+        'echo \'{"evaluation": {"parents": 32}}\' > "$OAL_RUNS/program/c/dev/manifest.json"'
+    )
+    root = _tree(tmp_path, body={"f": f_rec, "c": c_rec})
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "2")
+    assert r.returncode == 0, r.stderr[-3000:]
+    by = {s["name"]: s for s in _steps(runs / "program/steps-dev.jsonl")}
+    assert set(by) == {"a@2-parents", "b@2-parents", "e@2-parents", "f", "c", "d"}
+    assert by["f"]["tier"] == "smoke" and by["f"]["tier_planned"] == "full"
+    assert by["c"]["tier"] == "32-parents" and by["c"]["tier_planned"] == "1024-parents"
+    assert by["d"]["tier"] == "calibration (development)"
+    assert by["c"]["thread_total"] == 8 and by["f"]["thread_total"] == 6
+    # Another parent count reruns A, B and E only.
+    (tmp_path / "calls.log").unlink()
+    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "3")
+    assert r.returncode == 0, r.stderr[-3000:]
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abe"]
+
+
+def test_prepare_writes_the_freeze_gates_and_plan_and_starts_no_study(tmp_path):
+    """The operator sequence: run_all.sh eval --prepare stops before any study, so the freeze
+    checklist can read the freeze, the gates and the plan; the same command without --prepare
+    then runs the studies against that freeze, never rerunning the final gates record."""
+    root = _tree(tmp_path, modules={"gates.py": _GATES_STANDIN})
+    runs = tmp_path / "out"
+    log = tmp_path / "gates.log"
+    env = {"GATES_LOG": str(log), "GATES_CRASH_FIRST": "1"}  # then every gate passes
+    r = _run_all(root, runs, "eval", "--prepare", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "no study started" in r.stderr
+    prog = runs / "program"
+    assert (prog / "freeze.json").exists() and (prog / "gates.json").exists()
+    plan = json.loads((prog / "plan.json").read_text())
+    assert plan["freeze_fingerprint"] == FREEZE["fingerprint"]
+    assert not (tmp_path / "calls.log").exists()
+    assert {s["name"] for s in _steps(prog / "steps.jsonl")} == {"gates"}
+    assert pl.started(prog, "eval") == []
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates", "gates"]  # the crash and one verdict
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abfecd"]
+    # A contingency is the run's, never a preparation's.
+    r = _run_all(root, runs, "eval", "--prepare", "--budget-minutes", "9", "--constraint", "x")
+    assert r.returncode == 2
