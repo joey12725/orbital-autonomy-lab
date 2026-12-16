@@ -3,7 +3,7 @@
 #
 #   experiments/program/run_all.sh dev|eval [--workers N] [--parents N] [--gates]
 #                                  [--budget-minutes M --constraint TEXT] [--non-e-gib G]
-#                                  [--fresh] [--dry-run]
+#                                  [--fresh] [--dry-run] [--prepare]
 #
 # The registered plan (ruling G of docs/amendments-before-freeze.md): freeze, entry gates, the
 # plan (persisted before the first scored row), then A, B, F, E, C and D one after another,
@@ -31,12 +31,21 @@
 #   --non-e-gib G        measured memory demand of other work beside E (default 0)
 #   --fresh              rerun finished steps (development also drops a recorded contingency)
 #   --dry-run            print the plan and the commands, run nothing
+#   --prepare            stop after the build, the freeze, the entry gates and the plan, before
+#                        any study: the freeze checklist (python -m oal.program.checklist) then
+#                        reads them, and the same command without --prepare runs the studies
+#                        against the same freeze, gates record and plan
 #
 # eval needs a clean committed tree, a passing G0 and the study's own gates; a failed gate
 # makes that study not run. A and B are protected: interrupted at a contingency's end they
 # archive complete consecutive 64-parent blocks (python -m oal.program.plan archive). Each step
 # is recorded in runs/program/steps[-dev].jsonl with its attempts, wall and CPU times, peak
 # memory, actual threads, failures and restarts (measured), gathered in timings[-dev].json.
+# The build and the native module are always this tree's (program_build, program_native), so
+# the freeze record, the gates and every study load the same binaries and oal_engine.
+# Exit status: 0 done (a study that did not run is recorded, not an error), 2 refused before
+# anything ran. The operator sequence from a clean commit to the report is in
+# experiments/program/README.md ("From a clean commit to the report").
 # Environment: see experiments/program/common.sh.
 set -euo pipefail
 # shellcheck source=experiments/program/common.sh
@@ -52,6 +61,7 @@ BUDGET=
 CONSTRAINT=
 GATES=0
 DRY=0
+PREPARE=0
 FRESH=0
 NON_E=0
 set -- "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"
@@ -63,6 +73,7 @@ while [[ $# -gt 0 ]]; do
     --non-e-gib) NON_E=$2; shift 2 ;;
     --fresh) FRESH=1; shift ;;
     --dry-run) DRY=1; shift ;;
+    --prepare) PREPARE=1; shift ;;
     *) program_usage ;;
     esac
 done
@@ -74,6 +85,10 @@ if [[ -n $BUDGET && -z $CONSTRAINT ]] || [[ -z $BUDGET && -n $CONSTRAINT ]]; the
     echo "--budget-minutes and --constraint go together: only a documented loss of resources" \
         "independent of outcomes activates the drop order (ruling G); without both the" \
         "registered plan runs uncapped" >&2
+    exit 2
+fi
+if [[ $PREPARE == 1 && -n $BUDGET ]]; then
+    echo "--prepare records no contingency: give --budget-minutes and --constraint to the run" >&2
     exit 2
 fi
 [[ $MODE == eval ]] && GATES=1
@@ -163,6 +178,12 @@ PLANNED=$(pget workers)
 if [[ $PLANNED != "$WORKERS" ]]; then
     echo "   the plan was made for $PLANNED threads, not $WORKERS: following the plan" >&2
     WORKERS=$PLANNED
+fi
+if [[ $PREPARE == 1 ]]; then
+    echo "== prepared: $FREEZE_RECORD, $GATES_RECORD and the plan; no study started." >&2
+    echo "   next: python -m oal.program.checklist --runs $RUNS (from python/), then this" \
+        "command without --prepare" >&2
+    exit 0
 fi
 CONT=$RUNS/contingency$SUFFIX.json
 [[ $FRESH == 1 && $MODE == dev ]] && rm -f "$CONT" "$RUNS/e/dev/tier-lock.json"

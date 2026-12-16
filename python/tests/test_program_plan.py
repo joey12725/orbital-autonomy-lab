@@ -1024,3 +1024,31 @@ def test_only_a_b_and_e_carry_the_parent_count_in_their_step_name(tmp_path):
     assert r.returncode == 0, r.stderr[-3000:]
     calls = (tmp_path / "calls.log").read_text().splitlines()
     assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abe"]
+
+
+def test_prepare_writes_the_freeze_gates_and_plan_and_starts_no_study(tmp_path):
+    """The operator sequence: run_all.sh eval --prepare stops before any study, so the freeze
+    checklist can read the freeze, the gates and the plan; the same command without --prepare
+    then runs the studies against that freeze, never rerunning the final gates record."""
+    root = _tree(tmp_path, modules={"gates.py": _GATES_STANDIN})
+    runs = tmp_path / "out"
+    log = tmp_path / "gates.log"
+    env = {"GATES_LOG": str(log), "GATES_CRASH_FIRST": "1"}  # then every gate passes
+    r = _run_all(root, runs, "eval", "--prepare", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "no study started" in r.stderr
+    prog = runs / "program"
+    assert (prog / "freeze.json").exists() and (prog / "gates.json").exists()
+    plan = json.loads((prog / "plan.json").read_text())
+    assert plan["freeze_fingerprint"] == FREEZE["fingerprint"]
+    assert not (tmp_path / "calls.log").exists()
+    assert {s["name"] for s in _steps(prog / "steps.jsonl")} == {"gates"}
+    assert pl.started(prog, "eval") == []
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates", "gates"]  # the crash and one verdict
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abfecd"]
+    # A contingency is the run's, never a preparation's.
+    r = _run_all(root, runs, "eval", "--prepare", "--budget-minutes", "9", "--constraint", "x")
+    assert r.returncode == 2
