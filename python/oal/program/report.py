@@ -39,12 +39,13 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from html import escape
+from dataclasses import dataclass, field, replace
+from html import escape, unescape
 from pathlib import Path
 
 from ..report.html import CSS
 from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
+from . import freeze as _freeze_mod
 
 REPO = Path(__file__).resolve().parents[3]
 PROTOCOL = REPO / "docs" / "preregistration.md"
@@ -58,6 +59,10 @@ EVIDENCE_TEXT = {
     "resource assumptions and planning calculations.",
     "pilot": "Pilot / harness check: limited training, integration or feasibility runs that "
     "do not support comparative performance claims.",
+    "development": "Development: measured or simulated on development seeds, not on held-out "
+    "parents; it sized the plan and supports no verdict.",
+    "projected": "Projected: arithmetic from measured costs (for example a full run's time "
+    "from a development run's throughput); not a measurement.",
 }
 STATE_TEXT = {
     "not_run": "Not run",
@@ -312,7 +317,8 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
                 "weighted full ranker minus R*age is strictly below +5 points, with exact "
                 "coverage of every parent, cell, policy and training seed, both valid ablations "
                 'and an age-capable comparator; otherwise "five-point gain not excluded", even '
-                "on a large positive estimate. All five contrasts and diagnostics are published."
+                "on a large positive estimate. Publish all estimates, violations and section 4 "
+                "diagnostics; the tables below name the file of anything not shown."
             ),
         ),
     ),
@@ -396,7 +402,27 @@ def _svg_fragment(path: Path, caption: str, evidence: str, state: str) -> Fragme
     return Fragment("figure", svg, caption, evidence, state)
 
 
+def _prose(cell: object) -> str:
+    return " class=prose" if len(str(cell)) > PROSE_CHARS else ""
+
+
+PROSE_CHARS = 40
+
+
 def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) -> str:
+    """An HTML table. A column that is empty in every row is dropped (its header alone says
+    nothing); the first column always stays. A cell of running text is marked ``prose`` so a
+    narrow screen scrolls the table instead of squeezing that text into a column a word wide."""
+    rows = [list(r) for r in rows]
+    keep = [
+        i
+        for i in range(len(header))
+        if i == 0 or not rows or any(i < len(r) and str(r[i]).strip() for r in rows)
+    ]
+    if len(keep) < len(header):
+        numeric = {keep.index(i) for i in numeric if i in keep}
+        header = [header[i] for i in keep]
+        rows = [[r[i] if i < len(r) else "" for i in keep] for r in rows]
     th = "".join(
         f"<th scope=col{' class=num' if i in numeric else ''}>{escape(str(h))}</th>"
         for i, h in enumerate(header)
@@ -404,7 +430,7 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) 
     body = "".join(
         "<tr>"
         + "".join(
-            f"<td{' class=num' if i in numeric else ''}>{escape(str(c))}</td>"
+            f"<td{' class=num' if i in numeric else _prose(c)}>{escape(str(c))}</td>"
             for i, c in enumerate(r)
         )
         + "</tr>"
@@ -451,6 +477,131 @@ class _Base:
         return sec.cannot if sec else ""
 
 
+A_CONTROLS = ("local_only", "static_split")
+_A_DIFF = re.compile(r"([+-]?\d+(?:\.\d+)?) \[([+-]?\d+(?:\.\d+)?), ([+-]?\d+(?:\.\d+)?)\]")
+
+
+def a_forest_data(
+    table: Sequence[Mapping], column: str
+) -> list[tuple[str, list[tuple[str, float, float, float]]]]:
+    """Rows of a horizontal forest plot from analysis/table_a1.csv: the primary aggregate first,
+    then each ample family and cut in table order; per row, ``(policy, estimate, lo, hi)`` of
+    every policy whose ``column`` holds an interval."""
+    order: list[str] = []
+    by: dict[str, list[tuple[str, float, float, float]]] = {}
+    for r in table:
+        cond = str(r.get("condition", ""))
+        agg = cond.startswith("PRIMARY aggregate")
+        if not agg and not cond.endswith(" ample"):
+            continue
+        m = _A_DIFF.fullmatch(str(r.get(column, "")).strip())
+        if not m:
+            continue
+        label = "Aggregate" if agg else cond.removesuffix(" ample")
+        if label not in by:
+            by[label] = []
+            order.append(label)
+        by[label].append((str(r["policy"]), *(float(x) for x in m.groups())))
+    order.sort(key=lambda c: c != "Aggregate")  # stable: the aggregate first, table order after
+    return [(c, by[c]) for c in order]
+
+
+def a_forest_svg(
+    rows: Sequence[tuple[str, Sequence[tuple[str, float, float, float]]]],
+    policies: Sequence[str],
+    baseline: str,
+) -> str:
+    """A horizontal forest plot: one band per condition (the aggregate first), one thin
+    interval line per policy with a small marker at its estimate, and reference lines at 0, +5
+    and -2 points. Series follow the policy order of the summary, as the legend does."""
+    from ..report.svg import SHAPES, Chart, marker_path, nice_ticks
+
+    if not rows:
+        return ""
+    names = [p for p in policies if any(p == x[0] for _, xs in rows for x in xs)]
+    k = max(1, len(names))
+    step, pad = 8, 10
+    band = step * k + pad
+    vals = [v for _, xs in rows for x in xs for v in x[2:]] + [-2.0, 5.0]
+    ticks = nice_ticks(min(vals), max(vals), 5)
+    top, bottom, left = 8, 46, 78
+    ch = Chart(
+        x_domain=(ticks[0], ticks[-1]),
+        y_domain=(0.0, 1.0),
+        x_label=f"Paired difference vs {baseline}, points",
+        y_label="",
+        width=420,
+        height=top + bottom + band * len(rows),
+        margin=(top, 22, bottom, left),
+    )
+    ch.axes(ticks, [])
+    y_end = top + band * len(rows)
+    for v in (0.0, 5.0, -2.0):
+        x = ch.sx(v)
+        ch.layers.append(
+            f'<g class="ref"><line x1="{x:.1f}" x2="{x:.1f}" y1="{top}" y2="{y_end}"/></g>'
+        )
+    for i, (cond, xs) in enumerate(rows):
+        y0 = top + band * i + pad / 2
+        ch.text(left - 6, y0 + step * k / 2 + 4, cond, anchor="end", cls="cat")
+        if i == 1:
+            ch.layers.append(
+                f'<g class="grid"><line x1="{left}" x2="{ch.left + ch.plot_w:.1f}" '
+                f'y1="{y0 - pad / 2:.1f}" y2="{y0 - pad / 2:.1f}"/></g>'
+            )
+        for pol, est, lo, hi in xs:
+            if pol not in names:
+                continue
+            j = names.index(pol)
+            sidx = list(policies).index(pol)
+            cls = f"s{sidx % 8 + 1}"
+            y = y0 + step * (j + 0.5)
+            kind = "Bonferroni-adjusted" if cond == "Aggregate" else "descriptive 95%"
+            ch.layers.append(
+                f'<g class="ci {cls}"><line x1="{ch.sx(lo):.1f}" x2="{ch.sx(hi):.1f}" '
+                f'y1="{y:.1f}" y2="{y:.1f}"/></g>'
+                f'<g class="mark {cls}" tabindex="0"><title>{escape(pol)} {escape(cond)}: '
+                f"{est:+.2f} [{lo:+.2f}, {hi:+.2f}] ({kind})</title>"
+                f'<circle class="hit" cx="{ch.sx(est):.1f}" cy="{y:.1f}" r="9"/>'
+                f"{marker_path(SHAPES[sidx % len(SHAPES)], ch.sx(est), y, 3.2)}</g>"
+            )
+    # Drawn for a phone's width: exempt from the horizontal-scroll minimum of wide charts.
+    return ch.render(f"Paired differences vs {baseline}, aggregate first", "").replace(
+        'class="chart"', 'class="chart fit"', 1
+    )
+
+
+def a_uncut_table(u: Mapping) -> str:
+    """The uncut comparison as numbers: per rule, the share of (parent, ample condition) pairs
+    whose cut split share is below the same rule's uncut one, the 5th percentile and median of
+    the ratio, and the pairs omitted for a zero uncut score."""
+    rows = []
+    for name, x in u.items():
+        n = int(x.get("pairs") or 0)
+        rows.append(
+            [
+                name,
+                f"{n:,}",
+                _pct(x.get("below_1")),
+                "" if x.get("p5") is None else f"{float(x['p5']):.3f}",
+                "" if x.get("median") is None else f"{float(x['median']):.3f}",
+                f"{int(x.get('omitted') or 0):,}",
+            ]
+        )
+    return _table(
+        (
+            "policy",
+            "pairs",
+            "cut below uncut",
+            "5th percentile of cut / uncut",
+            "median of cut / uncut",
+            "pairs omitted (uncut share 0)",
+        ),
+        rows,
+        numeric={1, 2, 3, 4, 5},
+    )
+
+
 class AStudy(_Base):
     """Experiment A from ``run_a.sh`` output: ``rows.jsonl`` and ``analysis/summary.json``
     (python/oal/program/a_rules.py)."""
@@ -492,14 +643,16 @@ class AStudy(_Base):
             return []
         rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
         agg = [r for r in rows if r.get("condition", "").startswith("PRIMARY")]
+        rstar = str((self._summary(run_dir) or {}).get("rstar") or "")
+        # The deciding columns straight after the name, so a narrow screen shows them first.
         cols = (
             ("policy", "policy"),
-            ("parents", "parents"),
+            ("vs_static_pp", "vs static (pp)"),
+            ("vs_local_pp", "vs local (pp)"),
+            ("vs_rstar_pp", f"vs R* ({rstar}) (pp)" if rstar else "vs R* (pp)"),
             ("mean_split_share", "split share"),
             ("mean_on_time_share", "on-time share"),
-            ("vs_local_pp", "vs local (pp)"),
-            ("vs_static_pp", "vs static (pp)"),
-            ("vs_rstar_pp", "vs R* (pp)"),
+            ("parents", "parents"),
             ("p5_split_share", "p5"),
             ("bottom5_mean_split_share", "bottom 5%"),
             ("hard_violations", "violations"),
@@ -511,37 +664,186 @@ class AStudy(_Base):
             numeric=set(range(1, len(cols))),
         )
         cap = (
-            f"Table A1, primary aggregate (nine ample conditions, weight 1/9 each). Intervals "
-            f"are Bonferroni-adjusted over 15 comparisons. {len(rows)} rows in "
-            f"analysis/table_a1.csv include every condition."
+            "Table A1, primary aggregate (nine ample conditions, weight 1/9 each). Split share "
+            "and on-time share are means over parents (0 to 1); differences are points with "
+            "Bonferroni-adjusted intervals over 15 comparisons. p5 is the 5th percentile of the "
+            "per-parent split share and bottom 5% the mean of the worst 5% of parents. "
+            "Violations count hard violations over all 36 conditions; reserve crossings are "
+            f"counted over the nine ample conditions only. R* is {rstar or 'not recorded'}. "
+            f"{len(rows)} rows in analysis/table_a1.csv include every condition."
         )
-        return [Fragment("table", html, cap, "simulated", st)]
+        out = [Fragment("table", html, cap, "simulated", st)]
+        u = (self._summary(run_dir) or {}).get("uncut_ratio")
+        if u:
+            out.append(
+                Fragment(
+                    "table",
+                    a_uncut_table(u),
+                    "Table A2: the uncut comparison of Figure A3, shown separately and as "
+                    "numbers. For each parent and ample condition, the rule's split share in the "
+                    "cut run over its own split share in the uncut condition of the same family "
+                    "and cut length; pairs whose uncut share is zero are omitted and counted.",
+                    "simulated",
+                    st,
+                )
+            )
+        return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         d = run_dir / "analysis"
         out = []
+        forest = self._forests(run_dir, st)
+        uncut = bool((self._summary(run_dir) or {}).get("uncut_ratio"))
         for name, cap in (
             ("fig_a1_vs_local.svg", "Figure A1: paired differences against local-only."),
             ("fig_a1_vs_static.svg", "Figure A1: paired differences against static placement."),
             ("fig_a3_vs_local.svg", "Figure A3: distribution of paired outcomes, vs local."),
             ("fig_a3_uncut.svg", "Figure A3: the uncut comparison, shown separately."),
         ):
+            if name.startswith("fig_a1") and forest:
+                out.append(forest.pop(0))
+                continue
+            if name == "fig_a3_uncut.svg" and uncut:
+                continue  # shown as numbers (Table A2), not as a crowded figure
             f = _svg_fragment(d / name, cap, "simulated", st)
             if f:
-                out.append(f)
+                out.append(replace(f, html=self._legend(run_dir, f.html) + f.html))
+        out[2:2] = [
+            replace(f, html=self._legend(run_dir, f.html) + f.html)
+            for f in self._a2_figures(run_dir, st)
+        ]
         return out
 
+    def _forests(self, run_dir: Path, st: str) -> list[Fragment]:
+        """Figure A1 as horizontal forest plots from analysis/table_a1.csv, the deciding
+        aggregate first; [] when the table cannot be read (the analysis's own SVGs are shown)."""
+        path = run_dir / "analysis" / "table_a1.csv"
+        if not path.exists():
+            return []
+        table = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+        names = [p.get("name", "") for p in (self._summary(run_dir) or {}).get("policies") or []]
+        adaptive = [n for n in names if n not in A_CONTROLS]
+        n = (self._summary(run_dir) or {}).get("parents_complete")
+        out = []
+        for column, base, label in (
+            ("vs_local_pp", "local_only", "local-only"),
+            ("vs_static_pp", "static_split", "static placement"),
+        ):
+            rows = [
+                (c, [x for x in xs if x[0] in adaptive]) for c, xs in a_forest_data(table, column)
+            ]
+            svg = a_forest_svg([r for r in rows if r[1]], names, base)
+            if not svg:
+                return []
+            out.append(
+                Fragment(
+                    "figure",
+                    self._legend(run_dir, svg) + svg,
+                    f"Figure A1: paired differences against {label}"
+                    + (f", {n:,} parents" if isinstance(n, int) else "")
+                    + ". The aggregate that decides the hypothesis comes first, with its "
+                    "Bonferroni-adjusted interval over 15 comparisons; then each ample family and "
+                    "cut length with a descriptive marginal 95% interval. Vertical reference "
+                    "lines at -2, 0 and +5 points. From analysis/table_a1.csv.",
+                    "simulated",
+                    st,
+                )
+            )
+        return out
+
+    def _legend(self, run_dir: Path, svg: str) -> str:
+        """An HTML legend of the policies an A figure draws (marker and colour of its series,
+        as a_rules assigns them by policy order), so identity never rests on a tooltip."""
+        from ..report.svg import legend_swatch
+
+        names = [p.get("name", "") for p in (self._summary(run_dir) or {}).get("policies") or []]
+        items = [
+            f"<li>{legend_swatch(i)}<span>{escape(n)}</span></li>"
+            for i, n in enumerate(names)
+            if n and f"<title>{escape(n)} " in svg
+        ]
+        return f"<ul class=legend>{''.join(items)}</ul>" if items else ""
+
+    def _funnel(self, run_dir: Path) -> Mapping | None:
+        c = (self._summary(run_dir) or {}).get("funnel_check")
+        return c if isinstance(c, Mapping) else None
+
     def figure_a2_note(self, run_dir: Path) -> str:
-        s = self._summary(run_dir) or {}
-        check = s.get("staging_inclusion") or s.get("a2_nesting")
-        if isinstance(check, Mapping) and check.get("passed") is True:
+        """Why Figure A2 is withheld, or "" when the funnel check of amendment 5 passed by the
+        cut end or through the deadline (a_rules.funnel_check)."""
+        c = self._funnel(run_dir)
+        if c is not None and (c.get("nested_by_cut_end") or c.get("nested_through_deadline")):
             return ""
+        if c is None:
+            why = "the analysis records no funnel check (amendment 5)"
+        else:
+            bad = c.get("rows_not_nested_through_deadline") or []
+            n = c.get("rows_checked")
+            why = (
+                f"the funnel check over {f'{n:,}' if isinstance(n, int) else '?'} rows found "
+                "accepted ⊆ "
+                f"staged ⊆ finished violated by the cut end ({c.get('rows_accepted_staged_after_cut', '?')} "
+                f"rows) and through the deadline ({len(bad)}"
+                f"{'+' if len(bad) >= 20 else ''} rows listed)"
+            )
         return (
-            "Figure A2 (finished, staged and accepted shares) is withheld: the analysis records "
-            "no passing accepted ⊆ staged ⊆ finished inclusion check by attempt (amendment 5). "
-            "Missing staging evidence blocks Figure A2 independently of the other outputs."
+            f"Figure A2 (finished, staged and accepted shares) is withheld: {why}. Missing "
+            "staging evidence blocks Figure A2 independently of the other outputs."
         )
+
+    def _a2_figures(self, run_dir: Path, st: str) -> list[Fragment]:
+        """Figure A2 under amendment 5: the funnel by the cut end when it nests; otherwise, when
+        staging through the deadline nests, the funnel through the deadline with staging by the
+        cut end shown apart; all on-time credit always apart."""
+        c = self._funnel(run_dir)
+        if c is None or not (c.get("nested_by_cut_end") or c.get("nested_through_deadline")):
+            return []
+        d = run_dir / "analysis"
+        by_cut = bool(c.get("nested_by_cut_end"))
+        n = c.get("rows_checked", "?")
+        verified = f"Nesting verified from events over {n:,} rows" if isinstance(n, int) else ""
+        funnel = (
+            ("fig_a2_finished.svg", "finished on the island inside the cut"),
+            (
+                "fig_a2_staged.svg" if by_cut else "fig_a2_staged_by_deadline.svg",
+                "staged by the cut end" if by_cut else "staged by the deadline",
+            ),
+            ("fig_a2_accepted.svg", "accepted (credited on time from such an attempt)"),
+        )
+        out = []
+        for name, stage in funnel:
+            f = _svg_fragment(
+                d / name,
+                f"Figure A2: funnel stage, {stage}, by return regime"
+                + ("" if by_cut else " (funnel read through staging by the deadline)")
+                + f". {verified}.",
+                "simulated",
+                st,
+            )
+            if f:
+                out.append(f)
+        if not by_cut:
+            f = _svg_fragment(
+                d / "fig_a2_staged.svg",
+                "Figure A2: staging by the cut end, shown separately because it does not nest: "
+                f"in {c.get('rows_accepted_staged_after_cut', '?')} rows accepted results worth "
+                f"{c.get('value_accepted_staged_after_cut', 0):g} were first staged after the "
+                "cut end and still earned credit (amendment 5; credit is never reduced).",
+                "simulated",
+                st,
+            )
+            if f:
+                out.append(f)
+        f = _svg_fragment(
+            d / "fig_a2_on_time.svg",
+            "Figure A2: all on-time credit, wherever and whenever computed; not a funnel stage.",
+            "simulated",
+            st,
+        )
+        if f:
+            out.append(f)
+        return out
 
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
@@ -556,7 +858,18 @@ class AStudy(_Base):
             else "not supported"
         )
         d, r = DECISIONS["a"][0]
-        return [Claim(d, r, outcome, "simulated", st.state, str(s.get("verdict", "")))]
+        return [Claim(d, r, outcome, "simulated", st.state, a_reading(s))]
+
+    def headline(self, run_dir: Path) -> str:
+        s = self._summary(run_dir) or {}
+        best = a_best_vs_static(s)
+        if best is None:
+            return ""
+        name, (est, lo, hi, n) = best
+        return (
+            f"Best rule {name} minus static placement: {est:+.2f} points [{lo:+.2f}, {hi:+.2f}] "
+            f"(Bonferroni-adjusted), n = {n} parents; at least +5 required."
+        )
 
     def cost(self, run_dir: Path) -> dict | None:
         s = self._summary(run_dir) or {}
@@ -580,6 +893,169 @@ class AStudy(_Base):
             if int(v.get("n", 0)) > 1024:
                 out.append(f"{p} (requires {v['n']} parents)")
         return out
+
+
+A_LOCAL, A_STATIC = "local_only", "static_split"
+
+
+def a_pair(s: Mapping, p: str, b: str) -> tuple[float, float, float, int] | None:
+    """``p`` minus ``b`` on A's primary aggregate, points, with its Bonferroni-adjusted interval
+    and parent count, from the summary's ``pairwise_adjusted`` (either orientation)."""
+    for e in s.get("pairwise_adjusted") or []:
+        n = int(e.get("parents") or 0)
+        if e.get("policy") == p and e.get("baseline") == b:
+            return float(e["estimate_pp"]), float(e["lower_pp"]), float(e["upper_pp"]), n
+        if e.get("policy") == b and e.get("baseline") == p:
+            return -float(e["estimate_pp"]), -float(e["upper_pp"]), -float(e["lower_pp"]), n
+    return None
+
+
+def _a_adaptive(s: Mapping) -> list[tuple[str, Mapping]]:
+    """The adaptive rules' qualification checks, by display name, in policy order."""
+    names = {p.get("spec"): p.get("name") for p in s.get("policies") or []}
+    checks = (s.get("qualification") or {}).get("checks") or {}
+    return [(str(names.get(k) or k), v) for k, v in checks.items() if isinstance(v, Mapping)]
+
+
+def a_best_vs_static(s: Mapping) -> tuple[str, tuple[float, float, float, int]] | None:
+    """The adaptive rule with the largest mean gain over static placement, with that gain."""
+    best = None
+    for name, c in _a_adaptive(s):
+        pair = a_pair(s, name, A_STATIC)
+        if pair is not None and (best is None or pair[0] > best[1][0]):
+            best = (name, pair)
+    return best
+
+
+def a_reading(s: Mapping) -> str:
+    """A's result in words: which condition of the rule failed and by how much, whether the
+    adaptive rules beat local-only, and whether the second question arises."""
+    q = s.get("qualification") or {}
+    adaptive = _a_adaptive(s)
+    parts = []
+    best = a_best_vs_static(s)
+    if not q.get("primary_hypothesis_supported") and best is not None:
+        name, (est, lo, hi, n) = best
+        parts.append(
+            f"The best rule, {name}, gains {est:+.2f} points [{lo:+.2f}, "
+            f"{hi:+.2f}] over static placement (Bonferroni-adjusted, n = {n}); at least 5 were "
+            "required."
+        )
+    elif q.get("primary_hypothesis_supported"):
+        parts.append("Supported by " + ", ".join(q.get("qualifying") or []) + ".")
+    if adaptive:
+        beat = [n for n, c in adaptive if (c.get("lower_vs_local_pp") or 0) > 0]
+        k = len(adaptive)
+        parts.append(
+            f"All {k} adaptive rules beat local-only (adjusted lower bounds above zero)."
+            if len(beat) == k
+            else f"{len(beat)} of {k} adaptive rules beat local-only (adjusted lower bounds "
+            "above zero)."
+        )
+    if q.get("qualifying") and len(q["qualifying"]) > 0:
+        near = [n for n, c in adaptive if c.get("c4_within_2_of_best")]
+        parts.append(
+            "Second question (is a more complex rule justified when a simpler one lies within "
+            "two points of the best?): rules within two points of the best: "
+            + (", ".join(near) or "none")
+            + "."
+        )
+    else:
+        parts.append(
+            "The second question (is a more complex rule justified when a simpler one lies within "
+            "two points of the best?) is asked only among qualifying rules; none qualified, so "
+            "it does not arise."
+        )
+    verdict = str(s.get("verdict", ""))
+    i = verdict.find("Declared before opening")
+    if i >= 0:
+        parts.append(verdict[i:])
+    return " ".join(parts)
+
+
+def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
+    """B's primary hypothesis against each comparator separately, with the reason when no range
+    exists to compare. The registered rule says "longer than unconditional trust or ordinary
+    querying"; the verdict reads it as longer than each (the decision record has not settled
+    whether "or" means either), so both comparisons are shown."""
+
+    def longer(a, b):
+        return a is not None and (b is None or a > b)
+
+    def where(comp: str) -> str:
+        hit = [
+            f"{w}/{r}"
+            for w, r in regimes
+            if longer(g.get(("query_deadline", w, r)), g.get((comp, w, r)))
+        ]
+        return ", ".join(hit) if hit else "in no regime"
+
+    qd = [g.get(("query_deadline", w, r)) for w, r in regimes]
+    comps = [g.get((c, w, r)) for c in ("trust", "query_first") for w, r in regimes]
+    if regimes and all(v is None for v in qd + comps):
+        return (
+            "Not observed: deadline-aware querying, trust and ordinary querying all fail the 95% "
+            f"target at gap 0 in all {len(regimes)} fixed-deadline regimes, so none has a range "
+            "to compare."
+        )
+    return (
+        f"Deadline-aware querying is longer than trust in: {where('trust')}; longer than ordinary "
+        f"querying in: {where('query_first')}. The verdict reads the rule as longer than each "
+        "comparator. Differing endpoints alone do not establish superiority."
+    )
+
+
+_B_POLICY_ORDER = {"query_deadline": 0, "trust": 1, "query_first": 2, "retry_immediately": 3}
+B_FIXED_DEADLINE_MIN = 60  # section 3: each background job is due 60 minutes after release
+
+
+def _gb(v: object) -> str:
+    return f"{v / 1e9:.3f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+
+def b_design_notes(cells: Sequence[Mapping]) -> list[str]:
+    """What the fixed-deadline cells show about the design rather than the policies: relays that
+    made no difference, and gaps every policy fails by the service floor."""
+    fixed = [c for c in cells if c.get("deadline_mode") == "fixed"]
+    out = []
+    by = {}
+    for c in fixed:
+        by[(c["policy"], c["workload"], c["gap_minutes"], c["relay"])] = c.get("successes")
+    pairs = [
+        (k, by.get((*k, "shared")))
+        for k in {(p, w, g) for p, w, g, r in by if r == "reserved"}
+        if (*k, "shared") in by
+    ]
+    if pairs and all(by[(*k, "reserved")] == v for k, v in pairs):
+        out.append(
+            f"Under fixed deadlines the relay regime made no difference in this run: reserved "
+            f"and shared relays gave identical success counts in all {len(pairs)} comparisons, "
+            "so each pair of fixed-deadline decisions that differs only by relay is one result "
+            "shown twice."
+        )
+    gaps = sorted({float(c["gap_minutes"]) for c in fixed})
+    floor = [
+        g
+        for g in gaps
+        if g > B_FIXED_DEADLINE_MIN
+        and all(
+            int(c.get("successes") or 0) == 0
+            and int(c.get("fail_service_floor") or 0) == int(c.get("trials") or -1)
+            for c in fixed
+            if float(c["gap_minutes"]) == g
+        )
+    ]
+    if floor:
+        gs = " and ".join(f"{g:g}" for g in floor)
+        out.append(
+            f"At gaps of {gs} minutes every policy fails in every fixed-deadline regime, and every "
+            "episode misses the 90% service floor. Background jobs are due "
+            f"{B_FIXED_DEADLINE_MIN} minutes after release (section 3), so much of the work "
+            "released during a gap longer than that cannot reach ground in time whatever the "
+            "recovery policy does: a floor set by the design, not a finding about recovery "
+            "policies."
+        )
+    return out
 
 
 class BStudy(_Base):
@@ -623,38 +1099,91 @@ class BStudy(_Base):
         q = ("pilot", "archival prefix") if (run_dir / "archive.json").exists() else ("pilot",)
         return Status("incomplete", counts, str(s.get("completeness", "incomplete")), q)
 
+    def _cells(self, run_dir: Path) -> list[dict]:
+        """Table B1's cells (report/table_b1.csv): one row per policy, workload, relay, deadline
+        mode and gap, with successes, failure components and duplicate effort."""
+        path = run_dir / "report" / "table_b1.csv"
+        if not path.exists():
+            return []
+        return list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+
     def tables(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         s = self._summary(run_dir)
         if not s:
             return []
-        rng = [
-            [
-                r["policy"],
-                r["workload"],
-                r["relay"],
-                r["deadline_mode"],
-                r["statement"],
-                r.get("reason", ""),
-            ]
+        cells = self._cells(run_dir)
+        ranges = {
+            (r["policy"], r["workload"], r["relay"], r["deadline_mode"]): r
             for r in s.get("ranges", [])
-            if r.get("deadline_mode") == "fixed"
+        }
+        keys = sorted(
+            {k[:3] for k in ranges},
+            key=lambda k: (_B_POLICY_ORDER.get(k[0], 9), k[1] != "light", k[2]),
+        )
+        body = []
+        for pol, wl, rel in keys:
+            fixed = ranges.get((pol, wl, rel, "fixed")) or {}
+            ret = next(
+                (
+                    v
+                    for (p_, w_, r_, m), v in ranges.items()
+                    if (p_, w_, r_) == (pol, wl, rel) and m != "fixed"
+                ),
+                {},
+            )
+            mine = [
+                c
+                for c in cells
+                if (c.get("policy"), c.get("workload"), c.get("relay"), c.get("deadline_mode"))
+                == (pol, wl, rel, "fixed")
+            ]
+            gap0 = next((c for c in mine if float(c.get("gap_minutes") or -1) == 0), None)
+            trials = sum(int(c.get("trials") or 0) for c in mine)
+            dup = sum(float(c.get("duplicate_worker_min_total") or 0) for c in mine)
+            body.append(
+                [
+                    pol,
+                    f"{wl} workload, {rel} relay",
+                    fixed.get("statement", ""),
+                    f"{gap0['successes']} of {gap0['trials']}" if gap0 else "",
+                    f"{dup / trials:.2f}" if trials else "",
+                    ret.get("statement", ""),
+                ]
+            )
+        out = [
+            Fragment(
+                "table",
+                _table(
+                    (
+                        "policy",
+                        "regime",
+                        "fixed deadlines: demonstrated range (principal)",
+                        "fixed, gap 0: successes",
+                        "duplicate worker-minutes per episode (fixed)",
+                        "return-aligned deadlines: demonstrated range (kept separate)",
+                    ),
+                    body,
+                    numeric={4},
+                ),
+                "Each policy and regime: the demonstrated range under fixed deadlines (the "
+                "principal result), its successes at gap 0 (627 of 640 needed), the duplicate "
+                "worker-minutes it spent per episode over every fixed-deadline gap (the cost of "
+                "redundancy), and, in its own column, the range under return-aligned deadlines. "
+                f"{escape(str(s.get('label', '')))} Every cell is in report/table_b1.*.",
+                "simulated",
+                st,
+            )
         ]
-        html = _table(
-            ("policy", "workload", "relay", "deadline", "demonstrated range", "first failure"),
-            rng,
-        )
-        cap = (
-            f"Longest demonstrated gap per curve, fixed deadlines (principal). "
-            f"{escape(str(s.get('label', '')))} Table B1 with every cell is in report/table_b1.*"
-        )
-        out = [Fragment("table", html, cap, "simulated", st)]
+        notes = b_design_notes(cells)
+        if notes:
+            out[0] = replace(out[0], caption=out[0].caption + " " + " ".join(notes))
         cap_rows = [
             [
                 c.get("workload", ""),
                 reg.get("relay", ""),
                 f"{reg.get('offered_load_ratio', float('nan')):.3f}",
-                reg.get("available_bytes_per_contact", ""),
+                _gb(reg.get("available_bytes_per_contact")),
             ]
             for c in s.get("capacity") or []
             for reg in c.get("regimes", [])
@@ -664,7 +1193,7 @@ class BStudy(_Base):
                 Fragment(
                     "table",
                     _table(
-                        ("workload", "relay", "offered-load ratio", "bytes per contact"),
+                        ("workload", "relay", "offered-load ratio", "GB per contact"),
                         cap_rows,
                         numeric={2, 3},
                     ),
@@ -732,10 +1261,27 @@ class BStudy(_Base):
                 ("longer demonstrated range in " + ", ".join(hits)) if hits else "not observed",
                 "simulated",
                 st.state,
-                "A difference between two ranges does not by itself establish superiority.",
+                b_primary_reading(g, regimes),
             )
         )
         return out
+
+    def headline(self, run_dir: Path) -> str:
+        s = self._summary(run_dir) or {}
+        fixed = [r for r in s.get("ranges", []) if r.get("deadline_mode") == "fixed"]
+        regimes = {(r["workload"], r["relay"]) for r in fixed}
+        if not regimes:
+            return ""
+        parts = []
+        for pol in sorted({r["policy"] for r in fixed}, key=lambda p: _B_POLICY_ORDER.get(p, 9)):
+            mine = [r for r in fixed if r["policy"] == pol]
+            n = sum(1 for r in mine if r.get("longest_demonstrated_gap_min") is not None)
+            parts.append(f"{pol} {n} of {len(regimes)}")
+        trials = s.get("rows", 0) // max(1, int(s.get("cells") or 1))
+        return (
+            "Fixed-deadline regimes with any demonstrated range (95% target, exact "
+            f"family-wise bounds, {trials} parents per cell): " + ", ".join(parts) + "."
+        )
 
     def cost(self, run_dir: Path) -> dict | None:
         s = self._summary(run_dir) or {}
@@ -748,6 +1294,336 @@ class BStudy(_Base):
             "threads": int(t.get("workers") or 0),
             "label": "measured",
         }
+
+
+# Experiment E in plain words: the convergence criteria of section 6 and the arm names.
+E_CRITERIA = {
+    "charge": ("charge", "per-node charge changed by 0.5% of capacity or more"),
+    "temperature": ("temperature", "per-node temperature changed by 0.5 K or more"),
+    "pending_work": (
+        "pending work",
+        "pending work changed by 1% of a cycle's offered work or more",
+    ),
+    "backlog_growth": ("backlog growth", "the unresolved transaction backlog grew"),
+    "bus_violation": ("bus violation", "a bus violation persisted"),
+}
+E_FINITE_LABEL = {
+    "storage_125_vs_100": "battery 125% minus 100%, nominal cooling",
+    "storage_100_vs_075": "battery 100% minus 75%, nominal cooling",
+    "interaction": "tight minus nominal cooling, of (battery 125% minus 100%)",
+}
+
+
+def e_arm_label(arm: str) -> str:
+    """'E1-tight-0.75' as '75% battery, tight cooling'; cold starts keep their E2 or E3."""
+    try:
+        study, cooling, factor = arm.split("-")
+        pct = f"{round(float(factor) * 100)}% battery"
+    except ValueError:
+        return arm
+    return f"{pct}, {cooling} cooling" if study == "E1" else f"{study} cold start, {pct}"
+
+
+def e_none_converged(a: Mapping) -> bool:
+    """True when no E1 arm converged on any parent of the run (analysis convergence counts)."""
+    cc = a.get("convergence_criteria") or {}
+    e1 = [v for k, v in cc.items() if str(k).startswith("E1")]
+    return bool(e1) and all(int(v.get("converged") or 0) == 0 for v in e1)
+
+
+def e_finite_label(name: str, label: str, none_converged: bool) -> str:
+    """The exploratory 24-cycle rows never carry the registered names ('periodic', 'primary')."""
+    plain = E_FINITE_LABEL.get(name)
+    if plain is None:  # a cold-start sensitivity: 'E2 cold start 1.25 minus 1.00'
+        m = re.match(r"(E\d) cold start ([\d.]+) minus ([\d.]+)$", label)
+        if not m:
+            return label
+        hi, lo = (round(float(x) * 100) for x in m.group(2, 3))
+        return f"{m.group(1)} cold start: battery {hi}% minus {lo}%"
+    return ("After 24 cycles, not converged: " if none_converged else "After 24 cycles: ") + plain
+
+
+def _e_dev_criteria(a: Mapping) -> Mapping:
+    """Per-arm convergence counts of the development run the locked mask read."""
+    dev = a.get("development_run")
+    if not dev:
+        return {}
+    for name in ("eligibility.json", "analysis.json"):
+        doc = _json(Path(dev) / name) or {}
+        if doc.get("convergence_criteria"):
+            return doc["convergence_criteria"]
+    return {}
+
+
+def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
+    """The registered reason a periodic contrast is unavailable, in one sentence: how many
+    development runs settled, which criteria failed in every one, and where the full list is.
+    Any other reason is returned unchanged."""
+    m = re.search(r"(\d+) of (\d+) development arms did not converge", reason)
+    if not reason.startswith("locked mask") or not m:
+        return reason
+    failed, total = int(m.group(1)), int(m.group(2))
+    from . import e_mission as em
+
+    arms = next((c.arms for c in em.CONFIRMATORY if c.name == name), ())
+    cc = _e_dev_criteria(a)
+    rows = [cc[x] for x in arms if x in cc]
+    always = [
+        E_CRITERIA[k][0]
+        for k in E_CRITERIA
+        if rows and all(int((r.get("failing") or {}).get(k, 0)) == int(r["parents"]) for r in rows)
+    ]
+    who = (
+        f"None of the {total} development runs"
+        if failed == total
+        else f"{failed} of the {total} development runs"
+    )
+    s = f"{who} ({len(arms)} arms × {total // max(1, len(arms))} parents) settled"
+    s = s.replace(" settled", " settled into a repeating cycle by cycle 24", 1)
+    if failed != total:
+        s = s.replace("settled into", "failed to settle into", 1)
+    if always:
+        s += f": the {' and '.join(always)} criteria failed in every one"
+    return s + " (criteria per arm in Table E4; every run listed in analysis.json)."
+
+
+def e_service_text(a: Mapping) -> str:
+    se = a.get("service_evidence") or {}
+    if se.get("granted"):
+        return "The service-evidence gate G5 passed."
+    return f"Not service evidence: {se.get('reason') or 'gate G5 not passed'}."
+
+
+def e_usable_kwh(rows: Sequence[Mapping]) -> dict[str, float]:
+    """Mean over parents of the island's total starting energy above the payload reserve, in
+    kWh. The row field ``island_initial_usable_kwh`` holds watt-hours per island node despite
+    its name ((initial − reserve) µJ / 3.6e9)."""
+    acc: dict[str, list[float]] = {}
+    for r in rows:
+        v = r.get("island_initial_usable_kwh")
+        if isinstance(v, list) and v:
+            acc.setdefault(str(r["arm"]), []).append(sum(float(x) for x in v) / 1000)
+    return {k: sum(v) / len(v) for k, v in acc.items()}
+
+
+def e_funnel(rows: Sequence[Mapping]) -> dict[str, dict[str, float]]:
+    """Per arm, the mean over parents of each parent's own share of the frozen cohort value:
+    finished on the island in the cut, staged by the cut end, delivered (split share) and all
+    on-time credit."""
+    keys = (
+        ("finished", "value_finished"),
+        ("staged", "value_staged"),
+        ("delivered", "split_value"),
+        ("on_time", "value_on_time"),
+    )
+    acc: dict[str, dict[str, list[float]]] = {}
+    for r in rows:
+        s = r.get("score") or {}
+        cv = s.get("cohort_value")
+        if not cv:
+            continue
+        d = acc.setdefault(str(r["arm"]), {k: [] for k, _ in keys})
+        for k, f in keys:
+            d[k].append(float(s.get(f) or 0) / float(cv))
+    return {a: {k: sum(v) / len(v) for k, v in d.items() if v} for a, d in acc.items()}
+
+
+E_FUNNEL_STAGES = (
+    ("finished", "finished on the island in the cut"),
+    ("staged", "staged for return by the cut end"),
+    ("delivered", "delivered on time from the island (split share)"),
+)
+
+
+def e_funnel_figure(f: Mapping[str, Mapping[str, float]], arms: Sequence[str]) -> str:
+    """Horizontal bars grouped by arm (one bar per stage, colour by stage), with all on-time
+    credit as a separate diamond; an HTML legend names the stages."""
+    from ..report.svg import Chart, legend_swatch, marker_path
+
+    arms = [a for a in arms if a in f]
+    if not arms:
+        return ""
+    bar, gap = 9, 14
+    group = bar * len(E_FUNNEL_STAGES) + gap
+    top, bottom, left = 8, 44, 214
+    ch = Chart(
+        x_domain=(0.0, 1.0),
+        y_domain=(0.0, 1.0),
+        x_label="share of the frozen cohort value (mean of per-parent shares)",
+        y_label="",
+        width=600,
+        height=top + bottom + group * len(arms),
+        margin=(top, 24, bottom, left),
+    )
+    ch.axes([0.0, 0.25, 0.5, 0.75, 1.0], [], x_fmt=lambda v: f"{v:.2f}")
+    for i, arm in enumerate(arms):
+        y0 = top + group * i + gap / 2
+        ch.text(left - 6, y0 + bar * 1.5 + 4, e_arm_label(arm), anchor="end", cls="cat")
+        for j, (k, name) in enumerate(E_FUNNEL_STAGES):
+            v = f[arm].get(k)
+            if v is not None:
+                ch.hbar(y0 + bar * (j + 0.5), v, bar - 1, j, f"{e_arm_label(arm)}, {name}: {v:.3f}")
+        ot = f[arm].get("on_time")
+        if ot is not None:
+            yy = y0 + bar * 1.5
+            ch.layers.append(
+                f'<g class="mark s4" tabindex="0"><title>{escape(e_arm_label(arm))}, all on-time '
+                f"credit: {ot:.3f}</title>" + marker_path("diamond", ch.sx(ot), yy) + "</g>"
+            )
+    legend = "".join(
+        f'<li><svg class="swatch" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">'
+        f'<g class="bar s{j + 1}"><rect x="1" y="4" width="14" height="8" rx="2"/></g></svg>'
+        f"<span>{escape(name)}</span></li>"
+        for j, (_, name) in enumerate(E_FUNNEL_STAGES)
+    ) + (
+        f"<li>{legend_swatch(3)}"
+        "<span>all on-time credit, wherever and whenever computed (not a stage)</span></li>"
+    )
+    return f"<ul class=legend>{legend}</ul>" + ch.render(
+        "Where the cohort value is lost, by arm",
+        "",
+    )
+
+
+def _factor_legend() -> str:
+    """The legend of em.trajectory_plot's lines: one series per battery factor, in order."""
+    from ..report.svg import legend_swatch
+    from . import e_mission as em
+
+    return (
+        "<ul class=legend>"
+        + "".join(
+            f"<li>{legend_swatch(i)}<span>{round(f * 100)}% battery</span></li>"
+            for i, f in enumerate(em.FACTORS)
+        )
+        + "</ul>"
+    )
+
+
+def e_typical_parent(rows: Sequence[Mapping], arm: str = "E1-nominal-1.00") -> int | None:
+    """The parent at the lower median of ``arm``'s split share; ties go to the lowest seed."""
+    v = sorted((float(r["split_share"]), int(r["seed"])) for r in rows if r.get("arm") == arm)
+    return v[(len(v) - 1) // 2][1] if v else None
+
+
+def e_trajectories(path: Path, seed: int) -> list[dict]:
+    """The trajectory lines of one parent, without parsing the others (the file is large)."""
+    if not path.exists():
+        return []
+    needle = re.compile(rf'"seed":\s*{int(seed)}\s*[,}}]')
+    out = []
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if needle.search(line):
+                t = json.loads(line)
+                if int(t.get("seed", -1)) == seed:
+                    out.append(t)
+    return out
+
+
+def e_examples_table(a: Mapping) -> str:
+    """The section 6 asset-level examples: one parent where 125% storage changes the nominal
+    outcome against 100%, and one where it does not."""
+    ex = a.get("examples") or {}
+    rows = []
+    for key, name in (
+        ("changes", "more storage changes the outcome"),
+        ("does_not_change", "more storage does not"),
+    ):
+        e = ex.get(key)
+        if not e:
+            rows.append([name, "none found", "", "", "", "", ""])
+            continue
+        usable = e.get("island_initial_usable_kwh_1.00")
+        rt = e.get("island_reserve_time_cut_s") or {}
+
+        def num(v, fmt="{:.3f}"):
+            return "" if v is None else fmt.format(float(v))
+
+        rows.append(
+            [
+                name,
+                e.get("seed", ""),
+                num(e.get("share_1.00")),
+                num(e.get("share_1.25")),
+                num(e.get("difference_points"), "{:+.2f}"),
+                num(sum(usable) / 1000 if isinstance(usable, list) else None, "{:,.1f}"),
+                f"{num(rt.get('1.00'), '{:,.0f}')} / {num(rt.get('1.25'), '{:,.0f}')}",
+            ]
+        )
+    return _table(
+        (
+            "example",
+            "parent",
+            "split share, 100%",
+            "split share, 125%",
+            "difference (points)",
+            "usable energy above reserve at start, 100% (kWh, island)",
+            "island time at reserve in the cut, 100% / 125% (s)",
+        ),
+        rows,
+        numeric={1, 2, 3, 4, 5, 6},
+    )
+
+
+# Table E5 in readable units: (analysis key, header, scale, format). Times over the whole run
+# are hours, times in the cut minutes, the reserve margin per cent of capacity, temperatures K.
+E_RESOURCE_COLUMNS = (
+    ("reserve_time_island_cut_s", "island at reserve in the cut (min)", 1 / 60, "{:,.1f}"),
+    (
+        "throttle_time_island_cut_s",
+        "island thermally throttled in the cut (min)",
+        1 / 60,
+        "{:,.1f}",
+    ),
+    ("reserve_s_island_run", "island at reserve, whole run (h)", 1 / 3600, "{:,.1f}"),
+    (
+        "thermal_throttle_s_island_run",
+        "island thermally throttled, whole run (h)",
+        1 / 3600,
+        "{:,.1f}",
+    ),
+    ("derate_s_island_run", "island other derating, whole run (h)", 1 / 3600, "{:,.1f}"),
+    ("reserve_crossings_island", "payload sheds", 1, "{:,.1f}"),
+    ("bus_safe_entries_island", "bus-safe entries", 1, "{:,.1f}"),
+    ("thermal_trips", "thermal trips", 1, "{:,.1f}"),
+    (
+        "min_reserve_margin_ppm_island",
+        "lowest island reserve margin (% of capacity)",
+        1e-4,
+        "{:+.1f}",
+    ),
+    ("peak_temp_mk_island", "peak island temperature (K)", 1e-3, "{:.1f}"),
+)
+
+
+def e_resource_table(diag: Mapping[str, Mapping[str, float]]) -> tuple[str, list[str]]:
+    """Table E5: the power and heat diagnostics per arm in readable units, without the columns
+    that are zero in every arm (returned by name for the caption)."""
+    arms = sorted({a for k, *_ in E_RESOURCE_COLUMNS for a in diag.get(k, {})})
+    if not arms:
+        return "", []
+    keep, zero = [], []
+    for col in E_RESOURCE_COLUMNS:
+        vals = [v for a in arms if (v := diag.get(col[0], {}).get(a)) is not None]
+        if not vals:
+            continue
+        if all(float(v) == 0 for v in vals):
+            zero.append(col[1])
+        else:
+            keep.append(col)
+    rows = [
+        [e_arm_label(a)]
+        + [
+            "—" if (v := diag.get(k, {}).get(a)) is None else fmt.format(float(v) * scale)
+            for k, _, scale, fmt in keep
+        ]
+        for a in arms
+    ]
+    return (
+        _table(["arm", *(c[1] for c in keep)], rows, numeric=set(range(1, len(keep) + 1))),
+        zero,
+    )
 
 
 class EStudy(_Base):
@@ -853,7 +1729,7 @@ class EStudy(_Base):
                     e.get("parents", ""),
                     f"{e['estimate']:+.2f}" if e.get("estimate") is not None else "",
                     ci(e.get("adjusted")),
-                    p.get("reason", ""),
+                    e_periodic_reason(a, c.name, str(p.get("reason", ""))),
                 ]
             )
         out.append(
@@ -864,88 +1740,163 @@ class EStudy(_Base):
                     prow,
                     numeric={2, 3, 4},
                 ),
-                "Periodic-state contrasts (amendment 7): eligible only if every arm converged "
+                "Table E1: periodic-state contrasts (amendment 7): eligible only if every arm "
+                "converged "
                 "on all eight development parents; a verdict only on all 64 evaluation parents.",
                 "simulated",
                 st,
             )
         )
         # Ruling F: a transient-state warning on the 24-cycle block; neither block is service
-        # evidence without a passed G5.
-        se = em.service_note(a)
+        # evidence without a passed G5. The exploratory rows never carry the registered names.
+        none = e_none_converged(a)
+        se = e_service_text(a)
         warning = str(a.get("transient_warning") or em.TRANSIENT_WARNING)
+        label = str(a.get("unconditional_label") or em.EXPLORATORY_LABEL).removeprefix(
+            "exploratory: "
+        )
+        rows_path = run_dir / "rows.jsonl"
+        usable = e_usable_kwh(read_rows(rows_path)) if rows_path.exists() else {}
+        e3 = (
+            "E3 starts every factor with the same stored energy, but less of it is usable at "
+            "larger factors, because the reserve is a fixed fraction of capacity."
+        )
         for key, contrasts, cap in (
             (
                 "unconditional",
                 em.CONFIRMATORY,
-                f"{a.get('unconditional_label', '')}. {warning[0].upper()}{warning[1:]}. {se}",
+                "Table E2: exploratory. No verdict. "
+                + ("No arm reached a repeating state (Table E4). " if none else "")
+                + f"{label[0].upper()}{label[1:]}. {warning[0].upper()}{warning[1:]}. {se}",
             ),
             (
                 "sensitivity",
                 em.SENSITIVITY,
-                f"Cold-start sensitivities, never averaged into the periodic outcome. {se}",
+                (
+                    "Table E3: cold-start sensitivities, never averaged into the periodic outcome. "
+                    "E2 starts "
+                    f"every factor at 90% of its capacity. {e3} The last column is the island's "
+                    "total starting energy above the payload reserve, mean over parents, for the "
+                    "larger and the smaller factor (kWh; the row field island_initial_usable_kwh "
+                    f"holds watt-hours per node despite its name). {se}"
+                ),
             ),
         ):
             rows = []
             for c in contrasts:
                 e = (a.get(key) or {}).get(c.name)
+                name = e_finite_label(c.name, c.label, none)
+                kwh = ""
+                if key == "sensitivity" and all(x in usable for x in c.arms):
+                    kwh = " / ".join(f"{usable[x]:,.1f}" for x in c.arms)
                 if not e:
-                    rows.append([c.label, "unavailable", "", "", ""])
+                    rows.append([name, "unavailable", "", "", "", kwh])
                     continue
                 rows.append(
                     [
-                        e.get("label", c.label),
+                        name,
                         e.get("parents", ""),
                         f"{e['estimate']:+.2f}",
                         ci(e.get("adjusted")),
                         ci(e.get("nominal")),
+                        kwh,
                     ]
                 )
             if rows:
                 html = _table(
-                    ("contrast", "parents", "estimate (points)", "98.33%", "95%"),
+                    (
+                        "contrast",
+                        "parents",
+                        "estimate (points)",
+                        "98.33%",
+                        "95%",
+                        "usable energy above reserve at start, larger / smaller (kWh)",
+                    ),
                     rows,
-                    numeric={1, 2, 3, 4},
+                    numeric={1, 2, 3, 4, 5},
                 )
                 out.append(Fragment("table", html, cap or key, "simulated", st))
         cm = a.get("convergence_matrix") or {}
         arms = sorted({arm for p in cm.values() for arm in p})
         if cm:
-            rows = [
-                [seed]
-                + [
-                    "converged"
-                    if cm[seed].get(arm, {}).get("at_incident")
-                    else (", ".join(cm[seed].get(arm, {}).get("failing") or []) or "missing")
-                    for arm in arms
-                ]
-                for seed in sorted(cm, key=int)
-            ]
+            # One row per arm (the per-parent matrix is in analysis.json): how many parents
+            # converged at the incident, and how often each criterion failed.
+            rows = []
+            for arm in arms:
+                cells = [cm[seed].get(arm) or {} for seed in cm]
+                ok = sum(1 for c in cells if c.get("at_incident"))
+                fails: dict[str, int] = {}
+                missing = 0
+                for c in cells:
+                    if c.get("at_incident"):
+                        continue
+                    if not c:
+                        missing += 1
+                    for k in c.get("failing") or []:
+                        fails[k] = fails.get(k, 0) + 1
+                why = ", ".join(
+                    f"{E_CRITERIA.get(k, (k,))[0]} {n}"
+                    for k, n in sorted(
+                        fails.items(),
+                        key=lambda kv: list(E_CRITERIA).index(kv[0]) if kv[0] in E_CRITERIA else 99,
+                    )
+                )
+                if missing:
+                    why += (", " if why else "") + f"missing {missing}"
+                rows.append([e_arm_label(arm), f"{ok} of {len(cells)}", why or "none"])
+            crit = "; ".join(f"{n}: {d}" for n, d in E_CRITERIA.values())
             out.append(
                 Fragment(
                     "table",
-                    _table(["parent", *arms], rows),
-                    "Convergence of every E1 arm at the incident (cycles 22-24 within "
-                    "tolerance); failing criteria otherwise.",
+                    _table(
+                        ["arm", "parents converged at the incident", "failing criterion (parents)"],
+                        rows,
+                    ),
+                    "Table E4: convergence of every E1 arm at the incident: an arm converges "
+                    "when cycles "
+                    "22 to 24 each stay within every tolerance of section 6. A criterion fails "
+                    f"when, between consecutive cycles, {crit}. Counts are parents (a parent can "
+                    "fail several). The per-parent matrix is in analysis.json "
+                    "(convergence_matrix).",
                     "simulated",
                     st,
                 )
             )
         diag = a.get("diagnostics") or {}
-        if diag:
-            html = em.diagnostics_table(diag)
-            html = html.removeprefix("<div class=table-wrap>").removesuffix("</div>")
-            if html.startswith("<table>"):
-                out.append(
-                    Fragment(
-                        "table",
-                        html,
-                        "Power and heat diagnostics per arm, means over parents: time at "
-                        "reserve (any power latch) and time thermally throttled are separate.",
-                        "simulated",
-                        st,
-                    )
+        html, zero = e_resource_table(diag)
+        if html:
+            dropped = (
+                f" Columns that are zero in every arm are not shown: {', '.join(zero)}."
+                if zero
+                else ""
+            )
+            out.append(
+                Fragment(
+                    "table",
+                    html,
+                    "Table E5: power and heat diagnostics per arm, means over parents: time at "
+                    "reserve (any "
+                    "power latch) and time thermally throttled are separate. The reserve margin is "
+                    "the lowest charge above the payload reserve on any island node, in per cent "
+                    f"of capacity (negative: below the reserve).{dropped}",
+                    "simulated",
+                    st,
                 )
+            )
+        if a.get("examples"):
+            out.append(
+                Fragment(
+                    "table",
+                    e_examples_table(a),
+                    "Table E6: asset-level examples (section 6), E1 nominal cooling: the parent "
+                    "where "
+                    "battery 125% changes the split share most against 100%, and the first "
+                    "parent where it changes nothing. Exploratory, after 24 cycles; per-node "
+                    "states are in analysis.json (examples).",
+                    "simulated",
+                    st,
+                )
+            )
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
@@ -964,14 +1915,60 @@ class EStudy(_Base):
                     Fragment(
                         "figure",
                         svg,
-                        f"Paired storage-factor plot, E1 {cooling} cooling.",
+                        f"Figure E{1 if cooling == 'nominal' else 2}: paired storage-factor "
+                        f"plot, E1 {cooling} cooling, after 24 cycles "
+                        "(exploratory).",
                         "simulated",
                         st,
                     )
                 )
-        svg = em.bottleneck_plot(em.diagnostics(rows))
+        svg = e_funnel_figure(e_funnel(rows), em.E1_ARMS)
         if svg:
-            out.append(Fragment("figure", svg, "Bottleneck decomposition by arm.", "simulated", st))
+            out.append(
+                Fragment(
+                    "figure",
+                    svg,
+                    "Figure E3: where the frozen cohort's value is lost, per E1 arm: each bar is "
+                    "the mean "
+                    "over parents of that parent's own share. Finished counts results finished "
+                    "on the island inside the cut; staged counts any result of the job staged "
+                    "for return by the cut end (E records no staging by the deadline, so the "
+                    "stages need not nest); delivered is the split share, the primary outcome. "
+                    "The diamond is all on-time credit, wherever and whenever the work was "
+                    "computed, so it can exceed every stage.",
+                    "simulated",
+                    st,
+                )
+            )
+        seed = e_typical_parent(rows)
+        traj = e_trajectories(run_dir / "trajectories.jsonl", seed) if seed is not None else []
+        panels = [
+            svg
+            for cooling in ("nominal", "tight")
+            for what in ("soc", "temp")
+            if (svg := em.trajectory_plot(traj, seed, cooling, what))
+        ]
+        if panels:
+            ends = [t["boundaries_s"][-1] for t in traj if t.get("boundaries_s")]
+            at = (
+                f" The last cycle boundary is at {max(ends) / 3600:.0f} h; the incident follows it."
+                if ends
+                else ""
+            )
+            out.append(
+                Fragment(
+                    "figure",
+                    _factor_legend() + "<div class=panels>" + "".join(panels) + "</div>",
+                    f"Figure E4: battery and temperature trajectory of parent {seed} (the median "
+                    "parent of "
+                    "split share at 100% battery, nominal cooling), over the 24 warm-up cycles "
+                    "and the incident: island minimum charge and island maximum temperature, "
+                    "nominal cooling (top) and tight cooling (bottom)."
+                    f"{at} Every parent's trajectory is in trajectories.jsonl.",
+                    "simulated",
+                    st,
+                )
+            )
         return out
 
     def claims(self, run_dir: Path) -> list[Claim]:
@@ -1001,7 +1998,7 @@ class EStudy(_Base):
                             NOT_AVAILABLE,
                             "simulated",
                             st.state,
-                            str(p.get("reason", "not converged"))
+                            e_periodic_reason(a, k, str(p.get("reason", "not converged")))
                             if not e or p.get("status") != "verdict"
                             else f"the periodic estimate covers {e.get('parents')} of "
                             f"{em.EVAL_PARENTS} evaluation parents",
@@ -1062,6 +2059,410 @@ class EStudy(_Base):
             "threads": max(admitted) if admitted else 0,
             "label": "measured",
         }
+
+
+# Every condition ruling D names for an exclusion, with the analysis key that records it.
+C_CONDITIONS = (
+    ("exact_coverage", "exact coverage of every parent, cell, policy and training seed"),
+    ("no_fresh_valid", "valid no-freshness ablation (age-invariant)"),
+    ("no_msgs_valid", "valid no-messages ablation (advertisement-invariant)"),
+    ("age_capable_comparator", "age-capable comparator (R*age)"),
+    ("record_blind_to_actual_load", "decision record blind to the actual load"),
+    ("learner_lock_verified", "learner lock verified before evaluation"),
+)
+C_VALIDITY = (
+    ("complete_matrix", "complete held-out matrix"),
+    ("all_five_contrasts", "all five registered contrasts computed"),
+    ("zero_penalty_reproduces_rstar", "R*age with zero age penalty reproduces R*"),
+)
+
+
+def _met(v: object) -> str:
+    return "met" if v is True else ("not met" if v is False else "not recorded")
+
+
+def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
+    """The conditions C's exclusion rule requires and the section 4 diagnostics the rule text
+    promises (ruling D: "Publish all estimates, violations and section 4 diagnostics"): one row
+    per condition with its result and counts, the per-seed results and the headroom."""
+    rule = a.get("exclusion_rule") or {}
+    req = rule.get("requirements") or {}
+    val = a.get("validity") or {}
+    cov = a.get("coverage") or {}
+    seeds = ", ".join(str(x) for x in cov.get("training_seeds") or []) or "not recorded"
+    counts = {
+        "exact_coverage": f"{cov.get('parents', '?')} parents × {cov.get('cells', '?')} cells × "
+        f"{cov.get('counted_policies', '?')} policies, training seeds {seeds}; missing "
+        f"{cov.get('missing', '?')}, unexpected {cov.get('unexpected', '?')}, duplicated "
+        f"{cov.get('duplicated', '?')}",
+    }
+    rows = [
+        [text, _met(req.get(key, val.get(key))), counts.get(key, "")] for key, text in C_CONDITIONS
+    ]
+    rows += [[text, _met(val.get(key)), ""] for key, text in C_VALIDITY]
+    hv = a.get("hard_violations")
+    rows.append(
+        [
+            "hard violations (all policies)",
+            "none" if hv == 0 else ("not recorded" if hv is None else str(hv)),
+            "",
+        ]
+    )
+    unmet = ", ".join(rule.get("unmet") or []) or "none"
+    out = [
+        Fragment(
+            "table",
+            _table(("condition of the exclusion rule", "result", "counts"), rows),
+            "Validity and coverage: every condition ruling D requires before even an exclusion "
+            f"can be issued, as the analysis recorded it. Unmet conditions: {unmet}.",
+            ev,
+            st,
+        )
+    ]
+    per = a.get("per_seed") or {}
+    prow = [
+        [k, _num4(v.get("weighted_mean")), f"{v['minus_rule_points']:+.2f}", v.get("parents", "")]
+        for k, v in per.items()
+        if isinstance(v, Mapping) and isinstance(v.get("minus_rule_points"), (int, float))
+    ]
+    spread = [
+        f"{k.removesuffix('_spread')}: SD {v.get('std', 0):.4f}, range {v.get('range', 0):.4f}"
+        for k, v in per.items()
+        if k.endswith("_spread") and isinstance(v, Mapping)
+    ]
+    if prow:
+        out.append(
+            Fragment(
+                "table",
+                _table(
+                    (
+                        "model (treatment, training seed)",
+                        "weighted mean split share",
+                        "minus R*age (points)",
+                        "parents",
+                    ),
+                    prow,
+                    numeric={1, 2, 3},
+                ),
+                "Per training seed: each trained model's weighted mean split share (0 to 1) and "
+                "its difference from R*age in points (percentage points of split share), before "
+                "seeds are averaged within parent. Spread across seeds of the weighted mean: "
+                + ("; ".join(spread) or "not recorded")
+                + ".",
+                ev,
+                st,
+            )
+        )
+    head = a.get("headroom") or {}
+    names = (
+        ("oracle", "oracle: best action per parent knowing every outcome"),
+        ("information_optimal", "best per parent and advertised state, blind to actual load"),
+        ("age_blind", "the same, also blind to advertisement age"),
+        ("message_blind", "the same, also blind to the advertisement"),
+    )
+    hrow = [[label, _num4(head.get(k))] for k, label in names if head.get(k) is not None]
+    if hrow:
+        out.append(
+            Fragment(
+                "table",
+                _table(("hindsight ceiling", "weighted mean split share"), hrow, {1}),
+                f"Hindsight ceilings over {head.get('parents', '?')} parents: each row picks the "
+                "best focal action per parent after seeing that parent's realised outcomes, with "
+                "less information row by row (c_judgment.headroom). No policy working from the "
+                "local record could reach these values. " + c_headroom_reading(a),
+                ev,
+                st,
+            )
+        )
+    diag = c_diagnostic_table(a)
+    if diag:
+        out.append(Fragment("table", diag[0], diag[1], ev, st))
+    return out
+
+
+def c_headroom_reading(a: Mapping) -> str:
+    """What the hindsight ceilings imply, computed: the oracle's margin over R*age against the
+    five-point target, and the ceiling gaps beside the ablation contrasts they do not bound."""
+    head = a.get("headroom") or {}
+    pol = a.get("policies") or {}
+    age = (pol.get("rstar_age") or {}).get("weighted_mean")
+    out = []
+    if isinstance(head.get("oracle"), (int, float)) and isinstance(age, (int, float)):
+        gap = 100 * (head["oracle"] - age)
+        out.append(f"Oracle minus R*age is {gap:.2f} points")
+        if gap < 5:
+            out[-1] += (
+                ", so no choice at the focal decision could have shown a five-point gain in this "
+                "population: the exclusion reflects the population as much as the ranker"
+            )
+        out[-1] += "."
+    info = head.get("information_optimal")
+    con = _by_number(a.get("contrasts"))
+    void = c_void_reasons(a)
+    for k, key, what in (("2", "age_blind", "freshness"), ("3", "message_blind", "messages")):
+        if isinstance(info, (int, float)) and isinstance(head.get(key), (int, float)):
+            g = 100 * (info - head[key])
+            c = (con.get(k) or {}).get("estimate")
+            line = f"At the ceiling, {what} {'is' if what == 'freshness' else 'are'} worth {g:.2f} points"
+            if isinstance(c, (int, float)) and c > g and not void.get(k):
+                line += (
+                    f", less than contrast {k} ({c:+.2f}): contrasts between trained models are "
+                    "not bounded by ceiling gaps, and this one reflects how the ablated learner "
+                    f"was trained, not the value of {what}"
+                )
+            out.append(line + ".")
+    return " ".join(out)
+
+
+def c_diagnostic_table(a: Mapping) -> tuple[str, str] | None:
+    """The section 4 diagnostics (amendment 6): per policy, how often F is chosen (mean over the
+    eight cells and the range across cells), the first-action shares and fallback causes; per
+    model, the Brier score and calibration error of the receipt and trouble heads and the error
+    of the predicted split share. The ten-bin calibration tables stay in analysis.json."""
+    d = a.get("diagnostics") or {}
+    fsel = d.get("f_selection_by_cell") or {}
+    first = d.get("first_action") or {}
+    falls = d.get("fallback_causes") or {}
+    cal = a.get("calibration") or {}
+    if not (fsel or first or cal):
+        return None
+    rows = []
+    for p in sorted(set(fsel) | set(first) | set(falls)):
+        cells = [v for v in (fsel.get(p) or {}).values() if isinstance(v, (int, float))]
+        fa = first.get(p) or {}
+        tot = sum(fa.values()) or 1
+        fa_txt = ", ".join(f"{k} {100 * v / tot:.0f}%" for k, v in sorted(fa.items()))
+        fb = ", ".join(f"{k} {v}" for k, v in sorted((falls.get(p) or {}).items())) or "none"
+        rows.append(
+            [
+                p,
+                f"{100 * sum(cells) / len(cells):.1f}% ({100 * min(cells):.0f}–{100 * max(cells):.0f}%)"
+                if cells
+                else "–",
+                fa_txt or "–",
+                fb,
+                "",
+                "",
+                "",
+            ]
+        )
+    by_name = {r[0]: r for r in rows}
+    for treat, seeds in sorted(cal.items()):
+        for seed, heads in sorted((seeds or {}).items()):
+            on, tr, se = (heads.get(k) or {} for k in ("ontime", "trouble", "share_error"))
+            name = f"ranker_{treat}_s{seed}"
+            row = by_name.get(name)
+            if row is None:
+                row = [name, "–", "–", "–", "", "", ""]
+                rows.append(row)
+            row[4:7] = [
+                f"{_num4(on.get('brier'))} / {_num4(on.get('ece'))}",
+                f"{_num4(tr.get('brier'))} / {_num4(tr.get('ece'))}",
+                f"{_num4(se.get('mean_abs'))} / {_num4(se.get('bias'))}",
+            ]
+    html = _table(
+        (
+            "policy or model",
+            "F chosen (mean over cells, range)",
+            "first action",
+            "fallback causes",
+            "receipt: Brier / calibration error",
+            "trouble: Brier / calibration error",
+            "split share: mean absolute error / bias",
+        ),
+        rows,
+    )
+    part = a.get("calibration_partition") or "not recorded"
+    cap = (
+        "Section 4 diagnostics (amendment 6): how often each policy offers the focal job to F "
+        "(mean over the eight cells, with the range across cells), its first actions and the "
+        "causes of fallback; and for each trained model, Brier scores reconstructed from the "
+        "four-fork fractions and the ten-bin expected calibration error of the receipt and "
+        "trouble heads, and the error of the predicted split share. Calibration data: "
+        f"{part}. Not shown here: the ten-bin calibration tables and per-cell F selections, in "
+        "c/eval/analysis.json (calibration.*.bins, diagnostics.f_selection_by_cell)."
+    )
+    return html, cap
+
+
+# The five registered contrasts of section 4, by number.
+C_CONTRASTS = {
+    "1": "1. full ranker − R*age",
+    "2": "2. full − no-freshness ablation",
+    "3": "3. full − no-messages ablation",
+    "4": "4. full − R*age, stale and misleading cells",
+    "5": "5. advantage in stale misleading minus fresh accurate cells",
+}
+_C_LEARNED = ("ranker_", "rstar_age", "rstar_diagnostic")
+
+
+def _by_number(block: Mapping | None) -> dict[str, Mapping]:
+    out = {}
+    for k, v in (block or {}).items():
+        m = re.match(r"c(\d)_", k)
+        if m and isinstance(v, Mapping):
+            out[m.group(1)] = v
+    return out
+
+
+def _ci3(v: Mapping | None) -> str:
+    if not v or not isinstance(v.get("estimate"), (int, float)):
+        return "–"
+    return f"{v['estimate']:+.2f} [{v.get('lower', 0):+.2f}, {v.get('upper', 0):+.2f}]"
+
+
+def _side(v: Mapping | None) -> int | None:
+    """+1 when the interval lies above zero, -1 below, 0 when it covers zero."""
+    if not v or not isinstance(v.get("lower"), (int, float)):
+        return None
+    return 1 if v["lower"] > 0 else (-1 if v["upper"] < 0 else 0)
+
+
+def c_void_reasons(a: Mapping) -> dict[str, list[str]]:
+    """Why each contrast may not be read (ruling D), keyed by contrast number, from the analysis
+    itself and checked again here: a void flag, or an interval not computed on exactly the
+    registered parents. An analysis that records neither reasons nor n is not trusted with an
+    endpoint."""
+    ex = a.get("exclusion_rule") or {}
+    flags = ex.get("void") or {}
+    reasons = ex.get("void_reasons") or {}
+    parents = a.get("parents")
+    out: dict[str, list[str]] = {}
+    for k, v in (a.get("contrasts") or {}).items():
+        m = re.match(r"c(\d)_", k)
+        if not m or not isinstance(v, Mapping):
+            continue
+        why = list(reasons.get(k) or (["void"] if flags.get(k) or v.get("void") else []))
+        n = v.get("n")
+        if n != parents and not any("registered parents" in w for w in why):
+            why.append(f"computed on {n} of {parents} registered parents")
+        out[m.group(1)] = why
+    return out
+
+
+def c_c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
+    """Contrast 1's endpoint sentence only for a valid contrast on the registered parents;
+    otherwise its reasons and n."""
+    con = _by_number(a.get("contrasts")).get("1")
+    if con is None:
+        return "unavailable"
+    if why.get("1"):
+        return (
+            f"void ({'; '.join(why['1'])}; n = {con.get('n')}): no endpoint or containment is "
+            "described"
+        )
+    return str((a.get("exclusion_rule") or {}).get("c1_reading", ""))
+
+
+def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
+    """Table C2: the five contrasts with their weighted estimates beside the registered
+    sensitivities (ruling D, amendment 6): equal job values and uniform cell weights. Every row
+    says whether the contrast is void and why (a void contrast is published, never read), and n
+    is given against the registered parents; the agreement sentence and contrast 1's reading
+    cover valid contrasts only."""
+    w = _by_number(a.get("contrasts"))
+    eq = _by_number(a.get("contrasts_equal_value"))
+    un = _by_number(a.get("contrasts_uniform_cells"))
+    why = c_void_reasons(a)
+    parents = a.get("parents")
+    rows = [
+        [
+            C_CONTRASTS.get(k, k),
+            _ci3(w.get(k)),
+            _ci3(eq.get(k)),
+            _ci3(un.get(k)),
+            f"{w[k].get('n', '')} of {parents}",
+            ("yes: " + "; ".join(why[k])) if why.get(k) else "no",
+        ]
+        for k in sorted(w)
+    ]
+    valid = [k for k in sorted(w) if k in eq and not why.get(k)]
+    agree = [k for k in valid if _side(w[k]) == _side(eq[k])]
+    differ = [k for k in valid if _side(w[k]) != _side(eq[k])]
+    sent = ""
+    if valid:
+        sent = (
+            f" Weighted and equal-value intervals agree on their side of zero for {len(agree)} "
+            f"of {len(valid)} valid contrasts"
+            + (
+                f"; they differ for contrast{'s' if len(differ) > 1 else ''} "
+                + ", ".join(differ)
+                + ", so those weighted results depend on the focal job's posted value"
+                if differ
+                else ""
+            )
+            + "."
+        )
+    void = [k for k in sorted(w) if why.get(k)]
+    if void:
+        sent += (
+            f" Void and not read: contrast{'s' if len(void) > 1 else ''} {', '.join(void)} "
+            "(ruling D)."
+        )
+    return Fragment(
+        "table",
+        _table(
+            (
+                "contrast",
+                "weighted (registered), points [99%]",
+                "equal job values (sensitivity)",
+                "uniform cell weights (sensitivity)",
+                "n of registered parents",
+                "void",
+            ),
+            rows,
+            numeric={1, 2, 3, 4},
+        ),
+        "Experiment C contrasts: two-sided 99% paired bootstrap intervals over parents, in "
+        "points. The weighted column is the registered one; the equal-value column re-scores "
+        "the same runs with equal job values and the uniform column weights the eight cells "
+        f"equally (amendment 6, ruling D).{sent} Contrast 1: {c_c1_reading(a, why)}. "
+        f"{WITHDRAWN_C}",
+        ev,
+        st,
+    )
+
+
+def c_baseline_note(a: Mapping) -> str:
+    """A descriptive note when a simple registered rule scores as high as the full ranker or
+    above R*age: the comparator's weakness, not a registered contrast. Names R*age's setting."""
+    pol = a.get("policies") or {}
+    full = (pol.get("ranker_full") or {}).get("weighted_mean")
+    age = (pol.get("rstar_age") or {}).get("weighted_mean")
+    simple = {
+        k: v.get("weighted_mean")
+        for k, v in pol.items()
+        if not k.startswith(_C_LEARNED) and isinstance(v.get("weighted_mean"), (int, float))
+    }
+    out = ""
+    frozen = a.get("rstar_age_frozen")
+    if frozen:
+        m = re.search(r"\[b=([0-9.]+)\]", str(frozen))
+        out += (
+            f" R*age is {frozen}"
+            + (f", R* with an age penalty of {float(m.group(1)):g} service times" if m else "")
+            + ", frozen before evaluation."
+        )
+    if isinstance(full, (int, float)):
+        high = sorted(k for k, v in simple.items() if v >= full)
+        if high:
+            out += (
+                " Descriptive, not a registered contrast: the simple rule"
+                + ("s " if len(high) > 1 else " ")
+                + ", ".join(f"{k} ({simple[k]:.4f})" for k in high)
+                + f" score{'' if len(high) > 1 else 's'} as high as the full ranker "
+                f"({full:.4f}), so the gain over R*age is not evidence that learning was needed."
+            )
+            return out
+    if isinstance(age, (int, float)):
+        above = sorted(k for k, v in simple.items() if v > age)
+        if above:
+            out += (
+                " Descriptive, not a registered contrast: "
+                + ", ".join(f"{k} ({simple[k]:.4f})" for k in above)
+                + f" also score{'' if len(above) > 1 else 's'} above R*age ({age:.4f})."
+            )
+    return out
 
 
 class CStudy(_Base):
@@ -1130,71 +2531,17 @@ class CStudy(_Base):
                     ],
                 ),
                 "Experiment C: weighted (section 4 cell weights) and uniform-cell mean split "
-                f"share per policy, {a.get('parents')} parents x 8 cells ({a.get('label')}).",
+                f"share per policy, {a.get('parents')} parents x 8 cells ({a.get('label')})."
+                + c_baseline_note(a),
                 ev,
                 st,
             )
         ]
         con = a.get("contrasts") or {}
         if con:
-            why = self._void_reasons(a)
-            out.append(
-                Fragment(
-                    "table",
-                    _table(
-                        ["contrast", "estimate (points)", "99% lower", "99% upper", "n", "void"],
-                        [
-                            [
-                                k,
-                                f"{v.get('estimate', 0):+.2f}",
-                                f"{v.get('lower', 0):+.2f}",
-                                f"{v.get('upper', 0):+.2f}",
-                                f"{v.get('n', '')} of {a.get('parents')}",
-                                ("yes: " + "; ".join(why[k])) if why.get(k) else "no",
-                            ]
-                            for k, v in con.items()
-                        ],
-                    ),
-                    "Experiment C contrasts, weighted cells, two-sided 99% paired bootstrap "
-                    f"intervals over parents. Contrast 1: {self._c1_reading(a, why)}.",
-                    ev,
-                    st,
-                )
-            )
+            out.append(c_contrast_table(a, ev, st))
+        out.extend(c_diagnostics(a, ev, st))
         return out
-
-    @staticmethod
-    def _void_reasons(a: Mapping) -> dict[str, list[str]]:
-        """Why each contrast may not be read (ruling D), from the analysis itself and checked
-        again here: a void flag, or an interval not computed on exactly the registered parents.
-        An analysis that records neither reasons nor n is not trusted with an endpoint."""
-        ex = a.get("exclusion_rule") or {}
-        flags = ex.get("void") or {}
-        reasons = ex.get("void_reasons") or {}
-        parents = a.get("parents")
-        out: dict[str, list[str]] = {}
-        for k, v in (a.get("contrasts") or {}).items():
-            why = list(reasons.get(k) or (["void"] if flags.get(k) or v.get("void") else []))
-            n = v.get("n")
-            if n != parents and not any("registered parents" in w for w in why):
-                why.append(f"computed on {n} of {parents} registered parents")
-            out[k] = why
-        return out
-
-    @staticmethod
-    def _c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
-        """Contrast 1's endpoint sentence only for a valid contrast on the registered parents;
-        otherwise its reasons and n."""
-        c1 = "c1_full_minus_rule_weighted"
-        con = (a.get("contrasts") or {}).get(c1)
-        if con is None:
-            return "unavailable"
-        if why.get(c1):
-            return (
-                f"void ({'; '.join(why[c1])}; n = {con.get('n')}): no endpoint or containment is "
-                "described"
-            )
-        return str((a.get("exclusion_rule") or {}).get("c1_reading", ""))
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         return []
@@ -1205,7 +2552,23 @@ class CStudy(_Base):
             return not_available("c", st)
         a = self._analysis(run_dir) or {}
         d, r = DECISIONS["c"][0]
-        return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state)]
+        return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state, WITHDRAWN_C)]
+
+    def headline(self, run_dir: Path) -> str:
+        a = self._analysis(run_dir) or {}
+        c1 = _by_number(a.get("contrasts")).get("1")
+        if not c1:
+            return ""
+        why = c_void_reasons(a).get("1")
+        if why:
+            return (
+                f"Full ranker minus R*age: void ({'; '.join(why)}; n = {c1.get('n', '?')}): "
+                "not read (ruling D)."
+            )
+        return (
+            f"Full ranker minus R*age: {_ci3(c1)} points (99%), n = {c1.get('n', '?')} parents; "
+            "excluded only if the upper end is below +5."
+        )
 
     def cost(self, run_dir: Path) -> dict | None:
         """C's cost as its own projection (:func:`oal.program.c_judgment.project_cost`) splits
@@ -1229,9 +2592,142 @@ class CStudy(_Base):
             else float(p.get("training_s_full_serial") or 0.0)
             + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
-            "threads": 6,
-            "label": "measured (development), projected to the full run",
+            # The threads the analysed run actually used, as its own record states them.
+            "threads": int(
+                ((self._analysis(run_dir) or {}).get("timings_measured") or {}).get("threads") or 0
+            ),
+            "label": f"measured on this {'development' if run_dir.name == 'dev' else 'held-out'} "
+            "run, projected to the full run",
         }
+
+
+def _f3(v: object) -> str:
+    return f"{v:.3f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+
+def _pp_ci(r: Mapping, key: str) -> str:
+    """``-4.03 [-5.05, -3.03]`` from ``{key}_pp``, ``{key}_lo95`` and ``{key}_hi95``."""
+    v, lo, hi = r.get(f"{key}_pp"), r.get(f"{key}_lo95"), r.get(f"{key}_hi95")
+    if not isinstance(v, (int, float)):
+        return ""
+    if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+        return f"{v:+.2f} [{lo:+.2f}, {hi:+.2f}]"
+    return f"{v:+.2f}"
+
+
+def _of(n: object, total: object) -> str:
+    """'n of total' with thousands separators, or n alone when no total is recorded."""
+    if not isinstance(n, int):
+        return "" if n is None else str(n)
+    return f"{n:,} of {total:,}" if isinstance(total, int) else f"{n:,}"
+
+
+def d_init_note(rows: Sequence[Mapping]) -> str:
+    """Matched initial checkpoints, and initial policies that deliver nothing: both make
+    'final minus initial' a poor measure of learning."""
+    init = {
+        (r.get("algo"), r.get("trainer_seed")): r for r in rows if r.get("checkpoint") == "init"
+    }
+    keys = ("mean_split_share", "decisions", "applied_mismatch", "worst5_mean", "p05")
+    same = sorted(
+        s
+        for (algo, s) in init
+        if algo == "ddqn"
+        and ("ippo", s) in init
+        and all(init[("ddqn", s)].get(k) == init[("ippo", s)].get(k) for k in keys)
+    )
+    out = ""
+    if same:
+        out += (
+            " Double DQN and IPPO build the same non-recurrent network from the trainer seed, so "
+            "matched seeds start from the same weights: their initial rows are identical for "
+            f"trainer seed{'s' if len(same) > 1 else ''} {', '.join(str(x) for x in same)}."
+        )
+    dead = sorted(
+        {str(s) for (_, s), r in init.items() if s is not None and r.get("mean_split_share") == 0}
+    )
+    if dead:
+        out += (
+            f" The initial policy of trainer seed{'s' if len(dead) > 1 else ''} "
+            f"{', '.join(dead)} delivers nothing (mean split share 0), so final minus initial "
+            "there measures the distance from a non-working start, not learning."
+        )
+    return out
+
+
+def d_runs_table(rep: Mapping) -> str:
+    """Table D2: one row per training run of report.json."""
+    runs = rep.get("runs") or []
+    if not runs:
+        return ""
+    restart = (rep.get("restart_check") or {}).get("methods") or {}
+
+    def num(v, fmt="{:,}"):
+        return "" if v is None else fmt.format(v)
+
+    def passed(algo: str) -> str:
+        m = restart.get(algo)
+        if not m:
+            return "not run"
+        return "passed" if m.get("metrics_equal") and m.get("parameters_equal") else "failed"
+
+    body = [
+        [
+            _d_policy(r),
+            num(r.get("decisions")),
+            num(r.get("overshoot")),
+            num(r.get("episodes")),
+            num(r.get("gradient_updates")),
+            num(r.get("cpu_s"), "{:,.0f}"),
+            num(r.get("peak_rss_mib"), "{:,.0f}"),
+            num(r.get("restarts")),
+            _of(r.get("train_applied_mismatch"), r.get("decisions")),
+            passed(str(r.get("algo"))),
+        ]
+        for r in runs
+    ]
+    return _table(
+        (
+            "run",
+            "decisions",
+            "overshoot",
+            "episodes",
+            "gradient updates",
+            "CPU (s)",
+            "peak memory (MiB)",
+            "restarts",
+            "proposed ≠ applied (of decisions)",
+            "restart check (method)",
+        ),
+        body,
+        numeric=set(range(1, 9)),
+    )
+
+
+def d_restart_note(rep: Mapping) -> str:
+    rc = rep.get("restart_check") or {}
+    if not rc:
+        return "restart check was not run."
+    where = rc.get("parents", "?")
+    seed = rc.get("trainer_seed", "?")
+    ok = "passed" if rc.get("equivalent") else "failed"
+    waves = sorted({m.get("waves") for m in (rc.get("methods") or {}).values() if m.get("waves")})
+    n = f"{waves[0]} " if len(waves) == 1 else ""
+    return (
+        f"restart check {ok} as a harness check on {where} parents with trainer seed {seed}: "
+        f"per method, {n}training waves run without a break are compared, in metrics and in "
+        "final parameters, with one wave, a checkpoint, a fresh trainer loaded from it and the "
+        "remaining waves."
+    )
+
+
+def _d_policy(r: Mapping) -> str:
+    from . import d_rl
+
+    algo = r.get("algo")
+    if algo in d_rl.METHOD_NAMES and r.get("trainer_seed") is not None:
+        return f"{d_rl.METHOD_NAMES[algo]}, trainer seed {r['trainer_seed']}"
+    return str(r.get("policy", ""))
 
 
 class DStudy(_Base):
@@ -1306,31 +2802,110 @@ class DStudy(_Base):
         if run_dir.name == "eval" and st != "complete":
             return []
         ev = self._evidence(run_dir, rep)
-        rows = rep.get("evaluation") or []
-        keys = [
-            k
-            for k in (
-                "policy",
-                "checkpoint",
-                "n_parents",
-                "mean_split_share",
-                "minus_init_pp",
-                "minus_rstar_pp",
-                "hard_violations",
-            )
-            if any(k in r for r in rows)
-        ]
         out = []
-
-        def fmt(v: object) -> str:
-            return f"{v:.3f}" if isinstance(v, float) else ("" if v is None else str(v))
-
-        if rows and keys:
+        boot = rep.get("bootstrap") or {}
+        how = (
+            f"Brackets: descriptive paired-parent {100 * float(boot.get('confidence', 0.95)):g}% "
+            f"bootstrap intervals over whole evaluation parents "
+            f"({int(boot.get('resamples', 0)):,} resamples)."
+        )
+        rows = rep.get("evaluation") or []
+        if rows:
+            body = [
+                [
+                    _d_policy(r),
+                    r.get("checkpoint", ""),
+                    r.get("n_parents", ""),
+                    _f3(r.get("mean_split_share")),
+                    _f3(r.get("worst5_mean")),
+                    _f3(r.get("p05")),
+                    _pp_ci(r, "minus_init"),
+                    _pp_ci(r, "minus_rstar"),
+                    _of(r.get("applied_mismatch"), r.get("decisions")),
+                    r.get("hard_violations", ""),
+                ]
+                for r in rows
+            ]
             out.append(
                 Fragment(
                     "table",
-                    _table(keys, [[fmt(r.get(k)) for k in keys] for r in rows]),
-                    str(rep.get("caption", "")) + " " + str(rep.get("no_ordering", "")),
+                    _table(
+                        (
+                            "policy",
+                            "checkpoint",
+                            "parents",
+                            "mean split share",
+                            "worst 5% mean",
+                            "5th percentile",
+                            "final minus initial (pp)",
+                            "minus R* (pp)",
+                            "applied mismatches (of decisions)",
+                            "hard violations",
+                        ),
+                        body,
+                        numeric=set(range(2, 10)),
+                    ),
+                    f"Table D1: {rep.get('caption', '')} Greedy evaluation on the same "
+                    f"{rows[0].get('n_parents', '?')} evaluation parents for every policy. Split "
+                    "share is a fraction from 0 to 1; differences are percentage points (pp) of "
+                    f"split share. Applied mismatches count decisions whose applied action "
+                    f"differed from the proposed one. {how} {rep.get('no_ordering', '')}"
+                    + d_init_note(rows),
+                    ev,
+                    st,
+                )
+            )
+        runs = d_runs_table(rep)
+        if runs:
+            out.append(
+                Fragment(
+                    "table",
+                    runs,
+                    "Table D2: every training run as report.json records it (ruling H): submitted "
+                    "decisions against the budget of one million (overshoot: decisions beyond the "
+                    "budget, from completing the last wave), episodes, gradient updates, CPU time, peak memory of the trainer "
+                    "process, restarts, and proposed actions the engine applied differently. The "
+                    + d_restart_note(rep),
+                    ev,
+                    st,
+                )
+            )
+        seeds = rep.get("seeds") or []
+        if seeds:
+            body = [
+                [
+                    r.get("method", r.get("algo", "")),
+                    f"{r.get('seeds_evaluated', '?')} of {r.get('seeds_planned', '?')}",
+                    ", ".join(_f3(x) for x in r.get("final_mean_by_seed") or []),
+                    _f3(r.get("final_sd_across_seeds")),
+                    _pp_ci(
+                        {
+                            "x_pp": r.get("seed_averaged_minus_rstar_pp"),
+                            "x_lo95": r.get("seed_averaged_lo95"),
+                            "x_hi95": r.get("seed_averaged_hi95"),
+                        },
+                        "x",
+                    ),
+                ]
+                for r in seeds
+            ]
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        (
+                            "method",
+                            "trainer seeds evaluated",
+                            "final mean split share by seed",
+                            "SD across seeds",
+                            "seed-averaged final minus R* (pp)",
+                        ),
+                        body,
+                        numeric={3, 4},
+                    ),
+                    "Across trainer seeds (descriptive): each seed's final greedy mean split "
+                    "share, their standard deviation, and the seed-averaged final policy minus "
+                    f"R* in percentage points. {how} Not a ranking.",
                     ev,
                     st,
                 )
@@ -1338,18 +2913,26 @@ class DStudy(_Base):
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
+        from . import d_rl
+
         st = self.status(run_dir).state
         rep = self._report(run_dir) or {}
         if run_dir.name == "eval" and st != "complete":
             return []  # ruling H: no section 5 figure or caption for an incomplete pilot
-        ev = self._evidence(run_dir, rep)
-        f = _svg_fragment(
-            self._root(run_dir) / "report" / "training_curves.svg",
-            str(rep.get("caption", "Training curves against submitted decisions.")),
-            ev,
-            st,
+        root = self._root(run_dir)
+        try:
+            data = d_rl.load(root)
+            panels = d_rl.training_curve_panels(data)
+        except (d_rl.AnalysisRefused, OSError, KeyError, ValueError):
+            return []
+        seeds = data["plan"]["trainer_seeds"]
+        legend = "".join(
+            f"<li>{d_rl.seed_legend_swatch(j)}<span>trainer seed {s}</span></li>"
+            for j, s in enumerate(seeds)
         )
-        return [f] if f else []
+        html = f"<ul class=legend>{legend}</ul><div class=panels>{''.join(panels)}</div>"
+        ev = self._evidence(run_dir, rep)
+        return [Fragment("figure", html, d_rl.curve_caption(), ev, st)]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         from . import d_rl
@@ -1361,6 +2944,22 @@ class DStudy(_Base):
         return [Claim(d, r, "pilot reported, no ranking", "pilot", st.state, d_rl.NO_ORDERING)]
 
     def cost(self, run_dir: Path) -> dict | None:
+        if run_dir.name == "eval":
+            # The pilot's own runs: CPU seconds of every trainer over its submitted decisions.
+            runs = [
+                x
+                for x in (self._report(run_dir) or {}).get("runs") or []
+                if x.get("cpu_s") and x.get("decisions")
+            ]
+            if not runs:
+                return None
+            return {
+                "seconds_per_unit": sum(x["cpu_s"] for x in runs)
+                / sum(x["decisions"] for x in runs),
+                "unit": "trainer decision",
+                "threads": 0,
+                "label": "measured",
+            }
         c = _json(run_dir / "calibrate" / "calibration.json") or {}
         runs = [x for x in c.get("runs") or [] if x.get("cpu_s") and x.get("budget_transitions")]
         if not runs:
@@ -1369,9 +2968,226 @@ class DStudy(_Base):
         return {
             "seconds_per_unit": spu,
             "unit": "trainer decision",
-            "threads": 6,
+            # Trainers times torch threads per trainer, as the calibration records them.
+            "threads": int((c.get("threads") or {}).get("trainers") or 0)
+            * int((c.get("threads") or {}).get("torch_per_trainer") or 0),
             "label": str(c.get("label", "measured")),
         }
+
+
+# Experiment F's disclosure state as the report reads it (ruling C): no lock, a refused lock, a lock
+# with no logged unsealing, or a verified unsealing. The report never unseals: it reads the sealed
+# document only after `f_score --unseal` has logged an unsealing under this freeze's lock.
+F_SEALED = "sealed"
+F_LOCKED = "locked, not unsealed"
+F_REFUSED = "lock refused"
+F_UNSEALED = "unsealed"
+
+
+@dataclass(frozen=True)
+class FDisclosure:
+    state: str
+    detail: str = ""
+    lock: Mapping | None = None
+    unsealed_utc: str = ""
+    sealed: Mapping | None = None
+
+
+def f_disclosure(run_dir: Path, freeze: Mapping) -> FDisclosure:
+    """Where F's sealed values stand: :data:`F_SEALED` (no model lock), :data:`F_REFUSED`
+    (a lock that cannot open this freeze, or a log under another lock), :data:`F_LOCKED` (a
+    complete lock bound to this freeze, no logged unsealing) or :data:`F_UNSEALED` (a logged
+    unsealing under that lock, and the sealed contents verify against the released
+    commitment)."""
+    from . import f_corpus, f_seal
+
+    lock_path = run_dir / f_seal.LOCK_FILE
+    if not lock_path.exists():
+        return FDisclosure(F_SEALED, "no model lock (model_lock.json)")
+    lock = _json(lock_path)
+    freeze_sha = sha256_file(run_dir / "freeze.json")
+    try:
+        problems = f_seal.lock_problems(lock, dict(freeze), freeze_sha, f_corpus.load_config())
+    except f_seal.SealError as e:
+        problems = [str(e)]
+    if problems:
+        return FDisclosure(F_REFUSED, "; ".join(problems), lock)
+    lock_sha = sha256_file(lock_path)
+    commit = (freeze.get("sealed") or {}).get("commitment")
+    log = run_dir / f_seal.UNSEAL_LOG
+    entries = read_rows(log) if log.exists() else []
+    if entries and entries[0].get("lock_sha256") != lock_sha:
+        return FDisclosure(
+            F_REFUSED, "the model lock differs from the one the first unsealing used", lock
+        )
+    ok = [
+        e
+        for e in entries
+        if e.get("lock_sha256") == lock_sha
+        and e.get("freeze_sha256") == freeze_sha
+        and e.get("commitment") == commit
+    ]
+    if not ok:
+        return FDisclosure(F_LOCKED, "no unsealing logged under this lock and freeze", lock)
+    try:
+        sealed = f_seal.read_sealed(run_dir, dict(freeze))
+    except (f_seal.SealError, ValueError) as e:
+        return FDisclosure(F_REFUSED, f"the sealed contents do not verify: {e}", lock)
+    return FDisclosure(F_UNSEALED, "", lock, str(ok[0].get("unsealed_utc", "")), sealed)
+
+
+def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
+    """The exact-resume dry run (``dryrun.json``, written by run_f.sh after the freeze record)
+    as ``(result, why)``: ``pass`` only when it passed, resumed in a fresh process and ran on
+    the frozen Qwen export; None when there is no file. A file that also holds the runner's
+    trailing verdict line is read up to the end of its JSON object."""
+    p = run_dir / "dryrun.json"
+    if not p.exists():
+        return None
+    try:
+        doc, _ = json.JSONDecoder().raw_decode(p.read_text(encoding="utf-8").lstrip())
+    except (OSError, ValueError):
+        return "fail", "dryrun.json holds no readable JSON object"
+    if not isinstance(doc, Mapping):
+        return "fail", "dryrun.json holds no JSON object"
+    frozen = ((freeze.get("exports") or {}).get("qwen") or {}).get("dataset_sha256")
+    used = (doc.get("dataset") or {}).get("dataset_sha256")
+    if not frozen or used != frozen:
+        return "unverified", "dryrun.json ran on other rows than the frozen Qwen export"
+    checks = doc.get("checks") or {}
+    bad = sorted(k for k, v in checks.items() if v is not True)
+    if doc.get("passed") is True and checks.get("resumed_in_fresh_process") is True and not bad:
+        return "pass", "dryrun.json: passed, resumed in a fresh process, on the frozen export"
+    return "fail", "dryrun.json: " + (", ".join(bad) + " failed" if bad else "not passed")
+
+
+def _gate_need(g: Mapping) -> str:
+    if "min" in g:
+        return f"at least {g['min']}"
+    if "max" in g:
+        return f"at most {g['max']}"
+    return str(g.get("required", ""))
+
+
+def _pct(v: object) -> str:
+    return f"{100 * v:.1f}%" if isinstance(v, float) else ("–" if v is None else str(v))
+
+
+def _num4(v: object) -> str:
+    return f"{v:.4f}" if isinstance(v, float) else ("–" if v is None else str(v))
+
+
+F_BASELINE_NAMES = {
+    "majority": "training majority action type",
+    "run_local": "always run_local",
+    "rule": "the stratum rule's own choice",
+    "uniform": "uniform over the valid menu (exact expectation)",
+}
+
+
+# The splits F reports separately (amendments-experiment-f, "Add to §7 before the CPU gate").
+F_REPORTED_SPLITS = ("dev", "test", "holdout-hardware")
+F_SALT_PAIRS = ((0, 1), (2, 3))  # salts 1-2 and 3-4 at their positions in salts [1, 2, 3, 4]
+
+
+def f_label_quality(sealed: Mapping) -> list[list[str]]:
+    """Per reported split, from the sealed corpus statistics: rows, parents, decisive rows, and
+    the fully tied (O = M), index-decided and rule-out (r outside O) rates."""
+    splits = (sealed.get("statistics") or {}).get("splits") or {}
+    out = []
+    for name in F_REPORTED_SPLITS:
+        s = splits.get(name)
+        if not s or not s.get("rows"):
+            continue
+        rows = int(s["rows"])
+        out.append(
+            [
+                name,
+                f"{rows:,}",
+                f"{int(s.get('parents') or 0):,}",
+                f"{int(s.get('decisive_rows') or 0):,}",
+                _pct(s.get("fully_tied_rate")),
+                _pct(s.get("index_decided_rate")),
+                _pct(int(s.get("rule_out_rows") or 0) / rows),
+            ]
+        )
+    return out
+
+
+def f_salt_pairs(rows_path: Path) -> list[list[str]]:
+    """Among the decisive rows of each reported split whose salts changed the episode
+    (stochastic futures), how often the outcome-optimal set O computed from salts 1-2 differs
+    from O computed from salts 3-4, by family (stratum). Same labelling function and rule
+    choice as the corpus; a pair whose every candidate has a violation has no O."""
+    from ..ranker.demonstrations import fork_v1_label
+
+    if not rows_path.exists():
+        return []
+
+    def pair(c: Mapping, idx: tuple[int, ...]) -> dict:
+        d = dict(c)
+        for k in ("share", "receipt", "trouble", "violation"):
+            d[k] = [c[k][i] for i in idx]
+        return d
+
+    n: dict[tuple[str, str], list[int]] = {}
+    with rows_path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            fork = r.get("fork") or {}
+            audit = fork.get("audit") or {}
+            split = audit.get("split")
+            if split not in F_REPORTED_SPLITS or not fork.get("decisive"):
+                continue
+            if not audit.get("salt_changed_episode"):
+                continue
+            ra = fork.get("rule_action")
+            sets = []
+            for idx in F_SALT_PAIRS:
+                lab = fork_v1_label([pair(c, idx) for c in fork["candidates"]], rule_action=ra)
+                sets.append(None if lab is None else tuple(lab["optimal"]))
+            k = (split, str(r.get("stratum", "?")))
+            t = n.setdefault(k, [0, 0])
+            t[0] += 1
+            t[1] += sets[0] != sets[1]
+    order = {s: i for i, s in enumerate(F_REPORTED_SPLITS)}
+    return [
+        [split, fam, f"{tot:,}", f"{dif:,}", _pct(dif / tot)]
+        for (split, fam), (tot, dif) in sorted(
+            n.items(), key=lambda kv: (order[kv[0][0]], kv[0][1])
+        )
+    ]
+
+
+def f_scored(run_dir: Path, name: str) -> str | None:
+    """The time a scoring of contender ``name`` was logged under the unsealing log, if any."""
+    from . import f_seal
+
+    log = run_dir / f_seal.UNSEAL_LOG
+    if not log.exists():
+        return None
+    for line in log.read_text(encoding="utf-8").splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("command") == "score" and e.get("model") == name:
+            return str(e.get("unsealed_utc", "?"))
+    return None
+
+
+def f_not_scored(run_dir: Path, lock: Mapping | None) -> list[str]:
+    """One line per locked contender with no logged scoring."""
+    out = []
+    for name, c in sorted(((lock or {}).get("contenders") or {}).items()):
+        if c.get("status") == "locked" and f_scored(run_dir, name) is None:
+            out.append(
+                f"{name} is locked, not scored: no offline scoring of it is logged under this "
+                "model lock (sealed/unsealed.jsonl), so no score of it is shown."
+            )
+    return out
 
 
 class FStudy(_Base):
@@ -1379,7 +3195,10 @@ class FStudy(_Base):
     :func:`oal.program.f_audit.finalize` writes it. Ruling C: until the model lock the report
     shows pass or fail and the fixed thresholds only, never a gate value, a row count or a
     shortfall, on every profile; an older freeze schema counts as no freeze. Every value is in
-    the sealed document, opened only by a logged unsealing (``f_score --unseal``)."""
+    the sealed document, opened only by a logged unsealing (``f_score --unseal``). Once a
+    complete model lock bound to this freeze exists and an unsealing is logged under it, the
+    report verifies the commitment and publishes the gate values, the contenders' lock and the
+    four-baseline table (:func:`f_disclosure`); it never unseals by itself."""
 
     letter = "f"
 
@@ -1410,31 +3229,211 @@ class FStudy(_Base):
             return Status("complete", {}, f"production corpus, tier {f.get('tier')}", q)
         return Status("incomplete", {}, f"freeze status {f.get('status')}", q)
 
+    def _checks(self, run_dir: Path, f: Mapping) -> list[tuple[str, str, str, str]]:
+        """Every rental check as ``(check, result, required, note)``: the corpus gates, the
+        machine-checked conditions and the checks the freeze lists as unverified, with the dry
+        run read from ``dryrun.json`` (:func:`f_dryrun`)."""
+        rental = f.get("rental") or {}
+        out = []
+        for name, g in ((rental.get("corpus_gates") or {}).get("checks") or {}).items():
+            out.append((name, "pass" if g.get("pass") else "fail", _gate_need(g), "corpus gate"))
+        for name, ok in (rental.get("conditions") or {}).items():
+            out.append((name, "pass" if ok else "fail", "must hold", "condition"))
+        dry = f_dryrun(run_dir, f)
+        for u in rental.get("unverified") or []:
+            if "dryrun.json" in u and dry is not None:
+                out.append((u, dry[0], "must pass", dry[1]))
+            else:
+                out.append((u, "unverified", "must pass", "not attempted on this CPU host"))
+        return out
+
     def tables(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         f = self._freeze(run_dir)
         if not f:
             return []
         rental = f.get("rental") or {}
-        gates = ((rental.get("corpus_gates") or {}).get("checks")) or {}
+        disc = f_disclosure(run_dir, f)
+        values = {}
+        if disc.state == F_UNSEALED:
+            values = ((disc.sealed or {}).get("rental_gates") or {}).get("checks") or {}
         rows = []
-        for name, g in gates.items():
-            need = g.get("required", g.get("min", g.get("max", "")))
-            rows.append([name, "pass" if g.get("pass") else "fail", need])
-        for name, ok in (rental.get("conditions") or {}).items():
-            rows.append([name, "pass" if ok else "fail", ""])
-        for u in rental.get("unverified") or []:
-            rows.append([u, "unverified", ""])
+        for name, result, need, note in self._checks(run_dir, f):
+            row = [name, result, need]
+            if values:
+                v = values.get(name, {}).get("value")
+                row.append("" if v is None else (f"{v:.4f}" if isinstance(v, float) else v))
+            rows.append(row + [note])
+        head = ["check", "result", "required"] + (["value (unsealed)"] if values else []) + ["kind"]
+        # In full: a released surface carries the commitment whole, never a prefix of it.
+        commit = str((f.get("sealed") or {}).get("commitment") or "none")
+        sealing = {
+            F_SEALED: f"Gate values, counts and the four-baseline table are sealed (commitment "
+            f"{commit}): no model lock has been written.",
+            F_REFUSED: f"Gate values, counts and the four-baseline table stay sealed: {disc.detail}.",
+            F_LOCKED: "A complete model lock bound to this freeze is recorded, but no unsealing "
+            "is logged under it: gate values, counts and the four-baseline table stay sealed.",
+            F_UNSEALED: f"Values unsealed after the model lock (logged {disc.unsealed_utc}); the "
+            f"sealed contents verify against the released commitment {commit}.",
+        }[disc.state]
         cap = (
-            f"Rental decision: {rental.get('decision', 'no-go')}. {rental.get('scope', '')} "
-            "Gate values, counts and the four-baseline table are sealed until the model lock."
+            f"Rental checks of section 7 (ruling C). Rental decision recorded in the freeze: "
+            f"{rental.get('decision', 'no-go')}. {sealing}"
         )
+        out = [
+            Fragment(
+                "table",
+                _table(head, rows, numeric={3} if values else ()),
+                cap,
+                "measured",
+                st,
+            )
+        ]
+        lock = disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
+        if lock:
+            crow = []
+            for name, c in sorted((lock.get("contenders") or {}).items()):
+                if c.get("status") == "locked":
+                    seeds = ", ".join(str(s) for s in c.get("seeds") or [])
+                    n_ck = len(c.get("checkpoints") or {})
+                    when = f_scored(run_dir, name)
+                    crow.append(
+                        [
+                            name,
+                            "locked",
+                            f"prediction seeds {seeds}; {n_ck} checkpoints hashed",
+                            "not scored" if when is None else f"scoring logged {when}",
+                        ]
+                    )
+                else:
+                    crow.append(
+                        [name, str(c.get("status")), str(c.get("reason", "")), "never scored"]
+                    )
+            out.append(
+                Fragment(
+                    "table",
+                    _table(("contender", "model lock", "seeds or reason", "offline score"), crow),
+                    f"Model lock ({lock.get('created', '?')}): every planned contender locked "
+                    "or irrevocably withdrawn before any sealed value is shown. A withdrawn "
+                    "contender is never scored.",
+                    "measured",
+                    st,
+                )
+            )
+        if disc.state == F_UNSEALED:
+            out.extend(self._baselines(disc.sealed or {}, st))
+            out.extend(self._label_quality(run_dir, disc.sealed or {}, st))
+        return out
+
+    @staticmethod
+    def _label_quality(run_dir: Path, sealed: Mapping, st: str) -> list[Fragment]:
+        out = []
+        q = f_label_quality(sealed)
+        if q:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        (
+                            "split",
+                            "rows",
+                            "parents",
+                            "decisive rows",
+                            "fully tied (O = M)",
+                            "index-decided",
+                            "rule-out (r outside O)",
+                        ),
+                        q,
+                        numeric={1, 2, 3, 4, 5, 6},
+                    ),
+                    "Label quality per split, from the sealed corpus statistics. Fully tied: "
+                    "every valid choice is outcome-optimal, so the label is set by the tie-breaks "
+                    "alone; index-decided: the last tie-break, the lowest menu index, chose the "
+                    "label; rule-out: the stratum rule's own choice is not outcome-optimal.",
+                    "simulated",
+                    st,
+                )
+            )
+        salt = f_salt_pairs(run_dir / "rows.jsonl")
+        if salt:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        ("split", "family", "rows", "O differs", "share"),
+                        salt,
+                        numeric={2, 3, 4},
+                    ),
+                    "Label stability: among decisive rows whose salts changed the episode "
+                    "(stochastic futures), how often the outcome-optimal set O computed from "
+                    "salts 1 and 2 alone differs from O computed from salts 3 and 4 alone, by "
+                    "family. The label itself uses all four salts; this shows how sensitive a "
+                    "label is to the sampled futures, not how often it is wrong.",
+                    "simulated",
+                    st,
+                )
+            )
+        return out
+
+    def not_scored(self, run_dir: Path) -> list[str]:
+        f = self._freeze(run_dir)
+        if not f:
+            return []
+        disc = f_disclosure(run_dir, f)
+        return f_not_scored(run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None)
+
+    @staticmethod
+    def _baselines(sealed: Mapping, st: str) -> list[Fragment]:
+        base = sealed.get("baselines") or {}
+        table = base.get("table") or {}
+        rows = []
+        for split, subs in table.items():
+            for sub, preds in subs.items():
+                for name, s in preds.items():
+                    if not s.get("rows"):
+                        continue
+                    rows.append(
+                        [
+                            f"{split}, {sub.replace('_', '-')} rows",
+                            F_BASELINE_NAMES.get(name, name),
+                            s.get("rows"),
+                            s.get("parents"),
+                            _pct(s.get("strict")),
+                            _pct(s.get("set")),
+                            _num4(s.get("share_regret")),
+                            _num4(s.get("receipt_regret")),
+                            _pct(s.get("rule_agree")),
+                            _num4(s.get("unsafe")),
+                        ]
+                    )
+        if not rows:
+            return []
         return [
             Fragment(
                 "table",
-                _table(("gate or condition", "result", "required"), rows),
-                cap,
-                "measured",
+                _table(
+                    (
+                        "split and rows",
+                        "baseline",
+                        "rows",
+                        "parents",
+                        "strict accuracy",
+                        "set accuracy",
+                        "share regret",
+                        "receipt regret",
+                        "rule agreement",
+                        "unsafe choices",
+                    ),
+                    rows,
+                    numeric=set(range(2, 10)),
+                ),
+                "The four baselines, sealed before training and published after the model lock "
+                f"(training-majority type: {base.get('majority_type', '?')}). Accuracies are "
+                "shares of rows; regrets are the best surviving candidate's four-fork mean "
+                "minus the chosen action's (split-share units, 0 to 1). Decisive rows: the "
+                "outcome-optimal set is a proper subset of the menu; rule-out rows: the rule's "
+                "choice is not optimal.",
+                "simulated",
                 st,
             )
         ]
@@ -1446,7 +3445,17 @@ class FStudy(_Base):
         st = self.status(run_dir)
         if st.state != "complete":
             return not_available("f", st)
-        rental = (self._freeze(run_dir) or {}).get("rental") or {}
+        f = self._freeze(run_dir) or {}
+        rental = f.get("rental") or {}
+        checks = self._checks(run_dir, f)
+        failed = [c[0] for c in checks if c[1] == "fail"]
+        unverified = [c[0] for c in checks if c[1] == "unverified"]
+        why = [f"{len(checks)} checks: {len(checks) - len(failed) - len(unverified)} pass"]
+        if failed:
+            why.append(f"{len(failed)} failed")
+        if unverified:
+            why.append(f"{len(unverified)} unverified (each means no-go under G6)")
+        scope = str(rental.get("scope", ""))
         d, r = DECISIONS["f"][0]
         return [
             Claim(
@@ -1455,7 +3464,7 @@ class FStudy(_Base):
                 str(rental.get("decision", "no-go")),
                 "measured",
                 st.state,
-                str(rental.get("scope", "")),
+                ", ".join(why) + "." + (f" Scope of any pass: {scope}." if scope else ""),
             )
         ]
 
@@ -1488,11 +3497,18 @@ class FStudy(_Base):
         busy = float(c["corpus_wall_s"]) * int(jobs) + float(c["audit_wall_s"]) * int(audit_jobs)
         return {
             "seconds_per_unit": busy / planned,
-            "unit": "planned corpus decision (build and audit wall x workers)",
+            # Worker-seconds: each part's wall time times the worker processes that ran it.
+            "clock": "worker",
+            "unit": "planned corpus decision",
             "threads": int(jobs),
             "fixed_serial_s": float(wall["dryrun_s"]),
             "tier": f.get("tier"),
             "label": "measured",
+            "covers": "the corpus build and the audit, each as wall time times its worker "
+            f"processes ({int(jobs)} for the build, {int(audit_jobs)} for the audit), over the "
+            f"{planned:,} decisions tier {f.get('tier')} plans; the exact-resume dry run is the "
+            "fixed serial part; the run_all step for F below also covers both assemblies and the "
+            "exports",
         }
 
 
@@ -1611,6 +3627,12 @@ class Section:
     figures: list[Fragment]
     limits: str
     notes: list[str] = field(default_factory=list)
+    # Why the held-out run is not the registered evaluation (practice seeds); "" when it is.
+    unregistered: str = ""
+    # The headline number of a complete study (estimate, interval, n), "" otherwise.
+    headline: str = ""
+    # The protocol section number of the experiment.
+    number: int = 0
 
 
 def _gate_ok(
@@ -1673,6 +3695,108 @@ def freeze_problem(freeze: Mapping) -> str | None:
 # (oal.program.freeze.BINARIES), so C's oal-judgment is held as A's oal is.
 PRODUCTION_BINARIES = ("oal", "oal-mission", "oal-judgment")
 
+# The registered held-out namespace of each experiment's parents (experiments/program/seeds.toml,
+# protocol section 1.3), and where each runner records them: file under the run directory, key.
+HELD_OUT_NAMESPACE = {
+    "a": "split_eval",
+    "b": "incident_eval",
+    "c": "judgment_eval",
+    "d": "rl_eval_pilot",
+    "e": "mission_eval",
+}
+PARENT_FIELD = {
+    "a": ("rows.jsonl", "seed"),
+    "b": ("rows.jsonl", "seed"),
+    "c": ("eval_rows.jsonl", "parent"),
+    "d": ("pilot/rstar.jsonl", "seed"),
+    "e": ("rows.jsonl", "seed"),
+}
+NOT_REGISTERED = "not registered"
+
+
+def run_parents(letter: str, run_dir: Path) -> set[int]:
+    """The distinct parent seeds a held-out run directory records (top-level key of each row);
+    empty when the experiment has no parent file there. A large file is scanned line by line,
+    parsing a line only when its key is not the first match at the top level."""
+    name, key = PARENT_FIELD.get(letter, ("", ""))
+    path = run_dir / name
+    if not name or not path.exists():
+        return set()
+    pat = re.compile(rb'"' + key.encode() + rb'"\s*:\s*"?(\d+)')
+    out: set[int] = set()
+    with path.open("rb") as fh:
+        for line in fh:
+            m = pat.search(line)
+            if m is None:
+                continue
+            nested = line.find(b"{", 1)
+            if nested != -1 and nested < m.start():
+                try:
+                    v = json.loads(line).get(key)
+                except json.JSONDecodeError:
+                    continue
+                if v is not None:
+                    out.add(int(v))
+                continue
+            out.add(int(m.group(1)))
+    return out
+
+
+def _span(xs: Iterable[int]) -> str:
+    xs = sorted(xs)
+    return f"{xs[0]}" if len(xs) == 1 else f"{xs[0]}–{xs[-1]}"
+
+
+def seed_problem(letter: str, run_dir: Path) -> str | None:
+    """Why a held-out run directory is not the registered evaluation: parents outside the
+    experiment's registered held-out namespace (section 1.3), or D's trainer seeds other than the
+    registered ones (section 5). None when every recorded seed is registered. The range found is
+    named, so a rehearsal on practice seeds can never pass for the registered result."""
+    from . import seeds as seedreg
+
+    reg = seedreg.load()
+    problems = []
+    ns_name = HELD_OUT_NAMESPACE.get(letter)
+    if ns_name:
+        ns = next((e for e in reg.get("namespace", []) if e["name"] == ns_name), None)
+        found = run_parents(letter, run_dir)
+        if ns and found:
+            lo, hi = int(ns["start"]), int(ns["stop"])
+            outside = {p for p in found if not lo <= p < hi}
+            if outside:
+                problems.append(
+                    f"{len(outside):,} of its {len(found):,} parents ({_span(outside)}) lie "
+                    f"outside the registered held-out namespace {ns_name} ({lo}–{hi - 1})"
+                )
+    if letter == "d":
+        plan = _json(run_dir / "pilot" / "plan.json") or {}
+        got = [int(s) for s in plan.get("trainer_seeds") or []]
+        stream = next((e for e in reg.get("stream", []) if e["name"] == "rl_interactions"), {})
+        want = [int(s) for s in stream.get("trainer_seeds") or []]
+        if got and want and sorted(got) != sorted(want):
+            problems.append(
+                f"its trainer seeds {', '.join(map(str, got))} are not the registered "
+                f"{', '.join(map(str, want))}"
+            )
+    return "; ".join(problems) or None
+
+
+def registry_problem(freeze: Mapping | None) -> str | None:
+    """Why the freeze's seed registry is not the registered one: its recorded SHA-256 differs from
+    experiments/program/seeds.toml at the report's commit. None when it matches or is absent."""
+    from . import seeds as seedreg
+
+    got = (freeze or {}).get("seed_registry_sha256")
+    if not got or not seedreg.REGISTRY.exists():
+        return None
+    want = sha256_file(seedreg.REGISTRY)
+    if got == want:
+        return None
+    return (
+        f"the freeze's seed registry (SHA-256 {got}) is not the registered "
+        f"experiments/program/seeds.toml (SHA-256 {want})"
+    )
+
 
 def collect(
     runs: Path, protocol_text: str, studies: Mapping[str, Study] | None = None
@@ -1681,6 +3805,7 @@ def collect(
     freeze = _json(runs / "freeze.json")
     gates = _json(runs / "gates.json")
     secs = protocol_sections(protocol_text)
+    reg_bad = registry_problem(freeze)
     out = []
     for letter in LETTERS:
         study = (studies or {}).get(letter) or study_for(letter, protocol_text)
@@ -1690,6 +3815,7 @@ def collect(
         ev = study.status(eval_dir)
         dv = study.status(dev_dir)
         notes: list[str] = []
+        unregistered = None
         if ev.state != "not_run":
             split, st, run_dir = "eval", ev, eval_dir
             ok, why = _gate_ok(gates, GATES[letter], freeze)
@@ -1735,6 +3861,14 @@ def collect(
                     f"(mode {b.get('mode')}, frozen {b.get('frozen')})",
                     (*ev.qualifiers, "unverified"),
                 )
+            unregistered = seed_problem(letter, eval_dir) or reg_bad
+            if unregistered and st.state in ("complete", "incomplete"):
+                st = Status(
+                    "incomplete",
+                    st.counts,
+                    f"not a registered result: {unregistered}",
+                    (*st.qualifiers, NOT_REGISTERED),
+                )
             st = Status(st.state, st.counts, st.reason, tuple(dict.fromkeys(st.qualifiers)))
         elif dv.state != "not_run":
             split, st, run_dir = "dev", dv, dev_dir
@@ -1753,11 +3887,16 @@ def collect(
                 note = study.figure_a2_note(run_dir)
                 if note:
                     notes.append(note)
+        if letter == "f" and isinstance(study, FStudy) and split != "none":
+            notes.extend(study.not_scored(run_dir))
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
         tables = study.tables(run_dir) if split != "none" else []
-        figures = study.figures(run_dir) if split != "none" else []
+        figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []
         for f in (*tables, *figures):
             _check_fragment(f)
+        headline = ""
+        if st.state == "complete" and hasattr(study, "headline"):
+            headline = study.headline(run_dir) or ""
         sec = secs.get(letter)
         out.append(
             Section(
@@ -1772,6 +3911,9 @@ def collect(
                 figures=figures,
                 limits=study.limits(),
                 notes=notes,
+                unregistered=unregistered or "" if split == "eval" else "",
+                headline=headline,
+                number=sec.number if sec else 0,
             )
         )
     ctx = {
@@ -1783,6 +3925,16 @@ def collect(
         "studies": {letter: (studies or {}).get(letter) for letter in LETTERS},
     }
     return out, ctx
+
+
+def _with_desc(f: Fragment) -> Fragment:
+    """A figure's own description (what its marks and intervals are, the SVG ``<desc>``) is
+    part of its caption, where print and every reader see it, not only a tooltip."""
+    m = re.search(r"<desc>(.*?)</desc>", f.html, flags=re.DOTALL)
+    desc = unescape(m.group(1)).strip() if m else ""
+    if not desc or desc in f.caption:
+        return f
+    return replace(f, caption=f"{f.caption.rstrip()} {desc}")
 
 
 _FORBIDDEN = re.compile(
@@ -1801,13 +3953,41 @@ def _check_fragment(f: Fragment) -> None:
 EXTRA_CSS = """
 .state{font-weight:600}.state-not_run,.state-development{color:var(--ink2)}
 .state-incomplete{color:var(--illustrative)}.state-complete{color:var(--simulated)}
-.ev-pilot{color:var(--s7)}
+.ev-pilot{color:var(--s7)}.ev-development{color:var(--ink2)}
+.ev-projected{color:var(--ink2);border-style:dashed}
 .first{font-size:1rem;margin:4px 0 8px}
 .claim{border-left:3px solid var(--axis);padding:4px 10px;margin:6px 0}
 .limits{border-top:1px solid var(--grid);margin-top:12px;padding-top:8px}
 figure .chart-box{overflow-x:auto}figure svg{max-width:100%;height:auto}
 nav ol{margin:4px 0;padding-left:20px}
 details summary{cursor:pointer;color:var(--ink2)}
+td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
+.table-wrap td:first-child,.table-wrap th:first-child{position:sticky;left:0;
+background:var(--surface)}
+.panels{display:flex;flex-wrap:wrap;gap:8px 16px}.panels svg{flex:1 1 280px;max-width:420px}
+.line{fill:none}.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}.line.s3{stroke:var(--s3)}
+.banner{border:2px solid var(--s8);border-radius:6px;padding:8px 12px;margin:8px 0 12px;overflow-wrap:anywhere}
+.banner p{margin:0 0 4px}.lede{font-size:1rem;margin:6px 0}
+blockquote.quote{border-left:3px solid var(--grid);margin:6px 0;padding:2px 12px;color:var(--ink2)}
+.quote-src{font-size:.85em;font-style:italic}
+.withdrawn{border-left:3px solid var(--s8);padding:4px 10px}
+.mark circle:not(.hit),.mark rect,.mark polygon{stroke:none}
+.mark.hollow circle:not(.hit),.mark.hollow rect,.mark.hollow polygon{stroke-width:1.5}
+.over{font-weight:600;color:var(--s8)}
+tr.why td{color:var(--ink2);font-size:.9em;padding-top:0;white-space:normal}
+.table-wrap{background:linear-gradient(to right,var(--surface) 30%,transparent) left/24px 100%
+no-repeat local,linear-gradient(to left,var(--surface) 30%,transparent) right/24px 100% no-repeat
+local,linear-gradient(to right,var(--grid),transparent) left/10px 100% no-repeat scroll,
+linear-gradient(to left,var(--grid),transparent) right/10px 100% no-repeat scroll}
+@media (max-width:640px){figure .chart-box>svg{min-width:480px}figure .chart-box>svg.fit{min-width:0}td.prose{min-width:14em}}
+@media print{:root{color-scheme:light;--surface:#fff;--page:#fff;--ink:#191919;--ink2:#555;
+--grid:#e7e7e7;--axis:#c2c2c2;--border:rgba(11,11,11,.10);--neutral:#8a8a8a;--s1:#257de0;
+--s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;
+--measured:#006c10;--simulated:#1757ac;--illustrative:#8a5a00}
+html,body{font-size:11px}body{background:#fff}main{max-width:none;padding:0}
+section,header{border:0;padding:0;margin:0 0 12px}.table-wrap{overflow:visible}
+table{font-size:9px}th,td{padding:2px 4px}figure,tr{break-inside:avoid}
+.table-wrap td:first-child,.table-wrap th:first-child{position:static}}
 """
 
 
@@ -1821,6 +4001,8 @@ def _status_line(sec: Section) -> str:
     counts = ", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in st.counts.items())
     quals = "".join(f" · {escape(q)}" for q in st.qualifiers)
     split = {"eval": "held-out evaluation", "dev": "development seeds", "none": "no run"}[sec.split]
+    if sec.unregistered:
+        split = "practice seeds, not the registered held-out parents"
     return (
         f"<p class=first><span class='state state-{st.state}'>{escape(label)}.</span> "
         f"{escape(st.reason)}{quals}. <span class=muted>({escape(split)}"
@@ -1828,7 +4010,486 @@ def _status_line(sec: Section) -> str:
     )
 
 
-def render_section(sec: Section, number: int) -> str:
+# Names a section uses, each defined once near its first use (the section's "Names used"
+# list). A name is listed only when the section's text uses it.
+TERMS: tuple[tuple[str, str, str], ...] = (
+    (r"\blocal_only\b", "local_only", "control rule: never moves a job; runs it where it is held."),
+    (
+        r"\bstatic_split\b",
+        "static_split",
+        (
+            "control rule: a fixed assignment by job alias over the peers provisioned before the "
+            "cut; never reads advertisements."
+        ),
+    ),
+    (
+        r"\bgreedy_pull\b",
+        "greedy_pull",
+        (
+            "runs the job here when a worker is idle, else hands it to the neighbour advertising a "
+            "free slot with the earliest estimated staging time."
+        ),
+    ),
+    (
+        r"\bedf_pull\b",
+        "edf_pull",
+        (
+            "earliest deadline first with neighbour pulls: runs here when a worker is idle, else "
+            "gives the job to the linked neighbour advertising the most free slots."
+        ),
+    ),
+    (
+        r"\bearliest_delivery\b",
+        "earliest_delivery",
+        (
+            "runs or offers the job where its predicted ground receipt is earliest, discounting "
+            "stale advertisements by age."
+        ),
+    ),
+    (
+        r"\bresource_aware\b",
+        "resource_aware",
+        (
+            "earliest_delivery with penalties near the node's own battery reserve and hot limit; "
+            "(E4,T4) names the tuned battery and temperature penalties in minutes."
+        ),
+    ),
+    (
+        r"R\*(?!age)|\brstar\b",
+        "R*",
+        (
+            "the strongest rule of Experiment A's development run, frozen before evaluation; the "
+            "placement rule held fixed in B and the comparator in D."
+        ),
+    ),
+    (
+        r"R\*age|\brstar_age\b",
+        "R*age (rstar_age)",
+        "R* extended with a tuned penalty on advertisement age: C's primary comparator.",
+    ),
+    (
+        r"\brstar_diagnostic\b",
+        "rstar_diagnostic",
+        "the plain R*, shown for reference outside the 15 counted policies.",
+    ),
+    (r"\btrust\b", "trust", "on a missing receipt, wait; never a second copy."),
+    (
+        r"\bretry_immediately\b",
+        "retry_immediately",
+        "on a missing receipt, copy the job to another peer as soon as one is available.",
+    ),
+    (
+        r"\bquery_first\b",
+        "query_first",
+        "on a missing receipt, query the worker; copy elsewhere on a negative reply or a timeout.",
+    ),
+    (
+        r"\bquery_deadline\b",
+        "query_deadline",
+        (
+            "deadline-aware querying: query, and copy on a negative reply or at the computed retry "
+            "deadline, whichever comes first."
+        ),
+    ),
+    (
+        r"\branker_full\b",
+        "ranker_full",
+        (
+            "the learned candidate ranker with the complete permitted local record; a suffix such "
+            "as _s2101 names its training seed."
+        ),
+    ),
+    (
+        r"\branker_no_fresh\b",
+        "ranker_no_fresh",
+        "the ranker with message ages and freshness-derived features removed.",
+    ),
+    (
+        r"\branker_no_msgs\b",
+        "ranker_no_msgs",
+        "the ranker with received peer-state evidence removed.",
+    ),
+    (
+        r"\bE1-(?:nominal|tight)-",
+        "E1-nominal-1.25 (arm)",
+        (
+            "an E arm: E1 periodic operation, cooling family (nominal or tight) and battery "
+            "storage factor (1.25 = 125% of base capacity)."
+        ),
+    ),
+    (
+        r"\bE2 cold start|\bE2-",
+        "E2",
+        "equal fractional cold start: every factor starts at 90% of capacity.",
+    ),
+    (
+        r"\bE3 cold start|\bE3-",
+        "E3",
+        (
+            "equal absolute energy cold start: every factor starts with the same stored energy, "
+            "but less of it is usable at larger factors, because the reserve is a fixed fraction "
+            "of capacity."
+        ),
+    ),
+    (
+        r"\bIPPO\b",
+        "IPPO",
+        (
+            "independent proximal policy optimisation: one network shared by the three isolated "
+            "nodes, each acting on its own local observation."
+        ),
+    ),
+    (
+        r"Recurrent IPPO",
+        "Recurrent IPPO",
+        (
+            "IPPO that reads the same eight-event history through a recurrent layer reset at "
+            "every decision; it carries no memory between decisions."
+        ),
+    ),
+    (
+        r"Independent Double DQN",
+        "Independent Double DQN",
+        (
+            "double deep Q-learning: one network shared by the three isolated nodes, each acting "
+            "on its own local observation."
+        ),
+    ),
+    (r"\(pp\)|\bpp\b", "pp", "percentage points of split share (share × 100)."),
+)
+
+# The opening of the report: what is simulated, that everything is synthetic, and what cannot
+# be concluded from any of it.
+LEDE = (
+    (
+        "This report gives the results of six pre-registered experiments on a deterministic "
+        "simulator of a small satellite network. Nodes compute jobs, tell their neighbours about "
+        "their state in advertisements, and send results to ground; during a split some nodes lose "
+        "their route to ground and must decide where work runs."
+    ),
+    (
+        "Every scenario is synthetic. Outages, workloads, power and heat are drawn from declared "
+        "simulated distributions, and nothing here was measured on orbital hardware or real "
+        "payloads."
+    ),
+    (
+        "The results describe how the registered rules and learners behave in these simulated "
+        "scenarios under the conditions stated in each section. They cannot establish real-world "
+        "reliability, orbital performance or behaviour outside the tested settings."
+    ),
+)
+# One line per experiment for the opening table: the question in plain words, and the limit a
+# reader most needs. The registered text is quoted in each section.
+QUESTION_SHORT = {
+    "a": "Do adaptive placement rules on the cut-off nodes deliver at least 5 points more split "
+    "share than both local-only execution and static placement?",
+    "b": "Over how long a communication gap does each lost-receipt recovery policy keep meeting "
+    "the 95% success target?",
+    "c": "Can a five-point gain of the learned ranker over the age-aware rule R*age be excluded?",
+    "d": "Can three reinforcement-learning methods train against the native simulator within "
+    "one million decisions each?",
+    "e": "Does more battery storage improve split service in repeating (periodic) operation, and "
+    "less so under tighter cooling?",
+    "f": "Is the offline imitation corpus fit to justify a GPU rental (go or no-go)?",
+}
+LIMIT_SHORT = {
+    "a": "The return schedule is known exactly to every rule; nothing here speaks to unexpected "
+    "reconnection.",
+    "b": "No human actor; shared demand is only a 40% cut in ground rate; untested gap lengths "
+    "stay unclassified.",
+    "c": "Exclusion only: neither useful judgment nor a freshness mechanism can be supported "
+    "(ruling D).",
+    "d": "Pilot evidence only: three seeds, no tuning, no ranking of methods.",
+    "e": "A verdict needs every arm in a repeating state; illumination is scripted and one relay "
+    "exit is forced.",
+    "f": "No GPU or paid API is used; a go would permit consideration of a rental, nothing more.",
+}
+# Binding conditions added before evaluation by the rulings and deviation entries
+# (docs/amendments*.md), one line each with its number, shown above each section's tables.
+CONDITIONS_ADDED: dict[str, tuple[str, ...]] = {
+    "a": (
+        (
+            "The return schedule is known exactly to every rule; nothing here speaks to unexpected "
+            "reconnection or forecast error (ruling 1, entry 10)."
+        ),
+        (
+            "The impossible return regime advertises an ample rate while actual capacity stays below "
+            "one result: a scoring floor only (entry 11)."
+        ),
+        (
+            "A2's interruption disables a whole link in both directions for the middle third of the "
+            "cut, in half of parents (entry 15)."
+        ),
+        (
+            "Relay staging is direct in A1 and A2 and through one finite relay in A3: no general "
+            "multi-hop result (entry 16)."
+        ),
+        (
+            "Every rule uses a fixed 10 ms decision time and no inference power: a placement "
+            "comparison only (entry 23)."
+        ),
+    ),
+    "b": (
+        (
+            "No human actor exists; scheduled commands remain, so nothing here bears on staffing or "
+            "supervision (entry 33)."
+        ),
+        (
+            "Shared demand is a 40% cut in ground rate, with reserved operations slots in both "
+            "regimes: a capacity proxy without competing packet dynamics (entry 28)."
+        ),
+        (
+            "Background work follows one specific contact plan: alternating D and F, two workers "
+            "each, nominal 10-minute jobs, direct 20-second passes every 10 minutes (entry 30)."
+        ),
+        (
+            "Return forecasts carry epoch information only (entry 27); placement is the frozen R* "
+            "(entry 26)."
+        ),
+    ),
+    "c": (
+        (
+            "Only exclusion of the five-point gain can be concluded; the affirmative judgment and "
+            "freshness-mechanism claims were withdrawn (ruling D, entry 87)."
+        ),
+        (
+            "Age is not isolated: backlog is access to one of two workers, so age-dependent residual "
+            "work stays on the second worker, and busy cells get a top-up after release (entry 86)."
+        ),
+        (
+            "Later advertisements from F are delayed 120 seconds in every cell; results are "
+            "conditional on delayed updates (entry 88)."
+        ),
+        (
+            "Both ablations keep only current non-advertisement events, so they remove more history "
+            "than age or messages alone (entry 91)."
+        ),
+        (
+            "The equal-value sensitivity reweights the same realised receipts; it says nothing about "
+            "behaviour under changed posted values (entry 90)."
+        ),
+        "All rankers are trained on the same frozen F production corpus (ruling A).",
+    ),
+    "d": (
+        (
+            "At most pilot evidence: three seeds, no native tuning and one evaluation population "
+            "cannot establish a ranking, convergence, persistent memory or equal learning efficiency "
+            "(ruling 7, ruling H)."
+        ),
+        (
+            "One network is shared by the three isolated nodes; the recurrent state is reset at every "
+            "observation (section 5, ruling H)."
+        ),
+    ),
+    "e": (
+        (
+            "Illumination is scripted per orbital plane, and an unlinked external clock samples the "
+            "cycle boundaries (entry 41)."
+        ),
+        (
+            "Alternate paths are suppressed through the deadline, forcing the first relay's "
+            "five-minute second-station return: a single constrained exit (entry 45)."
+        ),
+        "The fleet is one scripted configuration of 67 compute and 29 relay nodes (entry 40).",
+        (
+            "A periodic verdict needs every arm converged on all eight development and all 64 "
+            "evaluation parents; otherwise only finite-duration differences after 24 cycles are "
+            "shown (ruling F, amendment 7)."
+        ),
+        "E2 and E3 cold starts are sensitivities only (entry 47).",
+    ),
+    "f": (
+        (
+            "Until the model lock only pass or fail is released; values follow a logged unsealing "
+            "(ruling C)."
+        ),
+        (
+            "No GPU rental or paid API call is authorised by this program; a go permits "
+            "consideration only (ruling J, gate G6)."
+        ),
+    ),
+}
+# What the rulings add to a section's "cannot establish" text.
+EXTRA_CANNOT = {
+    "c": (
+        "Ruling D adds: the age contrast also changes later service, because residual work stays "
+        "on the second worker (entry 86); the ablations remove other history as well (entry 91); "
+        "and later advertisements are delayed 120 seconds (entry 88). No causal interpretation of "
+        "contrasts 2 to 5 is possible."
+    ),
+}
+WITHDRAWN_C = (
+    "Withdrawn before evaluation (ruling D): this study can only exclude a five-point gain. It "
+    "cannot support useful judgment or a freshness mechanism, whatever contrasts 2 to 5 show."
+)
+# Shared terms of the whole report, defined once in the opening.
+GLOSSARY: tuple[tuple[str, str], ...] = (
+    (
+        "parent",
+        (
+            "one randomly generated scenario, named by its seed. Every policy and condition runs on "
+            "the same parents, so comparisons are paired within a parent."
+        ),
+    ),
+    (
+        "split, cut, island",
+        (
+            "a period during which some nodes (the island) cannot reach ground; the cut is its "
+            "length in minutes."
+        ),
+    ),
+    (
+        "split share",
+        (
+            "the share of offered job value credited on time at ground for results computed on the "
+            "island during the split, from 0 to 1: the main outcome of A, C, D and E."
+        ),
+    ),
+    ("point", "one percentage point of split share (0.01 of split share)."),
+    (
+        "advertisement",
+        (
+            "a message in which a node reports its state (queue, free workers, battery) to its "
+            "neighbours; its age is how old that report is when it is used."
+        ),
+    ),
+    (
+        "ample return",
+        (
+            "the return regime whose ground capacity after the cut covers 125% of the offered "
+            "results; the nine ample conditions form A's primary aggregate."
+        ),
+    ),
+    (
+        "R*",
+        (
+            "the strongest rule of Experiment A's development run, frozen before evaluation and used "
+            "as the fixed placement rule elsewhere; R*age adds a tuned penalty on advertisement age."
+        ),
+    ),
+    (
+        "gates G0 to G6",
+        (
+            "entry checks of section 1.2 that must pass on the frozen build before an experiment is "
+            "scored: G0 kernel, G1 randomized split, G2 incident, G3 native learners, G4 "
+            "demonstrations, G5 mission, G6 rental preparation."
+        ),
+    ),
+    (
+        "ruling, amendment, entry",
+        (
+            "decisions recorded before any held-out result in docs/amendments.md, "
+            "docs/amendments-experiment-f.md and docs/amendments-before-freeze.md; entries are the "
+            "numbered rows of the deviation log at the end."
+        ),
+    ),
+)
+
+_PROTO_NUM = re.compile(r"^(Table|Figure) ([A-F])(\d+)([a-z]?)\s*[:,.]?\s*")
+
+
+def number_fragments(
+    letter: str, kind: str, frags: Sequence[Fragment], mentions: str
+) -> list[tuple[str, str]]:
+    """One numbering scheme, the protocol's: ``(number, caption)`` per fragment. A caption that
+    opens with a protocol number (``Figure A1: ...``) keeps it, with a, b ... when two
+    fragments share one; every other fragment takes the next number after all those the
+    protocol, the captions and the notes use (``mentions``), so a withheld or file-only number
+    is never reused."""
+    kw = "Table" if kind == "table" else "Figure"
+    up = letter.upper()
+    used = {int(n) for n in re.findall(rf"\b{kw}s? {up}(\d+)", mentions)}
+    parsed = []
+    for f in frags:
+        m = _PROTO_NUM.match(f.caption)
+        if m and m.group(1) == kw and m.group(2) == up:
+            rest = f.caption[m.end() :]
+            parsed.append((int(m.group(3)), m.group(4), rest[:1].upper() + rest[1:]))
+            used.add(int(m.group(3)))
+        else:
+            parsed.append((None, "", f.caption))
+    count: dict[int, int] = {}
+    for n, sfx, _ in parsed:
+        if n is not None and not sfx:
+            count[n] = count.get(n, 0) + 1
+    seen: dict[int, int] = {}
+    nxt = max(used, default=0)
+    out = []
+    for n, sfx, cap in parsed:
+        if n is None:
+            nxt += 1
+            out.append((f"{kw} {up}{nxt}", cap))
+            continue
+        if not sfx and count.get(n, 0) > 1:
+            sfx = "abcdefghij"[seen.get(n, 0)]
+            seen[n] = seen.get(n, 0) + 1
+        out.append((f"{kw} {up}{n}{sfx}", cap))
+    return out
+
+
+def _terms(html: str) -> str:
+    text = _plain(html)
+    items = [
+        f"<dt>{escape(term)}</dt><dd>{escape(text_)}</dd>"
+        for pat, term, text_ in TERMS
+        if re.search(pat, text)
+    ]
+    if not items:
+        return ""
+    return (
+        "<details class=terms open><summary>Names used in this section</summary><dl>"
+        + "".join(items)
+        + "</dl></details>"
+    )
+
+
+def _plain(html: str) -> str:
+    t = re.sub(r"<style>.*?</style>", " ", html, flags=re.DOTALL)
+    t = re.sub(r"<title>.*?</title>|<desc>.*?</desc>", " ", t, flags=re.DOTALL)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
+
+
+def _claims_html(claims: Sequence[Claim]) -> list[str]:
+    """Each decision with its result, the primary hypothesis first; decisions that share one
+    rule (B's sixteen curves, E's two secondary contrasts) are one rule and one table, not the
+    rule repeated."""
+    groups: dict[str, list[Claim]] = {}
+    for c in sorted(claims, key=lambda c: not c.decision.lower().startswith("primary")):
+        groups.setdefault(c.rule, []).append(c)
+    parts = []
+    for rule, cs in groups.items():
+        if len(cs) == 1:
+            for c in cs:
+                parts.append(
+                    f"<div class=claim><p><strong>{escape(c.decision)}</strong> "
+                    f"{_ev(c.evidence)}</p><p class=notes>{escape(c.rule)}</p>"
+                    f"<p>Result: <strong>{escape(c.outcome)}</strong>"
+                    f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
+                )
+            continue
+        head = cs[0].decision.split(":")[0]
+        rows = "".join(
+            f"<tr><td>{escape(c.decision.split(':', 1)[-1].strip())}</td>"
+            f"<td><strong>{escape(c.outcome)}</strong></td></tr>"
+            + (f"<tr class=why><td colspan=2>{escape(c.detail)}</td></tr>" if c.detail else "")
+            for c in cs
+        )
+        parts.append(
+            f"<div class=claim><p><strong>{escape(head)}</strong> {_ev(cs[0].evidence)} "
+            f"<span class=muted>({len(cs)} decisions under one rule; the reason is under each "
+            f"result)</span></p>"
+            f"<p class=notes>{escape(rule)}</p><div class=table-wrap><table><thead><tr>"
+            "<th scope=col>decision</th><th scope=col>result</th>"
+            f"</tr></thead><tbody>{rows}</tbody></table></div></div>"
+        )
+    return parts
+
+
+def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
+    """One experiment, answer first: the status, the registered question, the result of every
+    registered decision in its registered words (the primary hypothesis first), what the study
+    cannot establish, the names it uses, and only then the tables and figures, numbered in the
+    protocol's scheme."""
     st = sec.status
     parts = [f"<section id='exp-{sec.letter}' aria-labelledby='h-{sec.letter}'>"]
     parts.append(
@@ -1844,69 +4505,292 @@ def render_section(sec: Section, number: int) -> str:
         q = "".join(
             f"<p>{inline_md(p)}</p>" for p in re.split(r"\n\s*\n", sec.question) if p.strip()
         )
-        parts.append(f"<h3>Question</h3>{q}")
-    parts.append("<h3>Pre-registered decision rule and result</h3>")
-    if st.state != "complete":
+        where = f"section {sec.number}" if sec.number else "the protocol"
         parts.append(
-            f"<p><strong>No confirmatory verdict.</strong> The study is "
-            f"{escape(STATE_TEXT[st.state].lower())}; every decision below is "
-            f"<em>{NOT_AVAILABLE}</em>.</p>"
+            f"<h3>Question</h3><p class=muted>{escape(QUESTION_SHORT.get(sec.letter, ''))}</p>"
+            f"<blockquote class=quote><p class=quote-src>Registered question and hypotheses, "
+            f"quoted from {where} of the protocol (written before any run; its instructions are "
+            f"to the experimenters):</p>{q}</blockquote>"
         )
-    for c in sec.claims:
+    if sec.letter == "c":
+        parts.append(f"<p class=withdrawn><strong>{escape(WITHDRAWN_C)}</strong></p>")
+    cond = CONDITIONS_ADDED.get(sec.letter)
+    if cond:
         parts.append(
-            f"<div class=claim><p><strong>{escape(c.decision)}</strong> {_ev(c.evidence)}</p>"
-            f"<p class=notes>{escape(c.rule)}</p>"
-            f"<p>Result: <strong>{escape(c.outcome)}</strong>"
-            f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
+            "<h3>Conditions added before evaluation</h3><ul class=conditions>"
+            + "".join(f"<li>{escape(c)}</li>" for c in cond)
+            + "</ul>"
+        )
+    answer = ["<h3>Pre-registered decision rule and result</h3>"]
+    if st.state != "complete":
+        answer.append(
+            f"<p><strong>No confirmatory verdict.</strong> The study is "
+            f"{escape(STATE_TEXT[st.state].lower())}: {escape(st.reason)}. Every decision "
+            f"below is <em>{NOT_AVAILABLE}</em>.</p>"
+        )
+    answer += _claims_html(sec.claims)
+    if sec.limits:
+        extra = EXTRA_CANNOT.get(sec.letter)
+        answer.append(
+            f"<div class=limits><h3>What it cannot establish</h3><p>{inline_md(sec.limits)}</p>"
+            + (f"<p>{escape(extra)}</p>" if extra else "")
+            + "</div>"
         )
     for n in sec.notes:
-        parts.append(f"<p class=notes>{escape(n)}</p>")
+        answer.append(f"<p class=notes>{escape(n)}</p>")
+    evidence = []
     if sec.tables or sec.figures:
         lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
-        parts.append(f"<h3>{lab}</h3>")
+        evidence.append(f"<h3>{lab}</h3>")
         if st.state != "complete":
-            parts.append(
+            evidence.append(
                 "<p class=notes>These describe the run as it stands. They are not evidence "
                 "for any pre-registered decision.</p>"
             )
-    for i, f in enumerate(sec.tables, start=1):
-        parts.append(
-            f"<figure><figcaption>{_ev(f.evidence)} Table {sec.letter.upper()}.{i}. "
-            f"{escape(f.caption)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
+    sec_text = protocol_sections(protocol_text).get(sec.letter) if protocol_text else None
+    mentions = " ".join(
+        [*(f.caption for f in (*sec.tables, *sec.figures)), *sec.notes, sec.question]
+        + ([_protocol_body(protocol_text, sec.letter)] if sec_text else [])
+    )
+    for (num, cap), f in zip(
+        number_fragments(sec.letter, "table", sec.tables, mentions), sec.tables
+    ):
+        evidence.append(
+            f"<figure><figcaption>{_ev(f.evidence)} <strong>{num}.</strong> "
+            f"{escape(cap)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
         )
-    for i, f in enumerate(sec.figures, start=1):
-        parts.append(
+    for (num, cap), f in zip(
+        number_fragments(sec.letter, "figure", sec.figures, mentions), sec.figures
+    ):
+        evidence.append(
             f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
-            f"Figure {sec.letter.upper()}.{i}. {escape(f.caption)}</figcaption></figure>"
+            f"<strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
         )
-    if sec.limits:
-        parts.append(
-            f"<div class=limits><h3>What it cannot establish</h3><p>{inline_md(sec.limits)}</p>"
-            "</div>"
-        )
+    parts += [*answer, _terms("".join(answer + evidence)), *evidence]
     parts.append("</section>")
     return "".join(parts)
 
 
+def _protocol_body(text: str, letter: str) -> str:
+    m = re.search(
+        rf"^## \d+\. Experiment {letter.upper()} — .*?(?=^## |\Z)", text, re.MULTILINE | re.DOTALL
+    )
+    return m.group(0) if m else ""
+
+
+def launch_records(runs: Path, mode: str) -> list[dict]:
+    """Every row ``launch`` appended for ``mode`` (``eval`` or ``dev``): ``steps.jsonl`` itself
+    when present, which also holds the launches of a run_all that never reached its timings
+    block, else the copy in ``timings.json``."""
+    suffix = "" if mode == "eval" else "-dev"
+    path = runs / f"steps{suffix}.jsonl"
+    if path.exists():
+        return read_rows(path)
+    t = _json(runs / f"timings{suffix}.json") or {}
+    return [r for r in t.get("steps") or [] if isinstance(r, dict)]
+
+
+def _is_start(r: Mapping) -> bool:
+    if str(r.get("status", "")).lower() in ("started", "start", "running"):
+        return True
+    if str(r.get("event", "")).lower() in ("start", "started"):
+        return True
+    return "exit" not in r and "attempts" not in r and "status" not in r
+
+
+def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
+    """Launches that did not end normally: a row with status ``crashed``, and a start row that
+    no later row of the same step closes (matched by pid when both record one)."""
+    out: list[dict] = []
+    open_: dict[str, list[Mapping]] = {}
+    for r in rows:
+        name = str(r.get("name", "?"))
+        if _is_start(r):
+            open_.setdefault(name, []).append(r)
+            continue
+        starts = open_.get(name) or []
+        start: Mapping = {}
+        if starts:
+            same = [s for s in starts if r.get("pid") is not None and s.get("pid") == r.get("pid")]
+            start = same[-1] if same else starts[-1]
+            starts.remove(start)
+        if str(r.get("status", "")).lower() == "crashed":
+            out.append({**start, **r, "interruption": "crashed"})
+    for starts in open_.values():
+        out += [{**s, "interruption": "no end recorded"} for s in starts]
+    return out
+
+
+def _interrupted_html(rows: Sequence[Mapping], mode: str) -> str:
+    items = []
+    for r in rows:
+        when = r.get("started_utc") or r.get("utc") or r.get("created_utc") or "?"
+        pid = f", pid {r['pid']}" if r.get("pid") is not None else ""
+        cost = [
+            f"{r['wall_s']:,.1f} s wall" if isinstance(r.get("wall_s"), (int, float)) else "",
+            f"{r['cpu_s']:,.1f} s CPU" if isinstance(r.get("cpu_s"), (int, float)) else "",
+        ]
+        cost_s = "; ".join(c for c in cost if c)
+        if r["interruption"] == "crashed":
+            why = f"crashed{': ' + str(r['reason']) if r.get('reason') else ''}"
+        else:
+            why = (
+                "started, and no end was ever recorded: the launch was interrupted (power loss, "
+                "a kill, an out-of-memory kill) or was still running when this report was built"
+            )
+        items.append(
+            f"<li>{escape(mode)} step <strong>{escape(str(r.get('name', '?')))}</strong>, "
+            f"started {escape(str(when))}{escape(pid)}: {escape(why)}"
+            f"{'; measured before it ended: ' + escape(cost_s) if cost_s else ''}.</li>"
+        )
+    return "".join(items)
+
+
+def _plan_order(ctx: Mapping) -> list[str]:
+    order = list((ctx.get("plan") or {}).get("order") or [])
+    return order + [x for x in LETTERS if x not in order]
+
+
+def _step_threads(rows: Sequence[Mapping], letter: str) -> int | None:
+    for r in reversed(rows):
+        same = str(r.get("name", "")).split("@")[0] == letter
+        if same and not _is_start(r) and isinstance(r.get("threads"), int):
+            return r["threads"]
+    return None
+
+
+def _evidence_of_cost(c: Mapping, split: str) -> str:
+    label = str(c.get("label", "")).lower()
+    if "project" in label:
+        return "projected"
+    return "development" if split == "dev" else "measured"
+
+
+def c_stage_origins(a: Mapping) -> list[list[str]]:
+    """Where each of C's measured stages comes from: measured in the invocation that wrote the
+    analysis, or reused from an earlier one (a resume), whose wall time is that invocation's
+    (or not recorded). Invocation ids are shown when the analysis records them."""
+    t = a.get("timings_measured") or {}
+    out = []
+    for key, label in (
+        ("pair_rows", "demonstration pair rows"),
+        ("fitting_inputs", "fitting inputs"),
+        ("training", "training"),
+        ("thresholds", "threshold selection"),
+        ("check8_learner", "learner check 8"),
+        ("evaluation", "evaluation episodes"),
+    ):
+        st = t.get(key)
+        if not isinstance(st, Mapping):
+            continue
+        wall = st.get("stage_wall_s")
+        wall_s = f"{wall:,.1f} s" if isinstance(wall, (int, float)) else "not recorded"
+        models = [m for m in st.get("models") or [] if isinstance(m, Mapping)]
+        if models:
+            reused = sum(1 for m in models if m.get("resumed"))
+            origin = (
+                f"{len(models) - reused} of {len(models)} models trained in this invocation, "
+                f"{reused} reused from an earlier one (their wall times are that invocation's)"
+                if reused
+                else f"all {len(models)} models trained in this invocation"
+            )
+        elif st.get("resumed"):
+            pw = st.get("process_wall_s")
+            origin = "reused from an earlier invocation" + (
+                " (no process time recorded here)" if pw in (0, 0.0, None) else ""
+            )
+        else:
+            origin = "measured in this invocation"
+        inv = st.get("invocation") or st.get("invocation_id")
+        if inv:
+            origin += f" (invocation {inv})"
+        out.append([label, wall_s, origin])
+    return out
+
+
+def unlogged_resumes(runs: Path) -> list[str]:
+    """Resume evidence the step log does not explain: a C analysis that reused models or stages
+    from an earlier invocation while no interrupted C launch is logged for that run. One sentence
+    per run."""
+    out = []
+    for mode in SPLITS:
+        a = _json(runs / "c" / mode / "analysis.json") or {}
+        t = a.get("timings_measured") or {}
+        models = stages = 0
+        for st in t.values():
+            if not isinstance(st, Mapping):
+                continue
+            ms = [m for m in st.get("models") or [] if isinstance(m, Mapping)]
+            models += sum(1 for m in ms if m.get("resumed"))
+            if not ms and st.get("resumed"):
+                stages += 1
+        if not models and not stages:
+            continue
+        logged = [
+            r
+            for r in interrupted_launches(launch_records(runs, mode))
+            if str(r.get("name", "")).split("@")[0] == "c"
+        ]
+        if logged:
+            continue
+        what = ", ".join(
+            x
+            for x in (
+                f"{models} model{'s' if models != 1 else ''} reused" if models else "",
+                f"{stages} stage{'s' if stages != 1 else ''} reused" if stages else "",
+            )
+            if x
+        )
+        run = "held-out" if mode == "eval" else "development"
+        out.append(
+            f"No interrupted launch is logged, but C's {run} run resumed work from an earlier "
+            f"unlogged launch ({what})"
+        )
+    return out
+
+
 def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
+    steps = {mode: launch_records(runs, mode) for mode in SPLITS}
     rows = []
-    for letter in LETTERS:
+    for letter in _plan_order(ctx):
         study = study_for(letter)
         if not hasattr(study, "cost"):
             continue
         for split in SPLITS:
             c = study.cost(runs / letter / split)
-            if c:
-                extra = f"; peak RSS {c['peak_rss_mib']:,.0f} MiB" if c.get("peak_rss_mib") else ""
-                spu = c["seconds_per_unit"]
-                per = f"{spu:,.1f} s" if spu >= 1 else f"{spu * 1000:,.2f} ms"
-                rows.append(
-                    [
-                        f"Experiment {letter.upper()} ({split})",
-                        f"{per} CPU per {c['unit']}",
-                        f"{c.get('threads') or '?'} workers{extra}",
-                    ]
+            if not c:
+                continue
+            spu = c["seconds_per_unit"]
+            per = f"{spu:,.1f} s" if spu >= 1 else f"{spu * 1000:,.2f} ms"
+            clock = {"worker": "worker time"}.get(str(c.get("clock")), c.get("clock", "CPU"))
+            threads = c.get("threads") or _step_threads(steps[split], letter)
+            context = [f"{threads} threads" if threads else "threads not recorded"]
+            if c.get("peak_rss_mib"):
+                context.append(f"peak RSS {c['peak_rss_mib']:,.0f} MiB (largest single process)")
+            label = str(c.get("label") or "")
+            if (
+                label
+                and not label.startswith(("measured (this machine", "measured"))
+                or ("project" in label or "calibration" in label)
+            ):
+                context.append(label)
+            if c.get("fixed_cpu_s") is not None:
+                context.append(f"plus {float(c['fixed_cpu_s']):,.1f} s fixed CPU per run")
+            if c.get("fixed_serial_s") is not None:
+                context.append(
+                    f"plus {float(c['fixed_serial_s']):,.1f} s fixed serial wall per run, which no "
+                    "tier or thread count shortens"
                 )
+            if c.get("covers"):
+                context.append(str(c["covers"]))
+            rows.append(
+                [
+                    f"Experiment {letter.upper()} ({'held-out' if split == 'eval' else 'development'} run)",
+                    f"{per} {clock} per {c['unit']}",
+                    _ev(_evidence_of_cost(c, split)),
+                    "; ".join(context),
+                ]
+            )
     a_cost = ((_json(runs / "a" / "dev" / "analysis" / "summary.json") or {}).get("cost")) or {}
     if a_cost.get("wall_s") or a_cost.get("worker_seconds"):
         # Ruling I: scored rows and engine runs (executed twins and baselines) are distinct.
@@ -1917,8 +4801,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
         rows.append(
             [
-                "Experiment A sweep (dev)",
+                "Experiment A sweep (development run)",
                 f"{spent} for {a_cost.get('rows', 0):,} scored rows",
+                _ev("development"),
                 (
                     f"{a_cost.get('engine_runs', 0):,} engine runs (executed twins and "
                     "baselines included; not a row count)"
@@ -1931,8 +4816,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     if b_t.get("wall_s"):
         rows.append(
             [
-                "Experiment B sweep (dev)",
+                "Experiment B sweep (development run)",
                 f"{b_t['wall_s']:.2f} s wall for {b_t.get('episodes', 0):,} episodes",
+                _ev("development"),
                 f"{b_t.get('episodes_per_wall_s', 0):,.0f} episodes per wall second",
             ]
         )
@@ -1943,52 +4829,113 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         w = proj["wall_minutes_ideal"]
         rows.append(
             [
-                "Experiment E full held-out run (projected from dev)",
+                "Experiment E full held-out run (projected from the development run)",
                 f"{proj.get('core_minutes', 0):,.0f} core-minutes",
+                _ev("projected"),
                 "; ".join(f"{k} threads {v:,.0f} min ideal" for k, v in sorted(w.items())),
             ]
         )
-    t = ctx.get("timings") or {}
-    for step in t.get("steps", []):
-        # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
-        extra = [
-            f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
-            f"peak {step['peak_rss_mib_process']:,.0f} MiB"
-            if step.get("peak_rss_mib_process") is not None
-            else None,
-            f"{step['restarts']} restarts" if step.get("restarts") else None,
-            f"{len(step['failures'])} failures" if step.get("failures") else None,
-            step.get("status"),
-            f"ran tier {step['tier']}, planned {step['tier_planned']}"
-            if step.get("tier_planned") not in (None, step.get("tier"))
-            else None,
-            step.get("threads_over_plan"),
-        ]
-        rows.append(
-            [
-                f"run_all step {step.get('name')}",
-                f"{step.get('wall_s', 0):,.1f} s wall",
-                "; ".join(
-                    [f"exit {step.get('exit')}, {step.get('threads', '?')} threads"]
-                    + [x for x in extra if x]
-                ),
+    order = {x: i for i, x in enumerate(["gates", *_plan_order(ctx)])}
+    ceiling = _thread_ceiling(ctx.get("plan") or {})
+    for mode in SPLITS:
+        ends = [r for r in steps[mode] if not _is_start(r)]
+        ends.sort(key=lambda r: order.get(str(r.get("name", "")).split("@")[0], len(order)))
+        for step in ends:
+            # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
+            # Memory and threads of the whole process tree as sampled, not the largest process.
+            tree = step.get("peak_rss_mib_tree_sampled")
+            proc = step.get("peak_rss_mib_process")
+            mem = None
+            if tree is not None or proc is not None:
+                mem = f"peak memory {max(x for x in (tree, proc) if x is not None):,.0f} MiB"
+                mem += " (whole process tree, sampled)" if tree is not None else " (one process)"
+            extra = [
+                f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
+                mem,
+                f"{step['restarts']} restarts" if step.get("restarts") else None,
+                f"{len(step['failures'])} failures" if step.get("failures") else None,
+                step.get("status"),
+                f"ran tier {step['tier']}, planned {step['tier_planned']}"
+                if step.get("tier_planned") not in (None, step.get("tier"))
+                else None,
+                step.get("threads_over_plan"),
             ]
-        )
+            rows.append(
+                [
+                    f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
+                    f"{step.get('wall_s', 0):,.1f} s wall",
+                    _ev("measured" if mode == "eval" else "development"),
+                    "; ".join(
+                        [f"exit {step.get('exit')}, {_threads_text(step, ceiling)}"]
+                        + [x for x in extra if x]
+                    ),
+                ]
+            )
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
     parts.append(
-        f"<p>{_ev('measured')} On this machine, at the commits named in each run's own "
-        "record. Host timings describe the machine under its load at the time; they are not "
-        "policy costs and support no policy comparison. Geometry measurements belong here only "
-        "(amendment 9) and none are recorded in the run directories.</p>"
+        "<p>On this machine, at the commits named in each run's own record. Each row carries "
+        f"its label: {_ev('measured')} on a held-out run or a run_all launch, "
+        f"{_ev('development')} measured on a development run, {_ev('projected')} arithmetic "
+        "from measured costs, not a measurement. Host timings describe the machine under its "
+        "load at the time; they are not policy costs and support no policy comparison. No "
+        "geometry measurements are recorded in the run directories (amendment 9 would place any "
+        "here, and nowhere else).</p>"
     )
     if rows:
+        th = "".join(f"<th scope=col>{h}</th>" for h in ("what", "value", "label", "context"))
+        body = "".join(
+            "<tr>"
+            + "".join(f"<td>{c if i == 2 else escape(str(c))}</td>" for i, c in enumerate(r))
+            + "</tr>"
+            for r in rows
+        )
         parts.append(
-            "<div class=table-wrap>" + _table(("what", "measured", "context"), rows) + "</div>"
+            f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
+            "</table></div>"
         )
     else:
         parts.append("<p>No measurements recorded.</p>")
+    gone = {mode: interrupted_launches(steps[mode]) for mode in SPLITS}
+    parts.append("<h3>Interrupted launches</h3>")
+    if any(gone.values()):
+        parts.append(
+            "<p>These launches did not end normally. Their cost is missing from, or only partly "
+            "in, the rows above, and the runs they belong to were resumed.</p><ul>"
+            + "".join(
+                _interrupted_html(gone[m], "held-out" if m == "eval" else "development")
+                for m in SPLITS
+            )
+            + "</ul>"
+        )
+    else:
+        parts.append(
+            "<p>None logged: every launch in the step records has an end. (Records written "
+            "before launches logged their start cannot show a launch that was killed outright.)"
+            "</p>"
+        )
+    for note in unlogged_resumes(runs):
+        parts.append(f"<p><strong>{escape(note, quote=False)}.</strong></p>")
+    for split in SPLITS:
+        a = _json(runs / "c" / split / "analysis.json") or {}
+        origin = c_stage_origins(a)
+        if origin:
+            parts.append(
+                f"<h3>Experiment C ({'held-out' if split == 'eval' else 'development'} run): "
+                "where each stage was measured</h3><p class=notes>C's projected cost adds these "
+                "stage times. A stage reused from an earlier invocation carries that "
+                "invocation's time and host load, so after a resume the projection mixes "
+                "invocations.</p><div class=table-wrap>"
+                + _table(("stage", "wall time", "measured in"), origin, numeric={1})
+                + "</div>"
+            )
     plan = ctx.get("plan")
     if plan:
+        pmode = "eval" if plan.get("mode") == "eval" else "dev"
+        measured_min: dict[str, float] = {}
+        for r in steps[pmode]:
+            name = str(r.get("name", "")).split("@")[0]
+            if not _is_start(r) and isinstance(r.get("wall_s"), (int, float)):
+                measured_min[name] = measured_min.get(name, 0.0) + r["wall_s"] / 60
         prow = [
             [
                 e.upper(),
@@ -1997,10 +4944,15 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 "not measured"
                 if p.get("projected_minutes") is None
                 else p.get("projected_minutes"),
+                f"{measured_min[e]:.2f}" if e in measured_min else "not run",
                 p.get("reason", ""),
             ]
-            for e, p in sorted((plan.get("experiments") or {}).items())
+            for e, p in sorted(
+                (plan.get("experiments") or {}).items(),
+                key=lambda kv: _plan_order(ctx).index(kv[0]) if kv[0] in LETTERS else 99,
+            )
         ]
+        plan_note = _plan_outcome(plan, measured_min)
         parts.append(
             "<h3>Run plan</h3>"
             f"<p class=notes>{escape(str(plan.get('mode', '')))} plan written "
@@ -2010,22 +4962,160 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 if plan.get("uncapped")
                 else f"budget {escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
             )
-            + f"{escape(str(plan.get('workers', '')))} threads. Written before any held-out "
-            "row; projections are from measured development throughput with 20% headroom. A "
+            + f"{escape(str(plan.get('workers', '')))} threads"
+            + (f" ({escape(_thread_exceptions(plan))})" if _thread_exceptions(plan) else "")
+            + ". Written before any held-out row; projections ("
+            + _ev("projected")
+            + ") are from measured development throughput with 20% headroom. A "
             "bounded contingency, if any, is recorded separately with its constraint.</p>"
             "<div class=table-wrap>"
             + _table(
-                ("exp", "tier", "threads", "projected (min)", "reason"),
+                ("exp", "tier", "threads", "projected (min)", "measured (min)", "reason"),
                 prow,
-                numeric={2, 3},
+                numeric={2, 3, 4},
             )
             + "</div>"
+            + (f"<p class=notes>{escape(plan_note)}</p>" if plan_note else "")
         )
     parts.append("</section>")
     return "".join(parts)
 
 
-def _deviation_section(log: DeviationLog) -> str:
+def _plan_outcome(plan: Mapping, measured_min: Mapping[str, float]) -> str:
+    """How the projections fared, from the step log: steps that overran their projection, and
+    steps far under it, with the cost each projection was priced from."""
+    over, under = [], []
+    for e, p in (plan.get("experiments") or {}).items():
+        proj = p.get("projected_minutes")
+        if not isinstance(proj, (int, float)) or e not in measured_min or proj <= 0:
+            continue
+        m = measured_min[e]
+        if m > proj:
+            over.append(f"{e.upper()} ({m:.2f} against {proj:.2f})")
+        elif m < 0.25 * proj:
+            cost = (p.get("measured") or {}).get("cpu_s_per_unit")
+            why = (
+                f"; it was priced at {cost:.3g} s per {p.get('unit', 'unit')} from the "
+                "development run's own cost record"
+                if isinstance(cost, (int, float))
+                else ""
+            )
+            if e == "f":
+                why += (
+                    ", which for F is the wall time of the whole development corpus build, "
+                    "read by the plan as CPU seconds per corpus decision, so F's projection "
+                    "is not a cost estimate"
+                )
+            under.append(f"{e.upper()} took {m / proj:.0%} of its projection{why}")
+    parts = []
+    if over:
+        parts.append(
+            "Measured minutes exceeded the projection, despite its 20% headroom, for "
+            + ", ".join(over)
+        )
+    parts += under
+    return ". ".join(parts) + "." if parts else ""
+
+
+THREAD_CEILING = 20  # ruling G: the total thread ceiling, native and math pools included
+
+
+def _thread_ceiling(plan: Mapping) -> int:
+    v = plan.get("thread_ceiling")
+    return int(v) if isinstance(v, int) else THREAD_CEILING
+
+
+def _threads_text(step: Mapping, ceiling: int) -> str:
+    """Requested threads and the sampled peak of the launch's process tree, the peak marked when
+    it exceeds the ruling G ceiling. Sampled counts include idle pool threads."""
+    req = step.get("threads", "?")
+    peak = step.get("peak_threads_sampled")
+    if not isinstance(peak, int):
+        return f"{req} threads requested (peak not sampled)"
+    over = f", above the {ceiling}-thread ceiling" if peak > ceiling else ""
+    return (
+        f"{req} threads requested, sampled peak {peak} threads{over} (counts every thread of the "
+        "process tree, idle pool threads included)"
+    )
+
+
+def thread_overruns(plan: Mapping, steps: Sequence[Mapping]) -> list[tuple[str, int]]:
+    """Launches whose sampled peak thread count exceeds the ruling G ceiling, as ``(step,
+    peak)``."""
+    ceiling = _thread_ceiling(plan)
+    out: dict[str, int] = {}
+    for r in steps:
+        peak = r.get("peak_threads_sampled")
+        if isinstance(peak, int) and peak > ceiling and not _is_start(r):
+            name = str(r.get("name", "?")).split("@")[0]
+            out[name] = max(out.get(name, 0), peak)
+    return sorted(out.items())
+
+
+def _thread_exceptions(plan: Mapping, steps: Sequence[Mapping] = ()) -> str:
+    """Steps that run above the plan's thread cap, from the plan and from the launch records:
+    D trains three trainers with two threads each whatever the cap."""
+    cap = plan.get("workers")
+    if not isinstance(cap, int):
+        return ""
+    over: dict[str, int] = {}
+    for x, p in (plan.get("experiments") or {}).items():
+        if isinstance(p.get("threads"), int) and p["threads"] > cap:
+            over[x] = p["threads"]
+    for r in steps:
+        name = str(r.get("name", "")).split("@")[0]
+        if isinstance(r.get("threads"), int) and r["threads"] > cap and not _is_start(r):
+            over[name] = max(over.get(name, 0), r["threads"])
+    if not over:
+        return ""
+    return "exceeded by " + ", ".join(
+        f"{x.upper() if x in LETTERS else x} with {n} threads"
+        + (" (three trainers, two threads each)" if x == "d" and n == 6 else "")
+        for x, n in sorted(over.items())
+    )
+
+
+# The decision records the protocol's section 12 points to, in order (entries 1-57, 58-75 and
+# 76-104), archived with the freeze by oal.program.freeze.
+DECISION_RECORDS = _freeze_mod.DECISION_RECORDS
+# Section numbers of the deviation entries, mapped to the experiment each one bears on.
+_SECTION_EXPERIMENT = {"2": "A", "3": "B", "4": "C", "5": "D", "6": "E", "7": "F"}
+
+
+def deviation_entries(root: Path = REPO) -> list[tuple[str, ...]]:
+    """Every numbered deviation entry of the decision records, as ``(number, section, change,
+    effect on claims, class, file)``, in entry order."""
+    out = []
+    for rel in DECISION_RECORDS:
+        path = root / rel
+        if not path.exists():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not re.match(r"^\|\s*\d+\s*\|", line):
+                continue
+            cells = _cells(line)
+            if len(cells) >= 5:
+                out.append((*cells[:5], rel))
+    return sorted(out, key=lambda r: int(r[0]))
+
+
+def _entry_experiments(section: str) -> str:
+    nums = re.findall(r"\d+", section)
+    if "–" in section and len(nums) == 2:
+        nums = [str(n) for n in range(int(nums[0]), int(nums[1]) + 1)]
+    xs = sorted({_SECTION_EXPERIMENT[n] for n in nums if n in _SECTION_EXPERIMENT})
+    return ", ".join(xs) or "all"
+
+
+def decision_record_hashes(freeze: Mapping | None) -> dict[str, str | None]:
+    """The SHA-256 the freeze archived for each decision record, None when it archived none."""
+    fz = freeze or {}
+    rec = fz.get("decision_records_sha256") or {}
+    files = fz.get("frozen_files") or {}
+    return {rel: rec.get(rel) or files.get(rel) for rel in DECISION_RECORDS}
+
+
+def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
     parts = ["<section id=deviations><h2>Deviation log (protocol section 12)</h2>"]
     if log.preamble:
         parts.append(f"<p>{inline_md(log.preamble)}</p>")
@@ -2041,14 +5131,52 @@ def _deviation_section(log: DeviationLog) -> str:
         )
     for p in log.paragraphs:
         parts.append(f"<p>{inline_md(p)}</p>")
-    if not log.rows:
+    hashes = decision_record_hashes(freeze)
+    rows = []
+    for rel in DECISION_RECORDS:
+        path = REPO / rel
+        here = sha256_file(path) if path.exists() else None
+        archived = hashes.get(rel)
+        if archived is None:
+            state = "not archived with this freeze"
+        elif archived == here:
+            state = "archived with this freeze; matches the file at the report's commit"
+        else:
+            state = "archived with this freeze, but the file at the report's commit differs"
+        rows.append([rel, archived or "none", state])
+    parts.append(
+        "<h3>Decision records and the freeze</h3>"
+        + _table(("decision record", "SHA-256 in the freeze", "state"), rows)
+    )
+    entries = deviation_entries()
+    if entries:
+        body = [
+            [n, _entry_experiments(sec), sec, change, effect, cls]
+            for n, sec, change, effect, cls, _ in entries
+        ]
         parts.append(
-            "<p class=notes>No deviation table has been appended to the protocol yet. The "
-            "rulings and amendments made before evaluation are archived with the freeze; "
-            "until section 12 carries them, this log is the protocol's own text.</p>"
+            f"<details class=entries><summary>All {len(entries)} deviation entries (number, "
+            "experiment, protocol section, change and reason, effect on claims, class), from "
+            "the decision records at the report's commit</summary><p class=notes>Class: A "
+            "amendment before evaluation, D disclosure, R reduced scope, F defect fixed before "
+            "evaluation; † needed verification on the final build. Every entry precedes every "
+            "held-out result.</p><div class=table-wrap>"
+            + _table(
+                ("#", "exp", "section", "change and reason", "effect on claims", "class"),
+                [[inline_md_plain(c) for c in r] for r in body],
+            )
+            + "</div></details>"
         )
     parts.append("</section>")
     return "".join(parts)
+
+
+def inline_md_plain(text: str) -> str:
+    """The protocol's inline Markdown as plain text (for an escaped table cell)."""
+    t = re.sub(r"\\\((.+?)\\\)", r"\1", text)
+    t = re.sub(r"`([^`]+)`", r"\1", t)
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", t)
+    return re.sub(r"(?<![*\w])\*([^*]+)\*(?!\*)", r"\1", t)
 
 
 def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
@@ -2061,7 +5189,7 @@ def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
                 f"{''.join(' · ' + escape(q) for q in s.status.qualifiers)}.</li>"
             )
         for n in s.notes:
-            if "withheld" in n:
+            if "withheld" in n or "not scored" in n:
                 items.append(f"<li>Experiment {s.letter.upper()}: {escape(n)}</li>")
     if not ctx.get("freeze"):
         items.append("<li>No freeze manifest (runs/program/freeze.json): no scored run.</li>")
@@ -2081,6 +5209,63 @@ def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
     )
 
 
+def _primary(sec: Section) -> Claim | None:
+    cs = sorted(sec.claims, key=lambda c: not c.decision.lower().startswith("primary"))
+    return cs[0] if cs else None
+
+
+def _verdict(sec: Section) -> str:
+    """The section's answer in a few words: the primary decision's outcome for a complete
+    study, otherwise why there is no verdict. Never "Complete", which reads as success."""
+    if sec.unregistered:
+        return "No verdict: practice seeds, not a registered result"
+    if sec.status.state != "complete":
+        return f"No verdict: {STATE_TEXT[sec.status.state].lower()}"
+    c = _primary(sec)
+    if c is None or c.outcome == NOT_AVAILABLE:
+        return "No verdict: " + (c.detail.split(";")[0] if c and c.detail else "not available")
+    out = c.outcome
+    return out[:1].upper() + out[1:]
+
+
+def _overview(sections: Sequence[Section]) -> str:
+    """One row per experiment: the question in plain words, the verdict, the headline number
+    with its interval and n, and the main limit."""
+    rows = "".join(
+        f"<tr><td><a href='#exp-{s.letter}'>{s.letter.upper()}</a></td>"
+        f"<td class=prose>{escape(QUESTION_SHORT.get(s.letter, s.title))}</td>"
+        f"<td class=prose><strong>{escape(_verdict(s))}</strong></td>"
+        f"<td class=prose>{escape(s.headline or '—')}</td>"
+        f"<td class=prose>{escape(LIMIT_SHORT.get(s.letter, ''))}</td></tr>"
+        for s in sections
+    )
+    return (
+        "<h2 id=findings>Findings at a glance</h2><div class=table-wrap><table><thead><tr>"
+        "<th scope=col>exp</th><th scope=col>question</th><th scope=col>verdict</th>"
+        "<th scope=col>headline (estimate, interval, n)</th><th scope=col>main limit</th>"
+        f"</tr></thead><tbody>{rows}</tbody></table></div>"
+    )
+
+
+def _banner(sections: Sequence[Section], freeze: Mapping | None) -> str:
+    """A full-width warning when any held-out run is not the registered evaluation: its parents
+    or trainer seeds lie outside the registered namespaces, or the freeze's seed registry is not
+    the registered one."""
+    bad = [(s.letter, s.unregistered) for s in sections if s.unregistered]
+    reg = registry_problem(freeze)
+    if not bad and not reg:
+        return ""
+    items = "".join(f"<li>Experiment {x.upper()}: {escape(why)}.</li>" for x, why in bad)
+    if reg and not any(reg in why for _, why in bad):
+        items += f"<li>{escape(reg)}.</li>"
+    return (
+        "<div class=banner role=alert><p><strong>Rehearsal on practice seeds: not a registered "
+        "result.</strong> The runs below were not made on the registered held-out parents "
+        "(protocol section 1.3), so no verdict in this report is a registered result and none "
+        "is stated as one.</p><ul>" + items + "</ul></div>"
+    )
+
+
 def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text: str) -> str:
     rev, dirty = git_state()
     freeze = ctx.get("freeze")
@@ -2093,8 +5278,10 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             f"{'NOT FROZEN: ' + not_frozen + '; no confirmatory verdict' if not_frozen else 'frozen'}"
             f"; mode {freeze.get('mode', '?')}; commit {freeze.get('git_revision', '?')}; "
             f"work tree clean {freeze.get('work_tree_clean')}; fingerprint "
-            f"{str(freeze.get('fingerprint') or 'none')[:16]}; "
-            f"{len(freeze.get('resumes') or [])} resume(s), {unfrozen_resumes} not frozen"
+            f"{str(freeze.get('fingerprint') or 'none')[:16]}; re-checked by "
+            f"{len(freeze.get('resumes') or [])} later runner invocation(s), "
+            f"{unfrozen_resumes} of them not frozen (a re-check is not a restart; interrupted "
+            "launches are listed under Engineering measurements)"
         )
     elif fdev:
         fz = f"{sha256_file(runs / 'freeze-dev.json')} (development freeze, not a scored run)"
@@ -2107,6 +5294,20 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     }
     plan = ctx.get("plan") or {}
     threads = plan.get("workers") or (freeze or fdev or {}).get("workers") or "not recorded"
+    mode = "eval" if freeze else "dev"
+    over = _thread_exceptions(plan, launch_records(runs, mode)) if plan else ""
+    if over:
+        threads = f"{threads} (plan); {over}"
+    gone = sum(len(interrupted_launches(launch_records(runs, m))) for m in SPLITS)
+    pmode = "eval" if plan.get("mode") == "eval" else mode
+    peaks = thread_overruns(plan, launch_records(runs, pmode)) if plan else []
+    if peaks:
+        threads = (
+            f"{threads}; sampled peaks above the {_thread_ceiling(plan)}-thread ceiling (all "
+            "threads of the process tree, idle pool threads included): "
+            + ", ".join(f"{x.upper() if x in LETTERS else x} {n}" for x, n in peaks)
+        )
+    resumes = unlogged_resumes(runs)
     meta = [
         ("Protocol", "OAL-CPU-01, docs/preregistration.md"),
         ("Report commit", f"{rev}{' (work tree has uncommitted changes)' if dirty else ''}"),
@@ -2118,30 +5319,52 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             + (f"; {machine['cpu_model']}" if machine.get("cpu_model") else ""),
         ),
         ("Thread cap", str(threads)),
+        (
+            "Interrupted launches",
+            "; ".join(
+                ([f"{gone}, listed under Engineering measurements"] if gone else []) + resumes
+            )
+            or "none logged, and no unexplained resume",
+        ),
     ]
+    integrity = dict(meta)["Interrupted launches"]
     toc = "".join(
         f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "
-        f"{escape(STATE_TEXT[s.status.state])}</li>"
+        f"{escape(_verdict(s))}</li>"
         for s in sections
     )
+    banner = _banner(sections, freeze)
     header = (
         "<header><h1>OAL-CPU-01 evidence package</h1>"
-        "<p class=muted>One report for the pre-registered CPU experiment program. Every number "
-        "carries its evidence label. A study that is not complete shows no confirmatory "
-        "verdict. Mock-environment numbers are refused by the loader and appear nowhere.</p>"
-        "<dl>"
-        + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
-        + "</dl><h3>Evidence labels</h3><ul class=legend>"
+        + banner
+        + "".join(f"<p class=lede>{escape(x)}</p>" for x in LEDE)
+        + _overview(sections)
+        + f"<p class=notes><strong>Run integrity:</strong> {escape(integrity, quote=False)}.</p>"
+        + "<details class=terms open><summary>Terms used throughout</summary><dl>"
+        + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in GLOSSARY)
+        + "</dl></details>"
+        "<h3>Evidence labels</h3><p class=muted>Every number carries one of these labels. A "
+        "study that is not complete shows no confirmatory verdict. Mock-environment numbers are "
+        "refused by the loader and appear nowhere.</p><ul class=legend>"
         + "".join(f"<li>{_ev(k)} <span>{escape(v)}</span></li>" for k, v in EVIDENCE_TEXT.items())
         + f"</ul><nav aria-label='Contents'><ol>{toc}"
         "<li><a href='#engineering'>Engineering measurements</a></li>"
         "<li><a href='#deviations'>Deviation log</a></li>"
-        "<li><a href='#not-run'>Everything not run</a></li></ol></nav></header>"
+        "<li><a href='#not-run'>Everything not run</a></li>"
+        "<li><a href='#provenance'>Provenance</a></li></ol></nav></header>"
     )
-    body = header + "".join(render_section(s, i) for i, s in enumerate(sections, start=1))
+    body = header + "".join(
+        render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
+    )
     body += _engineering(sections, ctx, runs)
-    body += _deviation_section(parse_deviation_log(protocol_text))
+    body += _deviation_section(parse_deviation_log(protocol_text), freeze)
     body += _not_run_section(sections, ctx)
+    body += (
+        "<section id=provenance><h2>Provenance</h2><p class=muted>What this report was built "
+        "from: the report's commit, the freeze record and the machine.</p><dl>"
+        + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
+        + "</dl></section>"
+    )
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'

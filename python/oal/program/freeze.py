@@ -58,6 +58,13 @@ FROZEN_FILES = (
     "scenarios/families/prereg-f",
     "scenarios/mission-e.toml",
 )
+# The decision records of the registration (docs/preregistration.md section 12 points to them),
+# hashed into every freeze record: the rulings and deviation entries that bound the run.
+DECISION_RECORDS = (
+    "docs/amendments.md",
+    "docs/amendments-experiment-f.md",
+    "docs/amendments-before-freeze.md",
+)
 # The build identity of every runner, A to F: the SHA-256 of the bytes of each of these
 # binaries, all built by `cargo build --release -p oal-cli --bins` into one directory, with the
 # path remapping of `program_cargo_env` (experiments/program/common.sh, also used by check.sh),
@@ -420,6 +427,11 @@ def build_record(
         "protocol_sha256": _sha(root / "docs/preregistration.md"),
         "analysis_code_digest": analysis_code_digest(root),
         "decision_record_sha256": _sha(decision_record) if decision_record else None,
+        # The registration's decision records (rulings, amendments, deviation entries 1-104),
+        # archived with every freeze so the report can show which text bound the run.
+        "decision_records_sha256": {
+            rel: _sha(root / rel) for rel in DECISION_RECORDS if (root / rel).exists()
+        },
     }
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     return {

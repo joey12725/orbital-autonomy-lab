@@ -982,8 +982,9 @@ def figure_a3(
     scores: Mapping[str, np.ndarray],
     mode: str,
 ) -> str:
-    """Sorted per-parent paired differences on the primary aggregate, lower tail marked."""
-    qs = np.linspace(0, 1, 41)
+    """Sorted per-parent paired differences on the primary aggregate as thin lines, one per
+    policy, with the bottom 5% of parents shaded."""
+    qs = np.linspace(0, 1, 101)
     vals = []
     for p in adaptive:
         vals += list(100 * (scores[p] - scores[baseline]))
@@ -997,26 +998,58 @@ def figure_a3(
         height=320,
         margin=(14, 60, 48, 58),
     )
-    chart.axes([0, 0.05, 0.25, 0.5, 0.75, 1.0], yt)
+    x0, x5 = chart.sx(0.0), chart.sx(0.05)
+    chart.layers.append(
+        f'<g class="band"><title>bottom 5% of parents</title><rect x="{x0:.1f}" '
+        f'y="{chart.top}" width="{x5 - x0:.1f}" height="{chart.plot_h:.1f}"/></g>'
+    )
+    chart.axes([0, 0.25, 0.5, 0.75, 1.0], yt)
     chart.hline(0.0, "0")
-    k = len(adaptive)
-    for i, p in enumerate(adaptive):
+    for p in adaptive:
         d = 100 * (scores[p] - scores[baseline])
-        for q in qs:
-            v = float(np.quantile(d, q))
-            chart.marker(
-                q,
-                v,
-                _series(order, p),
-                dx=(i - (k - 1) / 2) * 3,
-                filled=q > 0.05,
-                title=f"{short_name(p)} q{q:.3f}: {v:+.2f} pp",
-            )
+        s = _series(order, p)
+        pts = [(float(q), float(np.quantile(d, q))) for q in qs]
+        path = " ".join(f"{chart.sx(q):.1f},{chart.sy(v):.1f}" for q, v in pts)
+        p5 = float(np.quantile(d, 0.05))
+        chart.layers.append(
+            f'<g class="line s{s % 8 + 1}" tabindex="0"><title>{short_name(p)}: 5th percentile '
+            f"{p5:+.2f} pp, median {float(np.quantile(d, 0.5)):+.2f} pp</title>"
+            f'<polyline points="{path}" fill="none" stroke="var(--s{s % 8 + 1})" '
+            'stroke-width="1.5"/></g>'
+        )
     return chart.render(
         f"Figure A3: distribution of paired outcomes vs {short_name(baseline)} ({mode}, simulated)",
         f"{len(next(iter(scores.values())))} parents. Quantiles of the per-parent paired "
-        "difference on the primary aggregate; hollow markers are the bottom 5%.",
+        "difference on the primary aggregate, one line per policy; the shaded band is the "
+        "bottom 5% of parents.",
     )
+
+
+def uncut_ratios(order: Sequence[str], m: Matrix, seeds: Sequence[int]) -> dict[str, dict]:
+    """The uncut comparison of Figure A3 as numbers, per policy: over (parent, ample
+    condition) pairs, the ratio of the cut split share to the same policy's split share in the
+    uncut condition of the same family and cut length. Pairs with a zero uncut share are
+    omitted and counted. Reports the pairs kept, the share below 1, the 5th percentile and the
+    median of the ratio."""
+    out = {}
+    for p in order:
+        ratios = []
+        zero = 0
+        for f, reg in PRIMARY:
+            cut = m.value(p, (f, reg), "split_share", seeds)
+            unc = m.value(p, (f, reg.replace("_ample", "_uncut")), "split_share", seeds)
+            ok = unc > 0
+            zero += int((~ok).sum())
+            ratios += list(cut[ok] / unc[ok])
+        r = np.array(ratios, dtype=float)
+        out[short_name(p)] = {
+            "pairs": len(r),
+            "omitted": zero,
+            "below_1": float(np.mean(r < 1)) if len(r) else None,
+            "p5": float(np.quantile(r, 0.05)) if len(r) else None,
+            "median": float(np.quantile(r, 0.5)) if len(r) else None,
+        }
+    return out
 
 
 def figure_a3_uncut(
@@ -1662,6 +1695,7 @@ def analyse(
         "pairwise_marginal95_descriptive": [d.as_dict() for d in agg95.values()],
         "qualification": rule,
         "uncut_zero_omitted": omitted,
+        "uncut_ratio": uncut_ratios(order, m, seeds),
         "funnel_check": fcheck,
         "traces": traces,
         "cost": cost_from_manifest(run_manifest, len(rows)),

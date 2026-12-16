@@ -1381,6 +1381,7 @@ svg.chart text{fill:var(--ink2);font-size:14px;font-family:inherit}
 svg.chart text.direct,svg.chart text.value,svg.chart text.cat{fill:var(--ink);font-size:13px}
 .grid line{stroke:var(--grid);stroke-width:1}.axis line{stroke:var(--axis);stroke-width:1}
 .ref line{stroke:var(--ink2);stroke-dasharray:5 4;stroke-width:1.5}
+.band rect{fill:var(--ink2);fill-opacity:.14}
 .ci line{stroke-width:2;fill:none}
 .mark .hit{fill:transparent;stroke:none}
 .mark circle:not(.hit),.mark rect,.mark polygon{stroke-width:2;stroke:var(--surface)}

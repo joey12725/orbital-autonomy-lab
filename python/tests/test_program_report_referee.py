@@ -1,0 +1,770 @@
+"""What an outside referee of the program evidence report asked for (oal.program.report): a run
+on practice seeds never passes for the registered result, the opening says what was asked and
+found, every statement matches the analysis it reads, and the binding conditions of the rulings
+are shown. Every row and number here is a synthetic test fixture; none is a result."""
+
+from __future__ import annotations
+
+import html as htmllib
+import json
+import re
+from pathlib import Path
+
+import pytest
+import test_program_report as tpr
+from test_program_report import _a_analyse, _bind, _section
+
+from oal.program import report as rp
+
+a_eval_namespace = tpr.a_eval_namespace  # the shrunk A evaluation namespace fixture
+
+FIXTURE = "synthetic test fixture, not a result"
+
+
+def _text(html: str) -> str:
+    t = re.sub(r"<svg.*?</svg>|<style>.*?</style>", " ", html, flags=re.DOTALL)
+    return htmllib.unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t)))
+
+
+def _rows(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+# ------------------------------------------------------------- practice seeds are not registered
+
+
+def test_parents_outside_the_registered_namespace_are_named_with_their_range(tmp_path):
+    from oal.program import seeds
+
+    reg = seeds.load()
+    ns = next(e for e in reg["namespace"] if e["name"] == "split_eval")
+    d = tmp_path / "a" / "eval"
+    inside = int(ns["start"])
+    _rows(d / "rows.jsonl", [{"policy": "x", "seed": inside, "evidence": FIXTURE}])
+    assert rp.seed_problem("a", d) is None
+    outside = [int(ns["stop"]) + 7, int(ns["stop"]) + 9]
+    _rows(
+        d / "rows.jsonl",
+        [{"policy": "x", "seed": s, "nested": {"seed": 1}, "evidence": FIXTURE} for s in outside],
+    )
+    why = rp.seed_problem("a", d)
+    assert why and f"({outside[0]}–{outside[1]})" in why and "split_eval" in why
+    assert f"({ns['start']}–{int(ns['stop']) - 1})" in why
+    # A row whose key follows a nested object is parsed rather than matched inside the object.
+    _rows(d / "rows.jsonl", [{"meta": {"seed": outside[0]}, "seed": inside}])
+    assert rp.run_parents("a", d) == {inside}
+
+
+def test_d_trainer_seeds_other_than_the_registered_ones_are_named(tmp_path):
+    d = tmp_path / "d" / "eval"
+    (d / "pilot").mkdir(parents=True)
+    (d / "pilot" / "plan.json").write_text(json.dumps({"trainer_seeds": [91, 92, 93]}))
+    why = rp.seed_problem("d", d)
+    assert why and "trainer seeds 91, 92, 93 are not the registered 3101, 3102, 3103" in why
+
+
+def test_a_complete_run_on_practice_seeds_carries_no_verdict_and_says_why(
+    tmp_path, a_eval_namespace, monkeypatch
+):
+    """The registered A run gives its verdict; the same run read against a namespace its parents
+    are not in is "not registered": no verdict, a banner at the top, the reason in the status
+    line and the opening table, and the held-out label withheld."""
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    assert _section(runs, "a")[1].status.state == "complete"
+    monkeypatch.setitem(rp.HELD_OUT_NAMESPACE, "a", "incident_eval")
+    html, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and rp.NOT_REGISTERED in a.status.qualifiers
+    assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}
+    text = _text(html)
+    assert "Rehearsal on practice seeds: not a registered result" in text
+    assert "outside the registered held-out namespace incident_eval" in text
+    head = _text(html.split("</header>")[0])
+    assert "No verdict: practice seeds, not a registered result" in head
+    sec = _text(html.split("<section id='exp-a'")[1].split("</section>")[0])
+    assert "practice seeds, not the registered held-out parents" in sec
+    assert "held-out evaluation;" not in sec
+
+
+def test_a_freeze_whose_seed_registry_is_not_the_registered_one_is_flagged(
+    tmp_path, a_eval_namespace
+):
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    fz = json.loads((runs / "freeze.json").read_text())
+    (runs / "freeze.json").write_text(json.dumps(fz | {"seed_registry_sha256": "0" * 64}))
+    html, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and rp.NOT_REGISTERED in a.status.qualifiers
+    assert "is not the registered experiments/program/seeds.toml" in _text(html)
+
+
+# ------------------------------------------------------------------------------ the opening
+
+
+def test_the_opening_states_what_was_asked_found_and_how_far_to_trust_it(
+    tmp_path, a_eval_namespace
+):
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    html, _ = rp.build_report(runs)
+    head = _text(html.split("</header>")[0])
+    for sentence in rp.LEDE:
+        assert sentence in head
+    assert "Findings at a glance" in head and rp.QUESTION_SHORT["a"] in head
+    assert rp.LIMIT_SHORT["c"] in head
+    # A's verdict, its headline estimate with interval and n, and the verdict in the contents.
+    assert re.search(r"Supported: \S+", head)
+    assert re.search(r"minus static placement: [+-]\d+\.\d\d points \[[+-]\d+\.\d\d, ", head)
+    assert "Experiment A — Supported" in head and "Complete" not in head
+    for term in ("parent", "split share", "point", "ample return", "R*", "gates G0 to G6"):
+        assert f" {term} " in head, term
+    # Hashes, fingerprint and machine move to a provenance block at the end.
+    assert "Freeze manifest SHA-256" not in head
+    prov = _text(html.split("<section id=provenance>")[1])
+    assert "Freeze manifest SHA-256" in prov and "frozen; mode eval" in prov
+
+
+# --------------------------------------------------------------------------------- Experiment A
+
+
+def test_a_reading_names_the_failed_condition_and_the_second_question():
+    s = {
+        "policies": [
+            {"spec": "local_only", "name": "local_only"},
+            {"spec": "static_split", "name": "static_split"},
+            {"spec": "g[x=1]", "name": "g"},
+        ],
+        "qualification": {
+            "primary_hypothesis_supported": False,
+            "qualifying": [],
+            "checks": {"g[x=1]": {"lower_vs_local_pp": 2.0}},
+        },
+        "pairwise_adjusted": [
+            {
+                "policy": "static_split",
+                "baseline": "g",
+                "estimate_pp": -3.0,
+                "lower_pp": -4.0,
+                "upper_pp": -2.0,
+                "parents": 40,
+            },
+        ],
+        "verdict": "NO rule qualifies. Declared before opening: not underpowered.",
+    }
+    text = rp.a_reading(s)
+    assert "The best rule, g, gains +3.00 points [+2.00, +4.00] over static placement" in text
+    assert "n = 40); at least 5 were required" in text
+    assert "All 1 adaptive rules beat local-only" in text
+    assert "none qualified, so it does not arise" in text
+    assert text.endswith("Declared before opening: not underpowered.")
+
+
+# --------------------------------------------------------------------------------- Experiment B
+
+
+def test_b_primary_reading_compares_each_comparator_and_gives_the_real_reason():
+    regimes = [("light", "reserved"), ("heavy", "shared")]
+    none = {(p, w, r): None for p in ("query_deadline", "trust", "query_first") for w, r in regimes}
+    text = rp.b_primary_reading(none, regimes)
+    assert text.startswith("Not observed: deadline-aware querying, trust and ordinary querying")
+    assert "at gap 0 in all 2 fixed-deadline regimes" in text
+    g = dict(none) | {("query_deadline", "light", "reserved"): 30.0}
+    g |= {("query_first", "light", "reserved"): 30.0}
+    text = rp.b_primary_reading(g, regimes)
+    assert "longer than trust in: light/reserved" in text
+    assert "longer than ordinary querying in: in no regime" in text
+
+
+def test_b_design_notes_name_identical_relays_and_a_floor_set_by_the_deadline():
+    cells = []
+    for relay in ("reserved", "shared"):
+        for gap, ok in ((0, 600), (120, 0)):
+            cells.append(
+                {
+                    "policy": "trust",
+                    "workload": "light",
+                    "relay": relay,
+                    "deadline_mode": "fixed",
+                    "gap_minutes": str(gap),
+                    "successes": str(ok),
+                    "trials": "640",
+                    "fail_service_floor": "640" if gap else "0",
+                }
+            )
+    notes = " ".join(rp.b_design_notes(cells))
+    assert "identical success counts in all 2 comparisons" in notes
+    assert "At gaps of 120 minutes every policy fails" in notes
+    assert "due 60 minutes after release" in notes
+    cells[0]["successes"] = "599"
+    assert "identical" not in " ".join(rp.b_design_notes(cells))
+
+
+# --------------------------------------------------------------------------------- Experiment C
+
+
+def _c_analysis() -> dict:
+    con = {"estimate": 1.5, "lower": 1.2, "upper": 1.8, "n": 64}
+    return {
+        "policies": {
+            "ranker_full": {"weighted_mean": 0.80},
+            "rstar_age": {"weighted_mean": 0.78},
+            "earliest_delivery": {"weighted_mean": 0.81},
+            "local_only": {"weighted_mean": 0.70},
+        },
+        "rstar_age_frozen": "edf_pull_age[b=0.5]",
+        "contrasts": {
+            "c1_full_minus_rule_weighted": con,
+            "c2_full_minus_no_fresh_weighted": con | {"estimate": 1.0},
+        },
+        "contrasts_equal_value": {
+            "c1_full_minus_rule_weighted": {"estimate": 0.1, "lower": -0.1, "upper": 0.2},
+            "c2_full_minus_no_fresh_weighted": {"estimate": 0.9, "lower": 0.5, "upper": 1.2},
+        },
+        "contrasts_uniform_cells": {"c1_full_minus_rule_uniform": con},
+        "parents": 64,
+        "exclusion_rule": {"c1_reading": FIXTURE},
+        "headroom": {"oracle": 0.81, "information_optimal": 0.805, "age_blind": 0.8049},
+        "diagnostics": {
+            "f_selection_by_cell": {"rstar_age": {"a": 0.25, "b": 0.75}},
+            "first_action": {"rstar_age": {"offer:F": 1, "defer": 3}},
+            "fallback_causes": {"ranker_full_s1": {"disagreement": 2}},
+        },
+        "calibration": {"full": {"1": {"ontime": {"brier": 0.125, "ece": 0.0625}}}},
+    }
+
+
+def test_c2_shows_the_sensitivities_beside_the_weighted_contrasts_and_says_if_they_agree():
+    f = rp.c_contrast_table(_c_analysis(), "simulated", "complete")
+    assert "equal job values (sensitivity)" in f.html and "uniform cell weights" in f.html
+    assert "+0.10 [-0.10, +0.20]" in f.html and "+1.50 [+1.20, +1.80]" in f.html
+    assert "agree on their side of zero for 1 of 2 valid contrasts" in f.caption
+    assert "they differ for contrast 1" in f.caption and rp.WITHDRAWN_C in f.caption
+    assert "are published" not in rp.DECISIONS["c"][0][1]
+    assert "64 of 64" in f.html and "void" not in f.caption
+
+
+def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
+    """Ruling D: a void contrast keeps its row, with the reasons, but takes no part in the
+    agreement sentence, contrast 1's reading, the headline or the headroom comparison."""
+    a = _c_analysis()
+    a["exclusion_rule"] = {
+        "c1_reading": "upper endpoint +1.80 points is strictly below +5",
+        "void": {"c1_full_minus_rule_weighted": False, "c2_full_minus_no_fresh_weighted": True},
+        "void_reasons": {"c2_full_minus_no_fresh_weighted": ["ablation changed a forbidden input"]},
+    }
+    f = rp.c_contrast_table(a, "simulated", "complete")
+    assert "yes: ablation changed a forbidden input" in f.html
+    assert "for 0 of 1 valid contrasts; they differ for contrast 1" in f.caption
+    assert "Void and not read: contrast 2" in f.caption
+    assert "Contrast 1: upper endpoint +1.80" in f.caption
+    assert "less than contrast 2" not in rp.c_headroom_reading(a)
+    # Contrast 1 on fewer parents than registered: void even if the analysis says nothing.
+    a["contrasts"]["c1_full_minus_rule_weighted"] = {
+        "estimate": 1.5,
+        "lower": 1.2,
+        "upper": 1.8,
+        "n": 63,
+    }
+    f = rp.c_contrast_table(a, "simulated", "complete")
+    assert "Contrast 1: void (computed on 63 of 64 registered parents; n = 63)" in f.caption
+    assert "upper endpoint" not in f.caption and "63 of 64" in f.html
+    d = Path("unused")
+    study = rp.CStudy("")
+    study._analysis = lambda _d: a  # type: ignore[method-assign]
+    head = study.headline(d)
+    assert (
+        head.startswith("Full ranker minus R*age: void (computed on 63 of 64") and "[" not in head
+    )
+
+
+def test_c_ceilings_are_hindsight_and_the_reading_is_computed():
+    a = _c_analysis()
+    text = rp.c_headroom_reading(a)
+    assert "Oracle minus R*age is 3.00 points, so no choice at the focal decision" in text
+    assert "freshness is worth 0.01 points, less than contrast 2 (+1.00)" in text
+    a["headroom"]["oracle"] = 0.90
+    assert "no choice at the focal decision" not in rp.c_headroom_reading(a)
+
+
+def test_c_baseline_note_names_a_simple_rule_as_high_as_the_ranker_and_r_star_age():
+    note = rp.c_baseline_note(_c_analysis())
+    assert "R*age is edf_pull_age[b=0.5], R* with an age penalty of 0.5 service times" in note
+    assert "earliest_delivery (0.8100) scores as high as the full ranker (0.8000)" in note
+    a = _c_analysis()
+    a["policies"]["earliest_delivery"]["weighted_mean"] = 0.79
+    assert "also scores above R*age (0.7800)" in rp.c_baseline_note(a)
+
+
+def test_c_diagnostics_table_and_the_withdrawn_claims_are_shown(tmp_path):
+    html, cap = rp.c_diagnostic_table(_c_analysis())
+    assert "50.0% (25–75%)" in html and "defer 75%, offer:F 25%" in html
+    assert "disagreement 2" in html and "0.1250 / 0.0625" in html
+    assert "calibration.*.bins" in cap
+    sec = rp.Section("c", "C", "Q?", rp.Status("not_run"), "none", None, [], [], [], "LIM")
+    page = _text(rp.render_section(sec, 3))
+    assert rp.WITHDRAWN_C in page and "Ruling D adds" in page
+    assert "Conditions added before evaluation" in page and "(entry 86)" in page
+
+
+# ------------------------------------------------------------------ conditions and quotation
+
+
+def test_each_section_lists_its_added_conditions_and_quotes_the_registration():
+    for letter in "abcdef":
+        sec = rp.Section(
+            letter, "T", "Report X.", rp.Status("not_run"), "none", None, [], [], [], ""
+        )
+        page = _text(rp.render_section(sec, 1))
+        assert "Registered question and hypotheses, quoted from" in page
+        for line in rp.CONDITIONS_ADDED[letter]:
+            assert line in page
+    a = _text(
+        rp.render_section(
+            rp.Section("a", "T", "Q", rp.Status("not_run"), "none", None, [], [], [], ""), 1
+        )
+    )
+    assert "The return schedule is known exactly to every rule" in a
+
+
+def test_d_methods_are_named_as_registered():
+    terms = {t: d for _, t, d in rp.TERMS}
+    for t in ("IPPO", "Independent Double DQN"):
+        assert "one network shared by the three isolated nodes" in terms[t]
+    assert "reset at every decision" in terms["Recurrent IPPO"]
+    assert "less of it is usable at larger factors" in terms["E3"]
+
+
+# ---------------------------------------------------------------------------- deviation log
+
+
+def test_the_deviation_log_shows_archived_hashes_and_every_entry(tmp_path):
+    from oal.program import freeze as fz
+
+    entries = rp.deviation_entries()
+    assert [int(e[0]) for e in entries] == list(range(1, len(entries) + 1))
+    assert len(entries) >= 104
+    page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_record_sha256": None}))
+    assert page.count("not archived with this freeze") == len(rp.DECISION_RECORDS)
+    assert f"All {len(entries)} deviation entries" in page
+    assert "archived with the freeze;" not in page
+    rec = {r: fz._sha(fz.REPO / r) for r in rp.DECISION_RECORDS}
+    page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_records_sha256": rec}))
+    assert page.count("matches the file at the report's commit") == len(rp.DECISION_RECORDS)
+    assert rp._entry_experiments("§§4,7") == "C, F" and rp._entry_experiments("§§1–3") == "A, B"
+
+
+def test_the_freeze_record_archives_the_decision_records():
+    from oal.program import freeze as fz
+
+    assert fz.DECISION_RECORDS == rp.DECISION_RECORDS
+    rec = fz.build_record("dev", allow_dirty=True)
+    assert set(rec["decision_records_sha256"]) == set(fz.DECISION_RECORDS)
+
+
+# ------------------------------------------------------------------- engineering measurements
+
+
+def test_f_cost_is_printed_as_worker_time_per_planned_decision_with_what_it_covers(tmp_path):
+    """F's cost is wall time times worker processes over the tier's planned decisions, plus the
+    dry run as a fixed serial part: the table names that clock and unit, never CPU."""
+    from test_program_report_reading import _f_run
+
+    d = tmp_path / "f" / "eval"
+    fz = _f_run(d)
+    quotas = {"a": 100, "b": 140}
+    cost = {"corpus_wall_s": 24.0, "audit_wall_s": 6.0, "audit_jobs": 2}
+    (d / "freeze.json").write_text(json.dumps(fz | {"cost_measured": cost, "tier_quotas": quotas}))
+    (d / "run.json").write_text(json.dumps({"jobs": 4, "tier_quotas": quotas}))
+    (d / "wall.json").write_text(json.dumps({"dryrun_s": 30.0}))
+    c = rp.FStudy("").cost(d)
+    assert c["clock"] == "worker" and c["unit"] == "planned corpus decision"
+    assert c["seconds_per_unit"] == pytest.approx((24.0 * 4 + 6.0 * 2) / 240)
+    assert "dry run" in c["covers"] and "240 decisions" in c["covers"]
+    html, _ = rp.build_report(tmp_path)
+    eng = _text(html.split("<section id=engineering>")[1])
+    assert "450.00 ms worker time per planned corpus decision" in eng
+    assert "CPU per planned corpus decision" not in eng
+    assert "plus 30.0 s fixed serial wall per run" in eng
+
+
+def test_run_all_rows_show_tree_memory_and_sampled_threads_against_the_ceiling(tmp_path):
+    step = {"name": "gates", "exit": 0, "wall_s": 1.0, "threads": 5, "status": "done"}
+    step |= {"peak_rss_mib_process": 100.0, "peak_rss_mib_tree_sampled": 300.0}
+    step |= {"peak_threads_sampled": 57, "attempts": [{"exit": 0}]}
+    (tmp_path / "steps.jsonl").write_text(json.dumps(step) + "\n")
+    plan = {"mode": "eval", "workers": 5, "thread_ceiling": 20, "experiments": {}}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    html, _ = rp.build_report(tmp_path)
+    eng = _text(html.split("<section id=engineering>")[1])
+    assert "5 threads requested, sampled peak 57 threads, above the 20-thread ceiling" in eng
+    assert "peak memory 300 MiB (whole process tree, sampled)" in eng
+    prov = _text(html.split("<section id=provenance>")[1])
+    assert "sampled peaks above the 20-thread ceiling" in prov and "gates 57" in prov
+
+
+def test_the_run_plan_shows_measured_minutes_and_how_the_projection_fared(tmp_path):
+    steps = [
+        {"name": "a", "exit": 0, "wall_s": 120.0, "threads": 5, "status": "done"},
+        {"name": "f", "exit": 0, "wall_s": 60.0, "threads": 5, "status": "done"},
+    ]
+    (tmp_path / "steps.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))
+    plan = {"mode": "eval", "workers": 5, "order": ["a", "f"]}
+    plan["experiments"] = {
+        "a": {"threads": 5, "projected_minutes": 1.5},
+        "f": {
+            "threads": 5,
+            "projected_minutes": 40.0,
+            "unit": "corpus decision",
+            "measured": {"cpu_s_per_unit": 2.0},
+        },
+    }
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    html, _ = rp.build_report(tmp_path)
+    eng = _text(html.split("<section id=engineering>")[1])
+    assert "measured (min)" in eng and " 2.00 " in eng and " 1.00 " in eng
+    assert "exceeded the projection, despite its 20% headroom, for A (2.00 against 1.50)" in eng
+    assert "F took 2% of its projection" in eng and "not a cost estimate" in eng
+
+
+@pytest.mark.parametrize("letter", list("abcdef"))
+def test_every_short_question_and_limit_exists(letter):
+    assert rp.QUESTION_SHORT[letter] and rp.LIMIT_SHORT[letter]
+
+
+# ---------------------------------------------------------------------------------- E
+
+
+def test_e_arms_and_exploratory_rows_are_named_in_plain_words():
+    assert rp.e_arm_label("E1-tight-0.75") == "75% battery, tight cooling"
+    assert rp.e_arm_label("E3-nominal-1.25") == "E3 cold start, 125% battery"
+    label = rp.e_finite_label(
+        "storage_125_vs_100", "Nominal periodic 1.25 minus 1.00 (primary)", True
+    )
+    assert label == "After 24 cycles, not converged: battery 125% minus 100%, nominal cooling"
+    assert "periodic" not in label and "primary" not in label
+    assert rp.e_finite_label("interaction", "x", False).startswith("After 24 cycles: tight")
+    assert (
+        rp.e_finite_label("e3_125_vs_100", "E3 cold start 1.25 minus 1.00", True)
+        == "E3 cold start: battery 125% minus 100%"
+    )
+
+
+def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywhere(tmp_path):
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    crit = {
+        a: {
+            "converged": 0,
+            "parents": 8,
+            "failing": {"charge": 8, "temperature": 8, "backlog_growth": 7, "pending_work": 0},
+        }
+        for a in ("E1-nominal-1.25", "E1-nominal-1.00")
+    }
+    (dev / "eligibility.json").write_text(json.dumps({"convergence_criteria": crit}))
+    reason = (
+        "locked mask: periodic operation not demonstrated in development: 16 of 16 development "
+        "arms did not converge (E1-nominal-1.25@1 (charge); E1-nominal-1.25@2 (charge); ...)"
+    )
+    out = rp.e_periodic_reason({"development_run": str(dev)}, "storage_125_vs_100", reason)
+    assert out.startswith("None of the 16 development runs (2 arms × 8 parents) settled")
+    assert "the charge and temperature criteria failed in every one" in out
+    assert "locked mask" not in out and "@" not in out and "Table E4" in out
+    assert rp.e_periodic_reason({}, "storage_125_vs_100", "other reason") == "other reason"
+
+
+def test_e_usable_energy_is_the_island_total_in_kwh():
+    rows = [
+        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [1000.0, 500.0]},
+        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [2000.0, 1500.0]},
+        {"arm": "E3-nominal-1.00", "island_initial_usable_kwh": None},
+    ]
+    assert rp.e_usable_kwh(rows) == {"E3-nominal-1.25": 2.5}
+
+
+def _e_row(arm, seed, cv, fin, stg, val, ot):
+    return {
+        "arm": arm,
+        "seed": seed,
+        "split_share": val / cv,
+        "score": {
+            "cohort_value": cv,
+            "value_finished": fin,
+            "value_staged": stg,
+            "split_value": val,
+            "value_on_time": ot,
+        },
+    }
+
+
+def test_e_funnel_averages_each_parents_own_share_and_keeps_on_time_apart():
+    rows = [
+        _e_row("E1-nominal-1.00", 1, 10, 8, 7, 6, 10),
+        _e_row("E1-nominal-1.00", 2, 30, 0, 0, 0, 3),
+    ]
+    f = rp.e_funnel(rows)["E1-nominal-1.00"]
+    # (0.8 + 0) / 2, not 8 / 40
+    assert f["finished"] == pytest.approx(0.4) and f["delivered"] == pytest.approx(0.3)
+    assert f["on_time"] == pytest.approx(0.55)
+    svg = rp.e_funnel_figure(rp.e_funnel(rows), ["E1-nominal-1.00", "E1-tight-1.00"])
+    assert "100% battery, nominal cooling" in svg and "E1-nominal" not in svg
+    assert (
+        "class=legend" in svg and "not a stage" in svg and "staged for return by the cut end" in svg
+    )
+    # three legend swatches and three bars of the one arm with rows; no bars for the other
+    assert svg.count('class="bar s') == 6 and 'class="mark s4"' in svg
+    assert "tight cooling" not in svg
+
+
+def test_e_typical_parent_and_its_trajectories_are_read_without_the_others(tmp_path):
+    rows = [
+        {"arm": "E1-nominal-1.00", "seed": s, "split_share": v}
+        for s, v in ((5, 0.9), (3, 0.5), (4, 0.5), (9, 0.1))
+    ]
+    assert rp.e_typical_parent(rows) == 3  # lower median 0.5, lowest seed
+    p = tmp_path / "trajectories.jsonl"
+    p.write_text(
+        json.dumps({"arm": "a", "seed": 3, "ticks": []}, separators=(",", ":"))
+        + "\n"
+        + json.dumps({"arm": "a", "seed": 33, "ticks": []})
+        + "\n"
+        + json.dumps({"arm": "b", "seed": 3, "ticks": []})
+        + "\n"
+    )
+    assert [t["arm"] for t in rp.e_trajectories(p, 3)] == ["a", "b"]
+    assert rp.e_trajectories(tmp_path / "missing.jsonl", 3) == []
+
+
+def test_e_examples_and_diagnostics_use_readable_units():
+    a = {
+        "examples": {
+            "changes": {
+                "seed": 7,
+                "share_1.00": 0.5,
+                "share_1.25": 0.75,
+                "difference_points": 25.0,
+                "island_initial_usable_kwh_1.00": [1500.0, 500.0],
+                "island_reserve_time_cut_s": {"1.00": 30.0, "1.25": 0.0},
+            },
+            "does_not_change": None,
+        }
+    }
+    t = _text(rp.e_examples_table(a))
+    assert "more storage changes the outcome 7 0.500 0.750 +25.00 2.0 30 / 0" in t
+    assert "more storage does not none found" in t
+    diag = {
+        "reserve_time_island_cut_s": {"E1-tight-0.75": 600.0},
+        "thermal_throttle_s_island_run": {"E1-tight-0.75": 7200.0},
+        "thermal_trips": {"E1-tight-0.75": 0.0},
+        "min_reserve_margin_ppm_island": {"E1-tight-0.75": -25000.0},
+        "peak_temp_mk_island": {"E1-tight-0.75": 317539.8},
+    }
+    html, zero = rp.e_resource_table(diag)
+    t = _text(html)
+    assert "75% battery, tight cooling 10.0 2.0 -2.5 317.5" in t
+    assert "peak island temperature (K)" in t and "% of capacity" in t
+    # a column that is zero in every arm is dropped and named; one with no values at all is
+    # dropped without a claim about it
+    assert zero == ["thermal trips"] and "thermal trips" not in t and "payload sheds" not in t
+
+
+def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
+    runs = tmp_path / "program"
+    _, ev = tpr._e_runs(runs)
+    s = rp.EStudy("")
+    caps = [f.caption for f in s.tables(ev)]
+    assert [c.split(":")[0] for c in caps] == [
+        f"Table E{i}" for i in range(1, 6 + (len(caps) > 5))
+    ][: len(caps)]
+    assert caps[1].startswith("Table E2: exploratory. No verdict.")
+    assert "less of it is usable at larger factors" in caps[2]
+    figs = s.figures(ev)
+    nums = [f.caption.split(":")[0] for f in figs]
+    assert nums[:2] == ["Figure E1", "Figure E2"]
+    assert all(re.fullmatch(r"Figure E\d", n) for n in nums)
+
+
+# ---------------------------------------------------------------------------------- D
+
+
+def test_d_notes_matched_initial_weights_and_a_start_that_delivers_nothing():
+    base = {
+        "checkpoint": "init",
+        "decisions": 100,
+        "applied_mismatch": 3,
+        "worst5_mean": 0.0,
+        "p05": 0.0,
+    }
+    rows = [
+        {**base, "algo": "ddqn", "trainer_seed": 1, "mean_split_share": 0.5},
+        {**base, "algo": "ippo", "trainer_seed": 1, "mean_split_share": 0.5},
+        {**base, "algo": "ddqn", "trainer_seed": 2, "mean_split_share": 0.0},
+        {**base, "algo": "ippo", "trainer_seed": 2, "mean_split_share": 0.1},
+    ]
+    note = rp.d_init_note(rows)
+    assert "identical for trainer seed 1." in note and "same weights" in note
+    assert "trainer seed 2 delivers nothing" in note and "not learning" in note
+    assert rp._of(5, 8731) == "5 of 8,731" and rp._of(None, 3) == ""
+
+
+def test_d_runs_table_shows_every_measurement_and_the_restart_check():
+    rep = {
+        "runs": [
+            {
+                "algo": "ddqn",
+                "trainer_seed": 1,
+                "decisions": 1000009,
+                "overshoot": 9,
+                "episodes": 5,
+                "gradient_updates": 6,
+                "cpu_s": 321.6,
+                "peak_rss_mib": 2075.0,
+                "restarts": 0,
+                "train_applied_mismatch": 12,
+            },
+        ],
+        "restart_check": {
+            "equivalent": True,
+            "parents": "integration",
+            "trainer_seed": 7,
+            "methods": {"ddqn": {"metrics_equal": True, "parameters_equal": True, "waves": 3}},
+        },
+    }
+    t = _text(rp.d_runs_table(rep))
+    assert "1,000,009 9 5 6 322 2,075 0 12 of 1,000,009 passed" in t
+    note = rp.d_restart_note(rep)
+    assert note.startswith("restart check passed") and "3 training waves" in note
+    assert rp.d_restart_note({}) == "restart check was not run."
+
+
+# ---------------------------------------------------------------------------------- F
+
+
+def test_f_label_quality_reads_the_sealed_statistics_per_reported_split():
+    sealed = {
+        "statistics": {
+            "splits": {
+                "train": {"rows": 10},
+                "test": {
+                    "rows": 200,
+                    "parents": 50,
+                    "decisive_rows": 90,
+                    "fully_tied_rate": 0.5,
+                    "index_decided_rate": 0.04,
+                    "rule_out_rows": 30,
+                },
+            }
+        }
+    }
+    assert rp.f_label_quality(sealed) == [["test", "200", "50", "90", "50.0%", "4.0%", "15.0%"]]
+
+
+def _fork_row(split, stratum, shares, decisive=True, changed=True):
+    cands = [
+        {
+            "id": i,
+            "input_bytes": 0,
+            "share": s,
+            "receipt": [1] * 4,
+            "trouble": [0] * 4,
+            "violation": [0] * 4,
+        }
+        for i, s in enumerate(shares)
+    ]
+    return {
+        "stratum": stratum,
+        "fork": {
+            "candidates": cands,
+            "decisive": decisive,
+            "rule_action": 0,
+            "audit": {"split": split, "salt_changed_episode": changed},
+        },
+    }
+
+
+def test_f_salt_pairs_count_rows_whose_optimal_set_depends_on_the_salt_pair(tmp_path):
+    rows = [
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]]),  # salts 1-2 pick 0, 3-4 pick 1
+        _fork_row("test", "A2", [[1, 1, 1, 1], [0, 0, 0, 0]]),  # stable
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]], changed=False),  # deterministic
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]], decisive=False),
+        _fork_row("train", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]]),  # not a reported split
+        _fork_row("dev", "judgment", [[1, 1, 0, 0], [0, 0, 1, 1]]),
+    ]
+    p = tmp_path / "rows.jsonl"
+    _rows(p, rows)
+    assert rp.f_salt_pairs(p) == [
+        ["dev", "judgment", "1", "1", "100.0%"],
+        ["test", "A2", "2", "1", "50.0%"],
+    ]
+
+
+def test_f_a_locked_contender_without_a_logged_scoring_is_listed_as_not_scored(tmp_path):
+    lock = {"contenders": {"c_ranker": {"status": "locked"}, "q": {"status": "withdrawn"}}}
+    (tmp_path / "sealed").mkdir()
+    (notes,) = [rp.f_not_scored(tmp_path, lock)]
+    assert notes == [
+        (
+            "c_ranker is locked, not scored: no offline scoring of it is logged under this model lock "
+            "(sealed/unsealed.jsonl), so no score of it is shown."
+        )
+    ]
+    (tmp_path / "sealed" / "unsealed.jsonl").write_text(
+        json.dumps({"command": "score", "model": "c_ranker", "unsealed_utc": "T"}) + "\n"
+    )
+    assert rp.f_scored(tmp_path, "c_ranker") == "T" and rp.f_not_scored(tmp_path, lock) == []
+    sec = rp.Section(
+        "f",
+        "F",
+        "",
+        rp.Status("complete", {}, "ok"),
+        "eval",
+        None,
+        [],
+        [],
+        [],
+        "",
+        notes=["c_ranker is locked, not scored: x"],
+    )
+    assert "c_ranker is locked, not scored" in rp._not_run_section([sec], {})
+
+
+# ---------------------------------------------------------------------------------- A figures
+
+
+def test_a1_forest_puts_the_aggregate_first_and_fits_a_phone():
+    table = [
+        {"policy": "edf_pull", "condition": "A1 2m ample", "vs_local_pp": "+1.00 [+0.50, +1.50]"},
+        {"policy": "edf_pull", "condition": "A1 2m scarce", "vs_local_pp": "+9.00 [+8.00, +10.00]"},
+        {
+            "policy": "edf_pull",
+            "condition": "PRIMARY aggregate (9 ample, w=1/9)",
+            "vs_local_pp": "+3.00 [+2.00, +4.00]",
+        },
+        {"policy": "local_only", "condition": "A1 2m ample", "vs_local_pp": "n/a"},
+    ]
+    rows = rp.a_forest_data(table, "vs_local_pp")
+    assert [c for c, _ in rows] == ["Aggregate", "A1 2m"]
+    assert rows[0][1] == [("edf_pull", 3.0, 2.0, 4.0)]
+    svg = rp.a_forest_svg(rows, ["local_only", "static_split", "edf_pull"], "local_only")
+    assert (
+        'class="chart fit"' in svg and "edf_pull Aggregate: +3.00 [+2.00, +4.00] (Bonferroni" in svg
+    )
+    assert svg.count('<g class="ref">') == 3 and "edf_pull A1 2m:" in svg
+
+
+def test_a_uncut_comparison_is_a_table_from_the_analysis(a_eval_namespace, tmp_path):
+    runs = tmp_path / "program"
+    ev = _bind(runs, "a")
+    _a_analyse(ev, a_eval_namespace)
+    s = json.loads((ev / "analysis" / "summary.json").read_text())
+    u = s["uncut_ratio"]
+    assert set(u) == {p["name"] for p in s["policies"]}
+    assert all({"pairs", "omitted", "below_1", "p5", "median"} <= set(x) for x in u.values())
+    a = rp.AStudy("")
+    tables = a.tables(ev)
+    assert tables[-1].caption.startswith("Table A2: the uncut comparison of Figure A3")
+    figs = a.figures(ev)
+    assert not any("uncut comparison" in f.caption for f in figs)
+    assert sum(f.caption.startswith("Figure A1") for f in figs) == 2
+    assert 'class="chart fit"' in figs[0].html

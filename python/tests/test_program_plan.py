@@ -830,7 +830,7 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
     (runs / "timings-dev.json").write_text(json.dumps({"steps": [step, over]}))
     html, _ = rp.build_report(runs)
     assert "uncapped and sequential at full allocation" in html
-    assert "80.5 s CPU; peak 321 MiB; 1 restarts; 1 failures; done" in html
+    assert "80.5 s CPU; peak memory 321 MiB (one process); 1 restarts; 1 failures; done" in html
     assert "done; ran tier 32-parents, planned 1024-parents; sampled peak of 24 threads" in html
     assert "cap (min)" not in html
 

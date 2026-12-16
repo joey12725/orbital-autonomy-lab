@@ -491,77 +491,155 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def training_curves_svg(data: dict, caption: str, window: int = 25) -> str:
-    """Training share per wave against submitted decisions, one panel per method in protocol
-    order, one line per trainer seed (rolling mean over `window` waves)."""
-    w, h, pad = 300, 220, 46
-    width = pad + len(METHODS) * (w + pad)
-    height = h + 2 * pad + 60
+# Seed colours: the report's categorical slots 1-3 (CSS classes s1-s3 override these fallbacks in
+# light and dark mode); dashes are the secondary encoding, so a seed never relies on colour alone.
+SEED_COLOURS = ("#257de0", "#f47230", "#00b894")
+SEED_DASHES = ("", "7 4", "2 3")
+CURVE_WINDOW = 25
+CURVE_POINTS = 400
+
+
+def _rolling(ys: np.ndarray, window: int) -> np.ndarray:
+    c = np.cumsum(np.insert(ys, 0, 0.0))
+    idx = np.arange(1, len(ys) + 1)
+    k = np.minimum(idx, window)
+    return (c[idx] - c[idx - k]) / k
+
+
+def curve_caption(window: int = CURVE_WINDOW) -> str:
+    """What the training-curve panels show, true of the figure whatever the pilot's state."""
+    return (
+        f"Training split share (0 to 1; rolling mean over {window} waves of 16 training "
+        "episodes) against submitted decisions, one panel per method and one line per trainer "
+        "seed. These are training-time curves on training scenarios, not the held-out greedy "
+        "evaluation: they carry no interval and support no ranking."
+    )
+
+
+def training_curve_panels(
+    data: dict, window: int = CURVE_WINDOW, points: int = CURVE_POINTS
+) -> list[str]:
+    """One self-contained SVG panel per method in protocol order: training split share against
+    submitted decisions, one line per trainer seed, round ticks (0, 250k, ... 1M). Each panel is
+    readable on its own, so narrow pages can stack them."""
+    w, h = 340, 250
+    left, right, top, bottom = 46, 12, 30, 44
+    pw, ph = w - left - right, h - top - bottom
     xmax = max(
         [BUDGET] + [int(m["transitions"]) for r in data["runs"].values() for m in r["metrics"]]
     )
-    dashes = ["", "6 3", "2 3", "8 3 2 3"]
-    parts = [
-        (
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-            f'viewBox="0 0 {width} {height}" font-family="sans-serif" font-size="11">'
-        ),
-        f"<title>{_esc(caption)}</title>",
-    ]
-    for k, algo in enumerate(METHODS):
-        x0 = pad + k * (w + pad)
-        y0 = pad
-        parts.append(
-            f'<rect x="{x0}" y="{y0}" width="{w}" height="{h}" fill="none" stroke="#999"/>'
-        )
-        parts.append(
-            f'<text x="{x0}" y="{y0 - 8}" font-weight="bold">{_esc(METHOD_NAMES[algo])}</text>'
-        )
-        for v in (0.0, 0.5, 1.0):
-            y = y0 + h - v * h
-            parts.append(f'<text x="{x0 - 6}" y="{y + 4}" text-anchor="end">{v:.1f}</text>')
-        for v in (0, xmax // 2, xmax):
-            x = x0 + w * v / xmax
+    step = 250_000
+    xticks = list(range(0, xmax + 1, step))
+
+    def sx(v: float) -> float:
+        return left + pw * v / xmax
+
+    def sy(v: float) -> float:
+        return top + ph * (1 - min(1.0, max(0.0, v)))
+
+    def xlab(v: int) -> str:
+        return "0" if v == 0 else (f"{v / 1e6:g}M" if v % 1_000_000 == 0 else f"{v // 1000}k")
+
+    out = []
+    for algo in METHODS:
+        name = METHOD_NAMES[algo]
+        parts = [
+            (
+                f'<svg class="chart" viewBox="0 0 {w} {h}" role="img" '
+                f'aria-label="{_esc(name)}: training split share by submitted decisions" '
+                'xmlns="http://www.w3.org/2000/svg" font-family="sans-serif" font-size="13">'
+                f"<title>{_esc(name)}: training split share by submitted decisions</title>"
+            ),
+            (
+                f'<text class="cat" x="{left}" y="18" fill="#191919" font-weight="600">'
+                f"{_esc(name)}</text>"
+            ),
+            '<g class="grid">',
+        ]
+        for v in (0.0, 0.25, 0.5, 0.75, 1.0):
             parts.append(
-                f'<text x="{x}" y="{y0 + h + 14}" text-anchor="middle">{v / 1e6:g}M</text>'
+                f'<line x1="{left}" x2="{left + pw}" y1="{sy(v):.1f}" y2="{sy(v):.1f}" '
+                'stroke="#e7e7e7"/>'
             )
+        parts.append('</g><g class="axis">')
+        parts.append(
+            f'<line x1="{left}" x2="{left + pw}" y1="{top + ph}" y2="{top + ph}" stroke="#c2c2c2"/>'
+            f'<line x1="{left}" x2="{left}" y1="{top}" y2="{top + ph}" stroke="#c2c2c2"/></g>'
+        )
+        for v in (0.0, 0.25, 0.5, 0.75, 1.0):
+            parts.append(
+                f'<text x="{left - 6}" y="{sy(v) + 4:.1f}" text-anchor="end" fill="#666">'
+                f"{v:g}</text>"
+            )
+        for v in xticks:
+            parts.append(
+                f'<text x="{sx(v):.1f}" y="{top + ph + 17}" text-anchor="middle" fill="#666">'
+                f"{xlab(v)}</text>"
+            )
+        parts.append(
+            f'<text x="{left + pw / 2:.1f}" y="{h - 6}" text-anchor="middle" fill="#666">'
+            "submitted decisions</text>"
+        )
         for j, seed in enumerate(data["plan"]["trainer_seeds"]):
             ms = data["runs"][(algo, int(seed))]["metrics"]
             if not ms:
                 continue
             xs = np.array([m["transitions"] for m in ms], float)
-            ys = np.array([m["train_share"] for m in ms], float)
-            c = np.cumsum(np.insert(ys, 0, 0.0))
-            k_ = np.minimum(np.arange(1, len(ys) + 1), window)
-            roll = (c[1:] - c[np.arange(1, len(ys) + 1) - k_]) / k_
-            pts = " ".join(
-                f"{x0 + w * x / xmax:.1f},{y0 + h - h * min(1, max(0, y)):.1f}"
-                for x, y in zip(xs, roll)
-            )
-            dash = f' stroke-dasharray="{dashes[j % len(dashes)]}"' if dashes[j % 4] else ""
+            ys = _rolling(np.array([m["train_share"] for m in ms], float), window)
+            keep = np.unique(np.linspace(0, len(xs) - 1, min(points, len(xs))).round().astype(int))
+            pts = " ".join(f"{sx(xs[i]):.1f},{sy(ys[i]):.1f}" for i in keep)
+            dash = SEED_DASHES[j % len(SEED_DASHES)]
             parts.append(
-                f'<polyline points="{pts}" fill="none" stroke="#333" '
-                f'stroke-width="1.4"{dash}><title>trainer seed {seed}</title>'
-                "</polyline>"
+                f'<polyline class="line s{j % 3 + 1}" points="{pts}" fill="none" '
+                f'stroke="{SEED_COLOURS[j % 3]}" stroke-width="2"'
+                + (f' stroke-dasharray="{dash}"' if dash else "")
+                + f"><title>{_esc(name)}, trainer seed {seed}: final rolling mean "
+                f"{ys[-1]:.3f}</title></polyline>"
             )
-            parts.append(
-                f'<text x="{x0 + w - 4}" y="{y0 + 14 + 13 * j}" text-anchor="end">'
-                f"seed {seed}{' (' + dashes[j % 4] + ')' if dashes[j % 4] else ''}"
-                "</text>"
-            )
-    parts.append(
-        f'<text x="{pad}" y="{pad + h + 32}">Training split share (rolling mean of '
-        f"{window} waves of 16 episodes) against submitted decisions</text>"
+        parts.append("</svg>")
+        out.append("".join(parts))
+    return out
+
+
+def seed_legend_swatch(j: int) -> str:
+    """A short line in seed ``j``'s colour and dash, for HTML legends."""
+    dash = SEED_DASHES[j % len(SEED_DASHES)]
+    return (
+        '<svg class="swatch" viewBox="0 0 28 10" width="28" height="10" aria-hidden="true">'
+        f'<line class="line s{j % 3 + 1}" x1="1" x2="27" y1="5" y2="5" '
+        f'stroke="{SEED_COLOURS[j % 3]}" stroke-width="2"'
+        + (f' stroke-dasharray="{dash}"' if dash else "")
+        + "/></svg>"
     )
-    words, line, lines = caption.split(), "", []
-    for wd in words:
-        if len(line) + len(wd) > 150:
-            lines.append(line)
-            line = ""
-        line += ("" if not line else " ") + wd
-    lines.append(line)
-    for i, ln in enumerate(lines):
-        parts.append(f'<text x="{pad}" y="{pad + h + 50 + 13 * i}">{_esc(ln)}</text>')
+
+
+def training_curves_svg(data: dict, caption: str, window: int = CURVE_WINDOW) -> str:
+    """The panels of :func:`training_curve_panels` side by side in one standalone SVG, with a
+    legend of trainer seeds and ``caption`` as its title."""
+    panels = training_curve_panels(data, window)
+    pw, ph = 340, 250
+    width, height = pw * len(panels), ph + 40
+    seeds = data["plan"]["trainer_seeds"]
+    parts = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+            f'viewBox="0 0 {width} {height}" font-family="sans-serif" font-size="13">'
+        ),
+        f"<title>{_esc(caption)}</title><desc>{_esc(curve_caption(window))}</desc>",
+    ]
+    for j, seed in enumerate(seeds):
+        x = 46 + 150 * j
+        dash = SEED_DASHES[j % len(SEED_DASHES)]
+        parts.append(
+            f'<line x1="{x}" x2="{x + 28}" y1="14" y2="14" stroke="{SEED_COLOURS[j % 3]}" '
+            'stroke-width="2"' + (f' stroke-dasharray="{dash}"' if dash else "") + "/>"
+            f'<text x="{x + 34}" y="18" fill="#191919">trainer seed {seed}</text>'
+        )
+    for k, panel in enumerate(panels):
+        inner = panel.replace(
+            '<svg class="chart" ', f'<svg x="{k * pw}" y="40" width="{pw}" height="{ph}" ', 1
+        )
+        parts.append(inner)
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
 
