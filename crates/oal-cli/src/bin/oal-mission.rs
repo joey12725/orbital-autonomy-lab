@@ -902,11 +902,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     for name in ["trajectories.jsonl", "timing.jsonl"] {
         keep_finished(&o.out.join(name), &done)?;
     }
-    std::fs::write(
+    provenance::write_atomic(
         &run_json,
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+        &serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )?;
 
     // Heaviest arms first, parents in order within each arm.
     let mut order: Vec<Arm> = o.arms.clone();

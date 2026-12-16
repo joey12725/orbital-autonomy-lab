@@ -278,16 +278,28 @@ pub fn invocations(manifest: &Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Writes the whole file `path` through a temporary file beside it, flushed to disk, and a
+/// rename, so a kill leaves the old file or the new one, never one cut short or empty.
+pub fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Writes `manifest` with `this` appended to the earlier invocations already recorded there.
 pub fn write_manifest(path: &Path, mut manifest: Value, this: Value) -> Result<(), String> {
     let mut all = invocations(path);
     all.push(this);
     manifest["invocations"] = Value::Array(all);
-    std::fs::write(
+    write_atomic(
         path,
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())? + "\n",
+        &(serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())? + "\n"),
     )
-    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Merges `extra` into the last recorded invocation of `path`, for a runner that records its
@@ -309,11 +321,10 @@ pub fn finish_invocation(path: &Path, manifest: Option<Value>, extra: Value) -> 
     if let (Some(dst), Value::Object(src)) = (last.as_object_mut(), extra) {
         dst.extend(src);
     }
-    std::fs::write(
+    write_atomic(
         path,
-        serde_json::to_string_pretty(&m).map_err(|e| e.to_string())? + "\n",
+        &(serde_json::to_string_pretty(&m).map_err(|e| e.to_string())? + "\n"),
     )
-    .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]
