@@ -1399,6 +1399,47 @@ def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
     return s + " (criteria per arm in Table E4; every run listed in analysis.json)."
 
 
+# One letter per convergence criterion in the full matrix (Table E4b).
+E_CRITERION_CODE = {
+    "charge": "C",
+    "temperature": "T",
+    "pending_work": "P",
+    "backlog_growth": "B",
+    "bus_violation": "V",
+}
+
+
+def e_matrix_table(a: Mapping) -> str | None:
+    """The full convergence matrix: one row per parent, one column per E1 arm; each cell says
+    whether the arm converged at the incident, the criteria that failed at each judged cycle
+    (22 to 24) and the first cycle at which the arm was eligible, if any."""
+    cm = a.get("convergence_matrix") or {}
+    if not cm:
+        return None
+    arms = [x for x in sorted({arm for p in cm.values() for arm in p})]
+    rows = []
+    for seed in sorted(cm, key=int):
+        row = [str(seed)]
+        for arm in arms:
+            c = cm[seed].get(arm)
+            if not c:
+                row.append("missing")
+                continue
+            first = c.get("first_converged")
+            when = f"first eligible at cycle {first}" if first is not None else "never eligible"
+            if c.get("at_incident"):
+                row.append(f"yes; {when}")
+                continue
+            judged = [
+                f"{j.get('cycle')}: "
+                + (" ".join(E_CRITERION_CODE.get(k, k) for k in j.get("failed") or []) or "–")
+                for j in c.get("judged") or []
+            ]
+            row.append("no; " + "; ".join(judged + [when]))
+        rows.append(row)
+    return _table(["parent", *(e_arm_label(x) for x in arms)], rows)
+
+
 def e_service_text(a: Mapping) -> str:
     se = a.get("service_evidence") or {}
     if se.get("granted"):
@@ -1779,7 +1820,9 @@ class EStudy(_Base):
                 em.CONFIRMATORY,
                 "Table E2: exploratory. No verdict. "
                 + ("No arm reached a repeating state (Table E4). " if none else "")
-                + f"{label[0].upper()}{label[1:]}. {warning[0].upper()}{warning[1:]}. {se}",
+                + f"{label[0].upper()}{label[1:]}. The 95% intervals are descriptive paired-parent "
+                "bootstrap intervals over every assigned parent with both arms complete (the "
+                f"parents column). {warning[0].upper()}{warning[1:]}. {se}",
             ),
             (
                 "sensitivity",
@@ -1868,12 +1911,29 @@ class EStudy(_Base):
                     "when cycles "
                     "22 to 24 each stay within every tolerance of section 6. A criterion fails "
                     f"when, between consecutive cycles, {crit}. Counts are parents (a parent can "
-                    "fail several). The per-parent matrix is in analysis.json "
-                    "(convergence_matrix).",
+                    "fail several). The full per-parent matrix follows.",
                     "simulated",
                     st,
                 )
             )
+            matrix = e_matrix_table(a)
+            if matrix:
+                codes = ", ".join(
+                    f"{code} {E_CRITERIA[k][0]}" for k, code in E_CRITERION_CODE.items()
+                )
+                out.append(
+                    Fragment(
+                        "table",
+                        matrix,
+                        "Table E4b: the full convergence matrix, one row per parent and one "
+                        "column per E1 arm: whether the arm converged at the incident, the "
+                        "criteria that failed at each judged cycle 22, 23 and 24 "
+                        f"({codes}) and the first cycle at which it was eligible. "
+                        + em.ONE_HISTORY,
+                        "simulated",
+                        st,
+                    )
+                )
         diag = a.get("diagnostics") or {}
         html, zero = e_resource_table(diag)
         if html:
@@ -1910,6 +1970,22 @@ class EStudy(_Base):
                 )
             )
         return out
+
+    def opening(self, run_dir: Path) -> list[str]:
+        """What E opens with: with an all-false eligibility mask, that periodic operation was not
+        demonstrated in development and all three periodic comparisons were ineligible before
+        evaluation."""
+        a = self._analysis(run_dir)
+        from . import e_mission as em
+
+        return [em.PERIODIC_NOT_DEMONSTRATED] if a and em.mask_all_false(a) else []
+
+    def notes(self, run_dir: Path) -> list[str]:
+        """Beside the result: what the 24 scripted cycles are and what failing the
+        convergence rule does not show."""
+        from . import e_mission as em
+
+        return [em.ONE_HISTORY] if self._analysis(run_dir) else []
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         from . import e_mission as em
@@ -3791,6 +3867,8 @@ class Section:
     headline: str = ""
     # The protocol section number of the experiment.
     number: int = 0
+    # Sentences the section opens with, before its status line (E: the eligibility mask).
+    opening: list[str] = field(default_factory=list)
 
 
 def _gate_ok(
@@ -4049,6 +4127,10 @@ def collect(
             notes.extend(study.not_scored(run_dir))
         if letter == "c" and isinstance(study, CStudy) and split != "none":
             notes.extend(study.notes(run_dir))
+        opening: list[str] = []
+        if letter == "e" and isinstance(study, EStudy) and split != "none":
+            opening = study.opening(run_dir)
+            notes.extend(study.notes(run_dir))
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
         tables = study.tables(run_dir) if split != "none" else []
         figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []
@@ -4074,6 +4156,7 @@ def collect(
                 unregistered=unregistered or "" if split == "eval" else "",
                 headline=headline,
                 number=sec.number if sec else 0,
+                opening=opening,
             )
         )
     ctx = {
@@ -4273,8 +4356,8 @@ TERMS: tuple[tuple[str, str, str], ...] = (
         r"\bE1-(?:nominal|tight)-",
         "E1-nominal-1.25 (arm)",
         (
-            "an E arm: E1 periodic operation, cooling family (nominal or tight) and battery "
-            "storage factor (1.25 = 125% of base capacity)."
+            "an E arm: E1 after 24 scripted cycles, cooling family (nominal or tight) and "
+            "battery storage factor (1.25 = 125% of base capacity)."
         ),
     ),
     (
@@ -4655,6 +4738,8 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
     parts.append(
         f"<h2 id='h-{sec.letter}'>Experiment {sec.letter.upper()} — {escape(sec.title)}</h2>"
     )
+    for o in sec.opening:
+        parts.append(f"<p class=withdrawn><strong>{escape(o)}</strong></p>")
     parts.append(_status_line(sec))
     if sec.dev_status is not None and sec.dev_status.state != "not_run":
         parts.append(

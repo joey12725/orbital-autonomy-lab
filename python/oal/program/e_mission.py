@@ -96,6 +96,17 @@ TRANSIENT_WARNING = (
     "transient-state warning: the arms need not have reached a periodic state by cycle 24, so "
     "these differences describe a finite-duration run and may change with a longer warm-up"
 )
+PERIODIC_NOT_DEMONSTRATED = (
+    "Periodic operation was not demonstrated in development. All three periodic comparisons "
+    "were ineligible before evaluation."
+)
+ONE_HISTORY = (
+    "The convergence rule tests near-repetition at one phase across all nodes, so irregular "
+    "redistribution can fail it even with little aggregate drift. Failing it shows neither "
+    "instability nor stationarity, nor permanent non-convergence: a longer warm-up need not "
+    "fail. The 24 cycles are one carried history per arm: they supply no independent "
+    "replication and no average over incident phases."
+)
 EXPLORATORY_LABEL = (
     "exploratory: after exactly 24 warm-up cycles over every assigned parent, regardless of "
     "convergence; possibly non-stationary"
@@ -248,6 +259,16 @@ def provenance_problems(run: Mapping, rows: Sequence[Mapping]) -> list[str]:
     if outside:
         out.append(f"{len(outside)} rows lie outside the run's selection")
     return out
+
+
+def mask_all_false(analysis: Mapping) -> bool:
+    """True when the locked eligibility mask (or, without one, the development eligibility the
+    analysis read) makes all three periodic comparisons ineligible."""
+    mask = (analysis.get("eligibility_mask") or {}).get("mask")
+    if isinstance(mask, Mapping) and mask:
+        return not any(bool(v) for v in mask.values())
+    periodic = analysis.get("periodic") or {}
+    return bool(periodic) and not any(p.get("eligible") for p in periodic.values())
 
 
 def convergence_matrix(rows: Iterable[Mapping]) -> dict[int, dict[str, dict]]:
@@ -901,7 +922,12 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         f"<title>Experiment E: storage and thermal limits</title><style>{CSS}</style></head>"
         "<body><main>"
         "<header><h1>Experiment E: battery storage, thermal limits and mission service</h1>"
-        f"<p><span class='ev ev-simulated'>simulated</span> {escape(status)}. "
+        + (
+            f"<p><strong>{escape(PERIODIC_NOT_DEMONSTRATED)}</strong></p>"
+            if mask_all_false(analysis)
+            else ""
+        )
+        + f"<p><span class='ev ev-simulated'>simulated</span> {escape(status)}. "
         "Scripted periodic illumination; synthetic engineering assumptions.</p>"
         f"<p><strong>{escape(v['reason'])}</strong></p>"
         + (f"<ul>{claims}</ul>" if claims else "")
@@ -920,7 +946,8 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         + _estimate_table(analysis["sensitivity"], SENSITIVITY)
         + "</section><section><h2>Figures</h2>"
         + "".join(f"<figure>{svg}</figure>" for svg in figures.values() if svg)
-        + "</section><section><h2>Convergence</h2><div class=table-wrap><table><tr>"
+        + "</section><section><h2>Convergence</h2>"
+        + f"<p>{escape(ONE_HISTORY)}</p><div class=table-wrap><table><tr>"
         "<th>Arm</th><th class=num>Converged</th>"
         + "".join(f"<th class=num>{k}</th>" for k in CRITERIA)
         + f"</tr>{count_rows}</table></div>"
