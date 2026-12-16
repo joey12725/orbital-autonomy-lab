@@ -345,12 +345,30 @@ def test_the_deviation_log_shows_archived_hashes_and_every_entry(tmp_path):
     assert [int(e[0]) for e in entries] == list(range(1, len(entries) + 1))
     assert len(entries) >= 104
     page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_record_sha256": None}))
-    assert page.count("not archived with this freeze") == len(rp.DECISION_RECORDS)
+    assert page.count("not archived with this freeze") == len(rp.BOUND_RECORDS) == 4
+    assert "binds no digest of the registration and its decision records" in page
     assert f"All {len(entries)} deviation entries" in page
     assert "archived with the freeze;" not in page
-    rec = {r: fz._sha(fz.REPO / r) for r in rp.DECISION_RECORDS}
-    page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_records_sha256": rec}))
-    assert page.count("matches the file at the report's commit") == len(rp.DECISION_RECORDS)
+    rec = fz.decision_records(fz.REPO)
+    bound = {
+        "decision_records_sha256": rec,
+        "decision_record_sha256": fz.decision_record_digest(rec),
+    }
+    page = _text(rp._deviation_section(rp.DeviationLog("P"), bound))
+    assert page.count("matches the file at the report's commit") == len(rp.BOUND_RECORDS)
+    assert "docs/preregistration.md" in page and rec["docs/preregistration.md"] in page
+    assert (
+        "binds the registration and its 3 decision records by one digest inside its "
+        f"fingerprint: decision_record_sha256 {bound['decision_record_sha256']}"
+    ) in page
+    # A digest that does not cover the archived hashes is never read as a binding.
+    forged = {**bound, "decision_record_sha256": "f" * 64}
+    page = _text(rp._deviation_section(rp.DeviationLog("P"), forged))
+    assert "does not match the file hashes it archived: it is not read as a binding" in page
+    # An edited record is shown as differing.
+    changed = {**rec, "docs/amendments.md": "0" * 64}
+    page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_records_sha256": changed}))
+    assert "but the file at the report's commit differs" in page
     assert rp._entry_experiments("§§4,7") == "C, F" and rp._entry_experiments("§§1–3") == "A, B"
 
 
@@ -359,7 +377,11 @@ def test_the_freeze_record_archives_the_decision_records():
 
     assert fz.DECISION_RECORDS == rp.DECISION_RECORDS
     rec = fz.build_record("dev", allow_dirty=True)
-    assert set(rec["decision_records_sha256"]) == set(fz.DECISION_RECORDS)
+    assert set(rec["decision_records_sha256"]) == set(fz.BOUND_RECORDS)
+    assert rec["decision_record_sha256"] == fz.decision_record_digest(
+        rec["decision_records_sha256"]
+    )
+    assert rec["decision_record_sha256"] is not None
 
 
 # ------------------------------------------------------------------- engineering measurements

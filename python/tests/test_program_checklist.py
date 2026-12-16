@@ -314,3 +314,41 @@ def test_every_frozen_pin_is_compared_with_this_trees_build_without_a_freeze(tmp
     items = {i.id: i for i in cl.evaluate(ctx, ["a", "age", "e"])}
     assert any("rows written" in c.what for c in items["a"].checks)
     assert any("oal-judgment" in c.what for c in items["age"].checks)
+
+
+def test_the_decision_record_item_checks_the_hashes_the_freeze_binds(tmp_path):
+    from oal.program import freeze as fz
+
+    ctx = _ctx(tmp_path)
+    for rel in fz.BOUND_RECORDS:
+        p = ctx.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rel + "\n")
+    ctx.runs.mkdir(parents=True)
+    path = ctx.runs / "freeze.json"
+    check = cl.decision_records_bound
+    assert check(ctx).status == cl.MISSING  # no freeze yet
+    held = fz.decision_records(ctx.root)
+    good = {**FREEZE, "decision_records_sha256": held}
+    good["decision_record_sha256"] = fz.decision_record_digest(held)
+    path.write_text(json.dumps({**good, "git_revision": "b" * 40}))
+    assert check(ctx).status == cl.MISSING  # another commit's freeze binds nothing here
+    # The freeze as written today: no digest at all.
+    path.write_text(json.dumps({**good, "decision_record_sha256": None}))
+    c = check(ctx)
+    assert c.status == cl.FAIL and "decision_record_sha256 is null" in c.detail
+    path.write_text(json.dumps({**good, "decision_record_sha256": "f" * 64}))
+    assert "does not cover" in check(ctx).detail
+    partial = {k: v for k, v in held.items() if k != fz.REGISTRATION}
+    path.write_text(
+        json.dumps({**good, "decision_records_sha256": partial, "decision_record_sha256": None})
+    )
+    assert f"not bound: {fz.REGISTRATION}" in check(ctx).detail
+    path.write_text(json.dumps(good))
+    c = check(ctx)
+    assert c.status == cl.PASS and c.source == f"recorded: {path}"
+    (ctx.root / "docs/amendments-before-freeze.md").write_text("an entry after the freeze\n")
+    c = check(ctx)
+    assert c.status == cl.FAIL and "differs from the bound hash" in c.detail
+    hist = next(i for i in cl.evaluate(ctx, ["history"]) if i.id == "history")
+    assert check(ctx).what in [x.what for x in hist.checks] and hist.status == cl.FAIL

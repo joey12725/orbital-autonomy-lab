@@ -5150,6 +5150,8 @@ def _thread_exceptions(plan: Mapping, steps: Sequence[Mapping] = ()) -> str:
 # The decision records the protocol's section 12 points to, in order (entries 1-57, 58-75 and
 # 76-104), archived with the freeze by oal.program.freeze.
 DECISION_RECORDS = _freeze_mod.DECISION_RECORDS
+# The registration and those records, which the freeze binds by SHA-256.
+BOUND_RECORDS = _freeze_mod.BOUND_RECORDS
 # Section numbers of the deviation entries, mapped to the experiment each one bears on.
 _SECTION_EXPERIMENT = {"2": "A", "3": "B", "4": "C", "5": "D", "6": "E", "7": "F"}
 
@@ -5180,11 +5182,38 @@ def _entry_experiments(section: str) -> str:
 
 
 def decision_record_hashes(freeze: Mapping | None) -> dict[str, str | None]:
-    """The SHA-256 the freeze archived for each decision record, None when it archived none."""
+    """The SHA-256 the freeze archived for the registration and each decision record (None
+    when it archived none), then any extra record it bound (``OAL_DECISION_RECORD:<name>``)."""
     fz = freeze or {}
     rec = fz.get("decision_records_sha256") or {}
     files = fz.get("frozen_files") or {}
-    return {rel: rec.get(rel) or files.get(rel) for rel in DECISION_RECORDS}
+    out = {rel: rec.get(rel) or files.get(rel) for rel in BOUND_RECORDS}
+    out[_freeze_mod.REGISTRATION] = out[_freeze_mod.REGISTRATION] or fz.get("protocol_sha256")
+    out.update({k: v for k, v in rec.items() if k not in out})
+    return out
+
+
+def decision_record_binding(freeze: Mapping | None) -> str:
+    """What the freeze's one digest over its registration and decision records says."""
+    fz = freeze or {}
+    bound = fz.get("decision_record_sha256")
+    rec = fz.get("decision_records_sha256") or {}
+    if not bound:
+        return (
+            "This freeze binds no digest of the registration and its decision records "
+            "(decision_record_sha256 is null): no text is shown as bound beyond the file "
+            "hashes above."
+        )
+    if bound != _freeze_mod.decision_record_digest(rec):
+        return (
+            f"This freeze's digest of the registration and its decision records ({bound}) "
+            "does not match the file hashes it archived: it is not read as a binding."
+        )
+    return (
+        f"This freeze binds the registration and its {len(rec) - 1} decision records by one "
+        f"digest inside its fingerprint: decision_record_sha256 {bound}, over the file hashes "
+        "above."
+    )
 
 
 def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
@@ -5205,20 +5234,22 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
         parts.append(f"<p>{inline_md(p)}</p>")
     hashes = decision_record_hashes(freeze)
     rows = []
-    for rel in DECISION_RECORDS:
+    for rel, archived in hashes.items():
         path = REPO / rel
-        here = sha256_file(path) if path.exists() else None
-        archived = hashes.get(rel)
+        here = sha256_file(path) if rel in BOUND_RECORDS and path.exists() else None
         if archived is None:
             state = "not archived with this freeze"
+        elif rel not in BOUND_RECORDS:
+            state = "archived with this freeze; not a file of this repository, not compared"
         elif archived == here:
             state = "archived with this freeze; matches the file at the report's commit"
         else:
             state = "archived with this freeze, but the file at the report's commit differs"
         rows.append([rel, archived or "none", state])
     parts.append(
-        "<h3>Decision records and the freeze</h3>"
+        "<h3>Registration, decision records and the freeze</h3>"
         + _table(("decision record", "SHA-256 in the freeze", "state"), rows)
+        + f"<p>{escape(decision_record_binding(freeze))}</p>"
     )
     entries = deviation_entries()
     if entries:

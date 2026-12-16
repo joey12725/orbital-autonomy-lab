@@ -356,6 +356,39 @@ def files_exist(ctx: Context, what: str, *rels: str) -> Check:
     return Check(what, PASS, "present", src)
 
 
+def decision_records_bound(ctx: Context) -> Check:
+    """The evaluation freeze of this commit binds the registration and its three decision
+    records by SHA-256, its one digest covers those hashes, and each equals the file now."""
+    from oal.program.freeze import BOUND_RECORDS, decision_record_digest, decision_records
+
+    path = ctx.runs / "freeze.json"
+    what = "registration and decision records bound by the evaluation freeze (SHA-256)"
+    rec = _eval_freeze(ctx)
+    if rec is None:
+        return Check(
+            what, MISSING, "no evaluation freeze record of this commit", f"recorded: {path}"
+        )
+    held = rec.get("decision_records_sha256") or {}
+    bound = rec.get("decision_record_sha256")
+    here = decision_records(ctx.root)
+    problems = []
+    if not bound:
+        problems.append("the freeze binds no digest (decision_record_sha256 is null)")
+    elif bound != decision_record_digest(held):
+        problems.append("the freeze's digest does not cover the file hashes it holds")
+    unbound = [r for r in BOUND_RECORDS if not held.get(r)]
+    if unbound:
+        problems.append(f"not bound: {', '.join(unbound)}")
+    changed = [r for r in BOUND_RECORDS if held.get(r) and held[r] != here.get(r)]
+    if changed:
+        problems.append(f"differs from the bound hash: {', '.join(changed)}")
+    if problems:
+        return Check(what, FAIL, "; ".join(problems), f"recorded: {path}")
+    return Check(
+        what, PASS, f"{len(BOUND_RECORDS)} files, digest {str(bound)[:12]}", f"recorded: {path}"
+    )
+
+
 def tests(ctx: Context, what: str, *nodes: str) -> Check:
     """Run named pytest tests now (observed); ``--no-tests`` leaves them missing."""
     if not ctx.run_tests:
@@ -420,6 +453,7 @@ ITEMS: tuple[Spec, ...] = (
                 "docs/amendments-experiment-f.md",
                 "docs/amendments-before-freeze.md",
             ),
+            decision_records_bound(c),
             attested(
                 c,
                 "history",

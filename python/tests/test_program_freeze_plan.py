@@ -29,6 +29,9 @@ def _repo(tmp_path: Path) -> Path:
         "experiments/program/a_policies.toml",
         "experiments/program/frozen/rstar.json",
         "docs/preregistration.md",
+        "docs/amendments.md",
+        "docs/amendments-experiment-f.md",
+        "docs/amendments-before-freeze.md",
         "python/oal/program/x.py",
     ):
         p = root / rel
@@ -104,6 +107,38 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     with pytest.raises(fz.FreezeError, match=r"bound to it \(a/eval\): that freeze is final"):
         fz.write_freeze(runs, fz.build_record("eval", root=root))
     assert json.loads((runs / "freeze.json").read_text())["fingerprint"] == rec["fingerprint"]
+
+
+def test_the_freeze_binds_the_registration_and_its_decision_records(tmp_path, native):
+    root = _repo(tmp_path)
+    rec = fz.build_record("eval", root=root)
+    assert set(rec["decision_records_sha256"]) == set(fz.BOUND_RECORDS)
+    assert len(fz.BOUND_RECORDS) == 4 and fz.REGISTRATION in fz.BOUND_RECORDS
+    for rel in fz.BOUND_RECORDS:
+        assert rec["decision_records_sha256"][rel] == fz._sha(root / rel), rel
+    assert rec["decision_record_sha256"] == fz.digest(rec["decision_records_sha256"])
+    # An extra record (OAL_DECISION_RECORD) joins the digest under its own key.
+    extra = tmp_path / "ruling.md"
+    extra.write_text("ruling\n")
+    more = fz.build_record("eval", root=root, decision_record=extra)
+    assert more["decision_records_sha256"]["OAL_DECISION_RECORD:ruling.md"] == fz._sha(extra)
+    assert more["decision_record_sha256"] != rec["decision_record_sha256"]
+    # An amendment edited after the freeze changes the fingerprint: the run is not resumed.
+    runs = tmp_path / "runs"
+    fz.write_freeze(runs, rec)
+    (root / "docs/amendments-before-freeze.md").write_text("an entry added after the freeze\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "entry")
+    with pytest.raises(fz.FreezeError, match="never resumed against a different build"):
+        fz.write_freeze(runs, fz.build_record("eval", root=root))
+    # The evaluation freeze refuses to bind a registration without all its decision records;
+    # a development record says it bound none.
+    _git(root, "rm", "-q", "docs/amendments-experiment-f.md")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "rm")
+    with pytest.raises(fz.FreezeError, match="absent: docs/amendments-experiment-f.md"):
+        fz.build_record("eval", root=root)
+    dev = fz.build_record("dev", root=root)
+    assert dev["decision_record_sha256"] is None
+    assert dev["decision_records_sha256"]["docs/amendments-experiment-f.md"] is None
 
 
 def test_freeze_refuses_a_native_schema_that_differs_from_the_layout(tmp_path, monkeypatch):

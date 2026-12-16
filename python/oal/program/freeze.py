@@ -5,7 +5,8 @@
 Writes ``<runs>/freeze.json`` (``freeze-dev.json`` for a development run) before any scored
 row. It records the git revision, the lock-file hashes, the native module and binary hashes,
 the observation schema digest, the seed registry hash, the frozen policy files, the protocol
-hash, the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel pinned in
+hash, the registration and its decision records (the SHA-256 of each and one digest over them;
+an evaluation freeze refuses to be written without all four), the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel pinned in
 ``rust-toolchain.toml``) and the machine. The evaluation freeze refuses a dirty work tree
 (``OAL_ALLOW_DIRTY=1`` overrides and the record then says ``frozen: false``).
 
@@ -65,6 +66,15 @@ DECISION_RECORDS = (
     "docs/amendments-experiment-f.md",
     "docs/amendments-before-freeze.md",
 )
+# The registration itself, bound with its decision records: the freeze holds the SHA-256 of
+# each of these four files (`decision_records_sha256`) and one digest over them
+# (`decision_record_sha256`), both inside the fingerprint, so a resume or a runner's binding
+# refuses a run whose registration or decision records changed after the freeze. An
+# evaluation freeze refuses to be written without all four.
+REGISTRATION = "docs/preregistration.md"
+BOUND_RECORDS = (REGISTRATION, *DECISION_RECORDS)
+# The key under which `--decision-record` (OAL_DECISION_RECORD) adds one more file.
+EXTRA_RECORD = "OAL_DECISION_RECORD"
 # The build identity of every runner, A to F: the SHA-256 of the bytes of each of these
 # binaries, all built by `cargo build --release -p oal-cli --bins` into one directory, with the
 # path remapping of `program_cargo_env` (experiments/program/common.sh, also used by check.sh),
@@ -354,6 +364,24 @@ def stale_pins(root: Path, runs: Path, binaries: Mapping[str, str], head: str | 
     return out
 
 
+def decision_records(root: Path = REPO, extra: Path | None = None) -> dict[str, str | None]:
+    """The SHA-256 of the registration and each decision record (None for an absent file),
+    plus ``extra`` (``--decision-record``) under ``OAL_DECISION_RECORD:<name>``."""
+    rec: dict[str, str | None] = {
+        rel: _sha(root / rel) if (root / rel).is_file() else None for rel in BOUND_RECORDS
+    }
+    if extra is not None:
+        rec[f"{EXTRA_RECORD}:{extra.name}"] = _sha(extra)
+    return rec
+
+
+def decision_record_digest(records: Mapping[str, str | None]) -> str | None:
+    """One digest over :func:`decision_records`; None while any of them is absent."""
+    if not records or any(v is None for v in records.values()):
+        return None
+    return digest({k: str(v) for k, v in records.items()})
+
+
 def build_record(
     mode: str,
     *,
@@ -411,6 +439,13 @@ def build_record(
                 "the evaluation freeze refuses frozen pins that do not name this build:\n  "
                 + "\n  ".join(stale)
             )
+    records = decision_records(root, decision_record)
+    absent_records = [rel for rel, h in records.items() if h is None]
+    if mode == "eval" and absent_records:
+        raise FreezeError(
+            "the evaluation freeze binds the registration and its decision records by SHA-256; "
+            f"absent: {', '.join(absent_records)}"
+        )
     inputs = {
         "git_revision": git(root, "rev-parse", "HEAD"),
         "rust_toolchain": toolchain,
@@ -426,12 +461,11 @@ def build_record(
         "frozen_files_digest": digest(frozen),
         "protocol_sha256": _sha(root / "docs/preregistration.md"),
         "analysis_code_digest": analysis_code_digest(root),
-        "decision_record_sha256": _sha(decision_record) if decision_record else None,
-        # The registration's decision records (rulings, amendments, deviation entries 1-104),
-        # archived with every freeze so the report can show which text bound the run.
-        "decision_records_sha256": {
-            rel: _sha(root / rel) for rel in DECISION_RECORDS if (root / rel).exists()
-        },
+        # The registration and its decision records (rulings, amendments, deviation entries),
+        # bound by every freeze so the report and the checklist can show which text bound the
+        # run: one SHA-256 per file and one digest over them (BOUND_RECORDS).
+        "decision_record_sha256": decision_record_digest(records),
+        "decision_records_sha256": records,
     }
     fingerprint = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
     return {

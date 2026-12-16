@@ -724,8 +724,16 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    `oal`, `frozen/rstar_age.json` this `oal-judgment`, and E's mask this `oal-mission` on this
    commit; a stale pin is refused (exit 2) with its refreeze command. `OAL_ALLOW_DIRTY=1` overrides the clean-tree refusal; the record
    (and the run's binding) then says `frozen: false`, also when only a resume was dirty, and the
-   report gives no confirmatory verdict from it. `OAL_DECISION_RECORD` adds the decision
-   record's hash.
+   report gives no confirmatory verdict from it. The record binds the registration
+   (`docs/preregistration.md`) and its three decision records (`docs/amendments.md`,
+   `docs/amendments-experiment-f.md`, `docs/amendments-before-freeze.md`) by SHA-256:
+   `decision_records_sha256` holds each file's hash and `decision_record_sha256` one digest
+   over them, both inside the fingerprint, so a record edited after the freeze stops every
+   resume and binding. The evaluation freeze refuses to be written while any of the four is
+   absent. `OAL_DECISION_RECORD` adds one more file to both. The report's deviation section
+   cites every bound hash and the digest and compares each with the file at the report's
+   commit; the checklist's `history` item fails unless the evaluation freeze of this commit
+   binds all four and each still matches.
 2. The entry gates (`python -m oal.program.gates`, G0-G6 of section 1.2: the conformance tests
    and Python tests that demonstrate each) write `gates.json` (`oal.program.gates/2`). Always
    for `eval`; `--gates` for `dev`. They run with this tree's private native module, whose
