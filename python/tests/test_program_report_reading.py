@@ -215,3 +215,111 @@ def test_c_publishes_every_condition_of_its_exclusion_rule_and_its_diagnostics(t
     assert "<td>valid no-messages ablation (advertisement-invariant)</td><td>not met</td>" in html
     assert "<td>complete held-out matrix</td><td>not recorded</td>" in html
     assert any("Unmet conditions: no_msgs_valid" in f.caption for f in frags)
+
+
+# ------------------------------------------------------------------ figures, tables, reading
+
+
+def test_one_numbering_scheme_the_protocols_with_withheld_numbers_skipped():
+    def frag(kind: str, cap: str) -> rp.Fragment:
+        return rp.Fragment(
+            kind, "<svg></svg>" if kind == "figure" else "<table></table>", cap, "simulated"
+        )
+
+    figs = [
+        frag("figure", "Figure A1: paired differences against local-only."),
+        frag("figure", "Figure A1: paired differences against static placement."),
+        frag("figure", "Figure A3: distribution."),
+        frag("figure", "An extra figure."),
+    ]
+    got = rp.number_fragments("a", "figure", figs, "Figure A2 is withheld.")
+    assert [n for n, _ in got] == ["Figure A1a", "Figure A1b", "Figure A3", "Figure A4"]
+    assert got[0][1] == "Paired differences against local-only."
+    tabs = [frag("table", "Longest demonstrated gap."), frag("table", "Capacity.")]
+    got = rp.number_fragments("b", "table", tabs, "Table B1 with every cell is in a file.")
+    assert [n for n, _ in got] == ["Table B2", "Table B3"]
+
+
+def test_the_report_uses_no_second_numbering_scheme(tmp_path):
+    from test_program_report import _b_fixture
+
+    _b_fixture(tmp_path, "dev", range(200000, 200003))
+    html, _ = rp.build_report(tmp_path)
+    assert not re.search(r"\b(?:Table|Figure) [A-F]\.\d", html)
+    assert "Table B2." in html and "Figure B1." in html
+    assert "Figure B1. Figure B1" not in _text(html)
+
+
+def test_a_column_empty_in_every_row_is_dropped():
+    html = rp._table(
+        ("contrast", "estimate", "98.33%", "95%"), [["x", "+1.00", "", "[0, 2]"]], {1, 2, 3}
+    )
+    assert "98.33%" not in html and "95%" in html
+    assert html.count("class=num") == 4  # the numeric columns keep their alignment
+    html = rp._table(("a", "b"), [["", ""]])
+    assert "<th scope=col>a</th>" in html and "<th scope=col>b</th>" not in html
+
+
+def test_every_a_figure_has_a_legend_of_the_policies_it_draws(tmp_path):
+    from oal.report.svg import legend_swatch
+
+    d = tmp_path / "a" / "eval" / "analysis"
+    d.mkdir(parents=True)
+    pols = [{"name": n} for n in ("local_only", "static_split", "greedy_pull", "edf_pull")]
+    (d / "summary.json").write_text(json.dumps({"policies": pols}))
+    svg = (
+        '<svg class="chart"><title>Figure A1: x</title><desc>Intervals are 95%.</desc>'
+        '<g class="mark s3"><title>greedy_pull A1 2m: +1</title></g>'
+        '<g class="mark s4"><title>edf_pull A1 2m: +2</title></g></svg>'
+    )
+    (d / "fig_a1_vs_local.svg").write_text(svg)
+    (f,) = rp.AStudy("").figures(d.parent)
+    legend = f.html.split("</ul>")[0]
+    assert legend_swatch(2) in legend and "greedy_pull" in legend and "edf_pull" in legend
+    assert "local_only" not in legend  # only the series drawn
+    assert rp._with_desc(f).caption.endswith("Intervals are 95%.")
+
+
+def _section(claims, tables=(), figures=()) -> rp.Section:
+    st = rp.Status("complete", {}, "fixture")
+    return rp.Section(
+        "b",
+        "t",
+        "Which policy?",
+        st,
+        "eval",
+        None,
+        list(claims),
+        list(tables),
+        list(figures),
+        "Limits.",
+    )
+
+
+def test_a_section_answers_first_defines_its_names_and_states_a_shared_rule_once():
+    claims = [
+        rp.Claim(
+            f"Ranges: query_deadline, w{i}",
+            "THE RULE",
+            "no demonstrated range",
+            "simulated",
+            "complete",
+            "why",
+        )
+        for i in range(5)
+    ]
+    table = rp.Fragment("table", "<table><tr><td>x</td></tr></table>", "A table.", "simulated")
+    html = rp.render_section(_section(claims, [table]), 2)
+    assert html.count("THE RULE") == 1 and html.count("no demonstrated range") == 5
+    order = [
+        html.index(k)
+        for k in (
+            "Question",
+            "Names used",
+            "decision rule and result",
+            "What it cannot establish",
+            "Table B1.",
+        )
+    ]
+    assert order == sorted(order)
+    assert "<dt>query_deadline</dt>" in html and "<dt>ranker_full</dt>" not in html

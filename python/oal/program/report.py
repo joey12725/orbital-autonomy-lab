@@ -39,8 +39,8 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from html import escape
+from dataclasses import dataclass, field, replace
+from html import escape, unescape
 from pathlib import Path
 
 from ..report.html import CSS
@@ -397,6 +397,18 @@ def _svg_fragment(path: Path, caption: str, evidence: str, state: str) -> Fragme
 
 
 def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) -> str:
+    """An HTML table. A column that is empty in every row is dropped (its header alone says
+    nothing); the first column always stays."""
+    rows = [list(r) for r in rows]
+    keep = [
+        i
+        for i in range(len(header))
+        if i == 0 or not rows or any(i < len(r) and str(r[i]).strip() for r in rows)
+    ]
+    if len(keep) < len(header):
+        numeric = {keep.index(i) for i in numeric if i in keep}
+        header = [header[i] for i in keep]
+        rows = [[r[i] if i < len(r) else "" for i in keep] for r in rows]
     th = "".join(
         f"<th scope=col{' class=num' if i in numeric else ''}>{escape(str(h))}</th>"
         for i, h in enumerate(header)
@@ -529,8 +541,21 @@ class AStudy(_Base):
         ):
             f = _svg_fragment(d / name, cap, "simulated", st)
             if f:
-                out.append(f)
+                out.append(replace(f, html=self._legend(run_dir, f.html) + f.html))
         return out
+
+    def _legend(self, run_dir: Path, svg: str) -> str:
+        """An HTML legend of the policies an A figure draws (marker and colour of its series,
+        as a_rules assigns them by policy order), so identity never rests on a tooltip."""
+        from ..report.svg import legend_swatch
+
+        names = [p.get("name", "") for p in (self._summary(run_dir) or {}).get("policies") or []]
+        items = [
+            f"<li>{legend_swatch(i)}<span>{escape(n)}</span></li>"
+            for i, n in enumerate(names)
+            if n and f"<title>{escape(n)} " in svg
+        ]
+        return f"<ul class=legend>{''.join(items)}</ul>" if items else ""
 
     def figure_a2_note(self, run_dir: Path) -> str:
         s = self._summary(run_dir) or {}
@@ -911,22 +936,36 @@ class EStudy(_Base):
         cm = a.get("convergence_matrix") or {}
         arms = sorted({arm for p in cm.values() for arm in p})
         if cm:
-            rows = [
-                [seed]
-                + [
-                    "converged"
-                    if cm[seed].get(arm, {}).get("at_incident")
-                    else (", ".join(cm[seed].get(arm, {}).get("failing") or []) or "missing")
-                    for arm in arms
-                ]
-                for seed in sorted(cm, key=int)
-            ]
+            # One row per arm (the per-parent matrix is in analysis.json): how many parents
+            # converged at the incident, and how often each criterion failed.
+            rows = []
+            for arm in arms:
+                cells = [cm[seed].get(arm) or {} for seed in cm]
+                ok = sum(1 for c in cells if c.get("at_incident"))
+                fails: dict[str, int] = {}
+                missing = 0
+                for c in cells:
+                    if c.get("at_incident"):
+                        continue
+                    if not c:
+                        missing += 1
+                    for k in c.get("failing") or []:
+                        fails[k] = fails.get(k, 0) + 1
+                why = ", ".join(f"{k} {n}" for k, n in sorted(fails.items()))
+                if missing:
+                    why += (", " if why else "") + f"missing {missing}"
+                rows.append([arm, f"{ok} of {len(cells)}", why or "none"])
             out.append(
                 Fragment(
                     "table",
-                    _table(["parent", *arms], rows),
+                    _table(
+                        ["arm", "parents converged at the incident", "failing criterion (parents)"],
+                        rows,
+                    ),
                     "Convergence of every E1 arm at the incident (cycles 22-24 within "
-                    "tolerance); failing criteria otherwise.",
+                    "tolerance), per arm: parents converged, and how many parents failed each "
+                    "criterion (a parent can fail several). The per-parent matrix is in "
+                    "analysis.json (convergence_matrix).",
                     "simulated",
                     st,
                 )
@@ -2133,7 +2172,7 @@ def collect(
                     notes.append(note)
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
         tables = study.tables(run_dir) if split != "none" else []
-        figures = study.figures(run_dir) if split != "none" else []
+        figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []
         for f in (*tables, *figures):
             _check_fragment(f)
         sec = secs.get(letter)
@@ -2161,6 +2200,16 @@ def collect(
         "studies": {letter: (studies or {}).get(letter) for letter in LETTERS},
     }
     return out, ctx
+
+
+def _with_desc(f: Fragment) -> Fragment:
+    """A figure's own description (what its marks and intervals are, the SVG ``<desc>``) is
+    part of its caption, where print and every reader see it, not only a tooltip."""
+    m = re.search(r"<desc>(.*?)</desc>", f.html, flags=re.DOTALL)
+    desc = unescape(m.group(1)).strip() if m else ""
+    if not desc or desc in f.caption:
+        return f
+    return replace(f, caption=f"{f.caption.rstrip()} {desc}")
 
 
 _FORBIDDEN = re.compile(
@@ -2215,7 +2264,234 @@ def _status_line(sec: Section) -> str:
     )
 
 
-def render_section(sec: Section, number: int) -> str:
+# Names a section uses, each defined once near its first use (the section's "Names used"
+# list). A name is listed only when the section's text uses it.
+TERMS: tuple[tuple[str, str, str], ...] = (
+    (r"\blocal_only\b", "local_only", "control rule: never moves a job; runs it where it is held."),
+    (
+        r"\bstatic_split\b",
+        "static_split",
+        (
+            "control rule: a fixed assignment by job alias over the peers provisioned before the "
+            "cut; never reads advertisements."
+        ),
+    ),
+    (
+        r"\bgreedy_pull\b",
+        "greedy_pull",
+        (
+            "runs the job here when a worker is idle, else hands it to the neighbour advertising a "
+            "free slot with the earliest estimated staging time."
+        ),
+    ),
+    (
+        r"\bedf_pull\b",
+        "edf_pull",
+        (
+            "earliest deadline first with neighbour pulls: runs here when a worker is idle, else "
+            "gives the job to the linked neighbour advertising the most free slots."
+        ),
+    ),
+    (
+        r"\bearliest_delivery\b",
+        "earliest_delivery",
+        (
+            "runs or offers the job where its predicted ground receipt is earliest, discounting "
+            "stale advertisements by age."
+        ),
+    ),
+    (
+        r"\bresource_aware\b",
+        "resource_aware",
+        (
+            "earliest_delivery with penalties near the node's own battery reserve and hot limit; "
+            "(E4,T4) names the tuned battery and temperature penalties in minutes."
+        ),
+    ),
+    (
+        r"R\*(?!age)|\brstar\b",
+        "R*",
+        (
+            "the strongest rule of Experiment A's development run, frozen before evaluation; the "
+            "placement rule held fixed in B and the comparator in D."
+        ),
+    ),
+    (
+        r"R\*age|\brstar_age\b",
+        "R*age (rstar_age)",
+        "R* extended with a tuned penalty on advertisement age: C's primary comparator.",
+    ),
+    (
+        r"\brstar_diagnostic\b",
+        "rstar_diagnostic",
+        "the plain R*, shown for reference outside the 15 counted policies.",
+    ),
+    (r"\btrust\b", "trust", "on a missing receipt, wait; never a second copy."),
+    (
+        r"\bretry_immediately\b",
+        "retry_immediately",
+        "on a missing receipt, copy the job to another peer as soon as one is available.",
+    ),
+    (
+        r"\bquery_first\b",
+        "query_first",
+        "on a missing receipt, query the worker; copy elsewhere on a negative reply or a timeout.",
+    ),
+    (
+        r"\bquery_deadline\b",
+        "query_deadline",
+        (
+            "deadline-aware querying: query, and copy on a negative reply or at the computed retry "
+            "deadline, whichever comes first."
+        ),
+    ),
+    (
+        r"\branker_full\b",
+        "ranker_full",
+        (
+            "the learned candidate ranker with the complete permitted local record; a suffix such "
+            "as _s2101 names its training seed."
+        ),
+    ),
+    (
+        r"\branker_no_fresh\b",
+        "ranker_no_fresh",
+        "the ranker with message ages and freshness-derived features removed.",
+    ),
+    (
+        r"\branker_no_msgs\b",
+        "ranker_no_msgs",
+        "the ranker with received peer-state evidence removed.",
+    ),
+    (
+        r"\bE1-(?:nominal|tight)-",
+        "E1-nominal-1.25 (arm)",
+        (
+            "an E arm: E1 periodic operation, cooling family (nominal or tight) and battery "
+            "storage factor (1.25 = 125% of base capacity)."
+        ),
+    ),
+    (
+        r"\bE2 cold start|\bE2-",
+        "E2",
+        "equal fractional cold start: every factor starts at 90% of capacity.",
+    ),
+    (
+        r"\bE3 cold start|\bE3-",
+        "E3",
+        "equal absolute energy cold start: every factor starts with the same stored energy.",
+    ),
+    (r"\bIPPO\b", "IPPO", "independent proximal policy optimisation, one learner per node."),
+    (r"Recurrent IPPO", "Recurrent IPPO", "IPPO with a recurrent (memory) policy."),
+    (
+        r"Independent Double DQN",
+        "Independent Double DQN",
+        "double deep Q-learning, one learner per node.",
+    ),
+    (r"\(pp\)|\bpp\b", "pp", "percentage points of split share (share × 100)."),
+)
+
+_PROTO_NUM = re.compile(r"^(Table|Figure) ([A-F])(\d+)([a-z]?)\s*[:,.]?\s*")
+
+
+def number_fragments(
+    letter: str, kind: str, frags: Sequence[Fragment], mentions: str
+) -> list[tuple[str, str]]:
+    """One numbering scheme, the protocol's: ``(number, caption)`` per fragment. A caption that
+    opens with a protocol number (``Figure A1: ...``) keeps it, with a, b ... when two
+    fragments share one; every other fragment takes the next number after all those the
+    protocol, the captions and the notes use (``mentions``), so a withheld or file-only number
+    is never reused."""
+    kw = "Table" if kind == "table" else "Figure"
+    up = letter.upper()
+    used = {int(n) for n in re.findall(rf"\b{kw}s? {up}(\d+)", mentions)}
+    parsed = []
+    for f in frags:
+        m = _PROTO_NUM.match(f.caption)
+        if m and m.group(1) == kw and m.group(2) == up:
+            rest = f.caption[m.end() :]
+            parsed.append((int(m.group(3)), m.group(4), rest[:1].upper() + rest[1:]))
+            used.add(int(m.group(3)))
+        else:
+            parsed.append((None, "", f.caption))
+    count: dict[int, int] = {}
+    for n, sfx, _ in parsed:
+        if n is not None and not sfx:
+            count[n] = count.get(n, 0) + 1
+    seen: dict[int, int] = {}
+    nxt = max(used, default=0)
+    out = []
+    for n, sfx, cap in parsed:
+        if n is None:
+            nxt += 1
+            out.append((f"{kw} {up}{nxt}", cap))
+            continue
+        if not sfx and count.get(n, 0) > 1:
+            sfx = "abcdefghij"[seen.get(n, 0)]
+            seen[n] = seen.get(n, 0) + 1
+        out.append((f"{kw} {up}{n}{sfx}", cap))
+    return out
+
+
+def _terms(html: str) -> str:
+    text = _plain(html)
+    items = [
+        f"<dt>{escape(term)}</dt><dd>{escape(text_)}</dd>"
+        for pat, term, text_ in TERMS
+        if re.search(pat, text)
+    ]
+    if not items:
+        return ""
+    return (
+        "<details class=terms open><summary>Names used in this section</summary><dl>"
+        + "".join(items)
+        + "</dl></details>"
+    )
+
+
+def _plain(html: str) -> str:
+    t = re.sub(r"<style>.*?</style>", " ", html, flags=re.DOTALL)
+    t = re.sub(r"<title>.*?</title>|<desc>.*?</desc>", " ", t, flags=re.DOTALL)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
+
+
+def _claims_html(claims: Sequence[Claim]) -> list[str]:
+    """Each decision with its result; decisions that share one rule (B's sixteen curves) are
+    one rule and one table, not the rule sixteen times."""
+    groups: dict[str, list[Claim]] = {}
+    for c in claims:
+        groups.setdefault(c.rule, []).append(c)
+    parts = []
+    for rule, cs in groups.items():
+        if len(cs) <= 3:
+            for c in cs:
+                parts.append(
+                    f"<div class=claim><p><strong>{escape(c.decision)}</strong> "
+                    f"{_ev(c.evidence)}</p><p class=notes>{escape(c.rule)}</p>"
+                    f"<p>Result: <strong>{escape(c.outcome)}</strong>"
+                    f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
+                )
+            continue
+        head = cs[0].decision.split(":")[0]
+        rows = "".join(
+            f"<tr><td>{escape(c.decision.split(':', 1)[-1].strip())}</td>"
+            f"<td><strong>{escape(c.outcome)}</strong></td><td>{escape(c.detail)}</td></tr>"
+            for c in cs
+        )
+        parts.append(
+            f"<div class=claim><p><strong>{escape(head)}</strong> {_ev(cs[0].evidence)} "
+            f"<span class=muted>({len(cs)} decisions under one rule)</span></p>"
+            f"<p class=notes>{escape(rule)}</p><div class=table-wrap><table><thead><tr>"
+            "<th scope=col>decision</th><th scope=col>result</th><th scope=col>why</th>"
+            f"</tr></thead><tbody>{rows}</tbody></table></div></div>"
+        )
+    return parts
+
+
+def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
+    """One experiment, answer first: the status, the registered question, the names it uses,
+    the result of every registered decision in its registered words, what the study cannot
+    establish, and only then the tables and figures, numbered in the protocol's scheme."""
     st = sec.status
     parts = [f"<section id='exp-{sec.letter}' aria-labelledby='h-{sec.letter}'>"]
     parts.append(
@@ -2232,47 +2508,60 @@ def render_section(sec: Section, number: int) -> str:
             f"<p>{inline_md(p)}</p>" for p in re.split(r"\n\s*\n", sec.question) if p.strip()
         )
         parts.append(f"<h3>Question</h3>{q}")
-    parts.append("<h3>Pre-registered decision rule and result</h3>")
+    answer = ["<h3>Pre-registered decision rule and result</h3>"]
     if st.state != "complete":
-        parts.append(
+        answer.append(
             f"<p><strong>No confirmatory verdict.</strong> The study is "
-            f"{escape(STATE_TEXT[st.state].lower())}; every decision below is "
-            f"<em>{NOT_AVAILABLE}</em>.</p>"
+            f"{escape(STATE_TEXT[st.state].lower())}: {escape(st.reason)}. Every decision "
+            f"below is <em>{NOT_AVAILABLE}</em>.</p>"
         )
-    for c in sec.claims:
-        parts.append(
-            f"<div class=claim><p><strong>{escape(c.decision)}</strong> {_ev(c.evidence)}</p>"
-            f"<p class=notes>{escape(c.rule)}</p>"
-            f"<p>Result: <strong>{escape(c.outcome)}</strong>"
-            f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
-        )
-    for n in sec.notes:
-        parts.append(f"<p class=notes>{escape(n)}</p>")
-    if sec.tables or sec.figures:
-        lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
-        parts.append(f"<h3>{lab}</h3>")
-        if st.state != "complete":
-            parts.append(
-                "<p class=notes>These describe the run as it stands. They are not evidence "
-                "for any pre-registered decision.</p>"
-            )
-    for i, f in enumerate(sec.tables, start=1):
-        parts.append(
-            f"<figure><figcaption>{_ev(f.evidence)} Table {sec.letter.upper()}.{i}. "
-            f"{escape(f.caption)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
-        )
-    for i, f in enumerate(sec.figures, start=1):
-        parts.append(
-            f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
-            f"Figure {sec.letter.upper()}.{i}. {escape(f.caption)}</figcaption></figure>"
-        )
+    answer += _claims_html(sec.claims)
     if sec.limits:
-        parts.append(
+        answer.append(
             f"<div class=limits><h3>What it cannot establish</h3><p>{inline_md(sec.limits)}</p>"
             "</div>"
         )
+    for n in sec.notes:
+        answer.append(f"<p class=notes>{escape(n)}</p>")
+    evidence = []
+    if sec.tables or sec.figures:
+        lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
+        evidence.append(f"<h3>{lab}</h3>")
+        if st.state != "complete":
+            evidence.append(
+                "<p class=notes>These describe the run as it stands. They are not evidence "
+                "for any pre-registered decision.</p>"
+            )
+    sec_text = protocol_sections(protocol_text).get(sec.letter) if protocol_text else None
+    mentions = " ".join(
+        [*(f.caption for f in (*sec.tables, *sec.figures)), *sec.notes, sec.question]
+        + ([_protocol_body(protocol_text, sec.letter)] if sec_text else [])
+    )
+    for (num, cap), f in zip(
+        number_fragments(sec.letter, "table", sec.tables, mentions), sec.tables
+    ):
+        evidence.append(
+            f"<figure><figcaption>{_ev(f.evidence)} <strong>{num}.</strong> "
+            f"{escape(cap)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
+        )
+    for (num, cap), f in zip(
+        number_fragments(sec.letter, "figure", sec.figures, mentions), sec.figures
+    ):
+        evidence.append(
+            f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
+            f"<strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
+        )
+    parts.append(_terms("".join(answer + evidence)))
+    parts += answer + evidence
     parts.append("</section>")
     return "".join(parts)
+
+
+def _protocol_body(text: str, letter: str) -> str:
+    m = re.search(
+        rf"^## \d+\. Experiment {letter.upper()} — .*?(?=^## |\Z)", text, re.MULTILINE | re.DOTALL
+    )
+    return m.group(0) if m else ""
 
 
 def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
@@ -2521,7 +2810,9 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "<li><a href='#deviations'>Deviation log</a></li>"
         "<li><a href='#not-run'>Everything not run</a></li></ol></nav></header>"
     )
-    body = header + "".join(render_section(s, i) for i, s in enumerate(sections, start=1))
+    body = header + "".join(
+        render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
+    )
     body += _engineering(sections, ctx, runs)
     body += _deviation_section(parse_deviation_log(protocol_text))
     body += _not_run_section(sections, ctx)
