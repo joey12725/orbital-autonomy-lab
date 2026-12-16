@@ -109,11 +109,21 @@ def test_the_registered_plan_is_uncapped_sequential_and_at_full_allocation(tmp_p
     assert exps["d"]["env"] == {"OAL_D_SEEDS": "3101,3102,3103"}
     for e in exps.values():
         assert "cap_minutes" not in e and "start_minutes" not in e and "window_end_epoch" not in e
-        assert e["thread_total"] <= 20
+        assert e["compute_threads"] <= 20
         assert e["reason"] == "registered full allocation, uncapped"
     th = {x: e["threads"] for x, e in exps.items()}
     assert th == {"a": 20, "b": 20, "f": 20, "e": 8, "c": 20, "d": 6}
     assert exps["d"]["thread_total"] == 15  # three trainers x (2 torch + 2 step + 1 eval)
+    # Every pool is counted: C's torch pool (at most eight) beside its twenty native workers,
+    # so C holds more than the ceiling and the plan says so instead of claiming it; F's dry run
+    # (two processes x three threads) after its generation.
+    assert exps["c"]["thread_total"] == 28 and exps["c"]["compute_threads"] == 20
+    assert "more than the 20-thread ceiling" in exps["c"]["over_thread_ceiling"]
+    assert [x for x, e in exps.items() if "over_thread_ceiling" in e] == ["c"]
+    assert exps["f"]["thread_total"] == 20
+    small = pl.make_plan(runs, "dev", 4, mem_gib=64, root=root)["experiments"]
+    assert small["c"]["thread_total"] == 8 and small["f"]["thread_total"] == 6
+    assert small["a"]["thread_total"] == 4
     assert exps["a"]["pools"]["OMP_NUM_THREADS"] == "1" == exps["f"]["pools"]["RAYON_NUM_THREADS"]
     assert exps["c"]["pools"]["OMP_NUM_THREADS"] == "8"
     assert exps["d"]["pools"]["OMP_NUM_THREADS"] == "2"
@@ -810,10 +820,18 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
         "restarts": 1,
         "failures": [{"exit": 137, "classification": "infrastructure failure"}],
     }
-    (runs / "timings-dev.json").write_text(json.dumps({"steps": [step]}))
+    over = {
+        **step,
+        "name": "c",
+        "tier": "32-parents",
+        "tier_planned": "1024-parents",
+        "threads_over_plan": "sampled peak of 24 threads exceeds the plan's 8 compute threads",
+    }
+    (runs / "timings-dev.json").write_text(json.dumps({"steps": [step, over]}))
     html, _ = rp.build_report(runs)
     assert "uncapped and sequential at full allocation" in html
     assert "80.5 s CPU; peak 321 MiB; 1 restarts; 1 failures; done" in html
+    assert "done; ran tier 32-parents, planned 1024-parents; sampled peak of 24 threads" in html
     assert "cap (min)" not in html
 
 
@@ -952,3 +970,57 @@ def test_fs_cost_reaches_the_plan_in_the_plans_unit(tmp_path):
     d.joinpath("freeze.json").write_text(json.dumps(freeze))
     d.joinpath("wall.json").unlink()
     assert pl.measured_cost(runs, "f") is None
+
+
+def test_the_launcher_records_the_tier_the_runner_ran_and_flags_threads_over_the_plan(tmp_path):
+    """A step row keeps the plan's tier as ``tier_planned`` and, when the runner states what it
+    ran (F's run.json, C's manifest.json, D's plan.json), records that as the tier; a sampled
+    thread peak above the plan's count is flagged in the row."""
+    steps = tmp_path / "steps.jsonl"
+    rec = tmp_path / "run.json"
+    cmd = ["sh", "-c", f"""echo '{{"tier": "smoke", "profile": "dev"}}' > "{rec}" """]
+    row = ln.launch(cmd, steps=steps, name="f", threads=2, tier="full", tier_report=rec)
+    assert row["tier"] == "smoke (dev)" and row["tier_planned"] == "full"
+    assert row["tier_source"] == f"runner ({rec})"
+    # A record left by an earlier launch is not this launch's.
+    os.utime(rec, (time.time() - 3600, time.time() - 3600))
+    row = ln.launch(["true"], steps=steps, name="f", threads=2, tier="full", tier_report=rec)
+    assert row["tier"] == "full" and row["tier_source"] == "plan"
+    man = tmp_path / "manifest.json"
+    cmd = ["sh", "-c", f"""echo '{{"evaluation": {{"parents": 64}}}}' > "{man}" """]
+    row = ln.launch(cmd, steps=steps, name="c", threads=2, tier="1024-parents", tier_report=man)
+    assert row["tier"] == "64-parents" and row["tier_planned"] == "1024-parents"
+    # Threads: a tree of four sleeping shells against a plan of one.
+    busy = ["sh", "-c", "sleep 3 & sleep 3 & sleep 3 & wait"]
+    row = ln.launch(busy, steps=steps, name="a", threads=1, tier="full", thread_total=1)
+    assert row["thread_total"] == 1 and row["peak_threads_sampled"] > 1
+    assert "exceeds the plan's 1 compute threads" in row["threads_over_plan"]
+    row = ln.launch(["true"], steps=steps, name="a", threads=1, tier="full", thread_total=64)
+    assert "threads_over_plan" not in row
+
+
+def test_only_a_b_and_e_carry_the_parent_count_in_their_step_name(tmp_path):
+    """--parents applies to A, B and E only: F, C and D ignore it, so their steps are neither
+    named for it nor rerun when it changes; F's and C's steps carry the tier their runners
+    report, D's development step is the calibration."""
+    f_rec = 'mkdir -p "$OAL_RUNS/program/f/dev"; echo \'{"tier": "smoke"}\' > "$OAL_RUNS/program/f/dev/run.json"'
+    c_rec = (
+        'mkdir -p "$OAL_RUNS/program/c/dev"; '
+        'echo \'{"evaluation": {"parents": 32}}\' > "$OAL_RUNS/program/c/dev/manifest.json"'
+    )
+    root = _tree(tmp_path, body={"f": f_rec, "c": c_rec})
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "2")
+    assert r.returncode == 0, r.stderr[-3000:]
+    by = {s["name"]: s for s in _steps(runs / "program/steps-dev.jsonl")}
+    assert set(by) == {"a@2-parents", "b@2-parents", "e@2-parents", "f", "c", "d"}
+    assert by["f"]["tier"] == "smoke" and by["f"]["tier_planned"] == "full"
+    assert by["c"]["tier"] == "32-parents" and by["c"]["tier_planned"] == "1024-parents"
+    assert by["d"]["tier"] == "calibration (development)"
+    assert by["c"]["thread_total"] == 8 and by["f"]["thread_total"] == 6
+    # Another parent count reruns A, B and E only.
+    (tmp_path / "calls.log").unlink()
+    r = _run_all(root, runs, "dev", "--workers", "4", "--parents", "3")
+    assert r.returncode == 0, r.stderr[-3000:]
+    calls = (tmp_path / "calls.log").read_text().splitlines()
+    assert [c.split()[0] for c in calls] == [f"run_{x}.sh" for x in "abe"]

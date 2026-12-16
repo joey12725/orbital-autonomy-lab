@@ -1920,6 +1920,10 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             f"{step['restarts']} restarts" if step.get("restarts") else None,
             f"{len(step['failures'])} failures" if step.get("failures") else None,
             step.get("status"),
+            f"ran tier {step['tier']}, planned {step['tier_planned']}"
+            if step.get("tier_planned") not in (None, step.get("tier"))
+            else None,
+            step.get("threads_over_plan"),
         ]
         rows.append(
             [

@@ -84,6 +84,8 @@ STEPS=$RUNS/steps$SUFFIX.jsonl
 HERE=$PROGRAM_ROOT/experiments/program
 PARENTS=()
 KEY=${PROGRAM_PARENTS:+@$PROGRAM_PARENTS-parents} # a step is "done" only for the same parent count
+# step_name LETTER: the step's name; --parents applies to A, B and E only, so only theirs carry it.
+step_name() { case $1 in a | b | e) echo "$1$KEY" ;; *) echo "$1" ;; esac; }
 [[ -n $PROGRAM_PARENTS ]] && PARENTS=(--parents "$PROGRAM_PARENTS")
 
 plan() { program_py -m oal.program.plan "$@"; }
@@ -280,9 +282,19 @@ launch() {
             "${PARENTS[@]+"${PARENTS[@]}"}") ;;
     esac
     echo "-- $x: tier $tier, $threads threads${until:+, window ends $(date -d "@${until%.*}" '+%F %T')}: ${cmd[*]}" >&2
+    # What the runner reports it ran is recorded beside the plan's tier: development F runs its
+    # smoke tier, development C its pilot, development D the calibration.
+    local report=()
+    case $x in
+    f) report=(--tier-report "$RUNS/f/$MODE/run.json") ;;
+    c) report=(--tier-report "$RUNS/c/$MODE/manifest.json") ;;
+    d) [[ $MODE == eval ]] && report=(--tier-report "$RUNS/d/eval/pilot/plan.json") ||
+        tier="calibration (development)" ;;
+    esac
     local code=0 status
-    program_py -m oal.program.launch --steps "$STEPS" --name "$x$KEY" --threads "$threads" \
-        --tier "$tier" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
+    program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
+        --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
+        "${report[@]}" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
     status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
     if [[ $status == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
@@ -293,7 +305,7 @@ launch() {
 
 read -r -a ORDER <<<"$(pget order)" # the registered order: A, B, F, E, C, D
 for x in "${ORDER[@]}"; do
-    done_before "$x$KEY" && { echo "-- $x: done in an earlier run" >&2; continue; }
+    done_before "$(step_name "$x")" && { echo "-- $x: done in an earlier run" >&2; continue; }
     launch "$x"
 done
 

@@ -149,6 +149,28 @@ def attempt(cmd: Sequence[str], until: float | None, kill_after: int) -> dict:
     }
 
 
+def reported_tier(path: Path, since: float | None = None) -> str | None:
+    """The tier a runner states it ran, from its record at ``path`` written at or after
+    ``since``: a ``tier`` field (F's run.json, D's plan.json), else C's evaluated parent count
+    (manifest.json ``evaluation.parents``), with the run's study status when it has one."""
+    try:
+        if since is not None and path.stat().st_mtime < since - 1:
+            return None
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    tier = doc.get("tier")
+    if not isinstance(tier, str):
+        n = (doc.get("evaluation") or {}).get("parents")
+        tier = f"{n}-parents" if isinstance(n, int) else None
+    if tier is None:
+        return None
+    status = doc.get("study_status") or doc.get("profile")
+    return f"{tier} ({status})" if isinstance(status, str) else tier
+
+
 STATUS = {
     "done": "done",
     "capped": "capped",
@@ -171,7 +193,14 @@ def launch(
     kill_after: int = 60,
     reason: str = "",
     thread_total: int | None = None,
+    tier_report: Path | None = None,
 ) -> dict:
+    """Run ``cmd`` as one launch of study ``name`` and append its measured row. ``tier`` is the
+    plan's; ``tier_report`` names the record in which the runner states the tier it actually
+    ran (F's run.json, C's manifest.json, D's plan.json), read when the launch wrote it.
+    ``thread_total`` is the plan's count of compute threads, which the sampled peak is
+    compared with."""
+    t_launch = time.time()
     steps.parent.mkdir(parents=True, exist_ok=True)
     with steps.open("a") as fh:
         fh.write(
@@ -219,12 +248,26 @@ def launch(
             (x["peak_rss_mib_tree_sampled"] for x in ran), default=None
         ),
         "peak_threads_sampled": max((x["peak_threads_sampled"] for x in ran), default=None),
+        "thread_total": thread_total,
         "attempts": attempts,
         "restarts": len(attempts) - 1,
         "failures": [x["classification"] for x in attempts if x["exit"] != 0],
         "window_end_epoch": until,
         "evidence": "measured",
     }
+    peak = row["peak_threads_sampled"]
+    if thread_total is not None and peak is not None and peak > thread_total:
+        row["threads_over_plan"] = (
+            f"sampled peak of {peak} threads exceeds the plan's {thread_total} compute threads "
+            "(the sample counts every thread of the process tree, idle pool threads included)"
+        )
+    row["tier_planned"] = tier
+    reported = reported_tier(tier_report, since=t_launch) if tier_report else None
+    if reported:
+        row["tier"] = reported
+        row["tier_source"] = f"runner ({tier_report})"
+    else:
+        row["tier_source"] = "plan"
     if last["classification"] == "capped" and len(ran) == 0:
         row["status"] = "not run"
         row["reason"] = "window passed before it could start"
@@ -249,6 +292,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--retries", type=int, default=2)
     ap.add_argument("--kill-after", type=int, default=60)
     ap.add_argument("--reason", default="")
+    ap.add_argument("--thread-total", type=int, default=None)
+    ap.add_argument("--tier-report", type=Path, default=None)
     args = ap.parse_args(argv[:i])
     cmd = argv[i + 1 :]
     if not cmd:
@@ -264,6 +309,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         retries=args.retries,
         kill_after=args.kill_after,
         reason=args.reason,
+        thread_total=args.thread_total,
+        tier_report=args.tier_report,
     )
     code = row["exit"]
     return code if 0 <= code < 256 else 128 + abs(code)

@@ -328,11 +328,32 @@ def pools(letter: str, threads: int) -> dict[str, str]:
     return single
 
 
+F_DRYRUN_THREADS = 6  # F's exact-resume dry run after the freeze: two processes x three threads
+
+
 def thread_total(letter: str, threads: int) -> int:
-    """The most threads the study runs at once, pools included."""
+    """The most threads the study's processes hold at once, every native and math pool
+    included, idle or busy: D's three trainers (two torch threads, two step workers and one
+    evaluation worker each); C's episode runs (``threads``) beside the torch pool of its
+    training (at most eight), which outlives the training in the same process; F's generation
+    and audit (``threads``), or its two-process dry run (six) after them. The launcher's
+    sampled peak also counts the interpreters' own threads and flags a launch whose peak
+    exceeds this."""
     if letter == "d":
         return D_THREAD_TOTAL
+    if letter == "c":
+        return threads + min(threads, 8)
+    if letter == "f":
+        return max(threads, F_DRYRUN_THREADS)
     return threads
+
+
+def compute_threads(letter: str, threads: int) -> int:
+    """The most threads the study keeps busy at once: C trains and runs episodes one after
+    the other, so its torch pool and its native workers never compute together."""
+    if letter == "c":
+        return threads
+    return thread_total(letter, threads)
 
 
 def make_plan(
@@ -356,12 +377,19 @@ def make_plan(
         entry: dict = {
             "threads": threads,
             "thread_total": thread_total(letter, threads),
+            "compute_threads": compute_threads(letter, threads),
             "pools": pools(letter, threads),
             "protected": spec.protected,
             "unit": spec.unit,
             "gates": list(GATES[letter]),
             "depends_on": list(DEPENDS.get(letter, ())),
         }
+        if entry["thread_total"] > THREAD_CEILING:
+            entry["over_thread_ceiling"] = (
+                f"holds {entry['thread_total']} threads with its idle pools, more than the "
+                f"{THREAD_CEILING}-thread ceiling, of which at most {entry['compute_threads']} "
+                "compute at once: no claim that it stayed within the ceiling"
+            )
         if not runner_present(letter, root):
             entry.update(tier="not run", reason=f"runner absent (run_{letter}.sh)", env={})
             exps[letter] = entry
