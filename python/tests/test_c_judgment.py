@@ -566,6 +566,19 @@ def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_
     inc = _synthetic_analysis("eval", _f_corpus(), missing)
     assert inc["contrasts"][c.C1]["n"] == 11 and "n = 11" in inc["exclusion_rule"]["c1_reading"]
     assert all(inc["exclusion_rule"]["void"].values())
+    # On every parent, but one ranker_no_fresh seed missing or duplicated in one cell: contrast
+    # 2 averages the wrong seeds there and is void; contrasts that do not read it are not.
+    i = next(i for i, p in enumerate(prows) if p.policy == "ranker_no_fresh" and p.seed == 2103)
+    for pr in ([p for j, p in enumerate(prows) if j != i], [*prows, prows[i]]):
+        a = _synthetic_analysis("eval", _f_corpus(), pr)
+        ex = a["exclusion_rule"]
+        assert ex["void"] == NO_VOID | {"c2_full_minus_no_fresh_weighted": True}
+        assert ex["void_reasons"]["c2_full_minus_no_fresh_weighted"] == [
+            "1 policy-parent-cells without exactly one row per applicable training seed"
+        ]
+        assert a["contrasts"]["c2_full_minus_no_fresh_weighted"]["n"] == 12
+        assert ex["within_two_points"]["c2_full_minus_no_fresh_weighted"] is None
+        assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
 
 
 def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(tmp_path):
