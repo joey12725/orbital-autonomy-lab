@@ -1807,15 +1807,16 @@ class FStudy(_Base):
                 row.append("" if v is None else (f"{v:.4f}" if isinstance(v, float) else v))
             rows.append(row + [note])
         head = ["check", "result", "required"] + (["value (unsealed)"] if values else []) + ["kind"]
-        commit = str((f.get("sealed") or {}).get("commitment") or "none")[:16]
+        # In full: a released surface carries the commitment whole, never a prefix of it.
+        commit = str((f.get("sealed") or {}).get("commitment") or "none")
         sealing = {
             F_SEALED: f"Gate values, counts and the four-baseline table are sealed (commitment "
-            f"{commit}…): no model lock has been written.",
+            f"{commit}): no model lock has been written.",
             F_REFUSED: f"Gate values, counts and the four-baseline table stay sealed: {disc.detail}.",
             F_LOCKED: "A complete model lock bound to this freeze is recorded, but no unsealing "
             "is logged under it: gate values, counts and the four-baseline table stay sealed.",
             F_UNSEALED: f"Values unsealed after the model lock (logged {disc.unsealed_utc}); the "
-            f"sealed contents verify against the released commitment {commit}….",
+            f"sealed contents verify against the released commitment {commit}.",
         }[disc.state]
         cap = (
             f"Rental checks of section 7 (ruling C). Rental decision recorded in the freeze: "
