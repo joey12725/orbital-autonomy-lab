@@ -305,10 +305,12 @@ launch() {
     esac
     echo "-- $x: tier $tier, $threads threads${until:+, window ends $(date -d "@${until%.*}" '+%F %T')}: ${cmd[*]}" >&2
     # What the runner reports it ran is recorded beside the plan's tier: development F runs its
-    # smoke tier, development C its pilot, development D the calibration.
+    # smoke tier, development C its pilot, development D the calibration. F states it in its
+    # freeze record, which every audit rewrites: a resumed generation keeps the run.json of the
+    # launch that generated it, so run.json would not show what this launch ran.
     local report=()
     case $x in
-    f) report=(--tier-report "$RUNS/f/$MODE/run.json") ;;
+    f) report=(--tier-report "$RUNS/f/$MODE/freeze.json") ;;
     c) report=(--tier-report "$RUNS/c/$MODE/manifest.json") ;;
     d) [[ $MODE == eval ]] && report=(--tier-report "$RUNS/d/eval/pilot/plan.json") ||
         tier="calibration (development)" ;;

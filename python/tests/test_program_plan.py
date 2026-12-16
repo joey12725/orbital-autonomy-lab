@@ -974,7 +974,7 @@ def test_fs_cost_reaches_the_plan_in_the_plans_unit(tmp_path):
 
 def test_the_launcher_records_the_tier_the_runner_ran_and_flags_threads_over_the_plan(tmp_path):
     """A step row keeps the plan's tier as ``tier_planned`` and, when the runner states what it
-    ran (F's run.json, C's manifest.json, D's plan.json), records that as the tier; a sampled
+    ran (F's freeze.json, C's manifest.json, D's plan.json), records that as the tier; a sampled
     thread peak above the plan's count is flagged in the row."""
     steps = tmp_path / "steps.jsonl"
     rec = tmp_path / "run.json"
@@ -1003,7 +1003,7 @@ def test_only_a_b_and_e_carry_the_parent_count_in_their_step_name(tmp_path):
     """--parents applies to A, B and E only: F, C and D ignore it, so their steps are neither
     named for it nor rerun when it changes; F's and C's steps carry the tier their runners
     report, D's development step is the calibration."""
-    f_rec = 'mkdir -p "$OAL_RUNS/program/f/dev"; echo \'{"tier": "smoke"}\' > "$OAL_RUNS/program/f/dev/run.json"'
+    f_rec = 'mkdir -p "$OAL_RUNS/program/f/dev"; echo \'{"tier": "smoke"}\' > "$OAL_RUNS/program/f/dev/freeze.json"'
     c_rec = (
         'mkdir -p "$OAL_RUNS/program/c/dev"; '
         'echo \'{"evaluation": {"parents": 32}}\' > "$OAL_RUNS/program/c/dev/manifest.json"'

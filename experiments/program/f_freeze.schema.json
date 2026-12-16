@@ -329,6 +329,12 @@
         },
         "audit_wall_s": {
           "type": "number"
+        },
+        "audit_jobs": {
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       }
     },

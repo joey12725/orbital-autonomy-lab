@@ -610,4 +610,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import freeze as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())

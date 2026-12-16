@@ -151,7 +151,7 @@ def attempt(cmd: Sequence[str], until: float | None, kill_after: int) -> dict:
 
 def reported_tier(path: Path, since: float | None = None) -> str | None:
     """The tier a runner states it ran, from its record at ``path`` written at or after
-    ``since``: a ``tier`` field (F's run.json, D's plan.json), else C's evaluated parent count
+    ``since``: a ``tier`` field (F's freeze.json, D's plan.json), else C's evaluated parent count
     (manifest.json ``evaluation.parents``), with the run's study status when it has one."""
     try:
         if since is not None and path.stat().st_mtime < since - 1:
@@ -197,7 +197,7 @@ def launch(
 ) -> dict:
     """Run ``cmd`` as one launch of study ``name`` and append its measured row. ``tier`` is the
     plan's; ``tier_report`` names the record in which the runner states the tier it actually
-    ran (F's run.json, C's manifest.json, D's plan.json), read when the launch wrote it.
+    ran (F's freeze.json, C's manifest.json, D's plan.json), read when the launch wrote it.
     ``thread_total`` is the plan's count of compute threads, which the sampled peak is
     compared with."""
     t_launch = time.time()
@@ -317,4 +317,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import launch as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())

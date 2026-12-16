@@ -1342,7 +1342,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
     with np.load(run_dir / "tensors.npz") as z:
         tens = {k: z[k] for k in F.OBS}
     evidence = collect_evidence(run_dir, cfg, rows, ledger, tens, jobs=jobs, sample=sample)
-    released = finalize(run_dir, cfg, evidence, t0=t0)
+    released = finalize(run_dir, cfg, evidence, t0=t0, jobs=jobs)
     integ = released["checks"]["integrity"]
     return all(c["status"] == "pass" for c in released["checks"]["leakage"].values()) and all(
         integ[k] for k in ("regeneration", "double_assembly")
@@ -1363,9 +1363,13 @@ def released_gates(gates: dict | None) -> dict:
     }
 
 
-def finalize(run_dir: Path, cfg: dict, evidence: dict, *, t0: float | None = None) -> dict:
+def finalize(
+    run_dir: Path, cfg: dict, evidence: dict, *, t0: float | None = None, jobs: int | None = None
+) -> dict:
     """Assemble twice, export the fitting splits, seal every value and write the released
-    freeze record (schema /3). Prints the released summary only."""
+    freeze record (schema /3). Prints the released summary only. `jobs` is the audit's worker
+    count, recorded beside its wall time: a resumed generation's audit may run with other
+    workers than the generation did (the generation binding does not include them)."""
     import oal_engine
 
     from oal.program import f_check8, f_export, f_score, f_seal
@@ -1659,6 +1663,7 @@ def finalize(run_dir: Path, cfg: dict, evidence: dict, *, t0: float | None = Non
         "cost_measured": {
             "corpus_wall_s": (info.get("cost") or {}).get("wall_s"),
             "audit_wall_s": _clock() - t0,
+            "audit_jobs": jobs,
         },
     }
     (run_dir / "freeze.json").write_text(json.dumps(released, indent=2, sort_keys=True) + "\n")

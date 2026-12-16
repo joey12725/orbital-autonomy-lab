@@ -1462,7 +1462,8 @@ class FStudy(_Base):
     def cost(self, run_dir: Path) -> dict | None:
         """F's measured development cost in the plan's unit, a planned corpus decision
         (``plan.SPECS['f']``: the tier's quota total): the build's and the audit's wall time
-        times the worker processes that ran them (``run.json`` ``jobs``), over the tier's
+        times the worker processes that ran each (``run.json`` ``jobs`` for the build, the
+        freeze's ``cost_measured.audit_jobs`` for the audit when recorded), over the tier's
         planned decisions (the released ``tier_quotas``), plus the exact-resume dry run
         (``wall.json`` ``dryrun_s``) as a fixed serial part that no tier or thread count
         shrinks. Released only when every quota was met, so the accepted count is the planned
@@ -1480,7 +1481,11 @@ class FStudy(_Base):
             return None
         if c.get("audit_wall_s") is None or wall.get("dryrun_s") is None:
             return None
-        busy = (float(c["corpus_wall_s"]) + float(c["audit_wall_s"])) * int(jobs)
+        # The audit's own workers when recorded: a resumed generation keeps the generation's
+        # wall time and workers (run.json) while its audit ran in this launch, possibly with
+        # other workers.
+        audit_jobs = c.get("audit_jobs") or jobs
+        busy = float(c["corpus_wall_s"]) * int(jobs) + float(c["audit_wall_s"]) * int(audit_jobs)
         return {
             "seconds_per_unit": busy / planned,
             "unit": "planned corpus decision (build and audit wall x workers)",
@@ -2183,4 +2188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import report as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())

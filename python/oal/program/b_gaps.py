@@ -36,6 +36,7 @@ import argparse
 import csv
 import html
 import json
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
@@ -776,6 +777,10 @@ def ranges_table(curves: Sequence[Curve]) -> list[dict]:
     ]
 
 
+class PlanningCheckFailed(AssertionError):
+    """The registered planning checks disagree with the protocol (exit 3)."""
+
+
 def report(rows_path: str | Path, out: str | Path, *, allow_incomplete: bool = False) -> dict:
     """Write every output to ``out`` and return the summary written to ``summary.json``."""
     rows = load_rows(rows_path)
@@ -793,7 +798,7 @@ def report(rows_path: str | Path, out: str | Path, *, allow_incomplete: bool = F
     plan = planning_checks()
     bad = [p for p in plan if not p["matches"] or p["clears_95"] != p["published_clears"]]
     if bad:
-        raise AssertionError(f"planning checks disagree with the protocol: {bad}")
+        raise PlanningCheckFailed(f"planning checks disagree with the protocol: {bad}")
     cells, curves = analyse(rows)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
@@ -850,7 +855,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="analyse a partial or unpaired run (labelled incomplete)",
     )
     a = ap.parse_args(argv)
-    s = report(a.rows, a.out, allow_incomplete=a.allow_incomplete)
+    # The program's exit convention: 2 refused (rows that are missing, malformed, incomplete
+    # or of another namespace), 3 a registered check failed (the planning checks disagree
+    # with the protocol); never an uncaught exception that would read as a crash.
+    try:
+        s = report(a.rows, a.out, allow_incomplete=a.allow_incomplete)
+    except (OSError, ValueError) as e:
+        print(f"b_gaps: refused: {e}", file=sys.stderr)
+        return 2
+    except PlanningCheckFailed as e:
+        print(f"b_gaps: blocked: {e}", file=sys.stderr)
+        return 3
     print(s["label"])
     print(f"{s['rows']} rows, {s['cells']} cells; {s['completeness']}")
     for p in s["planning_checks"]:
@@ -868,4 +883,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import b_gaps as _module  # noqa: PLW0406
+
+    raise SystemExit(_module.main())

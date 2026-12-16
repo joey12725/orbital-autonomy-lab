@@ -32,7 +32,11 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
   `eval`, another build), with the reason on stderr; 3 a registered check failed or a gate
   blocks; anything else is an infrastructure failure, which `run_all.sh` retries at most twice
   with identical inputs. A refusal or a failed check is never retried. D's pilot exits 1 when a
-  trainer crashed (the retry resumes it from its checkpoint), apart from a budget stop.
+  trainer crashed (the retry resumes it from its checkpoint), apart from a budget stop. The
+  binaries the runners call (`oal`, `oal-judgment`, `oal-mission`) exit 2 on every error they
+  report and 101 on a panic, and the dry run `oal.qwen.dryrun` exits 3 when it fails; no
+  module lets a refusal leave as `SystemExit` text (exit 1). `python/tests/
+  test_program_integration.py` holds the convention across the merged modules.
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
   (`crates/oal-scenario/src/seed_registry.rs`).
@@ -98,7 +102,7 @@ Every mode runs these steps, in order:
    they are pairwise disjoint. That includes the keyed demonstration stream and every RL
    training seed.
 2. `python -m oal.program.a_families --check` confirms the family manifests match their
-   generator table.
+   generator table (a differing file is refused, exit 2).
 3. `oal parents` writes `parents.jsonl`, the resolved parent manifest. It holds the role map,
    every drawn value, the exogenous digests and the physics digest. It runs no engine.
 4. `oal sweep` runs every policy on all 36 conditions of every parent, plus the uncut twin
@@ -288,7 +292,9 @@ out of the inference.
 
 `run_b.sh` runs `oal gaps run` over every development or held-out parent (4 incident rules ×
 6 gaps × 2 workloads × 2 relay regimes × 2 deadline modes) with placement held at R*, then
-`python -m oal.program.b_gaps` (Table B1, Figures B1-B3, demonstrated ranges). The generator is
+`python -m oal.program.b_gaps` (Table B1, Figures B1-B3, demonstrated ranges; rows that are
+missing, malformed, incomplete or of another namespace are refused with exit 2, and planning
+checks that disagree with the protocol block with exit 3). The generator is
 `crates/oal-scenario/src/incident_gen.rs`, the rules `crates/oal-policy/src/held.rs`, the
 scorer `crates/oal-eval/src/endurance.rs`. Its success definition scores all offered value
 (condition 1), not the split cohort.
@@ -335,17 +341,37 @@ seeds and 60 epochs:
    generated only after it verifies and are keyed to its hash;
 7. evaluates the six rules (R*_age in R*'s slot) and 9 learned policies on every parent x 8
    cells, plain R* reported outside the 15, and analyses the five contrasts with two-sided 99%
-   paired-parent intervals. The gain is excluded only when the upper endpoint of weighted full
-   minus R*_age is strictly below +5 points and coverage of every parent, cell, policy and seed
-   is exact, both ablations are valid, the comparator is age-capable and the lock verified; a
-   contrast whose policies had an invalid simulation is void. Containment in [-2, +2] is
-   reported only when the whole interval fits. `counts` keeps policy outcomes (122,880 at the
-   full tier) apart from physical runs.
+   paired-parent intervals (50,000 resamples, seed 20261214). Each contrast reads its own cells
+   (`CONTRAST_CELLS`: contrasts 1-3 all eight, 4 the stale misleading cells, 5 those and the
+   fresh accurate ones) and is computed on its own complete parents, with its n of the
+   registered parents. A contrast is **void** when a policy it compares has a hard violation
+   (R*_age as much as the rankers), its ablation fails the forbidden-change check (no_fresh for
+   contrast 2, no_msgs for 3), the full record registers the actual load, a rejected or errored
+   cell it reads exists, its rows are not exactly one per parent, cell and applicable training
+   seed, or it was not computed on exactly the registered parents (`contrast_void`). A void
+   contrast keeps its estimate, interval and n but gets no endpoint sentence, no containment
+   flag (printed "-") and no exclusion, and lists its reasons. The gain is excluded only when
+   contrast 1 is not void, the comparator is age-capable, the lock verified and the upper
+   endpoint of weighted full minus R*_age is strictly below +5 points; containment in
+   [-2, +2] is reported only for a contrast that is not void and whose whole interval fits.
+   A rejected or errored evaluation cell does not stop C: it is listed
+   (`evaluation_cell_problems`, "Evaluation cells not scored" in `report.md`), voids the
+   contrasts that read it, and the analysis is written. The headroom table is descriptive and
+   in-sample (best actions chosen with hindsight on the evaluated rows) and bounds no contrast.
+   `counts` keeps policy outcomes (122,880 at the full tier) apart from physical runs.
 
 `python -m oal.program.c_judgment contender DIR` prints C's entry for F's model lock
 (`f_seal lock`) from an intact learner lock: checkpoints, preprocessing, thresholds, decoding,
 scoring and the declared seeds. C's lock alone does not open F while another contender is
 pending.
+
+C exits 0 when done, 2 when it refuses (a wrong input, a missing freeze, R*, R*_age or sealed
+F corpus, the eval tier on private demonstrations, a lock from other fitting inputs) and 3 when
+a registered check blocks (an empty eligible grid, the learner pass of check 8, a rejected or
+errored development pair cell, k_effective of 1); never `SystemExit` text. A learner lock
+written from other fitting inputs, or by another build or source, is refused before any row is
+generated or `frozen/rstar_age.json` is rewritten, naming the run directory to archive (move it
+aside, for example to `<out>.archived`).
 
 `run_c.sh dev [--parents N] [--f-corpus DIR]` refits R*_age on the 128 development parents and
 rewrites `frozen/rstar_age.json`, then either rehearses the evaluation path above on a
@@ -367,7 +393,10 @@ The cost projection (`analysis.json` `projection`, ruling G) keeps the fixed ser
 analysis) apart from the parallel episode runs, never divides it by threads and never scales it
 by evaluation parents; F's labelling is charged to F. In the report, `CStudy` shows development
 rows as *development* (a pilot flagged), an evaluation pilot or a stale analysis as
-*incomplete*, and *complete* only for a scored full-tier run.
+*incomplete*, and *complete* only for a scored full-tier run. Its contrast table has a void
+column and n of the registered parents; it prints contrast 1's endpoint sentence only for a
+contrast 1 that is not void and was computed on the registered set (an analysis written before
+the void reasons existed is not trusted with one).
 
 ## Experiment E (battery storage and thermal limits on the 96-node parent)
 
@@ -501,10 +530,12 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   refuses rows not bound to its own configuration and program freeze.
 - **Progress** is one `{"elapsed_s": ...}` line per minute of wall time (`--progress-s`), from
   a clock thread: nothing per batch, no quota, parent or acceptance count.
-- **Exit codes** (every F command and `run_f.sh`): 0 done; 2 refused before anything was done;
-  3 a registered check failed or a stop condition was reached; anything else is an
-  infrastructure failure. `f_audit`, `f_check8` and `f_export` have no command line and refuse
-  `python -m` with exit 2.
+- **Exit codes** (every F command, the dry run `oal.qwen.dryrun` and `run_f.sh`): 0 done; 2
+  refused before anything was done; 3 a registered check failed, a stop condition was reached
+  or the exact-resume dry run failed; anything else is an infrastructure failure, which
+  `run_all.sh` retries with identical inputs: a retried `run_f.sh` resumes a complete generation
+  (audit, verification and dry run are redone) and restarts an interrupted one. `f_audit`,
+  `f_check8` and `f_export` have no command line and refuse `python -m` with exit 2.
 
 ### The sealed builder, schema `oal.f.freeze/3` (rulings A to C of the decisions before the freeze)
 
@@ -707,8 +738,9 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
    a sampled process-tree peak), peak threads, attempts, restarts and failures. The tier is
-   the one the runner states it ran when it says so (F's `run.json`, C's `manifest.json`, D's
-   `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
+   the one the runner states it ran when it says so (F's `freeze.json`, which every audit
+   rewrites, so a launch that resumed F's generation still states its tier; C's
+   `manifest.json`; D's `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
    smoke tier, development C its pilot and development D the calibration. `thread_total` is the
    plan's count of threads with every pool; a sampled peak above it is flagged
    (`threads_over_plan`; the sample also counts idle pool and interpreter threads). Only A, B
@@ -809,9 +841,12 @@ A to F are adapted by shims in `report.py` (`AStudy`, `BStudy`, `CStudy`, `DStud
 `e_mission.provenance_problems`/`diagnostics_table`, `f_audit`'s freeze record) over the
 files their runners write. A runner that wants a budgeted tier writes its measured development cost
 to `runs/program/<x>/dev/cost.json` as `{"cpu_s_per_unit": ...}` in the plan's unit. F's
-unit is a planned corpus decision (the sum of its tier's quotas): its rate is the build and
-audit wall times times the workers over the planned decisions of a development run that met
-all its quotas, with the dry run as fixed serial time; without such a run it has none.
+unit is a planned corpus decision (the sum of its tier's quotas): its rate is the build's wall
+time times its workers (`run.json` `jobs`) plus the audit's wall time times the audit's workers
+(`freeze.json` `cost_measured.audit_jobs`; a resumed generation keeps the generation's wall
+time and workers while its audit ran in the later launch), over the planned decisions of a
+development run that met all its quotas, with the dry run as fixed serial time; without such
+a run it has none. The audit's time includes the reference-path regeneration of its 1% sample.
 
 ## From a clean commit to the report
 
@@ -834,7 +869,9 @@ Each step says what it must show before the next one starts.
    record the commit, and after any new commit `run_e.sh dev` refuses the old directory with
    "records a different run (revision): use a fresh directory"); A's when its rows came from
    another `oal` (a resume refuses them); C's when its learner lock names another build or
-   source. Nothing reads a moved directory again.
+   source or other fitting inputs (`run_c.sh dev` refuses it with exit 2 before anything runs
+   and names the directory to move, for example a `--f-corpus` rehearsal over a pilot's lock).
+   Nothing reads a moved directory again.
 4. **Refreeze R\*.** `experiments/program/run_a.sh dev --workers 8 --refreeze`, all 30
    parents (a `--parents` run never freezes). In `git diff experiments/program/frozen/rstar.json`
    only the rows' hash may move: another `rstar`, grid or contender list is a changed result,
@@ -872,12 +909,14 @@ Each step says what it must show before the next one starts.
     --constraint TEXT`, recorded once.
 12. **Model lock.** After C's evaluation, `py oal.program.c_judgment contender
     ../runs/program/c/eval` prints C's entry (`c_ranker`); with every other contender planned in
-    `f_corpus.toml` locked or withdrawn in the same JSON file,
+    F's freeze record (`freeze.json` `model_lock.planned_contenders`, not the configuration)
+    locked or withdrawn in the same JSON file,
     `py oal.program.f_seal lock ../runs/program/f/eval CONTENDERS.json` writes
     `model_lock.json`, once.
 13. **Unsealing.** `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
     `py oal.program.f_score score ../runs/program/f/eval ANSWERS --model NAME --unseal` for
-    each locked contender. Each unsealing is logged in `sealed/unsealed.jsonl` before anything
-    is shown.
+    each locked contender, with the frozen configuration only (another `--config` is refused,
+    exit 2). Each unsealing is logged in `sealed/unsealed.jsonl` with the configuration's hash
+    before anything is shown.
 14. **The report.** `py oal.program.report --runs ../runs/program --out
     ../runs/program/report.html` rebuilds the report with everything since step 10.
