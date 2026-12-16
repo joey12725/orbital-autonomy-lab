@@ -185,12 +185,21 @@ def _f_corpus(**over):
     return d | over
 
 
+def _unavailable(reading, *why):
+    """An invalid or incomplete comparison reads "unavailable" with its reasons: neither
+    "five-point gain excluded" nor "five-point gain not excluded"."""
+    assert reading not in c.VERDICTS and reading.startswith(f"{c.UNAVAILABLE} ("), reading
+    for w in why:
+        assert w in reading, (w, reading)
+    return True
+
+
 def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requirement():
-    """The only verdicts are "five-point gain excluded" and "five-point gain not excluded". The
-    gain is excluded only when the upper endpoint of weighted full minus R*age is strictly
-    below +5 with every requirement met and contrast 1 not void; a large positive estimate, an
-    upper endpoint at exactly +5, any unmet requirement or a void contrast 1 read "not
-    excluded"."""
+    """A valid comparison reads "five-point gain excluded" or "five-point gain not excluded".
+    The gain is excluded only when the upper endpoint of weighted full minus R*age is strictly
+    below +5 with every requirement met and contrast 1 not void; a large positive estimate or
+    an upper endpoint at exactly +5 reads "not excluded"; any unmet requirement, a void or a
+    missing contrast 1 reads "unavailable" with its reasons."""
     others = {k: _ci(0.5, -1.0, 2.0) for k in c.CONTRAST_POLICIES if k != c.C1}
     assert c.VERDICTS == ("five-point gain excluded", "five-point gain not excluded")
     ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.99), **others}, ALL_MET, NO_VOID)
@@ -199,9 +208,9 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
         assert c.exclusion({c.C1: ci1, **others}, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED
     for k in ALL_MET:
         ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET | {k: False}, NO_VOID)
-        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"] == [k], k
+        assert _unavailable(ex["reading"], "requirements not met: " + k) and ex["unmet"] == [k]
     ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID | {c.C1: True})
-    assert ex["reading"] == c.NOT_EXCLUDED
+    assert _unavailable(ex["reading"], "contrast 1 is void")
     # A void contrast other than 1 is published as void but does not decide the reading.
     ex = c.exclusion(
         {c.C1: _ci(1.0, -2.0, 4.0), **others},
@@ -209,7 +218,7 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
         NO_VOID | {"c2_full_minus_no_fresh_weighted": True},
     )
     assert ex["reading"] == c.EXCLUDED and ex["void"]["c2_full_minus_no_fresh_weighted"]
-    assert c.exclusion(others, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED  # no contrast 1
+    assert _unavailable(c.exclusion(others, ALL_MET, NO_VOID)["reading"], "not computed")
     # The verdict: development and pilot runs have none; a scored run has one of the two.
     ok = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID)
     assert c.verdict("dev", 1024, ok, _f_corpus()).startswith("no verdict")
@@ -231,7 +240,9 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
     assert c.verdict("eval", 1024, ok, _f_corpus()) == c.EXCLUDED
     bad = c.exclusion({c.C1: _ci(1.0, -2.0, 6.0), **others}, ALL_MET, NO_VOID)
     assert c.verdict("eval", 1024, bad, _f_corpus()) == c.NOT_EXCLUDED
-    assert c.verdict("eval", 1024, {"reading": "anything else"}, _f_corpus()) == c.NOT_EXCLUDED
+    assert _unavailable(c.verdict("eval", 1024, {"reading": "anything else"}, _f_corpus()))
+    gone = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID | {c.C1: True})
+    assert c.verdict("eval", 1024, gone, _f_corpus()) == gone["reading"]
     for split, n in (("dev", 128), ("eval", 1024), ("eval", 256)):
         assert c.study_status(split, n, private) == "pilot"
     assert c.study_status("dev", 128, _f_corpus(f_production=False)) == "development"
@@ -404,15 +415,15 @@ def test_exclusion_needs_exact_coverage_and_an_invalid_simulation_voids_its_cont
             assert not a["coverage"]["reference_rstar_complete"]
             continue
         assert not a["exclusion_rule"]["requirements"]["exact_coverage"], name
-        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED, name
-        assert a["verdict"] in (c.NOT_EXCLUDED,) or a["verdict"].startswith("no verdict"), name
+        assert _unavailable(a["exclusion_rule"]["reading"], "exact_coverage"), name
+        assert a["verdict"].startswith(("unavailable (", "no verdict")), name
     bad = [
         c.replace(p, hard_violations=1) if p.policy == "ranker_full" and p.parent == 300003 else p
         for p in prows
     ]
     a = _synthetic_analysis("eval", _f_corpus(), bad)
     assert a["exclusion_rule"]["void"][c.C1] and a["hard_violations_by_policy"]["ranker_full"]
-    assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+    assert _unavailable(a["exclusion_rule"]["reading"], "hard violations in ranker_full")
     bad = [
         c.replace(p, hard_violations=1)
         if p.policy == "ranker_no_msgs" and p.parent == 300003
@@ -675,7 +686,7 @@ def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_
         ex = a["exclusion_rule"]
         assert ex["void"][c.C1], name
         assert why in ex["void_reasons"][c.C1], name
-        assert ex["reading"] == c.NOT_EXCLUDED, name
+        assert _unavailable(ex["reading"], why), name
         assert ex["c1_upper_strictly_below_five"] is None, name
         assert ex["within_two_points"][c.C1] is None, name
         line = next(ln for ln in c.render(a).splitlines() if ln.startswith("Contrast 1:"))
@@ -709,7 +720,8 @@ def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_
         ]
         assert a["contrasts"]["c2_full_minus_no_fresh_weighted"]["n"] == 12
         assert ex["within_two_points"]["c2_full_minus_no_fresh_weighted"] is None
-        assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+        assert not ex["requirements"]["exact_coverage"]
+        assert _unavailable(ex["reading"], "exact_coverage")
 
 
 def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(tmp_path):
@@ -757,6 +769,52 @@ def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(
             assert "11 of 12" in frag.html and "computed on 11 of 12" in frag.caption, name
 
 
+def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_apart(tmp_path):
+    """A valid comparison reads excluded or not excluded; one with an unmet requirement (here
+    an unverified learner lock, contrast 1 itself not void) reads "unavailable" with its
+    reasons in the analysis, report.md and the program report's headline and caption, with no
+    endpoint sentence or containment flag. Plain R* is reported separately from the 15 counted
+    policies in the program report's policy table."""
+    from oal.program import report as rp
+
+    _rows, prows = _synthetic_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows, lock_verified=False)
+    ex = a["exclusion_rule"]
+    assert not ex["void"][c.C1]
+    assert _unavailable(ex["reading"], "requirements not met: learner_lock_verified")
+    assert ex["c1_reading"].startswith("unavailable (") and "upper endpoint" not in ex["c1_reading"]
+    assert ex["c1_upper_strictly_below_five"] is None and ex["within_two_points"][c.C1] is None
+    md = c.render(a)
+    line = next(ln for ln in md.splitlines() if ln.startswith("Contrast 1:"))
+    assert "unavailable (requirements not met" in line and "strictly below" not in line
+    ok = _synthetic_analysis("eval", _f_corpus(), prows)
+    assert ok["exclusion_rule"]["reading"] in c.VERDICTS
+    for name, doc in (("unavailable", a), ("valid", ok)):
+        run = tmp_path / name / "eval"
+        run.mkdir(parents=True)
+        (run / "eval_rows.jsonl").write_text("{}\n")
+        doc = json.loads(json.dumps(doc, default=c._json_default))
+        doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+        (run / "analysis.json").write_text(json.dumps(doc))
+        study = rp.CStudy("")
+        head = study.headline(run)
+        tables = study.tables(run)
+        policies, contrasts = tables[0], tables[1]
+        assert c.REFERENCE_POLICY not in policies.html, name
+        assert "Plain R*, reported separately outside the 15 counted policies" in policies.caption
+        if name == "unavailable":
+            assert head.startswith("Full ranker minus R*age: unavailable (requirements not met")
+            assert "[" not in head and "upper end" not in head
+            assert "Contrast 1: unavailable (" in contrasts.caption
+            assert "strictly below" not in contrasts.caption
+        else:
+            assert "excluded only if the upper end is below +5" in head
+            assert "Contrast 1: upper endpoint" in contrasts.caption
+    wording = rp.DECISIONS["c"][0][1]
+    assert "invalid or incomplete comparison is unavailable" in wording
+    assert "Plain R* is reported separately" in wording
+
+
 def test_an_invalid_ablation_voids_its_contrast():
     """amendments.md row C and ruling D: a failed forbidden-change check voids the contrast of
     that ablation (and an actual-load leak in the full record every contrast), besides failing
@@ -782,7 +840,7 @@ def test_an_invalid_ablation_voids_its_contrast():
         ex = a["exclusion_rule"]
         want = NO_VOID | ({contrast: True} if contrast else dict.fromkeys(NO_VOID, True))
         assert ex["void"] == want, view
-        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"], view
+        assert ex["unmet"] and _unavailable(ex["reading"], "requirements not met"), view
         for k, v in ex["void"].items():
             if v:
                 assert ex["within_two_points"][k] is None
@@ -795,7 +853,7 @@ def test_the_comparator_must_be_age_capable_and_reproduce_rstar_at_zero_penalty(
     for over in ({"age_capable": False}, {"zero_penalty_reproduces_rstar": False}):
         a = _synthetic_analysis("eval", _f_corpus(), prows, age_over=over)
         assert a["exclusion_rule"]["unmet"] == ["age_capable_comparator"], over
-        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+        assert _unavailable(a["exclusion_rule"]["reading"], "age_capable_comparator")
         assert not a["validity"]["age_capable_comparator"]
     assert _synthetic_analysis("eval", _f_corpus(), prows)["exclusion_rule"]["unmet"] == []
 
@@ -880,7 +938,8 @@ def test_rejected_or_errored_cells_void_the_contrasts_they_enter_and_are_publish
     assert "engine error in candidate 3" in cells[(300005, stale)]
     ex = a["exclusion_rule"]
     assert ex["void"] == dict.fromkeys(NO_VOID, True)
-    assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+    assert not ex["requirements"]["exact_coverage"]
+    assert _unavailable(ex["reading"], "contrast 1 is void", "exact_coverage")
     assert "2 rejected or errored evaluation parent-cells" in ex["void_reasons"][c.C1]
     assert (
         "1 rejected or errored evaluation parent-cells"

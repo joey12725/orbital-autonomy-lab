@@ -2,8 +2,9 @@
 can a five-point weighted gain of a learned candidate ranker over the age rule ``R*age`` at
 the matched focal decision be excluded?
 
-Under ruling D the only verdicts a scored run can give are **"five-point gain excluded"** and
-**"five-point gain not excluded"**; development and pilot runs give none.
+Under ruling D the only verdicts a scored run with a valid comparison can give are
+**"five-point gain excluded"** and **"five-point gain not excluded"**; an invalid or incomplete
+comparison reads **"unavailable"** with its reasons; development and pilot runs give none.
 
     python -m oal.program.c_judgment run --split dev|eval --out DIR --bin PATH/oal-judgment \
         [--threads 8] [--parents N] [--f-corpus DIR] [--demo-parents N] \
@@ -69,7 +70,9 @@ Stages (each timed; every number labelled ``simulated`` or ``measured``):
 The gain is excluded only when the upper endpoint of weighted full minus ``R*age`` is strictly
 below +5 points, with exact coverage of every parent, cell, policy and training seed, both valid
 ablations, an age-capable comparator, a verified learner lock and F's production full corpus.
-Anything else reads "five-point gain not excluded", whatever the estimate. Containment in
+Any other valid comparison reads "five-point gain not excluded", whatever the estimate; an
+invalid or incomplete one (an unmet requirement, a void or missing contrast 1) reads
+"unavailable" with its reasons. Plain ``R*`` is reported separately. Containment in
 [-2, +2] is described only when the whole interval fits. ``R*`` is read from ``frozen/rstar.json``
 without a default and must be the rule ``oal-judgment`` runs (``edf_pull``, :data:`AGE_BASE`).
 
@@ -160,6 +163,8 @@ SEALED = "sealed"
 EXCLUDED = "five-point gain excluded"
 NOT_EXCLUDED = "five-point gain not excluded"
 VERDICTS = (EXCLUDED, NOT_EXCLUDED)
+# An invalid or incomplete comparison has neither reading: it is unavailable, with its reasons.
+UNAVAILABLE = "unavailable"
 SELECTION_RULE = (
     "among the 18 triples with zero violations across validation seeds and forks: highest mean "
     "share (equal decision means over the four forks and three training seeds, rounded to "
@@ -1219,12 +1224,15 @@ def exclusion(
     """Ruling D's rule on the five contrasts: exclude the registered five-point gain only if the
     upper endpoint of weighted full minus R*age is strictly below +5 points, every requirement
     holds (exact coverage, both valid ablations, an age-capable comparator, the learner lock)
-    and contrast 1 is not void. Anything else reads "five-point gain not excluded", whatever the
-    estimate. No affirmative reading exists.
+    and contrast 1 is not void. Any other valid comparison reads "five-point gain not
+    excluded", whatever the estimate. An invalid or incomplete comparison (an unmet
+    requirement, a void or missing contrast 1) reads "unavailable" with its reasons: neither
+    reading. No affirmative reading exists.
 
     A void contrast (an invalid simulation, an invalid ablation, a rejected or errored cell, or
     a parent set other than the registered one) gets no endpoint sentence, no containment flag
-    (``None``) and no exclusion: its reading gives the reasons and n."""
+    (``None``) and no exclusion: its reading gives the reasons and n. Contrast 1 of an
+    unavailable comparison gets no endpoint sentence or containment flag either."""
     c1 = ci.get(C1)
     below = bool(c1 is not None and c1["upper"] < FIVE)
     unmet = sorted(k for k, v in requirements.items() if not v)
@@ -1233,6 +1241,13 @@ def exclusion(
     reasons = {
         k: list((void_reasons or {}).get(k) or (["void"] if void.get(k) else [])) for k in void
     }
+    why_unavailable = []
+    if c1 is None:
+        why_unavailable.append("contrast 1 is not computed")
+    elif C1 in voided:
+        why_unavailable.append("contrast 1 is void: " + "; ".join(reasons.get(C1) or ["void"]))
+    if unmet:
+        why_unavailable.append("requirements not met: " + ", ".join(unmet))
     if C1 in voided:
         n = "0" if c1 is None else str(c1.get("n", "?"))
         c1_reading = (
@@ -1241,6 +1256,11 @@ def exclusion(
         )
     elif c1 is None:
         c1_reading = "contrast 1 is unavailable"
+    elif unmet:
+        c1_reading = (
+            f"{UNAVAILABLE} (requirements not met: {', '.join(unmet)}; n = {c1.get('n', '?')}): "
+            "no endpoint or containment is described"
+        )
     else:
         c1_reading = f"upper endpoint {c1['upper']:+.2f} points is " + (
             "strictly below +5" if below else "not below +5"
@@ -1254,16 +1274,22 @@ def exclusion(
         "comparator and a verified learner lock",
         "threshold_points": FIVE,
         "c1_upper": None if c1 is None else c1["upper"],
-        "c1_upper_strictly_below_five": None if C1 in voided else below,
+        "c1_upper_strictly_below_five": None if why_unavailable else below,
         "requirements": dict(requirements),
         "unmet": unmet,
         "void": dict(void),
         "void_reasons": reasons,
         "within_two_points": {
-            k: (None if void.get(k) else within_two_points(v)) for k, v in ci.items()
+            k: (None if void.get(k) or (k == C1 and why_unavailable) else within_two_points(v))
+            for k, v in ci.items()
         },
         "c1_reading": c1_reading,
-        "reading": EXCLUDED if excluded else NOT_EXCLUDED,
+        "unavailable_reasons": why_unavailable,
+        "reading": (
+            f"{UNAVAILABLE} ({'; '.join(why_unavailable)})"
+            if why_unavailable
+            else (EXCLUDED if excluded else NOT_EXCLUDED)
+        ),
     }
 
 
@@ -1507,8 +1533,9 @@ def study_status(split: str, parents: int, corpus: Mapping | None) -> str:
 
 
 def verdict(split: str, parents: int, ex: Mapping, corpus: Mapping | None) -> str:
-    """Ruling D: a scored run reads exactly "five-point gain excluded" or "five-point gain not
-    excluded"; a development or pilot run has no verdict."""
+    """Ruling D: a scored run with a valid comparison reads exactly "five-point gain excluded"
+    or "five-point gain not excluded"; an invalid or incomplete one reads "unavailable" with its
+    reasons; a development or pilot run has no verdict."""
     if split != "eval":
         return "no verdict: development seeds"
     why = corpus_blockers(corpus)
@@ -1516,8 +1543,10 @@ def verdict(split: str, parents: int, ex: Mapping, corpus: Mapping | None) -> st
         why.append(f"{parents} of {FULL_EVAL_PARENTS} held-out parents")
     if why:
         return f"no verdict: pilot ({'; '.join(why)})"
-    reading = ex.get("reading")
-    return reading if reading in VERDICTS else NOT_EXCLUDED
+    reading = str(ex.get("reading") or "")
+    if reading in VERDICTS or reading.startswith(f"{UNAVAILABLE} ("):
+        return reading
+    return f"{UNAVAILABLE} (the analysis records no valid reading)"
 
 
 HEADROOM_LABEL = (
@@ -2137,8 +2166,10 @@ def render(a: Mapping) -> str:
         (
             "Ruling D registers this study for one reading only: the five-point gain of weighted "
             "full minus R*age is excluded when the two-sided 99% upper endpoint is strictly below "
-            "+5 points and every requirement holds; otherwise it is not excluded, whatever the "
-            "estimate."
+            "+5 points and every requirement holds; any other valid comparison reads not "
+            "excluded, whatever the estimate, and an invalid or incomplete comparison is "
+            "unavailable, with its reasons. Plain R* is reported separately, outside the 15 "
+            "counted policies."
         ),
         "",
         "## Training corpus and lock (study_status " + st + ")",

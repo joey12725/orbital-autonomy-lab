@@ -635,7 +635,8 @@ def test_a_rejected_or_errored_evaluation_cell_is_published_not_fatal(tmp_path, 
         f"engine error in candidate {hit['k']} salt 0: engine error (test)",
     ]
     assert a["exclusion_rule"]["void"][c.C1] and not a["coverage"]["exact"]
-    assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+    reading = a["exclusion_rule"]["reading"]
+    assert reading not in c.VERDICTS and reading.startswith(f"{c.UNAVAILABLE} (contrast 1 is void")
     assert saved["manifest"]["evaluation"]["rejected_or_errored_cells"] == 2
     report = (out / "report.md").read_text()
     assert "## Evaluation cells not scored (2" in report and "rejected: test" in report

@@ -317,9 +317,11 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
                 "Exclude the registered gain only if the two-sided 99% paired upper endpoint of "
                 "weighted full ranker minus R*age is strictly below +5 points, with exact "
                 "coverage of every parent, cell, policy and training seed, both valid ablations "
-                'and an age-capable comparator; otherwise "five-point gain not excluded", even '
-                "on a large positive estimate. Publish all estimates, violations and section 4 "
-                "diagnostics; the tables below name the file of anything not shown."
+                'and an age-capable comparator; any other valid comparison reads "five-point gain '
+                'not excluded", even on a large positive estimate. An invalid or incomplete '
+                "comparison is unavailable, with its reasons. Plain R* is reported separately. "
+                "Publish all estimates, violations and section 4 diagnostics; the tables below "
+                "say what is deferred."
             ),
         ),
     ),
@@ -2217,8 +2219,7 @@ def c_headroom_reading(a: Mapping) -> str:
             if isinstance(c, (int, float)) and c > g and not void.get(k):
                 line += (
                     f", less than contrast {k} ({c:+.2f}): contrasts between trained models are "
-                    "not bounded by ceiling gaps, and this one reflects how the ablated learner "
-                    f"was trained, not the value of {what}"
+                    "not bounded by ceiling gaps"
                 )
             out.append(line + ".")
     return " ".join(out)
@@ -2461,7 +2462,8 @@ def c_baseline_note(a: Mapping) -> str:
                 + ("s " if len(high) > 1 else " ")
                 + ", ".join(f"{k} ({simple[k]:.4f})" for k in high)
                 + f" score{'' if len(high) > 1 else 's'} as high as the full ranker "
-                f"({full:.4f}), so the gain over R*age is not evidence that learning was needed."
+                f"({full:.4f}), so the ranker's gain over R*age does not show that a learned "
+                "ranker was needed at this decision."
             )
             return out
     if isinstance(age, (int, float)):
@@ -2529,7 +2531,12 @@ class CStudy(_Base):
         st = self.status(run_dir).state
         ev = self._evidence(a)
         pol = a.get("policies") or {}
-        rows = sorted(pol.items(), key=lambda kv: -float(kv[1].get("weighted_mean") or 0))
+        ref = "rstar_diagnostic"  # plain R*: reported separately, outside the 15 counted
+        rows = sorted(
+            ((k, v) for k, v in pol.items() if k != ref),
+            key=lambda kv: -float(kv[1].get("weighted_mean") or 0),
+        )
+        plain = pol.get(ref)
         out = [
             Fragment(
                 "table",
@@ -2541,7 +2548,15 @@ class CStudy(_Base):
                     ],
                 ),
                 "Experiment C: weighted (section 4 cell weights) and uniform-cell mean split "
-                f"share per policy, {a.get('parents')} parents x 8 cells ({a.get('label')})."
+                f"share per counted policy, {a.get('parents')} parents x 8 cells "
+                f"({a.get('label')})."
+                + (
+                    f" Plain R*, reported separately outside the 15 counted policies: weighted "
+                    f"{plain.get('weighted_mean', 0):.4f}, uniform-cell "
+                    f"{plain.get('uniform_mean', 0):.4f}."
+                    if isinstance(plain, Mapping)
+                    else " Plain R* is not recorded."
+                )
                 + c_baseline_note(a),
                 ev,
                 st,
@@ -2585,6 +2600,9 @@ class CStudy(_Base):
                 f"Full ranker minus R*age: void ({'; '.join(why)}; n = {c1.get('n', '?')}): "
                 "not read (ruling D)."
             )
+        reading = str((a.get("exclusion_rule") or {}).get("reading") or "")
+        if reading.startswith("unavailable"):
+            return f"Full ranker minus R*age: {reading}: not read (ruling D)."
         return (
             f"Full ranker minus R*age: {_ci3(c1)} points (99%), n = {c1.get('n', '?')} parents; "
             "excluded only if the upper end is below +5."
