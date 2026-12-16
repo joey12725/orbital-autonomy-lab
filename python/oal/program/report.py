@@ -4911,7 +4911,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             rows.append(
                 [
                     f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
-                    f"{step.get('wall_s', 0):,.1f} s wall",
+                    f"{step['wall_s']:,.1f} s wall"
+                    if step.get("wall_s") is not None
+                    else "wall time not recorded",
                     _ev("measured" if mode == "eval" else "development"),
                     "; ".join(
                         [

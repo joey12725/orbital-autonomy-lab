@@ -385,6 +385,26 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
     assert "Run integrity: none logged, and no unexplained resume" in text
 
 
+def test_a_launch_crashed_before_its_first_heartbeat_is_reported_with_no_wall_time(tmp_path):
+    """reconcile records a launch killed before its first heartbeat with wall time None; the
+    report lists it as crashed, with its wall time not recorded, and skips the end row the
+    killed launcher was writing (the cut last line)."""
+    from oal.program import launch
+
+    start = {"name": "e", "status": "started", "pid": 41, "launch_id": "x1"}
+    start |= {"started_utc": "2026-01-01T00:00:00Z", "started_epoch": 1.0}
+    crashed = launch.crashed_row(start, None, 100.0)
+    assert crashed["wall_s"] is None and crashed["status"] == "crashed"
+    rows = [_step("gates"), start, crashed]
+    body = "".join(json.dumps(r) + "\n" for r in rows) + json.dumps(_step("c"))[:30]
+    (tmp_path / "steps.jsonl").write_text(body)
+    html, _ = rp.build_report(tmp_path)
+    eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
+    assert "run_all step e wall time not recorded" in eng
+    assert "no exit recorded (crashed)" in eng and "run_all step c" not in eng
+    assert "held-out step e , started 2026-01-01T00:00:00Z, pid 41: crashed" in eng
+
+
 def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_the_plan(tmp_path):
     runs = tmp_path
     plan = {"mode": "eval", "workers": 5, "order": ["a", "b", "f", "e", "c", "d"]}
