@@ -163,3 +163,55 @@ def test_d_shows_its_descriptive_intervals_and_a_figure_with_its_own_caption(tmp
     assert {"0", "250k", "500k", "750k", "1M"} <= set(ticks)
     assert not any(re.fullmatch(r"\d+\.\d{3,}M", t) for t in ticks)
     assert "(6 3)" not in fig.html
+
+
+# ---------------------------------------------------------------------------------- C
+
+
+def _c_run(d: Path, **over) -> None:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "eval_rows.jsonl").write_text(json.dumps({"parent": 300000, "evidence": FIXTURE}) + "\n")
+    reqs = {k: True for k, _ in rp.C_CONDITIONS}
+    a = {
+        "schema": "oal.program.c/1",
+        "label": FIXTURE,
+        "parents": 1024,
+        "study_status": "scored",
+        "policies": {"rstar_age": {"weighted_mean": 0.5, "uniform_mean": 0.5}},
+        "contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "lower": 0.5, "upper": 1.5}},
+        "exclusion_rule": {"requirements": reqs, "unmet": []},
+        "validity": {k: True for k, _ in rp.C_VALIDITY},
+        "coverage": {"exact": True, "missing": 0, "unexpected": 0, "duplicated": 0},
+        "hard_violations": 0,
+        "per_seed": {
+            "ranker_full_s2101": {"weighted_mean": 0.51, "minus_rule_points": 1.0, "parents": 1024},
+            "ranker_full_spread": {"std": 0.001, "range": 0.002},
+        },
+        "headroom": {"oracle": 0.6, "information_optimal": 0.55, "parents": 1024},
+        "verdict": "five-point gain not excluded",
+        "eval_rows_sha256": rp.sha256_file(d / "eval_rows.jsonl"),
+    }
+    for k, v in over.items():
+        a[k] = v
+    (d / "analysis.json").write_text(json.dumps(a))
+
+
+def test_c_publishes_every_condition_of_its_exclusion_rule_and_its_diagnostics(tmp_path):
+    """Ruling D names the conditions an exclusion needs; the report shows each with its result
+    and counts, so a failed condition is visible apart from the verdict word, and it publishes
+    the per-seed results and the headroom its rule text promises."""
+    d = tmp_path / "eval"
+    _c_run(d)
+    html = " ".join(f.html for f in rp.CStudy("").tables(d))
+    for _, text in (*rp.C_CONDITIONS, *rp.C_VALIDITY):
+        assert f"<td>{text}</td><td>met</td>" in html, text
+    assert "missing 0, unexpected 0, duplicated 0" in html
+    assert "ranker_full_s2101" in html and "minus R*age (points)" in html
+    assert "information-optimal" in html
+    reqs = {k: True for k, _ in rp.C_CONDITIONS} | {"no_msgs_valid": False}
+    _c_run(d, exclusion_rule={"requirements": reqs, "unmet": ["no_msgs_valid"]}, validity={})
+    frags = rp.CStudy("").tables(d)
+    html = " ".join(f.html for f in frags)
+    assert "<td>valid no-messages ablation (advertisement-invariant)</td><td>not met</td>" in html
+    assert "<td>complete held-out matrix</td><td>not recorded</td>" in html
+    assert any("Unmet conditions: no_msgs_valid" in f.caption for f in frags)

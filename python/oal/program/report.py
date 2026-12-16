@@ -1064,6 +1064,121 @@ class EStudy(_Base):
         }
 
 
+# Every condition ruling D names for an exclusion, with the analysis key that records it.
+C_CONDITIONS = (
+    ("exact_coverage", "exact coverage of every parent, cell, policy and training seed"),
+    ("no_fresh_valid", "valid no-freshness ablation (age-invariant)"),
+    ("no_msgs_valid", "valid no-messages ablation (advertisement-invariant)"),
+    ("age_capable_comparator", "age-capable comparator (R*age)"),
+    ("record_blind_to_actual_load", "decision record blind to the actual load"),
+    ("learner_lock_verified", "learner lock verified before evaluation"),
+)
+C_VALIDITY = (
+    ("complete_matrix", "complete held-out matrix"),
+    ("all_five_contrasts", "all five registered contrasts computed"),
+    ("zero_penalty_reproduces_rstar", "R*age with zero age penalty reproduces R*"),
+)
+
+
+def _met(v: object) -> str:
+    return "met" if v is True else ("not met" if v is False else "not recorded")
+
+
+def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
+    """The conditions C's exclusion rule requires and the section 4 diagnostics the rule text
+    promises (ruling D: "Publish all estimates, violations and section 4 diagnostics"): one row
+    per condition with its result and counts, the per-seed results and the headroom."""
+    rule = a.get("exclusion_rule") or {}
+    req = rule.get("requirements") or {}
+    val = a.get("validity") or {}
+    cov = a.get("coverage") or {}
+    seeds = ", ".join(str(x) for x in cov.get("training_seeds") or []) or "not recorded"
+    counts = {
+        "exact_coverage": f"{cov.get('parents', '?')} parents × {cov.get('cells', '?')} cells × "
+        f"{cov.get('counted_policies', '?')} policies, training seeds {seeds}; missing "
+        f"{cov.get('missing', '?')}, unexpected {cov.get('unexpected', '?')}, duplicated "
+        f"{cov.get('duplicated', '?')}",
+    }
+    rows = [
+        [text, _met(req.get(key, val.get(key))), counts.get(key, "")] for key, text in C_CONDITIONS
+    ]
+    rows += [[text, _met(val.get(key)), ""] for key, text in C_VALIDITY]
+    hv = a.get("hard_violations")
+    rows.append(
+        [
+            "hard violations (all policies)",
+            "none" if hv == 0 else ("not recorded" if hv is None else str(hv)),
+            "",
+        ]
+    )
+    unmet = ", ".join(rule.get("unmet") or []) or "none"
+    out = [
+        Fragment(
+            "table",
+            _table(("condition of the exclusion rule", "result", "counts"), rows),
+            "Validity and coverage: every condition ruling D requires before even an exclusion "
+            f"can be issued, as the analysis recorded it. Unmet conditions: {unmet}.",
+            ev,
+            st,
+        )
+    ]
+    per = a.get("per_seed") or {}
+    prow = [
+        [k, _num4(v.get("weighted_mean")), f"{v['minus_rule_points']:+.2f}", v.get("parents", "")]
+        for k, v in per.items()
+        if isinstance(v, Mapping) and isinstance(v.get("minus_rule_points"), (int, float))
+    ]
+    spread = [
+        f"{k.removesuffix('_spread')}: SD {v.get('std', 0):.4f}, range {v.get('range', 0):.4f}"
+        for k, v in per.items()
+        if k.endswith("_spread") and isinstance(v, Mapping)
+    ]
+    if prow:
+        out.append(
+            Fragment(
+                "table",
+                _table(
+                    (
+                        "model (treatment, training seed)",
+                        "weighted mean split share",
+                        "minus R*age (points)",
+                        "parents",
+                    ),
+                    prow,
+                    numeric={1, 2, 3},
+                ),
+                "Per training seed: each trained model's weighted mean split share (0 to 1) and "
+                "its difference from R*age in points (percentage points of split share), before "
+                "seeds are averaged within parent. Spread across seeds of the weighted mean: "
+                + ("; ".join(spread) or "not recorded")
+                + ".",
+                ev,
+                st,
+            )
+        )
+    head = a.get("headroom") or {}
+    names = (
+        ("oracle", "oracle (best action, full information)"),
+        ("information_optimal", "information-optimal"),
+        ("age_blind", "age-blind"),
+        ("message_blind", "message-blind"),
+    )
+    hrow = [[label, _num4(head.get(k))] for k, label in names if head.get(k) is not None]
+    if hrow:
+        out.append(
+            Fragment(
+                "table",
+                _table(("best achievable policy", "weighted mean split share"), hrow, {1}),
+                f"Headroom over {head.get('parents', '?')} parents: the best weighted mean "
+                "split share (0 to 1) achievable with full information and with less of it. "
+                "The gaps bound what contrasts 1 to 3 can show in this population.",
+                ev,
+                st,
+            )
+        )
+    return out
+
+
 class CStudy(_Base):
     """Experiment C from ``run_c.sh`` output: ``analysis.json``, ``manifest.json`` and
     ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. A held-out run is scored
@@ -1160,6 +1275,7 @@ class CStudy(_Base):
                     st,
                 )
             )
+        out.extend(c_diagnostics(a, ev, st))
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
