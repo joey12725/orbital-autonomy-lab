@@ -209,7 +209,7 @@ def test_c_publishes_every_condition_of_its_exclusion_rule_and_its_diagnostics(t
         assert f">{text}</td><td>met</td>" in html, text
     assert "missing 0, unexpected 0, duplicated 0" in html
     assert "ranker_full_s2101" in html and "minus R*age (points)" in html
-    assert "information-optimal" in html
+    assert "blind to actual load" in html
     reqs = {k: True for k, _ in rp.C_CONDITIONS} | {"no_msgs_valid": False}
     _c_run(d, exclusion_rule={"requirements": reqs, "unmet": ["no_msgs_valid"]}, validity={})
     frags = rp.CStudy("").tables(d)
@@ -366,7 +366,9 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
     assert "step c , started 2026-01-01T02:00:00Z, pid 88: started, and no end" in text
     assert "run_all step e" in text and "run_all step c" not in text  # a start is no step row
     (tmp_path / "steps.jsonl").write_text(json.dumps(_step("gates")) + "\n")
-    assert "Interrupted launches none recorded" in _text(rp.build_report(tmp_path)[0])
+    text = _text(rp.build_report(tmp_path)[0])
+    assert "Interrupted launches none logged, and no unexplained resume" in text
+    assert "Run integrity: none logged, and no unexplained resume" in text
 
 
 def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_the_plan(tmp_path):
@@ -409,8 +411,13 @@ def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_
     )
     assert "reused from an earlier invocation (no process time recorded here)" in eng
     assert "1 of 2 models trained in this invocation, 1 reused" in eng
-    head = _text(html.split("</header>")[0])
-    assert "Thread cap 5 (plan); exceeded by D with 6 threads (three trainers" in head
+    prov = _text(html.split("<section id=provenance>")[1])
+    assert "Thread cap 5 (plan); exceeded by D with 6 threads (three trainers" in prov
+    # C reused a model and a stage although no interrupted C launch is logged: said in the
+    # engineering section and in the opening.
+    unlogged = "No interrupted launch is logged, but C's held-out run resumed work from an "
+    assert unlogged + "earlier unlogged launch (1 model reused, 1 stage reused)" in eng
+    assert "Run integrity: " + unlogged in _text(html.split("</header>")[0])
 
 
 def test_d_has_a_cost_row_for_its_held_out_pilot(tmp_path):
