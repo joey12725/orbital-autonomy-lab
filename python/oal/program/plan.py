@@ -414,10 +414,12 @@ def make_plan(
 
 
 def started(runs: Path, mode: str) -> list[str]:
-    """Studies that have started: a step record of any launch, or (evaluation) records in the
-    held-out run directory. A started study keeps its tier: the drop order only touches
-    unstarted work. A development run directory also holds the development costs, so in
-    development only the step records count."""
+    """Studies that have started: a step record of any launch (the launcher writes a
+    ``started`` line before the first attempt), or (evaluation) a held-out run directory at all
+    (a runner binds it to the freeze, ``freeze-binding.json``, before it writes anything else;
+    F writes no rows until its generation ends). A started study keeps its tier: the drop order
+    only touches unstarted work. A development run directory also holds the development costs,
+    so in development only the step records count."""
     split = "eval" if mode == "eval" else "dev"
     out = set()
     steps = runs / f"steps{'' if mode == 'eval' else '-' + mode}.jsonl"
@@ -434,7 +436,7 @@ def started(runs: Path, mode: str) -> list[str]:
         pass
     for letter in ORDER if split == "eval" else ():
         d = runs / letter / split
-        if d.is_dir() and any(p.stat().st_size > 0 for p in d.rglob("*.jsonl")):
+        if d.is_dir() and any(d.iterdir()):
             out.add(letter)
     return [x for x in ORDER if x in out]
 
@@ -715,9 +717,17 @@ def e_launch(
 
 
 def e_arms_refusal(lock: Path, arms: str) -> str | None:
-    """Why ``run_e.sh`` may not run ``arms`` (None when it may): an E tier lock exists and
-    names another tier, or omits E (ruling E: the tier fixed at launch is never changed)."""
+    """Why ``run_e.sh eval`` may not run ``arms`` (None when it may): an E tier lock exists and
+    names another tier, or omits E (ruling E: the tier fixed at launch is never changed); or no
+    lock exists and ``arms`` is a reduced tier, which only ruling E's recorded calculation
+    (``e-launch``, through run_all.sh) may choose."""
     if not lock.exists():
+        if arms != E_ARMS_ALL:
+            return (
+                f"refusing --arms {arms}: a reduced E tier runs only under the tier lock of "
+                f"ruling E ({lock}, written by run_all.sh through `plan e-launch`); without "
+                "one only the registered tier (all) runs"
+            )
         return None
     try:
         rec = json.loads(lock.read_text())

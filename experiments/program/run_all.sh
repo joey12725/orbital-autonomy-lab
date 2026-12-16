@@ -301,13 +301,21 @@ done
 "$PROGRAM_PY" - "$STEPS" "$RUNS/timings$SUFFIX.json" "$MODE" "$WORKERS" "$CONT" <<'PY'
 import json, os, sys
 steps_path, out, mode, workers, cont = sys.argv[1:6]
-steps = [json.loads(l) for l in open(steps_path) if l.strip()]
+rows = [json.loads(l) for l in open(steps_path) if l.strip()]
+# A launch's `started` line marks it started (plan.started); its measured line follows.
+starts = [s for s in rows if s.get("status") == "started"]
+steps = [s for s in rows if s.get("status") != "started"]
 per = {}
+for s in starts:
+    p = per.setdefault(s["name"].split("@")[0], {})
+    p["launches_started"] = p.get("launches_started", 0) + 1
 for s in steps:
     name = s["name"].split("@")[0]
-    p = per.setdefault(name, {"launches": 0, "attempts": 0, "restarts": 0, "failures": [],
-                              "wall_s": 0.0, "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None,
-                              "peak_threads_sampled": None, "last_status": None})
+    p = per.setdefault(name, {})
+    for k, v in {"launches": 0, "attempts": 0, "restarts": 0, "failures": [], "wall_s": 0.0,
+                 "cpu_s": 0.0, "peak_rss_mib_tree_sampled": None, "peak_threads_sampled": None,
+                 "last_status": None}.items():
+        p.setdefault(k, v)
     p["launches"] += 1
     p["attempts"] += len(s.get("attempts") or [])
     p["restarts"] += int(s.get("restarts") or 0)

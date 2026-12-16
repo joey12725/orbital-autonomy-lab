@@ -34,7 +34,8 @@
 # Eligibility mask (ruling F): a complete development run (all twelve arms on the eight
 # mission_dev parents) locks its per-contrast mask in e/dev/eligibility.json. eval refuses to
 # run any arm without a current lock of this commit's clean build, and refuses --arms other than
-# the tier recorded in e/eval/tier-lock.json (written once by run_all.sh, ruling E).
+# the tier recorded in e/eval/tier-lock.json (written once by run_all.sh, ruling E); without
+# that lock it runs only the registered tier (all), never a reduced one.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh.

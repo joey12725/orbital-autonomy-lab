@@ -13,7 +13,10 @@ exit (a crash, a signal, an out-of-memory kill, exit 1) is an infrastructure fai
 With ``--until-epoch`` (a contingency window only; the registered plan has no outer timeout)
 each attempt runs under coreutils ``timeout --signal=INT --kill-after=60`` until that time.
 
-Appends one JSON line to ``--steps`` per launch, measured on this machine: every attempt's exit,
+Before the first attempt it appends a ``started`` line (name, tier, threads, time): a study
+counts as started from its launch, so a contingency recorded after an interruption never
+treats it as unstarted work (ruling G: never reclassify a started matrix). When the launch
+ends it appends one JSON line to ``--steps``, measured on this machine: every attempt's exit,
 classification, wall time, CPU time (user + system of the command and every descendant it
 waited for, from ``wait4``), peak resident memory of the largest single process (``wait4``)
 and of the whole process tree (sampled every half second), and the peak number of threads
@@ -167,7 +170,25 @@ def launch(
     retries: int = 2,
     kill_after: int = 60,
     reason: str = "",
+    thread_total: int | None = None,
 ) -> dict:
+    steps.parent.mkdir(parents=True, exist_ok=True)
+    with steps.open("a") as fh:
+        fh.write(
+            json.dumps(
+                {
+                    "name": name,
+                    "exit": None,
+                    "status": "started",
+                    "schema": SCHEMA,
+                    "tier": tier,
+                    "threads": threads,
+                    "started_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "evidence": "measured",
+                }
+            )
+            + "\n"
+        )
     attempts = []
     while True:
         a = attempt(cmd, until, kill_after)

@@ -402,8 +402,10 @@ def test_an_unmeasured_cold_start_cost_is_priced_as_an_e1_arm(tmp_path):
 # ----------------------------------------------------------------------------- launch
 
 
-def _steps(path: Path) -> list[dict]:
-    return [json.loads(x) for x in path.read_text().splitlines()]
+def _steps(path: Path, *, started: bool = False) -> list[dict]:
+    """The measured step rows (or, with ``started``, the launcher's ``started`` lines)."""
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    return [r for r in rows if (r.get("status") == "started") == started]
 
 
 def test_an_infrastructure_failure_is_retried_twice_with_identical_inputs(tmp_path):
@@ -433,6 +435,7 @@ def test_an_infrastructure_failure_is_retried_twice_with_identical_inputs(tmp_pa
     assert row["status"] == "failed" and len(row["attempts"]) == 3  # never a third retry
     assert len(_steps(steps)) == 2
     assert list(_steps(steps)[0])[:2] == ["name", "exit"]  # run_all.sh's done_before
+    assert [r["name"] for r in _steps(steps, started=True)] == ["f", "f"]  # one per launch
 
 
 @pytest.mark.parametrize(("code", "cls"), [(2, "refused"), (3, "blocked")])
@@ -774,7 +777,11 @@ def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
 def test_run_e_refuses_arms_other_than_the_locked_tier(tmp_path):
     """Ruling E: once run_all has locked E's tier, run_e.sh eval runs only that tier."""
     lock = tmp_path / "tier-lock.json"
-    assert pl.e_arms_refusal(lock, pl.E_ARMS_ALL) is None  # no lock yet: the runner's own tier
+    assert pl.e_arms_refusal(lock, pl.E_ARMS_ALL) is None  # no lock yet: the registered tier
+    # No lock: a reduced tier would run with no recorded ruling E calculation.
+    for reduced in (pl.E_ARMS_E1, pl.E_ARMS_TWO, "e1"):
+        assert "tier lock of ruling E" in pl.e_arms_refusal(lock, reduced)
+    assert pl.main(["check-e-arms", "--lock", str(lock), "--arms", pl.E_ARMS_TWO]) == 2
     lock.write_text(json.dumps({"tier": "64x6-E1", "arms": pl.E_ARMS_E1}))
     assert pl.e_arms_refusal(lock, pl.E_ARMS_E1) is None
     assert "locked tier is 64x6-E1" in pl.e_arms_refusal(lock, pl.E_ARMS_ALL)
@@ -873,3 +880,33 @@ def test_a_completed_gates_record_of_the_freeze_is_final_pass_or_fail(tmp_path):
     r = _run_all(root, runs, "eval", env=env)
     assert r.returncode == 0, r.stderr[-3000:]
     assert log.read_text().splitlines() == ["gates", "gates"]
+
+
+def test_a_study_counts_as_started_from_its_launch(tmp_path):
+    """run_all killed hours into F's generation leaves no step row and no rows file, only the
+    held-out directory F bound to the freeze. A contingency recorded on resume must not treat
+    F as unstarted work (ruling G: never reclassify a started matrix)."""
+    runs = tmp_path / "runs"
+    for x in "ab":
+        (runs / x / "eval").mkdir(parents=True)
+        (runs / x / "eval" / "rows.jsonl").write_text('{"seed": 1}\n')
+    steps = runs / "steps.jsonl"
+    steps.write_text(
+        "".join(json.dumps({"name": x, "exit": 0, "status": "done"}) + "\n" for x in "ab")
+    )
+    (runs / "f/eval").mkdir(parents=True)
+    (runs / "f/eval/freeze-binding.json").write_text("{}")
+    assert pl.started(runs, "eval") == ["a", "b", "f"]
+    # The launcher marks the launch started before its first attempt: development too, and
+    # before the runner has created anything.
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    marker = dev / "started"
+    cmd = ["sh", "-c", f'test -s "{dev}/steps-dev.jsonl" && touch "{marker}"']
+    ln.launch(cmd, steps=dev / "steps-dev.jsonl", name="f", threads=2, tier="full")
+    assert marker.exists()  # the started line was there while the command ran
+    assert pl.started(dev, "dev") == ["f"]
+    (dev / "steps-dev.jsonl").write_text(
+        json.dumps({"name": "e", "exit": None, "status": "started"}) + "\n"
+    )
+    assert pl.started(dev, "dev") == ["e"]  # a launch killed before it finished
