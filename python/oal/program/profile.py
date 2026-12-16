@@ -22,10 +22,12 @@ Workloads (one per family the existing runners can run on integration parents):
 - ``d_batch``: the native batch path of Experiment D (``oal_engine.BatchEnv`` through
   ``oal.rl.mixture.MixtureEnv``), one slot per parent, island decisions submitted from Python as
   R*'s own choices, on the same family files as ``a_sweep``.
-- ``e_cold``: ``oal-mission run``, the six cold-start arms of Experiment E.
+- ``e_cold``: ``oal-mission run``, the six cold-start arms of Experiment E, first 32 parents.
 - ``e_warm``: ``oal-mission run``, one warmed arm (``E1-nominal-1.00``) on the first parents only.
   A warmed arm simulates 24 scripted cycles before its incident and costs about a hundred times
   a cold arm, so the full 64 x 6 warmed arms would take longer than the whole profile budget.
+- ``f_corpus``: Experiment F's corpus builder in its development profile, whose parent source
+  is the integration namespace, on the first 8 parents (every candidate forked under four salts).
 
 Every measured run is a child process waited for with ``wait4``, so its CPU time (user plus
 system, every thread) and its peak resident set come from the kernel. Written bytes are the bytes
@@ -39,7 +41,7 @@ ledger (``--full-ledger``). Event digests must be identical across worker counts
 capture settings and the batch path; the record is written either way and the exit status is 3
 when any differs.
 
-The load on the host is sampled from ``/proc/stat`` for one second before every run, while the
+The load on the host is sampled from ``/proc/stat`` for half a second before every run, while the
 profile itself is idle. When that other load exceeds two cores before any run, the record is
 labelled not quiet; the run still completes and exits 0.
 
@@ -95,7 +97,11 @@ B_MODES = ("fixed", "next_return")
 E_WARM_ARM = "E1-nominal-1.00"
 # The six cold-start arms of Experiment E, as its analysis names them.
 E_COLD_ARMS = e_mission.COLD_ARMS
-WORKLOADS = ("a_sweep", "b_incident", "c_judgment", "d_batch", "e_cold", "e_warm")
+WORKLOADS = ("a_sweep", "b_incident", "c_judgment", "d_batch", "e_cold", "e_warm", "f_corpus")
+DEFAULT_F_PARENTS = 8
+DEFAULT_E_COLD_PARENTS = 32
+# F's development tier whose quotas the first parents never fill, so every parent is processed.
+F_TIER = "pilot"
 
 # A run is "quiet" only when the load from everything else stayed at or below this many cores.
 QUIET_MAX_OTHER_CORES = 2.0
@@ -220,7 +226,7 @@ def other_busy_cores(seconds: float = 1.0) -> float | None:
     return round(busy / (b[0] - a[0]) * (os.cpu_count() or 1), 2)
 
 
-def load_sample(seconds: float = 1.0) -> dict:
+def load_sample(seconds: float = 0.5) -> dict:
     try:
         one, five, fifteen = os.getloadavg()
     except OSError:
@@ -273,19 +279,109 @@ def child_env() -> dict:
     return env
 
 
-def spawn(cmd: Sequence[str], log: Path, cwd: Path | None = None) -> Child:
-    """Runs ``cmd`` to the end and reads its CPU time and peak resident set from ``wait4``
-    (the child and every descendant it waited for)."""
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("wb") as fh:
-        t0 = time.perf_counter()
-        p = subprocess.Popen(
-            [str(c) for c in cmd], stdout=fh, stderr=subprocess.STDOUT, cwd=cwd, env=child_env()
+# The launcher: a small interpreter started once, which forks and waits for every measured
+# child. Linux counts the memory a process had before it exec'd into the child's peak resident
+# set (ru_maxrss), so a child forked from the profile itself would inherit the profile's own
+# peak. Forked from the launcher, a child inherits at most the launcher's few MiB, which the
+# record states (peak_rss_floor_mib).
+_LAUNCHER = r"""
+import json, os, sys, time
+def hwm():
+    for line in open("/proc/self/status"):
+        if line.startswith("VmHWM:"):
+            return int(line.split()[1])
+    return None
+sys.stdout.write(json.dumps({"hwm_kib": hwm()}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    req = json.loads(line)
+    fd = os.open(req["log"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    t0 = time.perf_counter()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            if req["cwd"]:
+                os.chdir(req["cwd"])
+            null = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(null, 0)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+            os.execvpe(req["cmd"][0], req["cmd"], req["env"])
+        except BaseException as e:
+            os.write(2, repr(e).encode())
+        os._exit(127)
+    os.close(fd)
+    _, status, ru = os.wait4(pid, 0)
+    wall = time.perf_counter() - t0
+    out = {"code": os.waitstatus_to_exitcode(status), "wall_s": wall,
+           "cpu_s": ru.ru_utime + ru.ru_stime, "maxrss_kib": ru.ru_maxrss, "hwm_kib": hwm()}
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+"""
+
+
+class Launcher:
+    """Runs measured children from a fresh, small process (see ``_LAUNCHER``)."""
+
+    def __init__(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-S", "-c", _LAUNCHER],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            env={"PATH": os.environ.get("PATH", "")},
         )
-        _, status, ru = os.wait4(p.pid, 0)
-        wall = time.perf_counter() - t0
-    p.returncode = os.waitstatus_to_exitcode(status)
-    return Child(p.returncode, wall, ru.ru_utime + ru.ru_stime, ru.ru_maxrss / 1024.0)
+        hello = json.loads(self.proc.stdout.readline())
+        self.floor_mib = (hello.get("hwm_kib") or 0) / 1024.0
+
+    def run(self, cmd, log: Path, cwd, env) -> tuple[Child, float]:
+        req = {
+            "cmd": [str(c) for c in cmd],
+            "log": str(log),
+            "cwd": str(cwd) if cwd else None,
+            "env": env,
+        }
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        line = self.proc.stdout.readline()
+        if not line:
+            raise ChildFailed("the launcher process ended")
+        r = json.loads(line)
+        floor = (r.get("hwm_kib") or 0) / 1024.0
+        self.floor_mib = max(self.floor_mib, floor)
+        return Child(r["code"], r["wall_s"], r["cpu_s"], r["maxrss_kib"] / 1024.0), floor
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            self.proc.wait()
+
+
+_launcher: Launcher | None = None
+
+
+def launcher() -> Launcher:
+    global _launcher
+    if _launcher is None or _launcher.proc.poll() is not None:
+        _launcher = Launcher()
+    return _launcher
+
+
+def close_launcher() -> None:
+    global _launcher
+    if _launcher is not None:
+        _launcher.close()
+        _launcher = None
+
+
+def spawn(
+    cmd: Sequence[str], log: Path, cwd: Path | None = None, env: Mapping[str, str] | None = None
+) -> Child:
+    """Runs ``cmd`` to the end through the launcher and reads its CPU time (user plus system,
+    every thread, every descendant it waited for) and its peak resident set from ``wait4``."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    child, _ = launcher().run(cmd, log, cwd, {**child_env(), **(env or {})})
+    return child
 
 
 def tree_bytes(d: Path) -> int:
@@ -328,6 +424,8 @@ class Ctx:
     e_warm_parents: int = DEFAULT_E_WARM_PARENTS
     capture_parents: int = DEFAULT_CAPTURE_PARENTS
     b_gaps: tuple[int, ...] = DEFAULT_B_GAPS
+    f_parents: int = DEFAULT_F_PARENTS
+    e_cold_parents: int = DEFAULT_E_COLD_PARENTS
     a_policies: str = ""
     b_items: list = field(default_factory=list)
     capture_items: dict = field(default_factory=dict)
@@ -706,12 +804,71 @@ def _mission(ctx: Ctx, workers: int, out: Path, logs: Path, parents, arms, name,
 
 
 def run_e_cold(ctx: Ctx, workers: int, out: Path, logs: Path) -> Result:
-    return _mission(ctx, workers, out, logs, ctx.parents, E_COLD_ARMS, "e_cold")
+    return _mission(
+        ctx, workers, out, logs, ctx.parents[: ctx.e_cold_parents], E_COLD_ARMS, "e_cold"
+    )
 
 
 def run_e_warm(ctx: Ctx, workers: int, out: Path, logs: Path) -> Result:
     return _mission(
         ctx, workers, out, logs, ctx.parents[: ctx.e_warm_parents], (E_WARM_ARM,), "e_warm"
+    )
+
+
+def run_f_corpus(ctx: Ctx, workers: int, out: Path, logs: Path) -> Result:
+    n = min(ctx.f_parents, len(ctx.parents))
+    cmd = [
+        sys.executable,
+        "-m",
+        "oal.program.f_corpus",
+        "run",
+        "--profile",
+        "development",
+        "--out",
+        out,
+        "--tier",
+        F_TIER,
+        "--jobs",
+        workers,
+        "--max-parents",
+        n,
+        "--progress-s",
+        "3600",
+    ]
+    c = spawn(cmd, logs / "f_corpus.log", cwd=PYTHON_DIR, env={"OAL_BIN": str(ctx.oal_bin)})
+    _check(c, "f_corpus run", logs / "f_corpus.log")
+    digests: dict[str, str] = {}
+    decisions = forks = 0
+    for e in read_jsonl(out / "ledger.jsonl"):
+        p = e.get("parent")
+        if e.get("kind") == "parent":
+            b = e.get("behaviour") or {}
+            digests[f"{p}/behaviour"] = b.get("digest") or f"status: {e.get('status')}"
+            decisions += int(b.get("decisions") or 0)
+        elif e.get("kind") == "decision":
+            a = e.get("audit") or {}
+            digests[f"{e.get('example_id')}/record"] = str(e.get("record_sha256"))
+            for ci, per in enumerate(a.get("continuation_digests") or []):
+                for si, dg in enumerate(per):
+                    digests[f"{e.get('example_id')}/{ci}/{si}"] = dg
+                    forks += 1
+    parents_done = sum(1 for k in digests if k.endswith("/behaviour"))
+    if parents_done != n:
+        raise ChildFailed(f"f_corpus processed {parents_done} of the first {n} parents")
+    return Result(
+        c,
+        tree_bytes(out),
+        parents_done + forks,
+        decisions,
+        None,
+        None,
+        _not_instrumented(),
+        digests,
+        {
+            "episodes": "behaviour episodes plus forked continuations",
+            "decisions": "decisions of the behaviour episodes; forked continuations not counted",
+            "simulated_s": "not reported by the corpus builder",
+        },
     )
 
 
@@ -722,6 +879,7 @@ RUNNERS: dict[str, Callable[[Ctx, int, Path, Path], Result]] = {
     "d_batch": run_d_batch,
     "e_cold": run_e_cold,
     "e_warm": run_e_warm,
+    "f_corpus": run_f_corpus,
 }
 
 
@@ -775,8 +933,14 @@ def describe(name: str, ctx: Ctx) -> dict:
             "experiment": "E",
             "runner": "oal-mission run",
             "what": f"the six cold-start arms ({', '.join(E_COLD_ARMS)})",
-            "parents": n,
-            "sized_down": None,
+            "parents": min(ctx.e_cold_parents, n),
+            "sized_down": (
+                f"{min(ctx.e_cold_parents, n)} of {n} parents. Six arms per parent make E's "
+                "cold starts the largest workload at one worker; this many parents still give "
+                "each worker count several arms per worker."
+            )
+            if min(ctx.e_cold_parents, n) < n
+            else None,
         },
         "e_warm": {
             "experiment": "E",
@@ -790,6 +954,21 @@ def describe(name: str, ctx: Ctx) -> dict:
                 "the whole profile is allowed. With fewer arms than workers, this workload "
                 "cannot use the larger worker counts."
             ),
+        },
+        "f_corpus": {
+            "experiment": "F",
+            "runner": "python -m oal.program.f_corpus run --profile development",
+            "what": f"the corpus builder's development profile (tier {F_TIER}, whose quotas these "
+            "parents never fill): one behaviour episode per parent, then every candidate of up "
+            "to four selected decisions forked under four salts",
+            "parents": min(ctx.f_parents, n),
+            "sized_down": (
+                f"{min(ctx.f_parents, n)} of {n} parents. Forking every candidate under four "
+                "salts makes a corpus parent cost about as much as several A parents; this many "
+                "keep F's share of the profile close to the other workloads'."
+            )
+            if min(ctx.f_parents, n) < n
+            else None,
         },
     }[name]
     if not full:
@@ -1159,6 +1338,8 @@ def profile(args, *, sample=None) -> tuple[dict, int]:
         args.e_warm_parents,
         args.capture_parents,
         tuple(args.b_gaps),
+        args.f_parents,
+        args.e_cold_parents,
     )
     ctx.a_policies = a_policies()
     started = time.time()
@@ -1195,13 +1376,22 @@ def profile(args, *, sample=None) -> tuple[dict, int]:
         and tuple(args.workloads) == WORKLOADS
         and tuple(args.b_gaps) == DEFAULT_B_GAPS
         and tuple(args.salts) == DEFAULT_SALTS
+        and args.e_warm_parents == DEFAULT_E_WARM_PARENTS
+        and args.f_parents == DEFAULT_F_PARENTS
+        and args.e_cold_parents == DEFAULT_E_COLD_PARENTS
+        and args.capture_parents == DEFAULT_CAPTURE_PARENTS
     )
     check = Digests()
     runs: list[dict] = []
     if "b_incident" in args.workloads:
         ctx.b_items = b_setup(ctx)
     for name in args.workloads:
-        n = len(parents) if name != "e_warm" else min(ctx.e_warm_parents, len(parents))
+        n = {
+            "e_cold": ctx.e_cold_parents,
+            "e_warm": ctx.e_warm_parents,
+            "f_corpus": ctx.f_parents,
+        }.get(name, len(parents))
+        n = min(n, len(parents))
         maps = []
         plan = [(max(args.workers), 0, True)] + [
             (w, rep + 1, False) for w in args.workers for rep in range(args.repetitions)
@@ -1241,6 +1431,7 @@ def profile(args, *, sample=None) -> tuple[dict, int]:
                     run_capture(ctx, name, args.repetitions, args.capture_workers, check)
                 )
     shutil.rmtree(work, ignore_errors=True)
+    floor = launcher().floor_mib
     loads = [r["load"] for r in runs]
     quiet, label = quiet_verdict(loads)
     summary = summarise(runs)
@@ -1261,6 +1452,11 @@ def profile(args, *, sample=None) -> tuple[dict, int]:
             "capture": captures,
             "digests": {"identical": ok, "checks": check.checks, "mismatches": check.mismatches},
             "not_instrumented": _not_instrumented_list(runs),
+            "peak_rss_floor_mib": round(floor, 1),
+            "peak_rss_note": "Peak resident memory is the kernel's ru_maxrss of the run's "
+            "process and the processes it waited for. Every run is forked from a small launcher, "
+            "and Linux counts the launcher's memory before exec into that peak, so no run reports "
+            "less than peak_rss_floor_mib.",
             "recommendation": recommend(
                 summary, host.get("physical_cores"), host.get("logical_cpus"), ok, quiet
             ),
@@ -1609,6 +1805,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--repetitions", type=int, default=REGISTERED_REPETITIONS)
     ap.add_argument("--workloads", type=_names, default=list(WORKLOADS))
     ap.add_argument("--e-warm-parents", type=int, default=DEFAULT_E_WARM_PARENTS)
+    ap.add_argument("--f-parents", type=int, default=DEFAULT_F_PARENTS)
+    ap.add_argument("--e-cold-parents", type=int, default=DEFAULT_E_COLD_PARENTS)
     ap.add_argument("--capture-parents", type=int, default=DEFAULT_CAPTURE_PARENTS)
     ap.add_argument("--capture-workers", type=int, default=1)
     ap.add_argument("--b-gaps", type=_ints, default=list(DEFAULT_B_GAPS))
@@ -1616,8 +1814,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--load-sample-s",
         type=float,
-        default=1.0,
-        help="seconds of host load sampled before each run (default 1)",
+        default=0.5,
+        help="seconds of host load sampled before each run (default 0.5)",
     )
     ap.add_argument("--plan", action="store_true", help="print what would run and stop")
     return ap
@@ -1634,6 +1832,8 @@ def plan_text(args) -> str:
         args.e_warm_parents,
         args.capture_parents,
         tuple(args.b_gaps),
+        args.f_parents,
+        args.e_cold_parents,
     )
     per = 1 + len(args.workers) * args.repetitions
     lines = [
@@ -1671,6 +1871,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for name, v, lo in (
             ("--repetitions", args.repetitions, 1),
             ("--e-warm-parents", args.e_warm_parents, 1),
+            ("--f-parents", args.f_parents, 1),
+            ("--e-cold-parents", args.e_cold_parents, 1),
             ("--capture-parents", args.capture_parents, 0),
             ("--capture-workers", args.capture_workers, 1),
         ):
@@ -1692,7 +1894,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise Refused(
                     "d_batch needs the native module oal_engine (run_profile.sh builds it)"
                 )
-        record, code = profile(args)
+        try:
+            record, code = profile(args)
+        finally:
+            close_launcher()
     except Refused as e:
         print(f"profile refused: {e}", file=sys.stderr)
         return EXIT_REFUSED

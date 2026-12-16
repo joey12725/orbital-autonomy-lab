@@ -787,15 +787,18 @@ and to the SHA-256 of every binary and of the native module.
 | `b_incident` | `oal gaps episode`, then one `oal run` per episode | both workloads, relays and deadline modes, gaps 0, 30 and 240 min, four incident rules |
 | `c_judgment` | `oal-judgment rows` | every cell, salts 0 to 4 |
 | `d_batch` | native batch path (`MixtureEnv`) | one slot per parent, R*'s choices submitted from Python |
-| `e_cold` | `oal-mission run` | the six cold-start arms |
+| `e_cold` | `oal-mission run` | the six cold-start arms, first 32 parents |
 | `e_warm` | `oal-mission run` | one warmed arm, `E1-nominal-1.00`, first 4 parents |
+| `f_corpus` | `python -m oal.program.f_corpus run --profile development` | the corpus builder on the first 8 parents |
 
 What was sized down, and why. The whole profile should take about 15 minutes or less on 24
 threads, and the single-worker repetitions take most of that time. A warmed E arm costs about a
 hundred times a cold arm, so E's warmed work is one arm on 4 parents, not six arms on 64. B
 runs each episode as its own process, because `oal gaps run` accepts only B's own namespaces;
-process start-up dominates, so B uses three of the six gaps. On a busy development host the
-plan came to about 15 minutes (a **development** estimate, not a profile result).
+process start-up dominates, so B uses three of the six gaps. E's six cold arms per parent and
+F's four forked salts per candidate make them the next largest, so they run on 32 and 8
+parents. A one-repetition trial on a busy development host put the whole plan at about 14
+minutes (a **development** estimate, not a profile result).
 
 Each record lists, per run, episodes, submitted decisions and simulated seconds per wall second;
 process CPU time per parent and peak resident memory from `wait4`; written bytes; median and
@@ -804,7 +807,7 @@ record says so ("not instrumented" or "not reported"). The first parents run aga
 off and with a full trace (`oal run --trace`; E: `--full-ledger`). Event digests must be
 identical across worker counts, repetitions, capture settings and between the batch path and
 `oal sweep`. If any differs, the record is still written and the exit status is 3. Other load is
-sampled for one second before every run. If it exceeds two cores, the record is labelled not
+sampled for half a second before every run. If it exceeds two cores, the record is labelled not
 quiet and the exit status stays 0. The worker recommendation is advisory: the fastest stable
 count no larger than the physical cores, with room left. It changes no frozen setting.
 

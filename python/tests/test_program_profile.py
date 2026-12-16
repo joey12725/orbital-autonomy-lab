@@ -128,6 +128,16 @@ def test_cpu_time_and_peak_memory_come_from_the_kernel_not_from_wall_time(tmp_pa
     assert hog.code == 0 and hog.peak_rss_mib >= 150
 
 
+def test_a_small_child_does_not_inherit_the_profiles_own_memory(tmp_path):
+    # Linux counts a process's memory before exec into the child's ru_maxrss: forked from a
+    # profile holding 300 MiB, even `true` would report at least 300 MiB.
+    held = bytearray(300 * 1024 * 1024)
+    held[::4096] = b"x" * len(held[::4096])
+    small = pf.spawn(["true"], tmp_path / "c.log")
+    assert small.code == 0 and small.peak_rss_mib < 100
+    assert len(held) > 0
+
+
 def test_quiet_only_when_every_sampled_other_load_is_at_most_two_cores():
     assert pf.quiet_verdict([{"other_busy_cores": 0.5}, {"other_busy_cores": 2.0}])[0]
     q, label = pf.quiet_verdict([{"other_busy_cores": 0.5}, {"other_busy_cores": 2.1}])
@@ -192,7 +202,7 @@ def test_a_tiny_profile_is_measured_complete_and_bound_to_the_build(tmp_path, mo
             str(out),
             *TINY,
             "--workloads",
-            "a_sweep,b_incident,c_judgment,d_batch,e_cold",
+            "a_sweep,b_incident,c_judgment,d_batch,e_cold,f_corpus",
         ]
     )
     assert code == 0
@@ -215,7 +225,7 @@ def test_a_tiny_profile_is_measured_complete_and_bound_to_the_build(tmp_path, mo
         "first_parents": 1,
         "seeds": pf.integration_parents(1),
     }
-    names = ("a_sweep", "b_incident", "c_judgment", "d_batch", "e_cold")
+    names = ("a_sweep", "b_incident", "c_judgment", "d_batch", "e_cold", "f_corpus")
     for n in names:
         rs = [r for r in rec["runs"] if r["workload"] == n]
         assert [(r["workers"], r["repetition"], r["warmup"]) for r in rs] == [
@@ -249,6 +259,8 @@ def test_a_tiny_profile_is_measured_complete_and_bound_to_the_build(tmp_path, mo
         assert c["digests_identical"] and len(c["off"]) == len(c["full"]) == 2
     assert caps["a_sweep"]["full"][0]["written_bytes"] > caps["a_sweep"]["off"][0]["written_bytes"]
     assert rec["recommendation"]["changes_frozen_settings"] is False
+    assert 0 < rec["peak_rss_floor_mib"] < 100
+    assert run["c_judgment"]["peak_rss_mib"] < 200
     for text in (json.dumps(rec), md):
         assert str(Path.home()) not in text and str(tmp_path) not in text
         assert socket.gethostname() not in text
