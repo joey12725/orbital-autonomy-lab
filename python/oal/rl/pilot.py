@@ -100,6 +100,29 @@ class PilotBlocked(RuntimeError):
     """The registered pilot may not train (D row: a restart mismatch blocks the pilot)."""
 
 
+class PilotRefused(ValueError, RuntimeError):
+    """The pilot refuses before doing anything: a dirty tree, an unknown tier or a cap that is
+    not positive (exit 2, never retried)."""
+
+
+class PilotCrashed(RuntimeError):
+    """A trainer of a block failed as infrastructure (a crash, a kill, an out-of-memory exit):
+    the pilot exits 1 so the launcher retries with identical inputs and every run resumes from
+    its checkpoint. A run stopped by a contingency's cap is not a crash."""
+
+
+def crashed_runs(results: list[dict]) -> list[dict]:
+    """Runs of a block whose trainer did not finish as a trainer finishes: a non-zero exit, or
+    no summary of a complete run or of a run stopped by the cap (``incomplete``). Blocks the
+    pilot never started (``not started``, past a cap) are not runs."""
+    return [
+        r
+        for r in results
+        if r.get("status") != "not started"
+        and (r.get("exit_code") != 0 or r.get("status") not in ("complete", "incomplete"))
+    ]
+
+
 # ---------------------------------------------------------------------------------------------
 # Seeds
 # ---------------------------------------------------------------------------------------------
@@ -445,7 +468,7 @@ def train_run(
                 for k in set(fp) | set(saved.get("fingerprint", {}))
                 if fp.get(k) != saved.get("fingerprint", {}).get(k)
             )
-            raise RuntimeError(f"{out}: refusing to resume, the fingerprint differs in {diff}")
+            raise PilotRefused(f"{out}: refusing to resume, the fingerprint differs in {diff}")
         trainer = cls.from_checkpoint(latest, factory)
         progress = json.loads(progress_path.read_text())
         progress["restarts"] = int(progress.get("restarts", 0)) + 1
@@ -873,14 +896,14 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     from oal.rl.mixture import ManifestSource
 
     if tier not in TIERS:
-        raise ValueError(f"tier must be one of {sorted(TIERS)}")
+        raise PilotRefused(f"tier must be one of {sorted(TIERS)}")
     if cap_min is not None and not cap_min > 0:
-        raise ValueError(
+        raise PilotRefused(
             f"--cap-min {cap_min}: a contingency's training cap must be positive; without a "
             "positive remainder D does not start training (ruling G)"
         )
     if git_state()["git_dirty"] and os.environ.get("OAL_ALLOW_DIRTY") != "1":
-        raise RuntimeError("the pilot runs on a frozen commit; the work tree has changes")
+        raise PilotRefused("the pilot runs on a frozen commit; the work tree has changes")
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "manifests"
     parents = evaluation_parents("pilot")
@@ -944,6 +967,22 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
             ]
             continue
         results += run_block(seed, "pilot", root, BUDGET, None, deadline, oal_bin, cache)
+        bad = crashed_runs(results)
+        if bad:
+            # No later block starts: the retry resumes this block's runs from their
+            # checkpoints first, so the blocks keep their registered order.
+            write_json(root / "runs.json", results)
+            what = ", ".join(
+                f"{r.get('algo')}-{r.get('trainer_seed')} exit {r.get('exit_code')} "
+                f"status {r.get('status')}"
+                for r in bad
+            )
+            if any(r.get("exit_code") == 2 for r in bad):  # a trainer refused to resume
+                raise PilotRefused(f"a trainer of block {seed} refused: {what}")
+            raise PilotCrashed(
+                f"trainer failure in block {seed}: {what}; rerun the same command to resume "
+                "every run from its checkpoint"
+            )
     write_json(root / "runs.json", results)
     return {"plan": plan, "runs": results}
 
@@ -1053,18 +1092,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "train":
         parents = evaluation_parents(args.mode, args.eval_parents)
         cache = Path(args.eval_cache) if args.eval_cache else None
-        s = train_run(
-            args.algo,
-            args.trainer_seed,
-            args.mode,
-            Path(args.out),
-            args.decisions,
-            parents,
-            deadline=args.deadline,
-            oal_bin=args.oal_bin,
-            eval_cache=cache,
-            discard_weights=args.discard_weights,
-        )
+        try:
+            s = train_run(
+                args.algo,
+                args.trainer_seed,
+                args.mode,
+                Path(args.out),
+                args.decisions,
+                parents,
+                deadline=args.deadline,
+                oal_bin=args.oal_bin,
+                eval_cache=cache,
+                discard_weights=args.discard_weights,
+            )
+        except PilotRefused as e:
+            print(f"train refused: {e}", file=sys.stderr)
+            return 2
         print(json.dumps({k: s[k] for k in ("algo", "trainer_seed", "status", "transitions")}))
         return 0 if s["status"] in ("complete", "incomplete") else 1
     if args.cmd == "calibrate":
@@ -1121,9 +1164,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pilot":
         try:
             res = pilot(Path(args.out), args.tier, args.cap_min, args.oal_bin)
+        except PilotRefused as e:
+            print(f"pilot refused: {e}", file=sys.stderr)
+            return 2
         except PilotBlocked as e:
             print(f"blocked: {e}", file=sys.stderr)
             return 3
+        except PilotCrashed as e:
+            # An infrastructure failure, never a result: the launcher retries (ruling G).
+            print(f"pilot: {e}", file=sys.stderr)
+            return 1
         print(
             json.dumps(
                 [{k: s.get(k) for k in ("algo", "trainer_seed", "status")} for s in res["runs"]]
