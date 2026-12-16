@@ -318,3 +318,54 @@ def test_the_freeze_records_rustc_and_refuses_another_release_for_eval(
     assert (
         fz.build_record("dev", root=root, oal_bin=bins / "oal")["fingerprint"] != rec["fingerprint"]
     )
+
+
+def test_the_evaluation_freeze_refuses_frozen_pins_of_another_build(tmp_path, native, monkeypatch):
+    """rstar.json, rstar_age.json and the E mask must name the binaries this tree builds; the
+    evaluation freeze refuses each stale pin with the command that refreezes it."""
+    import hashlib
+
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for b in fz.BINARIES:
+        (bindir / b).write_text(f"build of {b}\n")
+    bins = fz.build_identity(bindir / "oal")
+    monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root: {"pinned_channel": "1", "rustc": {"release": "1"}}
+    )
+    frozen = root / "experiments/program/frozen"
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": "0" * 64}}))
+    a = runs / "a/dev"
+    a.mkdir(parents=True)
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 10000, "binary_sha256": "0" * 64}) + "\n")
+    sha = hashlib.sha256((a / "rows.jsonl").read_bytes()).hexdigest()
+    (frozen / "rstar.json").write_text(json.dumps({"rows_sha256": sha}))
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "pins")
+    with pytest.raises(fz.FreezeError) as e:
+        fz.build_record("eval", root=root, oal_bin=bindir / "oal", runs=runs)
+    msg = str(e.value)
+    for command in ("run_a.sh dev", "run_c.sh dev", "run_e.sh dev"):
+        assert command in msg, msg
+    # Pins of this build: the freeze is written.
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": bins["oal-judgment"]}}))
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 10000, "binary_sha256": bins["oal"]}) + "\n")
+    sha = hashlib.sha256((a / "rows.jsonl").read_bytes()).hexdigest()
+    (frozen / "rstar.json").write_text(json.dumps({"rows_sha256": sha}))
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "refrozen")
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    e_dev = runs / "e/dev"
+    e_dev.mkdir(parents=True)
+    fp = {"revision": head, "tree_dirty": False, "binary_sha256": bins["oal-mission"]}
+    (e_dev / "eligibility.json").write_text(json.dumps({"fingerprint": fp}))
+    rec = fz.build_record("eval", root=root, oal_bin=bindir / "oal", runs=runs)
+    assert rec["frozen"] and rec["binaries_sha256"] == bins
+    # A development freeze never refuses on the pins: development is where they are refrozen.
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": "0" * 64}}))
+    assert fz.build_record("dev", root=root, oal_bin=bindir / "oal", runs=runs)["mode"] == "dev"

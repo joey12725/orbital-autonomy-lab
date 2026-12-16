@@ -65,6 +65,7 @@ eval)
 esac
 
 echo "== experiment E, $PROGRAM_SPLIT parents $seeds, arms $arms, up to $PROGRAM_WORKERS workers, output $PROGRAM_OUT" >&2
+given_bin=${OAL_BIN:-}
 program_build
 if [[ $PROGRAM_SPLIT == eval ]]; then
     # Ruling E: the tier locked before the first arm is the only tier this run may take.
@@ -83,8 +84,11 @@ program_freeze
 
 program_py -m oal.program.e_mission "$PROGRAM_OUT" "${analysis[@]+"${analysis[@]}"}"
 if [[ $PROGRAM_SPLIT == dev ]]; then
-    # Only the complete eight-parent, twelve-arm run can be locked; any other says why not.
-    program_py -m oal.program.e_mission "$PROGRAM_OUT" --lock-mask ||
+    # Only the complete eight-parent, twelve-arm run of this tree's own oal-mission can be
+    # locked (a prebuilt OAL_BIN of another build never locks it); any other says why not.
+    tree_mission=$PROGRAM_MISSION_BIN
+    [[ -z $given_bin ]] || tree_mission=$(program_tree_build)/oal-mission
+    program_py -m oal.program.e_mission "$PROGRAM_OUT" --lock-mask --binary "$tree_mission" ||
         echo "== the eligibility mask was not locked (see above)" >&2
 fi
 echo "== done: $PROGRAM_OUT/report.html" >&2

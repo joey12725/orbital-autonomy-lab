@@ -40,9 +40,13 @@ def test_a_freeze_refusal_exits_2(tmp_path, monkeypatch):
 
 def test_a_plan_written_after_held_out_rows_is_refused_with_exit_2(tmp_path):
     runs = tmp_path / "runs"
+    args = ["make", "--mode", "eval", "--runs", str(runs), "--workers", "4"]
     (runs / "a/eval").mkdir(parents=True)
+    assert plan.main(args) == 2  # no evaluation freeze record yet
+    (runs / "freeze.json").write_text(json.dumps({"fingerprint": "fp", "git_revision": "r"}))
     (runs / "a/eval/rows.jsonl").write_text('{"seed": 100000}\n')
-    assert plan.main(["make", "--mode", "eval", "--runs", str(runs), "--workers", "4"]) == 2
+    assert plan.main(args) == 2  # held-out rows before the plan
+    assert not (runs / "plan.json").exists()
 
 
 def test_refused_analyses_exit_2_and_never_as_systemexit_text(tmp_path, capsys):

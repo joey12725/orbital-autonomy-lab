@@ -996,15 +996,24 @@ def mask_problems(run: Mapping, rows: Sequence[Mapping]) -> list[str]:
     return out
 
 
-def lock_mask(dev_dir: Path, *, now: str | None = None) -> dict:
+def lock_mask(dev_dir: Path, *, now: str | None = None, binary: Path | None = None) -> dict:
     """Lock the per-contrast eligibility mask from the complete development run (ruling F).
     An existing lock of the same rows is returned unchanged; a relock over other rows can only
-    withdraw eligibility (a contrast that failed stays failed)."""
+    withdraw eligibility (a contrast that failed stays failed). With ``binary`` (the
+    ``oal-mission`` this tree builds) the run must have been made by that binary: a prebuilt
+    binary of another build never locks this tree's mask."""
     import time
 
     dev_dir = Path(dev_dir)
     run, rows = _load(dev_dir)
     problems = mask_problems(run, rows)
+    if binary is not None:
+        ran = (run.get("fingerprint") or {}).get("binary_sha256")
+        if ran != _sha256(Path(binary)):
+            problems.append(
+                f"the run was made by oal-mission {str(ran)[:12]}, not by this tree's build "
+                f"{_sha256(Path(binary))[:12]} (unset OAL_BIN and rerun run_e.sh dev)"
+            )
     if problems:
         raise MaskError("cannot lock the eligibility mask: " + "; ".join(problems))
     rows_sha = _sha256(dev_dir / "rows.jsonl")
@@ -1279,12 +1288,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="exit 2 unless this development directory holds a valid, current locked mask "
         "of a clean tree (and of --binary and --revision, when given)",
     )
-    p.add_argument("--binary", type=Path, default=None, help="the oal-mission the lock must match")
+    p.add_argument(
+        "--binary",
+        type=Path,
+        default=None,
+        help="the oal-mission the lock must match (--check-mask), or that must have made the "
+        "development run (--lock-mask)",
+    )
     p.add_argument("--revision", default=None, help="the commit the lock must match")
     args = p.parse_args(argv)
     if args.lock_mask:
         try:
-            m = lock_mask(args.directory)
+            m = lock_mask(args.directory, binary=args.binary)
         except MaskError as e:
             print(e, file=sys.stderr)
             return 2

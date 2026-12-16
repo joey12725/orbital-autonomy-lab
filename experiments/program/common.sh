@@ -199,6 +199,15 @@ program_build() {
     return 0
 }
 
+# program_tree_build: builds this tree's release binaries the program's one way and prints their
+# directory (what program_build compares a given OAL_BIN with).
+program_tree_build() {
+    [[ -d $HOME/.cargo/bin ]] && PATH="$HOME/.cargo/bin:$PATH"
+    program_cargo_env
+    (cd "$PROGRAM_ROOT" && cargo build --release -q -p oal-cli --bins) >&2
+    echo "$CARGO_TARGET_DIR/release"
+}
+
 # Builds the native module oal_engine (crates/oal-py) from this tree as a private wheel and puts
 # it first on PYTHONPATH, as check.sh does, so D and F run (and the freeze record hashes, as
 # native_module) the engine of this build rather than whatever the interpreter has installed.

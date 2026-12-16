@@ -894,6 +894,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.dry_run:
             _print_plan(plan, None, "would write", plan_path(args.runs, args.mode))
             return 0
+        # The plan is bound to the program freeze it was made under (the checklist and the
+        # report read a plan only for this freeze); the evaluation plan needs one.
+        freeze = _json(args.runs / ("freeze.json" if args.mode == "eval" else "freeze-dev.json"))
+        if freeze is None and args.mode == "eval":
+            print(
+                "plan refused: no evaluation freeze record; run experiments/program/freeze.sh "
+                "eval first",
+                file=sys.stderr,
+            )
+            return 2
+        plan["freeze_fingerprint"] = (freeze or {}).get("fingerprint")
+        plan["git_revision"] = (freeze or {}).get("git_revision")
         try:
             path, how = write_plan(args.runs, plan, replan=args.replan and args.mode == "dev")
         except PlanError as e:

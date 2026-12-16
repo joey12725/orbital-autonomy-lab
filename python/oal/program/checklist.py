@@ -17,8 +17,15 @@ check reports ``pass``, ``fail`` or ``missing``:
   recorded, with its evidence, never as observed.
 
 An item is ``fail`` if any check fails, else ``missing`` if any is missing, else ``pass``. The
-command exits 0 only when every item required before the freeze passes. The items after the
+command exits 0 only when every item required before the freeze passes, and 3 otherwise; a
+partial run (``--only``) is never a go-ahead: it prints PARTIAL and exits 3. The items after the
 program freeze are listed but do not decide the exit status.
+
+The frozen pins (``frozen/rstar.json``, ``frozen/rstar_age.json`` and the E eligibility mask)
+are compared with the binaries this tree builds (the checklist builds them with the program's
+one build, ``program_cargo_env``; ``--no-build`` leaves them missing) and, when an evaluation
+freeze record of this commit exists, with the binaries it holds. A stale pin is reported with
+the command that refreezes it; the checklist never refreezes anything.
 """
 
 from __future__ import annotations
@@ -69,6 +76,8 @@ class Context:
     head: str
     run_tests: bool = True
     python: str = sys.executable
+    # {name: sha256} of the binaries this tree builds, or None when they were not built.
+    binaries: dict | None = None
 
 
 def _git(root: Path, *args: str) -> tuple[int, str]:
@@ -151,9 +160,15 @@ def seed_registry(ctx: Context) -> Check:
     return Check(what, PASS, f"{len(sizes)} namespaces, no overlap", "observed")
 
 
+def _eval_freeze(ctx: Context) -> dict | None:
+    """The evaluation freeze record of this commit, or None."""
+    rec = _json(ctx.runs / "freeze.json")
+    return rec if rec is not None and rec.get("git_revision") == ctx.head else None
+
+
 def gate(ctx: Context, name: str) -> Check:
     path = ctx.runs / "gates.json"
-    what = f"gate {name} passed on this commit"
+    what = f"gate {name} passed on this commit's frozen build"
     rec = _json(path)
     if rec is None:
         return Check(what, MISSING, "no evaluation gate record", f"recorded: {path}")
@@ -164,6 +179,23 @@ def gate(ctx: Context, name: str) -> Check:
             what,
             MISSING,
             f"recorded for {str(rec.get('git_revision'))[:12]}, not HEAD",
+            f"recorded: {path}",
+        )
+    fr = _eval_freeze(ctx)
+    if fr is None:
+        return Check(
+            what, MISSING, "no evaluation freeze record of this commit", f"recorded: {path}"
+        )
+    if rec.get("complete") is not True or rec.get("freeze_fingerprint") != fr.get("fingerprint"):
+        return Check(
+            what, MISSING, "not a complete gates record of this freeze", f"recorded: {path}"
+        )
+    if rec.get("native_module_sha256") != fr.get("native_module_sha256"):
+        return Check(
+            what,
+            FAIL,
+            f"run with native module {str(rec.get('native_module_sha256'))[:12]}, the freeze "
+            f"holds {str(fr.get('native_module_sha256'))[:12]}",
             f"recorded: {path}",
         )
     if status == "passed":
@@ -205,21 +237,67 @@ def eval_plan(ctx: Context) -> Check:
     rec = _json(path)
     if rec is None:
         return Check(what, MISSING, "no evaluation plan", f"recorded: {path}")
+    from oal.program.plan import ORDER, SPECS
     from oal.program.plan import SCHEMA as PLAN_SCHEMA
-    from oal.program.plan import SPECS
 
-    full = all(
-        e.get("tier") == SPECS[x].tiers[0].name
-        for x, e in (rec.get("experiments") or {}).items()
-        if e.get("tier") != "not run"
+    exps = rec.get("experiments") or {}
+    short = [x for x in ORDER if (exps.get(x) or {}).get("tier") != SPECS[x].tiers[0].name]
+    fr = _eval_freeze(ctx)
+    bound = fr is not None and rec.get("freeze_fingerprint") == fr.get("fingerprint")
+    ok = rec.get("schema") == PLAN_SCHEMA and rec.get("uncapped") is True and not short
+    detail = (
+        f"schema {rec.get('schema')}, uncapped {rec.get('uncapped')}, "
+        f"not at full tier: {', '.join(x.upper() for x in short) or 'none'}, "
+        f"bound to this commit's freeze: {bound}"
     )
-    ok = rec.get("schema") == PLAN_SCHEMA and rec.get("uncapped") is True and full
-    return Check(
-        what,
-        PASS if ok else FAIL,
-        f"schema {rec.get('schema')}, uncapped {rec.get('uncapped')}, full {full}",
-        f"recorded: {path}",
-    )
+    if not ok:
+        return Check(what, FAIL, detail, f"recorded: {path}")
+    if not bound:
+        return Check(what, MISSING, detail, f"recorded: {path}")
+    return Check(what, PASS, detail, f"recorded: {path}")
+
+
+def _binary_sources(ctx: Context, name: str) -> list[tuple[str, str]]:
+    """``(source, sha256)`` of ``name`` as this tree builds it now and as the evaluation freeze
+    record of this commit holds it, whichever exist."""
+    out = []
+    if ctx.binaries and ctx.binaries.get(name):
+        out.append(("built from this tree", ctx.binaries[name]))
+    fr = _eval_freeze(ctx)
+    if fr and (fr.get("binaries_sha256") or {}).get(name):
+        out.append(("the evaluation freeze record", fr["binaries_sha256"][name]))
+    return out
+
+
+PIN_BINARY = {"rstar": "oal", "rstar_age": "oal-judgment", "mask": "oal-mission"}
+
+
+def pin(ctx: Context, name: str) -> Check:
+    """One frozen pin against the binaries of this tree (built now and, if any, held by the
+    evaluation freeze of this commit); a stale pin names the command that refreezes it."""
+    from oal.program import freeze as fz
+
+    what = fz.PIN_WHAT[name]
+    sources = _binary_sources(ctx, PIN_BINARY[name])
+    if not sources:
+        return Check(
+            what,
+            MISSING,
+            "no binaries of this tree to compare (not built, and no evaluation freeze record "
+            "of this commit)",
+            "none",
+        )
+    worst, details = PASS, []
+    for src, sha in sources:
+        status, detail = fz.pin_check(name, ctx.root, ctx.runs, {PIN_BINARY[name]: sha}, ctx.head)
+        details.append(f"{src}: {detail}")
+        if status == "fail" or (status == "missing" and worst == PASS):
+            worst = FAIL if status == "fail" else MISSING
+    detail = "; ".join(details)
+    if worst != PASS:
+        detail += f"; refreeze: {fz.PIN_REFREEZE[name]}"
+    source = "observed" if ctx.binaries else f"recorded: {ctx.runs / 'freeze.json'}"
+    return Check(what, worst, detail, source)
 
 
 def mask(ctx: Context) -> Check:
@@ -239,27 +317,27 @@ def mask(ctx: Context) -> Check:
             f"(clean {not fp.get('tree_dirty', True)}), not on a clean HEAD",
             f"recorded: {d / em.MASK_FILE}",
         )
-    return Check(what, PASS, f"mask {json.dumps(m['mask'])}", f"recorded: {d / em.MASK_FILE}")
+    build = pin(ctx, "mask")
+    if build.status != PASS:
+        return Check(what, build.status, build.detail, f"recorded: {d / em.MASK_FILE}")
+    return Check(
+        what,
+        PASS,
+        f"mask {json.dumps(m['mask'])}; {build.detail}",
+        f"recorded: {d / em.MASK_FILE}",
+    )
 
 
 def age_pin(ctx: Context) -> Check:
-    """The frozen R*age record pins the oal-judgment that computed it; the evaluation build
-    must reproduce that binary, or the rule is regenerated on it."""
-    what = "R*age pin equals the frozen build's oal-judgment"
-    rule = _json(ctx.root / "experiments/program/frozen/rstar_age.json")
-    pin = ((rule or {}).get("binary") or {}).get("sha256")
-    path = ctx.runs / "freeze.json"
-    rec = _json(path)
-    if not pin:
-        return Check(what, MISSING, "no binary pin in rstar_age.json", "none")
-    if rec is None or rec.get("git_revision") != ctx.head:
-        return Check(
-            what, MISSING, "no evaluation freeze record of this commit", f"recorded: {path}"
-        )
-    built = (rec.get("binaries_sha256") or {}).get("oal-judgment")
-    if built != pin:
-        return Check(what, FAIL, f"pin {pin[:12]}, built {str(built)[:12]}", f"recorded: {path}")
-    return Check(what, PASS, f"{pin[:12]}", f"recorded: {path}")
+    """The frozen R*age record pins the oal-judgment that computed it; this tree's build must be
+    that binary, or the rule is refitted on it (run_c.sh dev)."""
+    return pin(ctx, "rstar_age")
+
+
+def rstar_pin(ctx: Context) -> Check:
+    """frozen/rstar.json hashes A's development rows; they must be the rows this tree's oal
+    writes (run_a.sh dev --refreeze)."""
+    return pin(ctx, "rstar")
 
 
 def files_exist(ctx: Context, what: str, *rels: str) -> Check:
@@ -386,6 +464,7 @@ ITEMS: tuple[Spec, ...] = (
         lambda c: [
             gate(c, "G1"),
             files_exist(c, "frozen rule record", "experiments/program/frozen/rstar.json"),
+            rstar_pin(c),
             attested(c, "a", "30 x 36 x 14 sweep, sizing and declared underpowered decisions"),
         ],
     ),
@@ -493,8 +572,33 @@ def evaluate(ctx: Context, only: Sequence[str] | None = None) -> list[Item]:
 
 
 def ready(items: Sequence[Item]) -> bool:
+    """Every item required before the freeze was evaluated and passes. A partial set (``--only``)
+    is never ready."""
+    want = {i for i, phase, *_ in ITEMS if phase == "before freeze"}
     before = [i for i in items if i.phase == "before freeze"]
-    return bool(before) and all(i.status == PASS for i in before)
+    return {i.id for i in before} >= want and bool(before) and all(i.status == PASS for i in before)
+
+
+def this_tree_binaries(root: Path) -> dict | str:
+    """``{name: sha256}`` of the release binaries this tree builds, built now the one way the
+    program builds them (``program_cargo_env`` of experiments/program/common.sh), or why not."""
+    from oal.program.freeze import build_identity
+
+    script = (
+        "source experiments/program/common.sh && program_cargo_env && "
+        'cargo build --release -q -p oal-cli --bins && echo "$CARGO_TARGET_DIR/release/oal"'
+    )
+    env = {**os.environ, "PATH": f"{Path.home() / '.cargo' / 'bin'}:{os.environ.get('PATH', '')}"}
+    try:
+        r = subprocess.run(
+            ["bash", "-c", script], cwd=root, capture_output=True, text=True, env=env, check=False
+        )
+    except OSError as e:
+        return f"the build could not run: {e}"
+    if r.returncode != 0:
+        tail = (r.stderr.strip().splitlines() or ["no output"])[-1]
+        return f"the build failed (exit {r.returncode}): {tail}"
+    return build_identity(r.stdout.strip().splitlines()[-1])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -503,18 +607,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--runs", type=Path, default=default_runs)
     ap.add_argument("--root", type=Path, default=REPO)
     ap.add_argument("--no-tests", action="store_true", help="do not run the named tests")
+    ap.add_argument(
+        "--no-build",
+        action="store_true",
+        help="do not build this tree's binaries (the frozen pins are then compared only with "
+        "an evaluation freeze record of this commit, if any)",
+    )
     ap.add_argument("--only", default="", help="comma-separated item ids")
     ap.add_argument("--json", type=Path, default=None)
     args = ap.parse_args(argv)
     _, head = _git(args.root, "rev-parse", "HEAD")
     ctx = Context(args.root, args.runs, head.strip(), run_tests=not args.no_tests)
-    items = evaluate(ctx, [x for x in args.only.split(",") if x] or None)
+    if not args.no_build:
+        built = this_tree_binaries(args.root)
+        if isinstance(built, dict):
+            ctx.binaries = built
+        else:
+            print(f"   this tree's binaries were not built: {built}", file=sys.stderr)
+    only = [x for x in args.only.split(",") if x]
+    items = evaluate(ctx, only or None)
     for it in items:
         print(f"[{it.status.upper():7}] {it.id:9} ({it.phase}) {it.title}")
         for c in it.checks:
             print(f"    {c.status:7} {c.what}: {c.detail}  [{c.source}]")
     ok = ready(items)
-    print(f"freeze checklist: {'all items before the freeze pass' if ok else 'NOT READY'}")
+    if only:
+        verdict = f"PARTIAL ({', '.join(only)} only): not a freeze go-ahead"
+    else:
+        verdict = "all items before the freeze pass" if ok else "NOT READY"
+    print(f"freeze checklist: {verdict}")
     if args.json:
         args.json.write_text(
             json.dumps(
@@ -522,13 +643,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "schema": SCHEMA,
                     "git_revision": ctx.head,
                     "ready": ok,
+                    "partial": bool(only),
                     "items": [{**asdict(i), "status": i.status} for i in items],
                 },
                 indent=1,
             )
             + "\n"
         )
-    return 0 if ok else 1
+    return 0 if ok else 3
 
 
 if __name__ == "__main__":
