@@ -476,12 +476,29 @@ def test_the_24_cycle_block_carries_a_transient_warning_and_needs_g5_as_service_
     html = (eval_dir / "report.html").read_text()
     assert "transient-state warning" in html and "not service evidence" in html
     gates = tmp_path / "program" / "gates.json"
-    gates.write_text(json.dumps({"gates": {"G5": {"status": "failed"}}}))
+    freeze = {"fingerprint": "fp", "native_module_sha256": "m"}
+    bound = {"complete": True, "freeze_fingerprint": "fp", "native_module_sha256": "m"}
+    (tmp_path / "program" / "freeze.json").write_text(json.dumps(freeze))
+    gates.write_text(json.dumps({**bound, "gates": {"G5": {"status": "failed"}}}))
     a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
     assert "G5 (physics, isolation and custody) is failed" in a["service_evidence"]["reason"]
-    gates.write_text(json.dumps({"gates": {"G5": {"status": "passed"}}}))
+    # A passed G5 counts only from a complete record of this freeze and its native module.
+    for other in (
+        {},
+        {**bound, "complete": False},
+        {**bound, "freeze_fingerprint": "another freeze"},
+        {**bound, "native_module_sha256": "another module"},
+    ):
+        gates.write_text(json.dumps({**other, "gates": {"G5": {"status": "passed"}}}))
+        a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+        assert a["service_evidence"]["granted"] is False, other
+        assert "not a complete record of this freeze" in a["service_evidence"]["reason"]
+    gates.write_text(json.dumps({**bound, "gates": {"G5": {"status": "passed"}}}))
     a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
     assert a["service_evidence"]["granted"] is True
+    (tmp_path / "program" / "freeze.json").unlink()
+    a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+    assert "no evaluation freeze record" in a["service_evidence"]["reason"]
     assert a["cost"]["analysis_wall_s"] > 0  # the plan reads the measured serial analysis time
 
 

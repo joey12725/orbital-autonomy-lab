@@ -1090,14 +1090,30 @@ def read_mask(dev_dir: Path | None, run: Mapping | None = None) -> tuple[dict | 
 
 def service_evidence(directory: Path, split: str) -> tuple[bool, str]:
     """Whether the 24-cycle and cold-start blocks may be read as service evidence: only for an
-    evaluation run whose program gates record G5 passed (ruling F)."""
+    evaluation run whose program gates record G5 passed (ruling F) on the frozen build: a
+    complete gates record bound to the evaluation freeze record (its fingerprint and native
+    module), as the program's report and run_all.sh read it."""
     if split == "dev":
         return False, "development run: diagnostics only"
-    gates = Path(directory).parent.parent / "gates.json"
+    program = Path(directory).parent.parent
     try:
-        g5 = json.loads(gates.read_text())["gates"]["G5"]["status"]
+        rec = json.loads((program / "gates.json").read_text())
+        g5 = rec["gates"]["G5"]["status"]
     except (OSError, ValueError, KeyError, TypeError):
         return False, "not service evidence: no G5 record (physics, isolation and custody)"
+    try:
+        freeze = json.loads((program / "freeze.json").read_text())
+    except (OSError, ValueError):
+        freeze = None
+    if not isinstance(freeze, dict) or not freeze.get("fingerprint"):
+        return False, "not service evidence: no evaluation freeze record for the G5 record"
+    bound = (
+        rec.get("complete") is True
+        and rec.get("freeze_fingerprint") == freeze["fingerprint"]
+        and rec.get("native_module_sha256") == freeze.get("native_module_sha256")
+    )
+    if not bound:
+        return False, "not service evidence: the G5 record is not a complete record of this freeze"
     if g5 != "passed":
         return False, f"not service evidence: G5 (physics, isolation and custody) is {g5}"
     return True, "G5 passed"
