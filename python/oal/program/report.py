@@ -974,14 +974,30 @@ def a_reading(s: Mapping) -> str:
     return " ".join(parts)
 
 
+def _b_longer(a, b) -> bool:
+    """A demonstrated range ``a`` is longer than ``b`` (None: no demonstrated range)."""
+    return a is not None and (b is None or a > b)
+
+
+def b_primary_regimes(g: Mapping[tuple[str, str, str], object], regimes) -> list[str]:
+    """The fixed-deadline regimes where B's primary hypothesis holds: deadline-aware querying's
+    demonstrated range is longer than unconditional trust's and longer than ordinary querying's,
+    both in that one regime. The registered words are "longer than unconditional trust or
+    ordinary querying"; the verdict requires both, the reading that can only withhold the
+    claim (decided before evaluation), and :func:`b_primary_reading` shows each comparator."""
+    return [
+        f"{w}/{r}"
+        for w, r in regimes
+        if _b_longer(g.get(("query_deadline", w, r)), g.get(("trust", w, r)))
+        and _b_longer(g.get(("query_deadline", w, r)), g.get(("query_first", w, r)))
+    ]
+
+
 def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
     """B's primary hypothesis against each comparator separately, with the reason when no range
-    exists to compare. The registered rule says "longer than unconditional trust or ordinary
-    querying"; the verdict reads it as longer than each (the decision record has not settled
-    whether "or" means either), so both comparisons are shown."""
-
-    def longer(a, b):
-        return a is not None and (b is None or a > b)
+    exists to compare. The verdict (:func:`b_primary_regimes`) requires deadline-aware querying
+    to be longer than both comparators in one regime; both comparisons are shown."""
+    longer = _b_longer
 
     def where(comp: str) -> str:
         hit = [
@@ -1001,8 +1017,9 @@ def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
         )
     return (
         f"Deadline-aware querying is longer than trust in: {where('trust')}; longer than ordinary "
-        f"querying in: {where('query_first')}. The verdict reads the rule as longer than each "
-        "comparator. Differing endpoints alone do not establish superiority."
+        f"querying in: {where('query_first')}. The verdict requires both in one regime: "
+        '"or" in the registered rule is read as longer than each comparator, the reading that '
+        "can only withhold the claim. Differing endpoints alone do not establish superiority."
     )
 
 
@@ -1244,16 +1261,8 @@ class BStudy(_Base):
             for r in fixed
         }
 
-        def longer(a, b):
-            return a is not None and (b is None or a > b)
-
         regimes = sorted({(w, rel) for _, w, rel in g})
-        hits = [
-            f"{w}/{rel}"
-            for w, rel in regimes
-            if longer(g.get(("query_deadline", w, rel)), g.get(("trust", w, rel)))
-            and longer(g.get(("query_deadline", w, rel)), g.get(("query_first", w, rel)))
-        ]
+        hits = b_primary_regimes(g, regimes)
         d2, r2 = DECISIONS["b"][1]
         out.append(
             Claim(

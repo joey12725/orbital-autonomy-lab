@@ -174,6 +174,22 @@ def test_b_primary_reading_compares_each_comparator_and_gives_the_real_reason():
     text = rp.b_primary_reading(g, regimes)
     assert "longer than trust in: light/reserved" in text
     assert "longer than ordinary querying in: in no regime" in text
+    assert "The verdict requires both in one regime" in text
+    # The verdict: longer than trust in one regime and than ordinary querying in another is
+    # not the primary hypothesis; longer than both in one regime is.
+    assert rp.b_primary_regimes(g, regimes) == []
+    split = dict(none) | {
+        ("query_deadline", "light", "reserved"): 30.0,
+        ("query_first", "light", "reserved"): 60.0,
+        ("query_deadline", "heavy", "shared"): 10.0,
+        ("trust", "heavy", "shared"): 10.0,
+    }
+    assert rp.b_primary_regimes(split, regimes) == []
+    text = rp.b_primary_reading(split, regimes)
+    assert "longer than trust in: light/reserved" in text
+    assert "longer than ordinary querying in: heavy/shared" in text
+    both = dict(split) | {("query_first", "light", "reserved"): 10.0}
+    assert rp.b_primary_regimes(both, regimes) == ["light/reserved"]
 
 
 def test_b_design_notes_name_identical_relays_and_a_floor_set_by_the_deadline():
