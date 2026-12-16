@@ -677,7 +677,9 @@ fn outcome_dict<'py>(py: Python<'py>, out: &[EpisodeOutcome]) -> PyResult<Bound<
     Ok(d)
 }
 
-/// One resolved split episode generated directly in memory by `SplitFamilies.episode`.
+/// One resolved split or judgment episode generated in process by `SplitFamilies.episode` or
+/// `JudgmentFamily.episode_with_text`, through the generator's TOML text path (rendered and parsed
+/// once inside the generator, never by `BatchEnv` again).
 #[pyclass(module = "oal_engine", name = "SplitEpisode", frozen)]
 struct PySplitEpisode {
     inner: GeneratedEpisode,
@@ -754,7 +756,8 @@ impl PySplitFamilies {
             .map_err(PyRuntimeError::new_err)
     }
 
-    /// A pre-resolved `SplitEpisode` generated directly in memory (no TOML round-trip).
+    /// A pre-resolved `SplitEpisode` generated in process (the generator's TOML text path,
+    /// parsed once; no subprocess and no second parse by `BatchEnv`).
     #[pyo3(signature = (family, regime, seed, overrides = None))]
     fn episode(
         &self,

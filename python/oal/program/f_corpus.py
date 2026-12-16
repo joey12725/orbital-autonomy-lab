@@ -438,6 +438,45 @@ def check_judgment_binary(cfg: dict, binary: Path) -> None:
                 raise Refused(f"stratum {st['name']}: {out.stderr.strip()[-500:]}")
 
 
+# The parent whose judgment manifest `check_judgment_module` compares: an integration
+# (development) parent, never a held-out one.
+JUDGMENT_CHECK_PARENT = 1000
+
+
+def check_judgment_module(cfg: dict, binary: Path) -> None:
+    """With the judgment stratum available, the native module's in-process judgment generator
+    (`oal_engine.JudgmentFamily`, which builds the stratum's parents) must be built for the
+    frozen R*, as `check_judgment_binary` requires of `oal-judgment`: its manifest for a
+    development parent names R* as every role's policy and is byte-identical to
+    `oal-judgment manifest` for the same parent and cell."""
+    for st in cfg["strata"]:
+        if not st["_available"]:
+            continue
+        for f in st["_families"]:
+            doc = _family_doc(f)
+            if not is_judgment(doc):
+                continue
+            jf = _judgment_family(str(_repo_path(f["file"])))
+            if jf is None:
+                continue  # no in-process generator: the binary builds every parent
+            cell = judgment_cells(doc)[0][0]
+            text = jf.manifest(cell, JUDGMENT_CHECK_PARENT)
+            rstar = cfg["_rules"]["rstar"]
+            if tomllib.loads(text)["policy"]["default"] != rstar:
+                raise Refused(
+                    f"stratum {st['name']}: the native module's judgment generator is built for "
+                    f"another R* than the frozen {rstar}"
+                )
+            given = generate_manifest(
+                binary, str(_repo_path(f["file"])), f["name"], cell, JUDGMENT_CHECK_PARENT
+            )
+            if text != given:
+                raise Refused(
+                    f"stratum {st['name']}: the native module's judgment manifest is not "
+                    "oal-judgment's (another build)"
+                )
+
+
 @functools.lru_cache(maxsize=16)
 def _split_families(families_dir: str):
     import oal_engine
@@ -1177,6 +1216,7 @@ def run(
     if not binary.exists():
         raise Refused(f"oal binary {binary} not found; build it or set OAL_BIN")
     check_judgment_binary(cfg, binary)
+    check_judgment_module(cfg, binary)
     binding = generation_binding(cfg, profile, tier, max_parents, out)
     if prepare_generation(out, binding) == "resume":
         log(

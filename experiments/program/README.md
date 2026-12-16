@@ -420,6 +420,15 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
+- **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
+  shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
+  manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per
+  (candidate, salt) continuation restored with `restore` and re-keyed with `reseed_future`,
+  Python stepping with `rule_choices`, and outcomes read from `outcomes()`. It compares records,
+  r, O, labels, weights, every continuation's outcomes and digest, the applied actions, the
+  physics digest and the barrier's snapshot, record and tensor hashes. A wrong multi-slot
+  continuation, batched restore, fork-outcome mapping or in-process episode changes the
+  generator's rows and is reported (`test_the_regeneration_catches_a_wrong_generator_fast_path`).
 - The teacher (`fork_v1_label`, revision `fork-v1/2`) forks each focal barrier into every valid
   action under salts 1-4 (salt 0 is the identity, kept for the identity check). It continues
   with R* and keeps, in order: no hard violation, best share, best receipt, least reserve
@@ -438,20 +447,51 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   regret, on all, decisive and rule-out rows. `score DIR ANSWERS --model NAME --unseal` scores a
   locked contender with parent-clustered bootstrap intervals (50,000 draws, seed 20261214)
   against the best baseline. Both show sealed values, so on every profile both need `--unseal`,
-  the model lock and a logged unsealing (below). Answers are keyed by example ID and training
-  seed; the seed set is the one the lock declares (`--seeds`, if given, must equal it); an
-  answer for an unknown example, under an undeclared seed or twice for one (example, seed) is
-  refused before unsealing; an absent or invalid (example, seed) answer is a miss and withholds
-  the verdict.
+  the model lock and a logged unsealing (below), under the frozen configuration only (a
+  `--config` whose file does not hash to the freeze record's `config.sha256` is refused). Answers
+  are keyed by example ID and training seed; the seed set is the one the lock declares
+  (`--seeds`, if given, must equal it); an answer twice for one (example, seed) is refused
+  before unsealing; an answer for an unknown example or under an undeclared seed is refused
+  after the logged unsealing, since whether an example is in the corpus is itself sealed; an
+  absent or invalid (example, seed) answer is a miss and withholds the verdict.
 - The hardware holdout family is `scenarios/families/prereg-f/f-hardware.toml` on the
   `experiments/fleet/holdout.toml` fleet (asset IDs 1000-1999, disjoint from training).
-- The judgment stratum is Experiment C's construction: `oal-judgment manifest` builds each
-  parent from `scenarios/families/prereg-c-judgment.toml` in one of C's eight cells, drawn by a
-  keyed pick with the section 4 weights (0.225 for each accurate fresh cell, 0.025 for each
-  inaccurate fresh cell, 0.125 for each stale cell). Its focal decision is C's: worker E's
-  decision on job 1 at its release (`focal` in `f_corpus.toml`). R*_age drives that decision
-  and gives r; the forks continue with R*. F refuses an `oal-judgment` that does not accept the
-  frozen R* (`oal-judgment identity`).
+- The judgment stratum is Experiment C's construction: each parent is built from
+  `scenarios/families/prereg-c-judgment.toml` in one of C's eight cells, drawn by a keyed pick
+  with the section 4 weights (0.225 for each accurate fresh cell, 0.025 for each inaccurate
+  fresh cell, 0.125 for each stale cell). The generator builds it in process with the native
+  module's `oal_engine.JudgmentFamily`, the same `judgment_gen` code as `oal-judgment
+  manifest`; the identity of the code that built the rows is therefore the module's SHA-256
+  (`native.module_sha256` in `freeze.json`). The `oal-judgment` binary is read by the audit's
+  selected-barrier probe, its reference regeneration and check 8, and by C. Its focal decision
+  is C's: worker E's decision on job 1 at its release (`focal` in `f_corpus.toml`). R*_age
+  drives that decision and gives r; the forks continue with R*. F refuses an `oal-judgment`
+  that does not accept the frozen R* (`oal-judgment identity`) and a native module whose
+  judgment manifest does not name the frozen R* or differs from `oal-judgment manifest` for the
+  same development parent and cell (`f_corpus.check_judgment_module`).
+- The split strata's parents are built in process too (`oal_engine.SplitFamilies`, the text
+  `oal episode` prints, resolved through the generator's TOML text path without a subprocess;
+  `crates/oal-batch/src/generate.rs`). A row's physics digest does not depend on the checkout's
+  path: the engine hashes the absolute fleet path as the scenarios-relative one the family files
+  write, and the ledger's `manifest_sha256` hashes the text with the fleet written that way, so
+  two clones at different paths give byte-identical rows, ledger and tensors.
+- **Resuming.** `f_corpus run` renames each output into place whole (rows.jsonl last) and then
+  writes `generation.json` (`oal.f.generation/1`): the outputs' SHA-256 and what they were
+  generated under (the program freeze fingerprint the directory is bound to, the configuration
+  and rule files, the profile, tier and parent cap). A rerun with the same binding skips
+  generation; `run_f.sh` then redoes the audit, the verification and the dry run. A directory
+  without a complete record (an interrupted generation) restarts from nothing and gives the same
+  bytes. Another binding, or a file that no longer matches its record, is refused for `eval`
+  (exit 2: a production corpus is generated once) and starts over for `dev`, as the program
+  freeze rebinds a development directory. A corpus with `model_lock.json` or
+  `sealed/unsealed.jsonl` is never regenerated or re-audited (exit 2), and the sealed builder
+  refuses rows not bound to its own configuration and program freeze.
+- **Progress** is one `{"elapsed_s": ...}` line per minute of wall time (`--progress-s`), from
+  a clock thread: nothing per batch, no quota, parent or acceptance count.
+- **Exit codes** (every F command and `run_f.sh`): 0 done; 2 refused before anything was done;
+  3 a registered check failed or a stop condition was reached; anything else is an
+  infrastructure failure. `f_audit`, `f_check8` and `f_export` have no command line and refuse
+  `python -m` with exit 2.
 
 ### The sealed builder, schema `oal.f.freeze/3` (rulings A to C of the decisions before the freeze)
 
@@ -538,17 +578,19 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `production=False` accepts a development rehearsal and nothing else changes.
 - **Model lock and unsealing** (`python/oal/program/f_seal.py`). `python -m oal.program.f_seal
   lock RUN CONTENDERS.json` writes `RUN/model_lock.json` (`oal.f.model_lock/1`), once. It binds
-  the freeze record's SHA-256 and the commitment. Every contender planned in `[model_lock]` of
-  `f_corpus.toml` (`c_ranker`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`) is either locked or
+  the freeze record's SHA-256 and the commitment. Every contender the freeze record plans
+  (`model_lock.planned_contenders`, written from `[model_lock]` of `f_corpus.toml` at the
+  freeze: `c_ranker`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`) is either locked or
   withdrawn:
   - locked: checkpoints, preprocessing, thresholds, decoding and scoring choices, and a
     declared seed set;
   - withdrawn: irrevocably, with a reason.
 
   C's lock alone opens nothing. Unsealing (`f_score` for both scoring and baseline display)
-  refuses an older schema, an incomplete or foreign lock, a lock that differs from the first
-  unsealing's, and an unlocked model. It verifies the commitment and appends to
-  `sealed/unsealed.jsonl` before showing anything.
+  refuses an older schema, any configuration but the frozen one, an incomplete or foreign lock,
+  a lock that differs from the first unsealing's, and an unlocked model. It verifies the
+  commitment and appends to `sealed/unsealed.jsonl` (with the configuration's SHA-256) before
+  showing anything.
 - **Rental.** `jobs/lambda/freeze.py` reads `RUN/exports/qwen` and `RUN/freeze.json` (schema
   /3). It needs all ten checks, integrity, quotas and the commitment on top of the earlier
   conditions. It refuses any directory holding a test or holdout file, rehearsal or not, and so

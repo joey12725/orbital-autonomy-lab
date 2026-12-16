@@ -230,6 +230,16 @@ Extensions the Python learners use:
 | other outcome keys | `abstentions`, `stale_choices`, `timed_out`, `split_delivered`, `on_time_cohort`, `cohort_jobs`, `duplicate_receipts`. `hard_violations` counts failed end-of-episode invariant checks (0 or 1). |
 | `env.rust_seconds`, `env.workers`, `env.physics_digest` | Wall seconds spent in the core with the GIL released; pool size; the manifest's physics digest. |
 | `oal_engine.rule_policies()`, `oal_engine.shapes()`, `oal_engine.feature_names()` | Module-level metadata. |
+| `env.restore_many(blobs, plan)` | Restores and reseeds several slots in one call: `plan` lists `(slot, blob index, salt)`. The same as `restore` then `reseed_future` per slot. Experiment F's generator forks with it. |
+| `env.run_to_end_with_rule(name=None)` | Steps every unfinished slot to its end with one rule inside Rust, without building observation batches; returns the number of decisions. The same as stepping with `rule_choices(name)` until the batch is empty. |
+| `env.fork_outcomes(focal_keys)` | For each slot that ended, `(slot, split_share, hard_violations, digest, (qualifying, crossed) or None)` with the decision outcome looked up only for `focal_keys[slot]`: the fork teacher's compact form of `outcomes()`. |
+| `env.reset_mixed(episodes, seeds)` | Gives every slot its own pre-resolved `SplitEpisode` and starts it from its seed (Experiment D's mixture environment). |
+| `oal_engine.SplitFamilies(dir)`, `oal_engine.JudgmentFamily(file)` | The split families of a directory, or Experiment C's judgment family, loaded once. `manifest(...)` returns the exact text `oal episode` or `oal-judgment manifest` prints; `episode(...)` and `episode_with_text(...)` return a `SplitEpisode` resolved in process through the generator's TOML text path (`oal_batch::generate`), which `BatchEnv` accepts in place of a manifest without parsing it again. `Family::episode_direct`, which `oal sweep` uses, is a separate builder that never renders TOML. |
+| `oal_engine.project_record(record_json, treatment)` | The record a learner under `full`, `no_fresh` or `no_msgs` sees (`oal_policy::ablation::project`, Experiment C's one projection). |
+| `oal_engine.record_tensors(record_json)` | The contract tensors of one record (`oal_contract::to_tensors`), padding included. |
+| `oal_engine.rule_choice(spec, record_json)` | The menu index a rule spec chooses on one record, `-1` when it abstains. |
+
+The fast paths above (`restore_many`, `run_to_end_with_rule`, `fork_outcomes`, the in-process episodes) each have a plain equivalent. Experiment F's audit regenerates its sample on the plain ones only (`f_audit.reference_parent`: the binaries' text, `restore` and `reseed_future` per slot, Python stepping with `rule_choices`, `outcomes()`), so a defect in a fast path changes the generator's rows and not the reference rows, and the audit reports it.
 
 ## Ledger, digest and capture
 

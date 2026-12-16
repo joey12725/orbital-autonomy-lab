@@ -271,6 +271,37 @@ def test_the_judgment_stratum_refuses_a_binary_built_for_another_rstar():
         F.check_judgment_binary(cfg, F.oal_binary())
 
 
+def test_the_judgment_stratum_refuses_a_module_built_for_another_rstar(monkeypatch):
+    """The judgment parents are built in process by the native module's JudgmentFamily, so the
+    module is held to the frozen R* too, and must give oal-judgment's manifest byte for byte."""
+    _need_native()
+    if not F.judgment_binary(F.oal_binary()).exists():
+        pytest.skip("oal-judgment not built")
+    cfg = F.load_config()
+    F.check_judgment_module(cfg, F.oal_binary())
+    (fam,) = F.stratum(cfg, "judgment")["_families"]
+    real = F._judgment_family(str(F._repo_path(fam["file"])))
+    rstar = cfg["_rules"]["rstar"]
+
+    class Other:
+        def __init__(self, edit):
+            self.edit = edit
+
+        def manifest(self, cell, parent):
+            text = real.manifest(cell, parent)
+            edited = self.edit(text)
+            assert edited != text
+            return edited
+
+    for edit, why in (
+        (lambda t: t.replace(f'default = "{rstar}"', 'default = "greedy_pull"'), "another R"),
+        (lambda t: t + "\n# another build\n", "not oal-judgment's"),
+    ):
+        monkeypatch.setattr(F, "_judgment_family", lambda _path, e=edit: Other(e))
+        with pytest.raises(F.Refused, match=why):
+            F.check_judgment_module(cfg, F.oal_binary())
+
+
 # ----------------------------------------------------------------------------
 # A small native corpus
 # ----------------------------------------------------------------------------
