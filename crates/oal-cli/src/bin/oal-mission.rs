@@ -77,7 +77,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Version of the row layout below. Bump it whenever a key is added, removed or changes meaning.
-const ROW_SCHEMA: &str = "oal.program.e.row/2";
+const ROW_SCHEMA: &str = "oal.program.e.row/3";
 /// Every top-level key of a row, sorted. The schema digest covers this list, and a row whose
 /// keys differ is refused before it is written.
 const ROW_KEYS: [&str; 31] = [
@@ -99,7 +99,7 @@ const ROW_KEYS: [&str; 31] = [
     "illumination_digest",
     "island_at_cut",
     "island_at_cut_end",
-    "island_initial_usable_kwh",
+    "island_initial_usable_wh",
     "layout",
     "mission",
     "placement",
@@ -499,7 +499,8 @@ fn run_one(
         (Some(a), Some(b)) => Some(b - a),
         _ => None,
     };
-    // Starting usable energy above reserve for the island (E3 disclosure).
+    // Starting usable energy above reserve of each island node, in watt-hours (E3 disclosure):
+    // microjoules / 3.6e9. Row schema 3 names it so; schema 2 called the same value "kwh".
     let usable: Vec<f64> = ep
         .layout
         .island
@@ -559,7 +560,7 @@ fn run_one(
         },
         "island_at_cut": run.island_at_cut,
         "island_at_cut_end": run.island_at_cut_end,
-        "island_initial_usable_kwh": usable,
+        "island_initial_usable_wh": usable,
         "digest": run.digest,
         "events": run.events,
         "records": run.records,

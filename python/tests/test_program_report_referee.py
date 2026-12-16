@@ -475,9 +475,9 @@ def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywher
 
 def test_e_usable_energy_is_the_island_total_in_kwh():
     rows = [
-        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [1000.0, 500.0]},
-        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [2000.0, 1500.0]},
-        {"arm": "E3-nominal-1.00", "island_initial_usable_kwh": None},
+        {"arm": "E3-nominal-1.25", "island_initial_usable_wh": [1000.0, 500.0]},
+        {"arm": "E3-nominal-1.25", "island_initial_usable_wh": [2000.0, 1500.0]},
+        {"arm": "E3-nominal-1.00", "island_initial_usable_wh": None},
     ]
     assert rp.e_usable_kwh(rows) == {"E3-nominal-1.25": 2.5}
 
@@ -543,7 +543,7 @@ def test_e_examples_and_diagnostics_use_readable_units():
                 "share_1.00": 0.5,
                 "share_1.25": 0.75,
                 "difference_points": 25.0,
-                "island_initial_usable_kwh_1.00": [1500.0, 500.0],
+                "island_initial_usable_wh_1.00": [1500.0, 500.0],
                 "island_reserve_time_cut_s": {"1.00": 30.0, "1.25": 0.0},
             },
             "does_not_change": None,

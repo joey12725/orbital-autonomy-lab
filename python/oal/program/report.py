@@ -1397,11 +1397,11 @@ def e_service_text(a: Mapping) -> str:
 
 def e_usable_kwh(rows: Sequence[Mapping]) -> dict[str, float]:
     """Mean over parents of the island's total starting energy above the payload reserve, in
-    kWh. The row field ``island_initial_usable_kwh`` holds watt-hours per island node despite
-    its name ((initial − reserve) µJ / 3.6e9)."""
+    kWh, from the row field ``island_initial_usable_wh``: watt-hours per island node
+    ((initial − reserve) µJ / 3.6e9), summed over the island and divided by 1,000."""
     acc: dict[str, list[float]] = {}
     for r in rows:
-        v = r.get("island_initial_usable_kwh")
+        v = r.get("island_initial_usable_wh")
         if isinstance(v, list) and v:
             acc.setdefault(str(r["arm"]), []).append(sum(float(x) for x in v) / 1000)
     return {k: sum(v) / len(v) for k, v in acc.items()}
@@ -1535,7 +1535,7 @@ def e_examples_table(a: Mapping) -> str:
         if not e:
             rows.append([name, "none found", "", "", "", "", ""])
             continue
-        usable = e.get("island_initial_usable_kwh_1.00")
+        usable = e.get("island_initial_usable_wh_1.00")
         rt = e.get("island_reserve_time_cut_s") or {}
 
         def num(v, fmt="{:.3f}"):
@@ -1778,8 +1778,8 @@ class EStudy(_Base):
                     "E2 starts "
                     f"every factor at 90% of its capacity. {e3} The last column is the island's "
                     "total starting energy above the payload reserve, mean over parents, for the "
-                    "larger and the smaller factor (kWh; the row field island_initial_usable_kwh "
-                    f"holds watt-hours per node despite its name). {se}"
+                    "larger and the smaller factor (kWh: the rows' watt-hours per island node, "
+                    f"summed over the island). {se}"
                 ),
             ),
         ):

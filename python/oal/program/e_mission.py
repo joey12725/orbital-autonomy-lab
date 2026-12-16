@@ -639,7 +639,7 @@ def asset_examples(rows: Sequence[Mapping]) -> dict[str, dict | None]:
             "share_1.25": hi["split_share"],
             "difference_points": 100 * d,
             "island": lo.get("layout", {}).get("island"),
-            "island_initial_usable_kwh_1.00": lo.get("island_initial_usable_kwh"),
+            "island_initial_usable_wh_1.00": lo.get("island_initial_usable_wh"),
             "island_soc_ppm_at_cut_1.00": [n.get("soc_ppm") for n in lo.get("island_at_cut", [])],
             "island_soc_ppm_at_cut_1.25": [n.get("soc_ppm") for n in hi.get("island_at_cut", [])],
             "island_reserve_time_cut_s": {

@@ -300,7 +300,7 @@ def test_c_is_development_or_a_pilot_until_trained_on_the_frozen_f_corpus(tmp_pa
 def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):
     d = tmp_path / "e" / "dev"
     d.mkdir(parents=True)
-    fp = {"schema": "oal.program.e.row/2", "revision": "abc", "tree_dirty": False, "binary": "b"}
+    fp = {"schema": "oal.program.e.row/3", "revision": "abc", "tree_dirty": False, "binary": "b"}
     row = {"seed": 500000, "arm": "E1-nominal-1.00", "split_share": 0.5, "fingerprint": fp}
     (d / "rows.jsonl").write_text(json.dumps({**row, "evidence": FIXTURE}) + "\n")
     run = {"split": "dev", "fingerprint": fp, "seeds": [500000], "arms": ["E1-nominal-1.00"]}

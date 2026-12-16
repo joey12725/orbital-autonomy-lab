@@ -12,7 +12,7 @@ import pytest
 from oal.program import e_mission as em
 from oal.stats.paired import bootstrap_means, percentile_interval
 
-FP = {"schema": "oal.program.e.row/2", "revision": "abc", "tree_dirty": False, "binary": "b"}
+FP = {"schema": "oal.program.e.row/3", "revision": "abc", "tree_dirty": False, "binary": "b"}
 
 
 def _fp(split: str) -> dict:

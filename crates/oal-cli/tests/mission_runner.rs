@@ -76,6 +76,14 @@ fn rows_do_not_depend_on_the_worker_count_and_a_rerun_resumes() {
     assert_eq!(inv[0]["invocation"], inv[1]["invocation"]);
     assert!(ra.iter().all(|r| r["evidence"] == "simulated"));
     assert!(ra.iter().all(|r| r["study_status"] == "development"));
+    // Row schema 3: the island's usable starting energy is named for its unit, watt-hours per
+    // island node (microjoules / 3.6e9); schema 2 called the same value "kwh".
+    for r in &ra {
+        assert_eq!(r["fingerprint"]["schema"], "oal.program.e.row/3");
+        assert!(r.get("island_initial_usable_kwh").is_none());
+        let wh = r["island_initial_usable_wh"].as_array().unwrap();
+        assert!(!wh.is_empty() && wh.iter().all(|x| x.as_f64().is_some()));
+    }
     // Resume: nothing left to run, nothing appended.
     run(&a, 2);
     assert_eq!(rows(&a), ra);
