@@ -1137,30 +1137,64 @@ class CStudy(_Base):
         ]
         con = a.get("contrasts") or {}
         if con:
+            why = self._void_reasons(a)
             out.append(
                 Fragment(
                     "table",
                     _table(
-                        ["contrast", "estimate (points)", "99% lower", "99% upper", "n"],
+                        ["contrast", "estimate (points)", "99% lower", "99% upper", "n", "void"],
                         [
                             [
                                 k,
                                 f"{v.get('estimate', 0):+.2f}",
                                 f"{v.get('lower', 0):+.2f}",
                                 f"{v.get('upper', 0):+.2f}",
-                                str(v.get("n", "")),
+                                f"{v.get('n', '')} of {a.get('parents')}",
+                                ("yes: " + "; ".join(why[k])) if why.get(k) else "no",
                             ]
                             for k, v in con.items()
                         ],
                     ),
                     "Experiment C contrasts, weighted cells, two-sided 99% paired bootstrap "
-                    "intervals over parents. Contrast 1: "
-                    f"{(a.get('exclusion_rule') or {}).get('c1_reading', '')}.",
+                    f"intervals over parents. Contrast 1: {self._c1_reading(a, why)}.",
                     ev,
                     st,
                 )
             )
         return out
+
+    @staticmethod
+    def _void_reasons(a: Mapping) -> dict[str, list[str]]:
+        """Why each contrast may not be read (ruling D), from the analysis itself and checked
+        again here: a void flag, or an interval not computed on exactly the registered parents.
+        An analysis that records neither reasons nor n is not trusted with an endpoint."""
+        ex = a.get("exclusion_rule") or {}
+        flags = ex.get("void") or {}
+        reasons = ex.get("void_reasons") or {}
+        parents = a.get("parents")
+        out: dict[str, list[str]] = {}
+        for k, v in (a.get("contrasts") or {}).items():
+            why = list(reasons.get(k) or (["void"] if flags.get(k) or v.get("void") else []))
+            n = v.get("n")
+            if n != parents and not any("registered parents" in w for w in why):
+                why.append(f"computed on {n} of {parents} registered parents")
+            out[k] = why
+        return out
+
+    @staticmethod
+    def _c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
+        """Contrast 1's endpoint sentence only for a valid contrast on the registered parents;
+        otherwise its reasons and n."""
+        c1 = "c1_full_minus_rule_weighted"
+        con = (a.get("contrasts") or {}).get(c1)
+        if con is None:
+            return "unavailable"
+        if why.get(c1):
+            return (
+                f"void ({'; '.join(why[c1])}; n = {con.get('n')}): no endpoint or containment is "
+                "described"
+            )
+        return str((a.get("exclusion_rule") or {}).get("c1_reading", ""))
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         return []

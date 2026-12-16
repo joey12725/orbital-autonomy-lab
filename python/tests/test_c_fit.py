@@ -315,6 +315,12 @@ def test_the_learner_lock_is_written_once_and_any_change_is_refused(tmp_path):
     assert c_lock.verify(tmp_path, lock, **want) == []
     assert c_lock.verify(tmp_path, lock, **(want | {"source": {"source": "x"}}))
     assert c_lock.verify(tmp_path, lock, **(want | {"build": {"oal_judgment_sha256": "c"}}))
+    for field in ("rules", "learner"):
+        assert any(field in p for p in c_lock.verify(tmp_path, lock, **(want | {field: {}})))
+    other_ids = {"train": {"decisions": 128, "ids_sha256": "e" * 64}, "dev": {"decisions": 32}}
+    assert c_lock.verify(tmp_path, lock, **(want | {"training": other_ids})) == [
+        "the lock's training and validation ids are not this run's"
+    ]
     (tmp_path / "models" / "ranker_full_s2101.pt").write_bytes(b"retrained")
     assert any("ranker_full_s2101" in p for p in c_lock.verify(tmp_path, lock, **want))
     with pytest.raises(c_lock.LockRefused, match="differs from the locked model"):
@@ -437,7 +443,7 @@ def _args(tmp_path, **over):
 
 
 def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_changed_one(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     """The learner lock exists and verifies before any evaluation cell is generated; the
     evaluation rows are keyed to it; a rerun loads the locked models without training; a
@@ -496,6 +502,14 @@ def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_cha
     # Changed fitting inputs (another demonstration set) do not resume from this lock either.
     with pytest.raises(c.Refused, match="source"):
         c.run(_args(tmp_path, demo_parents=50))
+    # Through the command: exit 2 (refused, never retried), naming the directory to archive.
+    argv = ["run", "--split", "dev", "--out", str(out), "--bin", str(_binary())]
+    argv += ["--threads", "2", "--parents", "2", "--demo-parents", "50", "--train-seeds", "2101"]
+    argv += ["--epochs", "1", "--frozen-age", str(tmp_path / "rstar_age.json")]
+    capsys.readouterr()
+    assert c.main(argv) == c.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "refusing to resume" in err and f"Archive the run directory {out}" in err
     # An empty eligible grid blocks: no lock, no evaluation rows.
     monkeypatch.undo()
     monkeypatch.setattr(
@@ -514,6 +528,46 @@ def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_cha
         c.run(_args(tmp_path, out=str(fresh)))
     assert (fresh / "blocked.json").exists()
     assert not (fresh / c_lock.LOCK_FILE).exists() and not (fresh / "eval_rows.jsonl").exists()
+
+
+def test_a_rejected_or_errored_evaluation_cell_is_published_not_fatal(tmp_path, monkeypatch):
+    """Ruling D: a rejected parent-cell or an engine error in a candidate run after the lock
+    voids the contrasts that read it; the run still writes analysis.json and report.md with
+    every such cell and its reason."""
+    _need_native()
+    if _binary() is None:
+        pytest.skip("oal-judgment is not built")
+    dev = [int(x) for x in c.registry.expand(c.registry.load(), "judgment_dev")][:3]
+    real_split = c._split_parents
+    monkeypatch.setattr(
+        c,
+        "_split_parents",
+        lambda split, n: dev if split == "dev" and n is None else real_split(split, n),
+    )
+    real_rows = c.run_rows
+    hit = {}
+
+    def damaged(binary, items, salts, threads, out, rules=None, rstar=None, bound=None):
+        rows, st = real_rows(binary, items, salts, threads, out, rules, rstar, bound)
+        if Path(out).name == "eval_rows.jsonl":
+            rows[0] = {"parent": rows[0]["parent"], "cell": rows[0]["cell"], "rejected": "test"}
+            hit["k"] = min(rows[9]["outcomes"])
+            rows[9]["outcomes"][hit["k"]] = [{"salt": 0, "error": "engine error (test)"}]
+        return rows, st
+
+    monkeypatch.setattr(c, "run_rows", damaged)
+    a = c.run(_args(tmp_path))
+    out = tmp_path / "out"
+    saved = json.loads((out / "analysis.json").read_text())
+    assert [b["reason"] for b in saved["evaluation_cell_problems"]] == [
+        "rejected: test",
+        f"engine error in candidate {hit['k']} salt 0: engine error (test)",
+    ]
+    assert a["exclusion_rule"]["void"][c.C1] and not a["coverage"]["exact"]
+    assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+    assert saved["manifest"]["evaluation"]["rejected_or_errored_cells"] == 2
+    report = (out / "report.md").read_text()
+    assert "## Evaluation cells not scored (2" in report and "rejected: test" in report
 
 
 def test_evaluation_rows_without_a_lock_are_never_fitted_after(tmp_path, monkeypatch):

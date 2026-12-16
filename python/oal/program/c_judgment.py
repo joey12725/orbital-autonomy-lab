@@ -142,11 +142,20 @@ SELECTION_RULE = (
 
 
 class Refused(ValueError):
-    """A run this module will not start: a frozen input disagrees with the binary or is stale."""
+    """A run this module will not start: a frozen input disagrees with the binary or is stale.
+    The command exits :data:`EXIT_REFUSED`."""
 
 
 class Blocked(Refused):
-    """C cannot proceed: no threshold triple is free of violations, or the learner check failed."""
+    """C cannot proceed: no threshold triple is free of violations, or the learner check failed.
+    A genuine result of a registered check, never retried: the command exits
+    :data:`EXIT_BLOCKED`."""
+
+
+# The program's exit codes (python/oal/program/launch.py): 2 refused before doing anything, 3 a
+# registered check failed or a gate blocks. Anything else is an infrastructure failure.
+EXIT_REFUSED = 2
+EXIT_BLOCKED = 3
 
 
 RULES = ("local_only", "static_split", "greedy_pull", "rstar_age", "earliest_delivery")
@@ -185,6 +194,29 @@ FRESH_ACCURATE = tuple(
 )
 
 
+def eval_cell_problems(rows: Sequence[Mapping]) -> list[dict]:
+    """The evaluation parent-cells that cannot be scored: rejected by ``oal-judgment`` (the
+    construction did not hold) or with an engine error in any candidate run. Each is recorded
+    with its reason and voids every contrast whose cells include it (ruling D); the analysis is
+    still published."""
+    out = []
+    for r in rows:
+        why = None
+        if "rejected" in r:
+            why = f"rejected: {r['rejected']}"
+        else:
+            for k, runs in sorted((r.get("outcomes") or {}).items()):
+                err = next((x for x in runs if "error" in x), None)
+                if err is not None:
+                    why = f"engine error in candidate {k} salt {err.get('salt')}: {err['error']}"
+                    break
+            if why is None and not r.get("outcomes"):
+                why = "no outcomes"
+        if why is not None:
+            out.append({"parent": int(r["parent"]), "cell": r["cell"], "reason": why})
+    return out
+
+
 def split_of(parent: int) -> str:
     """The oal.split/1 assignment: SHA-256 of "oal.split/1:<parent>", first 8 bytes mod 10000;
     below 7000 train, below 8500 dev (validation), else test. Only half of F's assignment: a
@@ -215,6 +247,8 @@ def load_frozen_rstar(path: Path | None = None) -> dict:
     continuations, the generated manifests' default policy and ``R*age`` would otherwise
     silently stay ``edf_pull`` while the comparator is labelled from the file."""
     path = Path(path) if path is not None else FROZEN_RSTAR
+    if not path.is_file():
+        raise Refused(f"{path}: no frozen R* record")
     d = json.loads(path.read_text())
     if d.get("schema") != RSTAR_SCHEMA or not isinstance(d.get("rstar"), str):
         raise Refused(f"{path}: expected schema {RSTAR_SCHEMA} with an `rstar` spec")
@@ -692,6 +726,8 @@ def load_frozen_age(
     """The frozen R*age. With ``identity`` (the evaluation split), refuses a stale freeze: one
     that records no family digest or binary identity, or whose R*, family digest or binary differ
     from the ones about to be scored."""
+    if not Path(path).is_file():
+        raise Refused(f"{path}: no frozen R*age record (run run_c.sh dev first)")
     d = json.loads(Path(path).read_text())
     if d.get("schema") != AGE_SCHEMA or not isinstance(d.get("rstar_age"), str):
         raise Refused(f"{path}: expected schema {AGE_SCHEMA} with an `rstar_age` spec")
@@ -1012,19 +1048,27 @@ def _mean_of(cells: Mapping[str, float], group: Sequence[str]) -> float:
     return float(np.mean([cells[c] for c in group]))
 
 
-def contrast_values(tab, parents: Sequence[int], rule: str) -> dict[str, np.ndarray]:
-    """Per-parent values (points) of the five section 4 contrasts."""
+def _parents_of(parents: Sequence[int] | Mapping[str, Sequence[int]], name: str) -> list[int]:
+    """One parent list for every contrast, or each contrast's own (a mapping by name)."""
+    return list(parents[name] if isinstance(parents, Mapping) else parents)
+
+
+def contrast_values(
+    tab, parents: Sequence[int] | Mapping[str, Sequence[int]], rule: str
+) -> dict[str, np.ndarray]:
+    """Per-parent values (points) of the five section 4 contrasts, each on ``parents`` or, given
+    a mapping, on its own parents (:func:`contrast_parents`)."""
     full, nf, nm, ru = (
-        tab["ranker_full"],
-        tab["ranker_no_fresh"],
-        tab["ranker_no_msgs"],
-        tab[rule],
+        tab.get("ranker_full", {}),
+        tab.get("ranker_no_fresh", {}),
+        tab.get("ranker_no_msgs", {}),
+        tab.get(rule, {}),
     )
 
     def per(f):
-        return 100.0 * np.asarray([f(p) for p in parents], float)
+        return f  # evaluated below, on the contrast's own parents
 
-    return {
+    fns = {
         "c1_full_minus_rule_weighted": per(lambda p: _weighted(full[p]) - _weighted(ru[p])),
         "c2_full_minus_no_fresh_weighted": per(lambda p: _weighted(full[p]) - _weighted(nf[p])),
         "c3_full_minus_no_msgs_weighted": per(lambda p: _weighted(full[p]) - _weighted(nm[p])),
@@ -1038,25 +1082,37 @@ def contrast_values(tab, parents: Sequence[int], rule: str) -> dict[str, np.ndar
             )
         ),
     }
+    return {
+        k: 100.0 * np.asarray([f(p) for p in _parents_of(parents, k)], float)
+        for k, f in fns.items()
+    }
 
 
 def intervals(
     values: Mapping[str, np.ndarray], resamples: int = RESAMPLES, seed: int = BOOT_SEED
 ) -> dict:
-    names = list(values)
-    mat = np.column_stack([values[k] for k in names])
-    boot = bootstrap_means(mat, resamples, seed)
-    lo, hi = percentile_interval(boot, CONFIDENCE)
-    return {
-        k: {
-            "estimate": float(mat[:, i].mean()),
-            "lower": float(lo[i]),
-            "upper": float(hi[i]),
-            "n": int(mat.shape[0]),
-            "confidence": CONFIDENCE,
-        }
-        for i, k in enumerate(names)
-    }
+    """Two-sided 99% percentile intervals of the paired-parent bootstrap (PCG64 seeded with
+    :data:`BOOT_SEED`, :data:`RESAMPLES` resamples) for each contrast. Contrasts on the same
+    number of parents share their resampled rows; each column is bit-identical to a lone call
+    (:func:`oal.stats.paired.bootstrap_means`). A contrast without parents gets no interval."""
+    groups: dict[int, list[str]] = defaultdict(list)
+    for k, v in values.items():
+        if len(v):
+            groups[len(v)].append(k)
+    out = {}
+    for names in groups.values():
+        mat = np.column_stack([values[k] for k in names])
+        boot = bootstrap_means(mat, resamples, seed)
+        lo, hi = percentile_interval(boot, CONFIDENCE)
+        for i, k in enumerate(names):
+            out[k] = {
+                "estimate": float(mat[:, i].mean()),
+                "lower": float(lo[i]),
+                "upper": float(hi[i]),
+                "n": int(mat.shape[0]),
+                "confidence": CONFIDENCE,
+            }
+    return {k: out[k] for k in values if k in out}
 
 
 RULE_POLICIES = (
@@ -1077,6 +1133,32 @@ CONTRAST_POLICIES = {
     "c4_full_minus_rule_stale_misleading": ("ranker_full", "rule"),
     "c5_advantage_stale_misleading_minus_fresh_accurate": ("ranker_full", "rule"),
 }
+# The cells each contrast reads (contrasts 1-3 weight all eight).
+CONTRAST_CELLS = {
+    C1: CELLS,
+    "c2_full_minus_no_fresh_weighted": CELLS,
+    "c3_full_minus_no_msgs_weighted": CELLS,
+    "c4_full_minus_rule_stale_misleading": STALE_MISLEADING,
+    "c5_advantage_stale_misleading_minus_fresh_accurate": STALE_MISLEADING + FRESH_ACCURATE,
+}
+# The weighted contrast each uniform-cell re-scoring belongs to.
+UNIFORM_OF = {
+    "c1_full_minus_rule_uniform": C1,
+    "c2_full_minus_no_fresh_uniform": "c2_full_minus_no_fresh_weighted",
+    "c3_full_minus_no_msgs_uniform": "c3_full_minus_no_msgs_weighted",
+}
+# Which ablation's validity each contrast needs (amendments.md row C: invalid ablations block
+# the registered comparison).
+CONTRAST_ABLATION = {
+    "c2_full_minus_no_fresh_weighted": (
+        "no_fresh_age_invariant",
+        "the no_fresh ablation is invalid: its input changes with the age",
+    ),
+    "c3_full_minus_no_msgs_weighted": (
+        "no_msgs_advert_invariant",
+        "the no_msgs ablation is invalid: its input changes with the advertised load",
+    ),
+}
 
 
 def within_two_points(ci: Mapping) -> bool:
@@ -1085,19 +1167,35 @@ def within_two_points(ci: Mapping) -> bool:
 
 
 def exclusion(
-    ci: Mapping[str, Mapping], requirements: Mapping[str, bool], void: Mapping[str, bool]
+    ci: Mapping[str, Mapping],
+    requirements: Mapping[str, bool],
+    void: Mapping[str, bool],
+    void_reasons: Mapping[str, Sequence[str]] | None = None,
 ) -> dict:
     """Ruling D's rule on the five contrasts: exclude the registered five-point gain only if the
     upper endpoint of weighted full minus R*age is strictly below +5 points, every requirement
     holds (exact coverage, both valid ablations, an age-capable comparator, the learner lock)
-    and contrast 1 is not voided by an invalid simulation. Anything else reads "five-point gain
-    not excluded", whatever the estimate. No affirmative reading exists."""
+    and contrast 1 is not void. Anything else reads "five-point gain not excluded", whatever the
+    estimate. No affirmative reading exists.
+
+    A void contrast (an invalid simulation, an invalid ablation, a rejected or errored cell, or
+    a parent set other than the registered one) gets no endpoint sentence, no containment flag
+    (``None``) and no exclusion: its reading gives the reasons and n."""
     c1 = ci.get(C1)
     below = bool(c1 is not None and c1["upper"] < FIVE)
     unmet = sorted(k for k, v in requirements.items() if not v)
     voided = sorted(k for k, v in void.items() if v)
     excluded = below and not unmet and C1 not in voided
-    if c1 is None:
+    reasons = {
+        k: list((void_reasons or {}).get(k) or (["void"] if void.get(k) else [])) for k in void
+    }
+    if C1 in voided:
+        n = "0" if c1 is None else str(c1.get("n", "?"))
+        c1_reading = (
+            f"void ({'; '.join(reasons.get(C1) or ['void'])}; n = {n}): no endpoint or "
+            "containment is described"
+        )
+    elif c1 is None:
         c1_reading = "contrast 1 is unavailable"
     else:
         c1_reading = f"upper endpoint {c1['upper']:+.2f} points is " + (
@@ -1112,14 +1210,103 @@ def exclusion(
         "comparator and a verified learner lock",
         "threshold_points": FIVE,
         "c1_upper": None if c1 is None else c1["upper"],
-        "c1_upper_strictly_below_five": below,
+        "c1_upper_strictly_below_five": None if C1 in voided else below,
         "requirements": dict(requirements),
         "unmet": unmet,
         "void": dict(void),
-        "within_two_points": {k: within_two_points(v) for k, v in ci.items()},
+        "void_reasons": reasons,
+        "within_two_points": {
+            k: (None if void.get(k) else within_two_points(v)) for k, v in ci.items()
+        },
         "c1_reading": c1_reading,
         "reading": EXCLUDED if excluded else NOT_EXCLUDED,
     }
+
+
+def contrast_parents(
+    prows: Sequence[PolicyRow],
+    parents: Sequence[int],
+    rule: str,
+    seeds: Sequence[int],
+    bad_cells: Sequence[Mapping] = (),
+) -> tuple[dict[str, list[int]], dict[str, int]]:
+    """Per contrast, the registered parents it can be computed on (each of its policies has a
+    row in every one of its cells and none of those cells was rejected or errored), and how many
+    of its policy-parent-cells there are not exactly one row per applicable training seed (rules:
+    one row). A contrast is on the registered set only when it is computed on all of
+    ``parents`` and that count is 0."""
+    have: dict[tuple[str, int, str], Counter] = defaultdict(Counter)
+    for r in prows:
+        have[(r.policy, int(r.parent), r.cell)][None if r.seed is None else int(r.seed)] += 1
+    bad = {(int(b["parent"]), b["cell"]) for b in bad_cells}
+    want_seeds = Counter(int(s) for s in seeds)
+    out, inexact = {}, {}
+    for k, pols in CONTRAST_POLICIES.items():
+        names = [rule if p == "rule" else p for p in pols]
+        keys = [
+            (pol, int(p), cell)
+            for p in parents
+            for pol in names
+            for cell in CONTRAST_CELLS[k]
+            if (int(p), cell) not in bad
+        ]
+        inexact[k] = sum(
+            1
+            for key in keys
+            if have.get(key, Counter())
+            != (want_seeds if key[0].startswith("ranker_") else Counter({None: 1}))
+        )
+        out[k] = [
+            int(p)
+            for p in parents
+            if all(
+                (int(p), cell) not in bad and have.get((pol, int(p), cell))
+                for pol in names
+                for cell in CONTRAST_CELLS[k]
+            )
+        ]
+    return out, inexact
+
+
+def contrast_void(
+    hard_by_policy: Mapping[str, int],
+    rule: str,
+    ablation: Mapping[str, bool],
+    bad_cells: Sequence[Mapping],
+    parents_by_contrast: Mapping[str, Sequence[int]],
+    registered: int,
+    inexact: Mapping[str, int] | None = None,
+) -> dict[str, list[str]]:
+    """Why each contrast is void (empty when it is not), ruling D: any invalid simulation or
+    broken pairing voids the affected comparison. A hard violation in a compared policy, the
+    contrast's ablation failing its forbidden-change check, a full record that registers the
+    actual load, a rejected or errored cell it reads, rows of its policies that are not exactly
+    one per parent, cell and applicable training seed, or a parent set other than the registered
+    one."""
+    out = {}
+    for k, pols in CONTRAST_POLICIES.items():
+        why = []
+        for pol in pols:
+            name = rule if pol == "rule" else pol
+            if hard_by_policy.get(name, 0) > 0:
+                why.append(f"{hard_by_policy[name]} hard violations in {name}")
+        if k in CONTRAST_ABLATION and not ablation.get(CONTRAST_ABLATION[k][0], False):
+            why.append(CONTRAST_ABLATION[k][1])
+        if not ablation.get("record_blind_to_actual_load", False):
+            why.append("the full record registers the actual load")
+        entered = [b for b in bad_cells if b["cell"] in CONTRAST_CELLS[k]]
+        if entered:
+            why.append(f"{len(entered)} rejected or errored evaluation parent-cells")
+        off = (inexact or {}).get(k, 0)
+        if off:
+            why.append(
+                f"{off} policy-parent-cells without exactly one row per applicable training seed"
+            )
+        n = len(parents_by_contrast.get(k) or [])
+        if n != registered:
+            why.append(f"computed on {n} of {registered} registered parents")
+        out[k] = why
+    return out
 
 
 def coverage(prows: Sequence[PolicyRow], parents: Sequence[int], seeds: Sequence[int]) -> dict:
@@ -1289,17 +1476,29 @@ def verdict(split: str, parents: int, ex: Mapping, corpus: Mapping | None) -> st
     return reading if reading in VERDICTS else NOT_EXCLUDED
 
 
+HEADROOM_LABEL = (
+    "descriptive and in-sample (best actions chosen with hindsight on these rows, salt 0); not a "
+    "bound on any contrast"
+)
+
+
 def headroom(rows: Sequence[Mapping]) -> dict:
-    """Design diagnostics: the weighted mean share of the best focal action chosen with
-    progressively less information, over the same runs (salt 0). `information_optimal` knows
-    the parent, F's advert age and content but not F's actual load (the most any policy on the
-    full record can reach in expectation); `age_blind` drops the age (the no_fresh ceiling);
-    `message_blind` drops the advert (the no_msgs ceiling); `oracle` also knows the actual
-    load. Differences between them bound contrasts 1-3."""
+    """A descriptive, in-sample design diagnostic, never a bound on any contrast: the weighted
+    mean share of the best focal action chosen with hindsight on these very rows (salt 0) and
+    progressively less information. `information_optimal` picks per parent, F's advert age and
+    content but not F's actual load; `age_blind` drops the age; `message_blind` drops the
+    advert; `oracle` also knows the actual load. The maxima are taken on the evaluated rows'
+    own outcomes, so they are in-sample: they do not bound the held-out population (ruling D),
+    and contrasts 2 and 3 compare two learned policies, which no information ceiling bounds.
+    Only parents whose eight cells were all scored enter (``parents``)."""
+    bad = {(b["parent"], b["cell"]) for b in eval_cell_problems(rows)}
     by: dict[int, dict[str, dict[str, float]]] = defaultdict(dict)
     for r in rows:
+        if (int(r["parent"]), r["cell"]) in bad:
+            continue
         menu = r["focal"]["menu"]
         by[int(r["parent"])][r["cell"]] = {menu[int(k)]: outcome(r, int(k)) for k in r["outcomes"]}
+    by = {p: cells for p, cells in by.items() if set(cells) == set(CELLS)}
 
     def best(cells: Mapping[str, Mapping[str, float]], group) -> float:
         actions = set.intersection(*(set(cells[c]) for c in group))
@@ -1318,7 +1517,10 @@ def headroom(rows: Sequence[Mapping]) -> dict:
             for adv in (False, True):
                 io += best(cells, [c for c in CELLS if parse_cell(c)[:2] == (age, adv)])
         out["information_optimal"].append(io)
-    return {k: float(np.mean(v)) for k, v in out.items()} | {"parents": len(by)}
+    return {k: (float(np.mean(v)) if v else None) for k, v in out.items()} | {
+        "parents": len(by),
+        "label": HEADROOM_LABEL,
+    }
 
 
 def ablation_validity(rows: Sequence[Mapping]) -> dict:
@@ -1332,13 +1534,22 @@ def ablation_validity(rows: Sequence[Mapping]) -> dict:
     for cells in by.values():
         for c, d in cells.items():
             age, adv, act = parse_cell(c)
+            twins = (
+                cell_label(AGES[0], adv, act),
+                cell_label(age, False, act),
+                cell_label(age, adv, False),
+            )
+            if any(t not in cells for t in twins):
+                # The twin cell was rejected or errored: that pair cannot be checked, and every
+                # contrast reading the cell is void already (eval_cell_problems lists it).
+                continue
             fresh &= d["no_fresh"] == cells[cell_label(AGES[0], adv, act)]["no_fresh"]
             msgs &= d["no_msgs"] == cells[cell_label(age, False, act)]["no_msgs"]
             actual &= d["full"] == cells[cell_label(age, adv, False)]["full"]
     return {
-        "no_fresh_age_invariant": fresh,
-        "no_msgs_advert_invariant": msgs,
-        "record_blind_to_actual_load": actual,
+        "no_fresh_age_invariant": bool(fresh),
+        "no_msgs_advert_invariant": bool(msgs),
+        "record_blind_to_actual_load": bool(actual),
     }
 
 
@@ -1469,8 +1680,21 @@ def analyse(
     corpus,
     seeds=TRAIN_SEEDS,
     lock_verified=False,
+    registered_parents=None,
 ) -> dict:
-    parents = sorted({int(r["parent"]) for r in rows})
+    """Ruling D's analysis of the evaluation rows (rejected or errored parent-cells included:
+    they are recorded, void every contrast that reads them and are listed) and the policy rows
+    of the scored cells. ``registered_parents`` is the split's parent list (default: the rows'
+    parents); a contrast is described only on exactly that set."""
+    bad_cells = eval_cell_problems(rows)
+    bad_set = {(b["parent"], b["cell"]) for b in bad_cells}
+    rows = [r for r in rows if (int(r["parent"]), r["cell"]) not in bad_set]
+    prows = [p for p in prows if (int(p.parent), p.cell) not in bad_set]
+    parents = sorted(
+        {int(x) for x in registered_parents}
+        if registered_parents is not None
+        else {int(r["parent"]) for r in rows} | {b["parent"] for b in bad_cells}
+    )
     status = study_status(split, len(parents), corpus)
     hard_by_policy = Counter()
     for p in prows:
@@ -1479,10 +1703,14 @@ def analyse(
     tab = _table(prows, "share")
     eq = _table(prows, "equal_share")
     cov = coverage(prows, parents, seeds)
+    cov["rejected_or_errored_cells"] = len(bad_cells)
+    cov["exact"] = bool(cov["exact"]) and not bad_cells
     complete = _complete_parents(tab, parents, rule_name)
-    ci = intervals(contrast_values(tab, complete, rule_name)) if complete else {}
-    eq_ci = intervals(contrast_values(eq, complete, rule_name)) if complete else {}
-    uni_ci = intervals(_uniform_contrasts(tab, complete, rule_name)) if complete else {}
+    by_contrast, inexact = contrast_parents(prows, parents, rule_name, seeds, bad_cells)
+    uni_parents = {u: by_contrast[k] for u, k in UNIFORM_OF.items()}
+    ci = intervals(contrast_values(tab, by_contrast, rule_name))
+    eq_ci = intervals(contrast_values(eq, by_contrast, rule_name))
+    uni_ci = intervals(_uniform_contrasts(tab, uni_parents, rule_name))
     ablation = ablation_validity(rows)
     age = extra.get("rstar_age") or {}
     requirements = {
@@ -1494,16 +1722,24 @@ def analyse(
         and bool(age.get("zero_penalty_reproduces_rstar")),
         "learner_lock_verified": bool(lock_verified),
     }
-    void = {
-        k: any(hard_by_policy[rule_name if pol == "rule" else pol] > 0 for pol in pols)
-        for k, pols in CONTRAST_POLICIES.items()
-    }
-    ex = exclusion(ci, requirements, void)
+    void_reasons = contrast_void(
+        hard_by_policy, rule_name, ablation, bad_cells, by_contrast, len(parents), inexact
+    )
+    void = {k: bool(v) for k, v in void_reasons.items()}
+    ex = exclusion(ci, requirements, void, void_reasons)
+    # Every published interval carries its contrast's void flag, reasons and n.
+    for tab_ci, owner in ((ci, None), (eq_ci, None), (uni_ci, UNIFORM_OF)):
+        for k, v in tab_ci.items():
+            base = owner[k] if owner else k
+            v["void"] = void[base]
+            v["void_reasons"] = list(void_reasons[base])
+            v["registered_parents"] = len(parents)
     validity = {
         **ablation,
         "age_capable_comparator": requirements["age_capable_comparator"],
         "zero_penalty_reproduces_rstar": bool(age.get("zero_penalty_reproduces_rstar", False)),
         "all_five_contrasts": len(ci) == 5,
+        "void_contrasts": sorted(k for k, v in void.items() if v),
         "complete_matrix": requirements["exact_coverage"],
         "learner_lock_verified": bool(lock_verified),
     }
@@ -1549,6 +1785,8 @@ def analyse(
             "counted separately",
         },
         "coverage": cov,
+        "evaluation_cell_problems": bad_cells,
+        "contrast_parents": {k: len(v) for k, v in by_contrast.items()},
         "policies": policies,
         "equal_value_policies": eq_policies,
         "contrasts": ci,
@@ -1573,20 +1811,22 @@ def analyse(
 
 
 def _uniform_contrasts(tab, parents, rule) -> dict[str, np.ndarray]:
-    """Contrasts 1-3 with every cell weighted 1/8: the diagnostic placebo."""
+    """Contrasts 1-3 with every cell weighted 1/8: the diagnostic placebo (each on ``parents``
+    or, given a mapping, on its own parents)."""
     full, nf, nm, ru = (
-        tab["ranker_full"],
-        tab["ranker_no_fresh"],
-        tab["ranker_no_msgs"],
-        tab[rule],
+        tab.get("ranker_full", {}),
+        tab.get("ranker_no_fresh", {}),
+        tab.get("ranker_no_msgs", {}),
+        tab.get(rule, {}),
     )
+    k1, k2, k3 = UNIFORM_OF
     return {
-        "c1_full_minus_rule_uniform": 100
-        * np.asarray([_uniform(full[p]) - _uniform(ru[p]) for p in parents]),
-        "c2_full_minus_no_fresh_uniform": 100
-        * np.asarray([_uniform(full[p]) - _uniform(nf[p]) for p in parents]),
-        "c3_full_minus_no_msgs_uniform": 100
-        * np.asarray([_uniform(full[p]) - _uniform(nm[p]) for p in parents]),
+        k1: 100
+        * np.asarray([_uniform(full[p]) - _uniform(ru[p]) for p in _parents_of(parents, k1)]),
+        k2: 100
+        * np.asarray([_uniform(full[p]) - _uniform(nf[p]) for p in _parents_of(parents, k2)]),
+        k3: 100
+        * np.asarray([_uniform(full[p]) - _uniform(nm[p]) for p in _parents_of(parents, k3)]),
     }
 
 
@@ -1664,22 +1904,35 @@ def render(a: Mapping) -> str:
         ),
         "",
         (
-            "| Contrast | Weighted (primary) | Equal-value jobs | Uniform cells | Within [-2, +2] "
-            "| Void | study_status |"
+            "| Contrast | n | Weighted (primary) | Equal-value jobs | Uniform cells "
+            "| Within [-2, +2] | Void | study_status |"
         ),
-        "|---|---|---|---|---|---|---|",
+        "|---|---|---|---|---|---|---|---|",
     ]
-    uni = {k.replace("_uniform", "_weighted"): v for k, v in a["contrasts_uniform_cells"].items()}
-    for k, v in a["contrasts"].items():
+    uni = {UNIFORM_OF.get(k, k): v for k, v in a["contrasts_uniform_cells"].items()}
+    reasons = ex.get("void_reasons") or {}
+    for k in CONTRAST_POLICIES:
+        v = a["contrasts"].get(k)
         u = uni.get(k)
+        eqv = a["contrasts_equal_value"].get(k)
+        within = ex["within_two_points"].get(k)
+        void = "yes: " + "; ".join(reasons.get(k) or ["void"]) if ex["void"].get(k) else "no"
         lines.append(
-            f"| {k} | {_ci(v)} | {_ci(a['contrasts_equal_value'][k])} | {_ci(u) if u else '-'} "
-            f"| {'yes' if ex['within_two_points'].get(k) else 'no'} "
-            f"| {'yes' if ex['void'].get(k) else 'no'} | {v['study_status']} |"
+            f"| {k} | {v['n'] if v else 0} of {a['parents']} | {_ci(v) if v else 'not computed'} "
+            f"| {_ci(eqv) if eqv else '-'} | {_ci(u) if u else '-'} "
+            f"| {'-' if within is None else ('yes' if within else 'no')} "
+            f"| {void} | {st} |"
         )
     lines += [
         "",
         f"Contrast 1: {reading}.",
+        "",
+        (
+            "A void contrast (an invalid simulation, an invalid ablation, a rejected or errored "
+            "cell, or a parent set other than the registered one) is published with its "
+            "estimate, reasons and n, without an endpoint reading, a containment flag or an "
+            "exclusion (ruling D)."
+        ),
         "",
         "Requirements: " + ", ".join(f"{k}={v}" for k, v in ex["requirements"].items()) + ".",
         "",
@@ -1703,15 +1956,33 @@ def render(a: Mapping) -> str:
             + " | ".join(f"{v['per_cell_mean'][c]:.3f}" for c in CELLS)
             + f" | {v['study_status']} |"
         )
+    bad = a.get("evaluation_cell_problems") or []
+    if bad:
+        lines += [
+            "",
+            f"## Evaluation cells not scored ({len(bad)}; each voids the contrasts that read it)",
+            "",
+        ] + [f"- parent {b['parent']} {b['cell']}: {b['reason']}" for b in bad]
     h = a["headroom"]
+
+    def _f(x) -> str:
+        return "-" if x is None else f"{x:.4f}"
+
     lines += [
         "",
-        f"## Headroom ({lab}, study_status {h['study_status']}, best action, less information)",
+        (
+            "## Headroom (descriptive, in-sample; not a bound on any contrast; study_status "
+            f"{h['study_status']})"
+        ),
         "",
         (
-            f"oracle {h['oracle']:.4f}; information-optimal {h['information_optimal']:.4f}; "
-            f"age-blind {h['age_blind']:.4f}; message-blind {h['message_blind']:.4f}. "
-            "The gaps bound what contrasts 1-3 can show in this population."
+            f"{lab}, {h.get('parents', 0)} parents with all eight cells scored: oracle "
+            f"{_f(h['oracle'])}; information-optimal {_f(h['information_optimal'])}; age-blind "
+            f"{_f(h['age_blind'])}; message-blind {_f(h['message_blind'])}. Each is the best "
+            "focal action chosen with hindsight on these same rows (salt 0) at that level of "
+            "information. These are in-sample descriptions: they bound no contrast, in this "
+            "population or the held-out one, and contrasts 2 and 3 compare two learned policies, "
+            "which no information level bounds."
         ),
     ]
     lines += ["", "## Validity and coverage", ""] + [
@@ -1782,7 +2053,7 @@ def _split_parents(split: str, n: int | None) -> list[int]:
     ps = [int(x) for x in registry.expand(reg, ns)]
     if n is not None:
         if split == "eval" and n not in TIERS:
-            raise SystemExit(f"eval tiers are {TIERS}")
+            raise Refused(f"eval tiers are {TIERS}, not {n}")
         ps = ps[:n]
     return ps
 
@@ -1826,9 +2097,7 @@ def _private_splits(args, binary, threads, out, rstar, rstar_age, timings) -> tu
     }
     k_eff = k_effective(rows)
     if k_eff["with_distinct_continuations"] == 0:
-        raise SystemExit(
-            "k_effective = 1 on every demonstration: the four-continuation design fails"
-        )
+        raise Blocked("k_effective = 1 on every demonstration: the four-continuation design fails")
     rules = {"rstar": rstar, "rstar_age": rstar_age}
     splits = {s: c_corpus.from_judgment_rows(parts[s], s, rules) for s in ("train", "dev")}
     corpus = private_corpus(
@@ -1855,6 +2124,31 @@ def _private_splits(args, binary, threads, out, rstar, rstar_age, timings) -> tu
     return splits, corpus, lock_source, k_eff, demo
 
 
+def _lock_kind(source: Mapping | None) -> str:
+    src = (source or {}).get("source")
+    if src == PRIVATE_SOURCE:
+        return "development pilot (private demonstrations)"
+    if src == F_CORPUS_SOURCE:
+        return f"Experiment F corpus ({(source or {}).get('profile')} profile)"
+    return f"unknown source {src!r}"
+
+
+def resume_refusal(out: Path, lock: Mapping, source: Mapping, bad: Sequence[str]) -> str:
+    """Why a run will not resume from the learner lock in ``out``, and what to do: a lock is
+    never rewritten, so the directory has to be archived (moved aside) before a run with other
+    inputs can use that output path."""
+    out = Path(out)
+    was, now = _lock_kind(lock.get("source")), _lock_kind(source)
+    what = f"the lock was written by a {was} run; this run reads the {now}" if was != now else ""
+    return (
+        f"{out / 'learner_lock.json'}: refusing to resume: "
+        + "; ".join(bad)
+        + (f" ({what})" if what else "")
+        + f". A learner lock is never rewritten. Archive the run directory {out} (move it "
+        f"aside, for example to {out}.archived) and rerun; nothing in it was changed."
+    )
+
+
 def run(args) -> dict:
     import torch
 
@@ -1872,13 +2166,15 @@ def run(args) -> dict:
     }
     binary = Path(args.bin)
     if args.split == "eval" and not args.scored:
-        raise SystemExit("held-out evaluation needs --scored (run_c.sh eval)")
+        raise Refused("held-out evaluation needs --scored (run_c.sh eval)")
     # R* without a default; it must be the rule oal-judgment runs, which refuses any other too.
     frozen = load_frozen_rstar()
     rstar = frozen["rstar"]
     ident = binary_identity(binary, rstar)
     eval_parents = _split_parents(args.split, args.parents)
     # The one program freeze record must hold this binary (eval: an evaluation freeze).
+    if args.freeze and not Path(args.freeze).is_file():
+        raise Refused(f"{args.freeze}: no program freeze record")
     program_record = json.loads(Path(args.freeze).read_text()) if args.freeze else None
     freeze_problems = program_freeze_problems(program_record, ident, args.split)
     if args.split == "eval" and freeze_problems:
@@ -1906,6 +2202,14 @@ def run(args) -> dict:
         rstar=rstar,
     )
     pair_sha = file_sha256(out / "rstar_age_rows.jsonl")
+    pair_bad = eval_cell_problems(pair_rows)
+    if pair_bad:
+        # R*age is compared, and the learner check paired, on every development parent and cell.
+        raise Blocked(
+            f"{len(pair_bad)} judgment development parent-cells were rejected or errored (e.g. "
+            f"parent {pair_bad[0]['parent']} {pair_bad[0]['cell']}: {pair_bad[0]['reason']}): "
+            "R*age and the learner pass of check 8 need all 128 x 8"
+        )
     if args.split == "dev":
         comp = age_comparison(pair_rows, rstar)
         frozen_age = freeze_age(comp, pair_sha, ident, Path(args.frozen_age))
@@ -1980,7 +2284,7 @@ def run(args) -> dict:
             training=training,
         )
         if bad:
-            raise Refused(f"{out}/{c_lock.LOCK_FILE}: refusing to resume: " + "; ".join(bad))
+            raise Refused(resume_refusal(out, lock, lock_source, bad))
         models = c_lock.load_models(out, lock)
         thresholds = {t: dict(lock["thresholds"][t]) for t in TREATMENTS}
         for t in TREATMENTS:
@@ -2105,9 +2409,11 @@ def run(args) -> dict:
         rstar=rstar,
         bound={"learner_lock_sha256": lock_sha},
     )
-    bad = [r for r in eval_rows if "rejected" in r]
-    if bad:
-        raise SystemExit(f"{len(bad)} evaluation parent-cells were rejected, e.g. {bad[0]}")
+    # A rejected or errored parent-cell is recorded and voids the contrasts that read it; the
+    # analysis is still published with every such cell and its reason (ruling D).
+    bad_cells = eval_cell_problems(eval_rows)
+    bad_set = {(b["parent"], b["cell"]) for b in bad_cells}
+    scored_rows = [r for r in eval_rows if (int(r["parent"]), r["cell"]) not in bad_set]
     specs = {
         "local_only": "local_only",
         "static_split": "static_split",
@@ -2117,8 +2423,11 @@ def run(args) -> dict:
         "resource_aware": frozen["resource_aware"],
         REFERENCE_POLICY: rstar,
     }
-    prows = evaluate_rules(eval_rows, specs) + evaluate_rankers(
-        eval_rows, models, thresholds, rstar_age
+    prows = (
+        evaluate_rules(scored_rows, specs)
+        + evaluate_rankers(scored_rows, models, thresholds, rstar_age)
+        if scored_rows
+        else []
     )
     prows = [replace(p, study_status=status) for p in prows]
     timings["evaluation"] = {
@@ -2146,6 +2455,7 @@ def run(args) -> dict:
         "eval_rows_sha256": extra["eval_rows_sha256"],
         "policy_rows_sha256": file_sha256(out / "policy_rows.jsonl"),
         "parents": len(eval_parents),
+        "rejected_or_errored_cells": len(bad_cells),
         "learner_lock_sha256": lock_sha,
     }
     write_manifest(out, manifest)
@@ -2164,6 +2474,7 @@ def run(args) -> dict:
         corpus,
         seeds=seeds_,
         lock_verified=True,
+        registered_parents=eval_parents,
     )
     if a["study_status"] != status:
         raise RuntimeError(f"study_status {a['study_status']} != {status}")
@@ -2354,6 +2665,16 @@ def _json_default(o):
     raise TypeError(type(o))
 
 
+def _refuse(message: str, code: int) -> int:
+    """A refusal (:data:`EXIT_REFUSED`) or a blocking check (:data:`EXIT_BLOCKED`): the reason on
+    stderr and the program's exit code, never ``SystemExit(str)`` (which exits 1, an
+    infrastructure failure the launcher would retry)."""
+    import sys
+
+    print(message, file=sys.stderr)
+    return code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="oal.program.c_judgment", description=__doc__.split("\n\n")[0]
@@ -2392,28 +2713,38 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         try:
             doc = c_lock.read(Path(args.dir))
+            if doc is None:
+                raise c_lock.LockRefused(f"{args.dir}: no {c_lock.LOCK_FILE}")
             print(json.dumps({"c_ranker": c_lock.contender(doc)}, indent=1, sort_keys=True))
         except c_lock.LockRefused as e:
-            raise SystemExit(f"c_judgment refused: {e}") from None
+            return _refuse(f"c_judgment refused: {e}", EXIT_REFUSED)
         return 0
     if args.split == "eval" and (
         args.demo_parents is not None
         or args.epochs != 60
         or args.train_seeds != ",".join(map(str, TRAIN_SEEDS))
     ):
-        raise SystemExit(
-            "the held-out run uses the registered training seeds (2101-2103) and 60 epochs, and "
-            "trains only on Experiment F's frozen corpus: no private demonstration set (ruling A)"
+        return _refuse(
+            "c_judgment refused: the held-out run uses the registered training seeds "
+            "(2101-2103) and 60 epochs, and trains only on Experiment F's frozen corpus: no "
+            "private demonstration set (ruling A)",
+            EXIT_REFUSED,
         )
     if args.f_corpus and args.demo_parents is not None:
-        raise SystemExit("--demo-parents is the development pilot's; F's corpus fixes the inputs")
+        return _refuse(
+            "c_judgment refused: --demo-parents is the development pilot's; F's corpus fixes "
+            "the inputs",
+            EXIT_REFUSED,
+        )
     os.environ.setdefault("OMP_NUM_THREADS", str(min(args.threads, 8)))
     from oal.program import c_lock
 
     try:
         a = run(args)
+    except Blocked as e:
+        return _refuse(f"c_judgment blocked: {e}", EXIT_BLOCKED)
     except (Refused, c_lock.LockRefused) as e:
-        raise SystemExit(f"c_judgment refused: {e}") from None
+        return _refuse(f"c_judgment refused: {e}", EXIT_REFUSED)
     print(
         json.dumps(
             {
