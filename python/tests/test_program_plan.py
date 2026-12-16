@@ -660,6 +660,50 @@ def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
     assert r.returncode == 0 and not (tmp_path / "calls.log").exists(), r.stderr[-2000:]
 
 
+def test_a_study_blocked_under_this_freeze_is_never_launched_again(tmp_path):
+    """x3cb-blocked-relaunched: a study whose registered check failed (exit 3) was launched
+    again by every resumed run_all, a genuine result rerun. Blocked under this freeze it is
+    final; under another freeze, or in development with --fresh, it runs again."""
+    root = _tree(tmp_path, body={"f": "exit 3"})
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates)
+
+    def f_calls() -> int:
+        log = tmp_path / "calls.log"
+        lines = log.read_text().splitlines() if log.exists() else []
+        return sum(1 for c in lines if c.split()[0] == "run_f.sh")
+
+    for _ in range(3):
+        r = _run_all(root, runs, "eval")
+        assert r.returncode == 0, r.stderr[-3000:]
+    assert f_calls() == 1
+    assert "a registered check failed, and that result is final" in r.stderr
+    f = [x for x in _steps(prog / "steps.jsonl") if x["name"] == "f"]
+    assert [(x["status"], x["classification"]) for x in f] == [("failed", "blocked")]
+    assert f[0]["freeze_fingerprint"] == FREEZE["fingerprint"]
+    (start,) = [x for x in _steps(prog / "steps.jsonl", started=True) if x["name"] == "f"]
+    assert start["freeze_fingerprint"] == FREEZE["fingerprint"]
+    # Another freeze (a new commit): the earlier result does not bind it.
+    other = {**FREEZE, "fingerprint": "fp-other"}
+    fz = root / "experiments" / "program" / "freeze.sh"
+    fz.write_text(fz.read_text().replace(json.dumps(FREEZE), json.dumps(other)))
+    _gates_record(prog, gates, freeze_fingerprint="fp-other")
+    r = _run_all(root, runs, "eval")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert f_calls() == 2
+    # Development: final too, unless --fresh.
+    r = _run_all(root, runs, "dev")
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert f_calls() == 3
+    r = _run_all(root, runs, "dev", "--fresh")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert f_calls() == 4
+
+
 def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_path):
     """eval: F crashes three times (two retries, identical inputs), so C, which needs F's full
     production run, is not run; D and the rest are independent and run. Gates are recorded as

@@ -13,7 +13,8 @@
 # and the reason recorded. Every step resumes: rerun the same command after an interruption;
 # finished steps are skipped (--fresh reruns them; the runners themselves skip work already
 # written). An infrastructure failure is retried at most twice with identical inputs; a
-# refusal or a blocked check is not (python -m oal.program.launch).
+# refusal or a blocked check is not (python -m oal.program.launch), and a study blocked under
+# this freeze is never launched again (development --fresh reruns it).
 #
 #   --workers N          the cap on each study's configured threads, every native and math
 #                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
@@ -335,7 +336,8 @@ launch() {
     local code=0 status
     program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
         --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
-        "${report[@]}" ${until:+--until-epoch "$until"} -- "${cmd[@]}" || code=$?
+        --freeze "$FREEZE_RECORD" "${report[@]}" ${until:+--until-epoch "$until"} \
+        -- "${cmd[@]}" || code=$?
     status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
     if [[ $status == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
@@ -347,6 +349,14 @@ launch() {
 read -r -a ORDER <<<"$(pget order)" # the registered order: A, B, F, E, C, D
 for x in "${ORDER[@]}"; do
     done_before "$(step_name "$x")" && { echo "-- $x: done in an earlier run" >&2; continue; }
+    # A study blocked under this freeze (exit 3: a registered check failed) is a genuine result
+    # and final, like a completed gates record: never launched again for this freeze
+    # (development --fresh reruns it).
+    if ! [[ $FRESH == 1 && $MODE == dev ]] &&
+        program_py -m oal.program.launch blocked --steps "$STEPS" --name "$(step_name "$x")" \
+            --freeze "$FREEZE_RECORD"; then
+        continue
+    fi
     launch "$x"
 done
 

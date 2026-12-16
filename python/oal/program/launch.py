@@ -7,7 +7,10 @@ Runs the command, retrying an **infrastructure failure** at most ``--retries`` t
 two) with identical inputs: the same command, arguments and environment; the runners resume
 from what they have written, so every row already written, including a genuine policy failure,
 is kept. Never retried: success, a refusal (exit 2), a blocked check (exit 3), an operator's
-interrupt (exit 130 without a window) and the end of a contingency window. Any other non-zero
+interrupt (exit 130 without a window) and the end of a contingency window. A blocked check is
+final across launches too: with ``--freeze`` each line records the freeze fingerprint, and
+``blocked`` (``python -m oal.program.launch blocked --steps PATH --name X --freeze FREEZE``,
+exit 0 when final) tells ``run_all.sh`` not to launch that study again under that freeze. Any other non-zero
 exit (a crash, a signal, an out-of-memory kill, exit 1) is an infrastructure failure.
 
 With ``--until-epoch`` (a contingency window only; the registered plan has no outer timeout)
@@ -234,6 +237,37 @@ STATUS = {
 }
 
 
+def freeze_fingerprint(path: Path) -> str | None:
+    """The fingerprint of the program freeze record at ``path``, or None."""
+    try:
+        return json.loads(Path(path).read_text()).get("fingerprint")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def blocked_final(steps: Path, name: str, freeze: Path) -> dict | None:
+    """The last measured launch of ``name`` if it ended blocked (exit 3: a registered check
+    failed) under the freeze record at ``freeze``: a genuine result, final like a completed
+    gates record. ``run_all.sh`` never launches that study again for this freeze (development
+    ``--fresh`` does). None otherwise."""
+    fp = freeze_fingerprint(freeze)
+    if not fp or not steps.exists():
+        return None
+    rows = []
+    for line in steps.read_text().splitlines():
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    ended = [r for r in rows if r.get("name") == name and r.get("status") != "started"]
+    if not ended:
+        return None
+    last = ended[-1]
+    if last.get("classification") == "blocked" and last.get("freeze_fingerprint") == fp:
+        return last
+    return None
+
+
 def launch(
     cmd: Sequence[str],
     *,
@@ -247,13 +281,17 @@ def launch(
     reason: str = "",
     thread_total: int | None = None,
     tier_report: Path | None = None,
+    freeze: Path | None = None,
 ) -> dict:
     """Run ``cmd`` as one launch of study ``name`` and append its measured row. ``tier`` is the
     plan's; ``tier_report`` names the record in which the runner states the tier it actually
     ran (F's freeze.json, C's manifest.json, D's plan.json), read when the launch wrote it.
     ``thread_total`` is the plan's sum of the study's configured pools (ruling G's ceiling read
-    literally); the sampled peak of the process tree is recorded beside it, separately."""
+    literally); the sampled peak of the process tree is recorded beside it, separately.
+    ``freeze`` is the program freeze record the launch runs under: its fingerprint is recorded
+    on both lines, so ``run_all.sh`` holds a blocked launch final for that freeze only."""
     t_launch = time.time()
+    fingerprint = freeze_fingerprint(freeze) if freeze else None
     launch_id = uuid.uuid4().hex
     steps.parent.mkdir(parents=True, exist_ok=True)
     start_row = {
@@ -264,6 +302,7 @@ def launch(
         "tier": tier,
         "threads": threads,
         "thread_total": thread_total,
+        "freeze_fingerprint": fingerprint,
         "pid": os.getpid(),
         "launch_id": launch_id,
         "started_epoch": round(t_launch, 3),
@@ -323,6 +362,7 @@ def launch(
         "restarts": len(attempts) - 1,
         "failures": [x["classification"] for x in attempts if x["exit"] != 0],
         "window_end_epoch": until,
+        "freeze_fingerprint": fingerprint,
         "pid": start_row["pid"],
         "launch_id": launch_id,
         "evidence": "measured",
@@ -506,6 +546,21 @@ def reconcile(steps: Path) -> list[dict]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["blocked"]:
+        ap = argparse.ArgumentParser(description="is a study's blocked launch final")
+        ap.add_argument("--steps", type=Path, required=True)
+        ap.add_argument("--name", required=True)
+        ap.add_argument("--freeze", type=Path, required=True)
+        args = ap.parse_args(argv[1:])
+        row = blocked_final(args.steps, args.name, args.freeze)
+        if row is None:
+            return 1
+        print(
+            f"-- {args.name}: blocked under this freeze ({row.get('reason')}, exit 3): a "
+            "registered check failed, and that result is final; it is not launched again",
+            file=sys.stderr,
+        )
+        return 0
     if argv[:1] == ["reconcile"]:
         ap = argparse.ArgumentParser(description="record crashed launches")
         ap.add_argument("--steps", type=Path, required=True)
@@ -532,6 +587,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--reason", default="")
     ap.add_argument("--thread-total", type=int, default=None)
     ap.add_argument("--tier-report", type=Path, default=None)
+    ap.add_argument("--freeze", type=Path, default=None)
     args = ap.parse_args(argv[:i])
     cmd = argv[i + 1 :]
     if not cmd:
@@ -549,6 +605,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reason=args.reason,
         thread_total=args.thread_total,
         tier_report=args.tier_report,
+        freeze=args.freeze,
     )
     code = row["exit"]
     return code if 0 <= code < 256 else 128 + abs(code)
