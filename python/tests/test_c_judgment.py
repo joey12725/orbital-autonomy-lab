@@ -520,6 +520,137 @@ def test_contrasts_average_the_seeds_within_parent_and_cell_and_weight_contrast_
     assert abs(one[c.C1] - want[c.C1]) > 1e-3  # and so does averaging the seeds
 
 
+def _varied_run(n_parents=24):
+    """Synthetic rows with per-parent shares and policy rows chosen from them (fixtures; no
+    result): R*age takes fork 1, each full-ranker seed a fork of its own."""
+    rows, _ = _synthetic_run(n_parents)
+    rng = np.random.default_rng(7)
+    prows = []
+    for r in rows:
+        for runs in r["outcomes"].values():
+            runs[0]["share"] = runs[0]["equal_share"] = float(np.round(rng.random(), 3))
+        if r["parent"] % 3 == 0:  # R*age's fork is the best one: no opportunity over it
+            r["outcomes"]["1"][0]["share"] = r["outcomes"]["1"][0]["equal_share"] = 1.0
+        for name in (*c.RULE_POLICIES, c.REFERENCE_POLICY):
+            prows.append(c._policy_row(r, name, None, None, 1))
+        for t in c.TREATMENTS:
+            for seed in c.TRAIN_SEEDS:
+                prows.append(c._policy_row(r, f"ranker_{t}", t, seed, int(rng.integers(4))))
+    return rows, prows
+
+
+def _independent_decomposition(rows, prows):
+    """H and U per parent recomputed from the stored rows alone: M the largest salt-zero share
+    over the menu, R the share of R*age's stored choice, L the mean over the seeds of the share
+    of each full-ranker choice, cells weighted .225/.025/.125."""
+    w = {}
+    for cell in c.CELLS:
+        fresh = cell.startswith("age2")
+        accurate = ("adv_busy" in cell) == ("act_busy" in cell)
+        w[cell] = (0.225 if accurate else 0.025) if fresh else 0.125
+    share = {}
+    for r in rows:
+        for k, runs in r["outcomes"].items():
+            share[(r["parent"], r["cell"], int(k))] = next(
+                x["share"] for x in runs if x["salt"] == 0
+            )
+    choice = {}
+    for p in prows:
+        if p.policy in ("rstar_age", "ranker_full"):
+            choice.setdefault((p.policy, p.parent, p.cell), []).append(p.choice)
+    h, u = {}, {}
+    for r in rows:
+        key = (r["parent"], r["cell"])
+        m = max(share[(*key, i)] for i in range(len(r["focal"]["menu"])))
+        rr = share[(*key, choice[("rstar_age", *key)][0])]
+        ll = np.mean([share[(*key, k)] for k in choice[("ranker_full", *key)]])
+        h[r["parent"]] = h.get(r["parent"], 0.0) + w[r["cell"]] * 100 * (m - rr)
+        u[r["parent"]] = u.get(r["parent"], 0.0) + w[r["cell"]] * 100 * (m - ll)
+    return h, u
+
+
+def test_the_decomposition_of_contrast_1_is_recomputed_from_the_rows():
+    """H = 100 (M - R) and U = 100 (M - L), weighted within parent and averaged over whole
+    parents, recomputed independently from the rows; H - U reproduces the unrounded contrast 1
+    and the fraction of parent-level H of at least five points is the one counted here. The
+    analysis labels it descriptive and the reports show it beside the verdict."""
+    rows, prows = _varied_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)
+    d = a["decomposition"]
+    h, u = _independent_decomposition(rows, prows)
+    assert not d["withheld"] and d["reasons"] == []
+    assert d["covered_parents"] == d["registered_parents"] == len(h) == 24
+    assert d["h_points"] == pytest.approx(np.mean(list(h.values())), abs=1e-9)
+    assert d["u_points"] == pytest.approx(np.mean(list(u.values())), abs=1e-9)
+    c1 = a["contrasts"][c.C1]["estimate"]
+    assert abs(d["h_points"] - d["u_points"] - c1) <= c.IDENTITY_TOLERANCE
+    assert d["identity_abs_error"] <= c.IDENTITY_TOLERANCE
+    at_five = sum(v >= 5 for v in h.values())
+    assert 0 < at_five < len(h)  # the fixture has parents on both sides of five points
+    assert d["h_at_least_five_parents"] == at_five
+    assert d["h_at_least_five"] == pytest.approx(at_five / len(h))
+    assert "descriptive" in d["label"] and "after the fact" in d["label"]
+    assert "salt zero" in d["label"] and "no bound on any population" in d["label"]
+    assert "no change to any verdict" in d["label"]
+    text = c.decomposition_text(d)
+    assert f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points" in text
+    assert "small H" in text and "large H with a large U" in text
+    assert "no inference that it was locally predictable" in text
+    md = c.render(a)
+    assert text in md and md.index(text) > md.index("Contrast 1:")
+
+
+def test_the_decomposition_reading_is_withheld_when_incomplete_or_a_fork_is_invalid(tmp_path):
+    """An invalid fork (here a hard violation in a fork no policy chose, which voids no
+    contrast), a parent without its full-ranker rows, a stored choice that does not match its
+    outcome or a void contrast 1 withholds H, U and the fraction; the coverage and the reasons
+    are disclosed, in the analysis and in the program report beside the verdict."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    violating = json.loads(json.dumps(rows))
+    r0 = violating[0]
+    chosen = {p.choice for p in prows if (p.parent, p.cell) == (r0["parent"], r0["cell"])}
+    spare = next(i for i in range(4) if i not in chosen)
+    r0["outcomes"][str(spare)][0]["hard_violations"] = 1
+    missing = [p for p in prows if not (p.policy == "ranker_full" and p.parent == 300001)]
+    altered = [
+        c.replace(p, share=p.share + 0.01)
+        if p.policy == "rstar_age" and (p.parent, p.cell) == (300002, c.CELLS[3])
+        else p
+        for p in prows
+    ]
+    void = [
+        c.replace(p, hard_violations=1) if p.policy == "rstar_age" and p.parent == 300003 else p
+        for p in prows
+    ]
+    cases = {
+        "invalid fork": (violating, prows, "1 invalid forks", 11),
+        "incomplete": (rows, missing, "covers 11 of 12 registered parents", 11),
+        "mismatch": (rows, altered, "1 stored choices do not match", 11),
+        "void": (rows, void, "contrast 1 is void", 12),
+    }
+    for name, (rws, prs, why, covered) in cases.items():
+        a = _synthetic_analysis("eval", _f_corpus(), prs, rows=rws)
+        d = a["decomposition"]
+        if name == "invalid fork":
+            assert not a["exclusion_rule"]["void"][c.C1]
+        assert d["withheld"], name
+        assert any(why in w for w in d["reasons"]), (name, d["reasons"])
+        assert d["covered_parents"] == covered, name
+        assert d["h_points"] is d["u_points"] is d["h_at_least_five"] is None, name
+        text = c.decomposition_text(d)
+        assert "Reading withheld" in text and f"coverage {covered} of 12" in text, name
+        assert "points and U =" not in text and "reaches five points" not in text, name
+        run = tmp_path / name.replace(" ", "_") / "eval"
+        run.mkdir(parents=True)
+        (run / "eval_rows.jsonl").write_text("{}\n")
+        doc = json.loads(json.dumps(a, default=c._json_default))
+        doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+        (run / "analysis.json").write_text(json.dumps(doc))
+        assert rp.CStudy("").notes(run) == [text], name
+
+
 def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_flag():
     """Ruling D: a contrast voided by an invalid simulation (a hard violation in R*age as much
     as in the ranker) or computed on fewer than the registered parents gets no endpoint

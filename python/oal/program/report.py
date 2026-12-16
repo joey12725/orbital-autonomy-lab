@@ -2556,6 +2556,16 @@ class CStudy(_Base):
     def figures(self, run_dir: Path) -> list[Fragment]:
         return []
 
+    def notes(self, run_dir: Path) -> list[str]:
+        """Beside the verdict: the descriptive decomposition of contrast 1
+        (:func:`oal.program.c_judgment.decomposition`), or its coverage and why it is withheld."""
+        from . import c_judgment
+
+        a = self._analysis(run_dir)
+        if not a:
+            return []
+        return [c_judgment.decomposition_text(a.get("decomposition"))]
+
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
         if st.state != "complete":
@@ -3888,6 +3898,8 @@ def collect(
                     notes.append(note)
         if letter == "f" and isinstance(study, FStudy) and split != "none":
             notes.extend(study.not_scored(run_dir))
+        if letter == "c" and isinstance(study, CStudy) and split != "none":
+            notes.extend(study.notes(run_dir))
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
         tables = study.tables(run_dir) if split != "none" else []
         figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []

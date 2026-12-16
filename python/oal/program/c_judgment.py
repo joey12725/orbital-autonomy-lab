@@ -1567,6 +1567,206 @@ def headroom(rows: Sequence[Mapping]) -> dict:
     }
 
 
+DECOMPOSITION_LABEL = (
+    "descriptive, after the fact, at salt zero on these evaluation rows: no bound on any "
+    "population, no change to any verdict"
+)
+# H - U must reproduce the unrounded contrast 1 to numerical precision (points).
+IDENTITY_TOLERANCE = 1e-9
+
+
+def decomposition(
+    rows: Sequence[Mapping],
+    prows: Sequence[PolicyRow],
+    parents: Sequence[int],
+    c1: Mapping | None,
+    c1_void: bool,
+    rule: str = "rstar_age",
+    seeds: Sequence[int] = TRAIN_SEEDS,
+) -> dict:
+    """The descriptive decomposition of contrast 1 from the salt-zero evaluation and policy rows,
+    on every parent-cell: R is R*age's share, L the full ranker's share averaged over the locked
+    training seeds and M the largest realized share among the focal choices of the menu under
+    the common continuation. H = 100 (M - R) is the opportunity left over R*age and U =
+    100 (M - L) the part the ranker left unrealized; both are weighted with the section 4 cell
+    weights within parent and averaged over whole parents, so H - U is contrast 1 and must
+    reproduce its unrounded estimate. ``h_at_least_five`` is the fraction of parent-level H
+    values of at least five points.
+
+    Every stored choice is verified against the stored outcomes (its index, action and share).
+    A fork is invalid when it is missing, has no single salt-zero run, errored, has a hard
+    violation or a share outside [0, 1]. The reading (H, U and the fraction) is withheld, with
+    the coverage and the reasons, when any registered parent is not covered, a fork is invalid,
+    a choice does not verify, contrast 1 is void or unavailable, or the identity fails.
+    Descriptive and after the fact: it bounds no population and changes no verdict."""
+    registered = sorted({int(p) for p in parents})
+    by_row = {(int(r["parent"]), r["cell"]): r for r in rows}
+    want_seeds = sorted(int(s) for s in seeds)
+    picks: dict[tuple[int, str], dict[str, list[PolicyRow]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for p in prows:
+        if p.policy in (rule, "ranker_full"):
+            picks[(int(p.parent), p.cell)][p.policy].append(p)
+    invalid_forks: list[dict] = []
+    mismatched: list[dict] = []
+    uncovered: dict[int, str] = {}
+    h_par: dict[int, float] = {}
+    u_par: dict[int, float] = {}
+    for parent in registered:
+        h = u = 0.0
+        for cell in CELLS:
+            r = by_row.get((parent, cell))
+            if r is None or "rejected" in r:
+                uncovered.setdefault(parent, f"cell {cell} not scored")
+                continue
+            menu = list((r.get("focal") or {}).get("menu") or [])
+            outs = r.get("outcomes") or {}
+            shares: dict[int, float] = {}
+            for i, action in enumerate(menu):
+                runs = [x for x in outs.get(str(i)) or [] if x.get("salt") == 0]
+                bad = None
+                if len(runs) != 1:
+                    bad = f"{len(runs)} salt-zero runs"
+                elif "error" in runs[0]:
+                    bad = f"engine error: {runs[0]['error']}"
+                elif int(runs[0].get("hard_violations", 0)) > 0:
+                    bad = f"{runs[0]['hard_violations']} hard violations"
+                else:
+                    s = float(runs[0].get("share", float("nan")))
+                    if not 0.0 <= s <= 1.0:
+                        bad = f"share {s} outside [0, 1]"
+                    else:
+                        shares[i] = s
+                if bad is not None:
+                    invalid_forks.append(
+                        {"parent": parent, "cell": cell, "choice": i, "action": action, "why": bad}
+                    )
+            if not menu or set(outs) - {str(i) for i in range(len(menu))}:
+                invalid_forks.append(
+                    {
+                        "parent": parent,
+                        "cell": cell,
+                        "choice": None,
+                        "action": None,
+                        "why": "the outcomes do not match the menu",
+                    }
+                )
+            if not menu or len(shares) != len(menu) or len(outs) != len(menu):
+                uncovered.setdefault(parent, f"cell {cell} has an invalid fork")
+                continue
+            got = picks.get((parent, cell)) or {}
+            ru, full = got.get(rule) or [], got.get("ranker_full") or []
+            if (
+                len(ru) != 1
+                or sorted(int(x.seed) for x in full if x.seed is not None) != want_seeds
+                or len(full) != len(want_seeds)
+            ):
+                uncovered.setdefault(
+                    parent, f"cell {cell}: not one {rule} row and one full-ranker row per seed"
+                )
+                continue
+            ok = True
+            for x in (*ru, *full):
+                c = int(x.choice)
+                if c not in shares or x.action != menu[c] or float(x.share) != shares[c]:
+                    mismatched.append(
+                        {
+                            "parent": parent,
+                            "cell": cell,
+                            "policy": x.policy,
+                            "seed": x.seed,
+                            "choice": c,
+                        }
+                    )
+                    ok = False
+            if not ok:
+                uncovered.setdefault(parent, f"cell {cell}: a choice does not match its outcome")
+                continue
+            m = max(shares.values())
+            r_share = float(ru[0].share)
+            l_share = float(np.mean([float(x.share) for x in full]))
+            h += WEIGHTS[cell] * 100.0 * (m - r_share)
+            u += WEIGHTS[cell] * 100.0 * (m - l_share)
+        if parent not in uncovered:
+            h_par[parent], u_par[parent] = h, u
+    covered = sorted(h_par)
+    reasons = []
+    if len(covered) != len(registered):
+        reasons.append(f"covers {len(covered)} of {len(registered)} registered parents")
+    if invalid_forks:
+        reasons.append(f"{len(invalid_forks)} invalid forks")
+    if mismatched:
+        reasons.append(f"{len(mismatched)} stored choices do not match their outcomes")
+    if c1 is None:
+        reasons.append("contrast 1 is unavailable")
+    elif c1_void:
+        reasons.append("contrast 1 is void")
+    h_mean = float(np.mean([h_par[p] for p in covered])) if covered else None
+    u_mean = float(np.mean([u_par[p] for p in covered])) if covered else None
+    identity = None
+    if h_mean is not None and c1 is not None and not reasons:
+        identity = abs((h_mean - u_mean) - float(c1["estimate"]))
+        if not identity <= IDENTITY_TOLERANCE:
+            reasons.append(f"H - U differs from the unrounded contrast 1 by {identity:.3g} points")
+    withheld = bool(reasons)
+    at_five = sum(1 for p in covered if h_par[p] >= FIVE)
+    return {
+        "label": DECOMPOSITION_LABEL,
+        "registered_parents": len(registered),
+        "covered_parents": len(covered),
+        "uncovered": [{"parent": p, "why": w} for p, w in sorted(uncovered.items())],
+        "invalid_forks": invalid_forks,
+        "choice_mismatches": mismatched,
+        "withheld": withheld,
+        "reasons": reasons,
+        "h_points": None if withheld else h_mean,
+        "u_points": None if withheld else u_mean,
+        "h_minus_u_points": None if withheld else h_mean - u_mean,
+        "c1_estimate_points": None if c1 is None else float(c1["estimate"]),
+        "identity_abs_error": identity,
+        "h_at_least_five": None if withheld else at_five / len(covered),
+        "h_at_least_five_parents": None if withheld else at_five,
+        "weights": dict(WEIGHTS),
+    }
+
+
+DECOMPOSITION_READING = (
+    "How to read it: a small H locates little realized opportunity over R*age at this "
+    "decision; a large H with a large U shows opportunity the ranker left unrealized, with no "
+    "inference that it was locally predictable."
+)
+
+
+def decomposition_text(d: Mapping | None) -> str:
+    """The report's plain account of :func:`decomposition`: H and U side by side, the identity,
+    the concentration and how to read them, or the coverage and why the reading is withheld."""
+    if not d:
+        return "The descriptive decomposition of contrast 1 was not computed for this run."
+    head = (
+        f"Decomposition of contrast 1 ({d.get('label', DECOMPOSITION_LABEL)}). "
+        "On every parent-cell M is the largest realized share among the focal choices under the "
+        "common continuation, R is R*age's share and L the full ranker's averaged over the "
+        "locked training seeds; H = 100 (M − R) and U = 100 (M − L), cells weighted .225 "
+        "(fresh accurate), .025 (fresh inaccurate) and .125 (stale), averaged over whole parents. "
+    )
+    cov = f"{d.get('covered_parents', 0)} of {d.get('registered_parents', 0)} registered parents"
+    st = d.get("study_status")
+    tag = f" Every value here is {st}." if st and st != "scored" else ""
+    if d.get("withheld"):
+        return (
+            head + f"Reading withheld ({'; '.join(d.get('reasons') or ['incomplete'])}); "
+            f"coverage {cov}." + tag
+        )
+    return (
+        head + f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points over {cov}; "
+        f"H − U = {d['h_minus_u_points']:+.2f} reproduces the unrounded contrast 1 (absolute "
+        f"difference {d['identity_abs_error']:.1e} points). Parent-level H reaches five points "
+        f"on {d['h_at_least_five_parents']} of {d['covered_parents']} parents "
+        f"({100 * d['h_at_least_five']:.1f}%). " + DECOMPOSITION_READING + tag
+    )
+
+
 def ablation_validity(rows: Sequence[Mapping]) -> dict:
     """The forbidden-change checks on every evaluated parent: the no_fresh input is the same
     across ages, the no_msgs input the same across advertised loads, and no treatment sees the
@@ -1730,6 +1930,7 @@ def analyse(
     they are recorded, void every contrast that reads them and are listed) and the policy rows
     of the scored cells. ``registered_parents`` is the split's parent list (default: the rows'
     parents); a contrast is described only on exactly that set."""
+    all_rows = rows
     bad_cells = eval_cell_problems(rows)
     bad_set = {(b["parent"], b["cell"]) for b in bad_cells}
     rows = [r for r in rows if (int(r["parent"]), r["cell"]) not in bad_set]
@@ -1771,6 +1972,7 @@ def analyse(
     )
     void = {k: bool(v) for k, v in void_reasons.items()}
     ex = exclusion(ci, requirements, void, void_reasons)
+    decomp = decomposition(all_rows, prows, parents, ci.get(C1), void[C1], rule_name, seeds)
     # Every published interval carries its contrast's void flag, reasons and n.
     for tab_ci, owner in ((ci, None), (eq_ci, None), (uni_ci, UNIFORM_OF)):
         for k, v in tab_ci.items():
@@ -1849,6 +2051,7 @@ def analyse(
         "thresholds": thresholds,
         "k_effective": demo_rows_k,
         "headroom": head,
+        "decomposition": {**decomp, "study_status": status},
         "timings_measured": timings,
         **extra,
     }
@@ -1970,6 +2173,8 @@ def render(a: Mapping) -> str:
     lines += [
         "",
         f"Contrast 1: {reading}.",
+        "",
+        decomposition_text(a.get("decomposition")),
         "",
         (
             "A void contrast (an invalid simulation, an invalid ablation, a rejected or errored "
