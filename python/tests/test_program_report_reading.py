@@ -457,7 +457,12 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
     ]
     (tmp_path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     text = _text(rp.build_report(tmp_path)[0])
-    assert "Interrupted launches 2, listed under Engineering measurements" in text
+    head = _text(rp.build_report(tmp_path)[0].split("</header>")[0])
+    assert (
+        "Run integrity: Two held-out launches (E and C) were interrupted; 1 of them resumed; "
+        "details under Engineering measurements." in head
+    )
+    assert "Interrupted launches Two held-out launches (E and C) were interrupted" in text
     assert "held-out step e , started 2026-01-01T00:00:00Z, pid 41: crashed: no end" in text
     assert "measured before it ended: 9.5 s wall" in text
     assert "step c , started 2026-01-01T02:00:00Z, pid 88: started, and no end" in text
@@ -465,7 +470,7 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
     (tmp_path / "steps.jsonl").write_text(json.dumps(_step("gates")) + "\n")
     text = _text(rp.build_report(tmp_path)[0])
     assert "Interrupted launches none logged, and no unexplained resume" in text
-    assert "Run integrity: none logged, and no unexplained resume" in text
+    assert "Run integrity: No launch was interrupted." in text
 
 
 def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_the_plan(tmp_path):
@@ -496,7 +501,9 @@ def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_
     (c / "analysis.json").write_text(json.dumps(an))
     html, _ = rp.build_report(runs)
     eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
-    assert "Experiment A (held-out run) 2.00 ms CPU per scored row measured 5 threads" in eng
+    assert (
+        "Experiment A (held-out run) 2.00 ms worker time per scored row measured 5 threads" in eng
+    )
     assert "Experiment C (held-out run)" in eng and "projected 4 threads" in eng
     assert "measured on this held-out run, projected to the full run" in eng
     assert "? workers" not in eng and "6 workers" not in eng

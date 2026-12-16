@@ -125,6 +125,185 @@ def test_the_opening_states_what_was_asked_found_and_how_far_to_trust_it(
     assert "Freeze manifest SHA-256" in prov and "frozen; mode eval" in prov
 
 
+_BRACKETS = {"(": ")", "[": "]"}
+
+
+def _balanced(text: str) -> bool:
+    stack = []
+    for ch in text:
+        if ch in _BRACKETS:
+            stack.append(_BRACKETS[ch])
+        elif ch in _BRACKETS.values() and (not stack or stack.pop() != ch):
+            return False
+    return not stack
+
+
+def _opening_section(letter, claims=(), verdict="", state="complete") -> rp.Section:
+    return rp.Section(
+        letter,
+        "T",
+        "Q",
+        rp.Status(state, {}, "r"),
+        "eval",
+        None,
+        list(claims),
+        [],
+        [],
+        "",
+        verdict=verdict,
+    )
+
+
+def test_opening_verdicts_are_short_balanced_and_never_cut_from_a_sentence():
+    """A verdict in the opening is written for it: at most 60 characters, brackets balanced,
+    and never the first piece of a longer reason split at a semicolon."""
+    long_reason = (
+        "None of the 16 development runs (2 arms × 8 parents) settled into a repeating cycle by "
+        "cycle 24: the charge and temperature criteria failed in every one (criteria per arm in "
+        "Table E4; per parent in Table E4b)."
+    )
+    na = rp.Claim("Primary", "rule", rp.NOT_AVAILABLE, "simulated", "complete", long_reason)
+    long_ok = rp.Claim("Primary", "rule", "x" * 80, "simulated", "complete", "")
+    cases = [
+        _opening_section("e", [na]),
+        _opening_section("e", [na], verdict="No verdict: no arm reached a repeating state"),
+        _opening_section("a", [long_ok]),
+        _opening_section("b", state="development"),
+    ]
+    for sec in cases:
+        v = rp._verdict(sec)
+        assert len(v) <= rp.VERDICT_MAX and _balanced(v), v
+        assert "None of the 16" not in v and "Table E4" not in v
+    assert rp._verdict(cases[1]) == "No verdict: no arm reached a repeating state"
+    a = {"convergence_criteria": {"E1-nominal-1.00": {"converged": 0}}, "periodic": {}}
+    e = rp.EStudy("")
+    e._analysis = lambda _d: a  # type: ignore[method-assign]
+    assert e.short_verdict(Path("unused")) == "No verdict: no arm reached a repeating state"
+
+
+def test_every_opening_verdict_of_a_rendered_report_is_short_and_balanced(
+    tmp_path, a_eval_namespace
+):
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    html, sections = rp.build_report(runs)
+    head = html.split("</header>")[0]
+    for sec in sections:
+        v = rp._verdict(sec)
+        assert len(v) <= rp.VERDICT_MAX and _balanced(v), (sec.letter, v)
+    cells = re.findall(r"<td class=prose><strong>(.*?)</strong></td>", head)
+    assert len(cells) == 6 and all(len(htmllib.unescape(c)) <= rp.VERDICT_MAX for c in cells)
+
+
+def _b_cell(policy, workload, relay, gap, successes, mode="fixed"):
+    return {
+        "policy": policy,
+        "workload": workload,
+        "relay": relay,
+        "deadline_mode": mode,
+        "gap_minutes": str(gap),
+        "successes": str(successes),
+        "trials": "640",
+    }
+
+
+def test_b_opening_states_the_hypothesis_and_answers_in_minutes_with_relays_counted_once():
+    ranges, cells = [], []
+    for pol in ("query_deadline", "trust", "query_first", "retry_immediately"):
+        for wl in ("light", "heavy"):
+            for rel in ("reserved", "shared"):
+                gap = 30.0 if (pol, wl) == ("retry_immediately", "light") else None
+                ranges.append(
+                    {
+                        "policy": pol,
+                        "workload": wl,
+                        "relay": rel,
+                        "deadline_mode": "fixed",
+                        "longest_demonstrated_gap_min": gap,
+                    }
+                )
+                for g in (0, 10, 30, 60):
+                    ok = 640 if gap is not None and g <= gap else 100
+                    cells.append(_b_cell(pol, wl, rel, g, ok))
+    head = rp.b_headline(ranges, cells, 640)
+    assert head == (
+        "Fixed deadlines, 95% target, 640 parents per cell (simulated): immediate retry holds 0 "
+        "to 30 minutes under the light workload (reserved and shared relays, identical counts), "
+        "and fails even at gap 0 under the heavy workload (reserved and shared relays, identical "
+        "counts); deadline-aware querying, trust and ordinary querying fail even at gap 0 in "
+        "every regime."
+    )
+    assert "2 of 4" not in head
+    assert "Hypothesis: deadline-aware querying keeps a longer range" in rp.QUESTION_SHORT["b"]
+    # Relays that share a range but not their counts are merged without the identical claim;
+    # relays with different ranges are listed apart.
+    cells = [
+        c if c["relay"] == "reserved" or c["gap_minutes"] != "60" else {**c, "successes": "101"}
+        for c in cells
+    ]
+    head = rp.b_headline(ranges, cells, 640)
+    assert "under the light workload (reserved and shared relays)" in head
+    ranges = [
+        r
+        if (r["policy"], r["workload"], r["relay"]) != ("retry_immediately", "light", "shared")
+        else {**r, "longest_demonstrated_gap_min": 10.0}
+        for r in ranges
+    ]
+    head = rp.b_headline(ranges, cells, 640)
+    assert (
+        "holds 0 to 30 minutes under the light workload (reserved relay), and holds 0 to 10 "
+        in head
+    )
+
+
+def test_d_opening_headline_reports_the_budget_and_the_final_distance_from_r_star(tmp_path):
+    from test_d_rl_program import make_pilot
+
+    from oal.program import d_rl
+
+    full = tmp_path / "eval"
+    d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
+    rep = json.loads((full / "pilot" / "report" / "report.json").read_text())
+    head = rp.DStudy("").headline(full)
+    final = [r["minus_rstar_pp"] for r in rep["evaluation"] if r.get("checkpoint") == "final"]
+    reached = sum(r["decisions"] >= r["budget"] for r in rep["runs"])
+    assert head.startswith(f"{reached} of {len(rep['runs'])} training runs reached ")
+    assert f"{min(final):+.2f} to {max(final):+.2f} points" in head
+    assert head.endswith("(pilot, descriptive, no ranking).")
+
+
+def test_e_opening_headline_is_the_exploratory_estimate_labelled_as_no_verdict():
+    a = {
+        "convergence_criteria": {"E1-nominal-1.00": {"converged": 0}},
+        "periodic": {"storage_125_vs_100": {"status": "ineligible"}},
+        "unconditional": {
+            "storage_125_vs_100": {"estimate": 0.5, "nominal": [-0.25, 1.25], "parents": 64}
+        },
+    }
+    e = rp.EStudy("")
+    e._analysis = lambda _d: a  # type: ignore[method-assign]
+    head = e.headline(Path("unused"))
+    assert head == (
+        "Exploratory, after 24 cycles (no arm converged): battery 125% minus 100%, nominal "
+        "cooling, +0.50 points [-0.25, +1.25] (95%, descriptive), n = 64 parents. Not a verdict."
+    )
+
+
+def test_f_opening_says_the_corpus_passed_and_names_the_rental_checks_not_attempted(tmp_path):
+    from test_program_report_reading import _f_run
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    s = rp.FStudy("")
+    assert s.short_verdict(d) == "No-go: corpus passed, 2 rental checks not attempted"
+    assert len(s.short_verdict(d)) <= rp.VERDICT_MAX
+    assert s.headline(d) == (
+        "Corpus and pipeline: all 2 checks pass. Rental preparation: 0 of 2 checks pass; 2 not "
+        "attempted on this CPU host (exact-resume dry run, a fresh price quote). Each check not "
+        "passed is a no-go under G6."
+    )
+
+
 # --------------------------------------------------------------------------------- Experiment A
 
 
@@ -330,7 +509,10 @@ def test_c_decision_line_gives_estimate_interval_n_and_the_withdrawal_once(tmp_p
     upper end lies against +5; the withdrawal of the affirmative claims appears once."""
     a = _c_analysis()
     a["contrasts"]["c1_full_minus_rule_weighted"] = {
-        "estimate": 1.5, "lower": 1.2, "upper": 1.8, "n": 64
+        "estimate": 1.5,
+        "lower": 1.2,
+        "upper": 1.8,
+        "n": 64,
     }
     assert rp.c_decision_line(a) == (
         "Full ranker minus R*age +1.50 [+1.20, +1.80] points, 99%, n = 64; the upper end is "
@@ -404,7 +586,13 @@ def test_c_ceilings_are_hindsight_and_the_reading_is_computed():
         "In these 64 parents the best hindsight choice averages 3.00 points above R*age. This is "
         "descriptive and in-sample, and bounds no contrast (entry 114)."
     )
-    for withdrawn in ("falls short", "could reach", "could have", "population", "less than contrast"):
+    for withdrawn in (
+        "falls short",
+        "could reach",
+        "could have",
+        "population",
+        "less than contrast",
+    ):
         assert withdrawn not in text, withdrawn
     frags = rp.c_diagnostics(a, "simulated", "complete")
     (c5,) = [f for f in frags if "Hindsight ceilings" in f.caption]
@@ -791,7 +979,9 @@ def test_d_notes_matched_initial_weights_and_a_start_that_delivers_nothing():
     ]
     note = rp.d_init_note(rows)
     assert "identical for trainer seed 1." in note and "same weights" in note
-    assert "For Independent Double DQN, the initial policy of trainer seed 2 delivers nothing" in note
+    assert (
+        "For Independent Double DQN, the initial policy of trainer seed 2 delivers nothing" in note
+    )
     assert "not learning" in note
     # Per method and seed: a method whose start at that seed works is never named as dead.
     rows += [

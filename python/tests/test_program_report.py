@@ -758,7 +758,8 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
     assert f"{e_row}; peak RSS 2,400 MiB" in text
     assert "Experiment B (development run) 4.00 ms CPU per episode development 4 threads" in text
     assert (
-        "Experiment A (development run) 11.11 ms CPU per scored row development 8 threads" in text
+        "Experiment A (development run) 11.11 ms worker time per scored row development 8 threads"
+        in text
     )
 
 

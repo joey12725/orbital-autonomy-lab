@@ -863,6 +863,14 @@ class AStudy(_Base):
         d, r = DECISIONS["a"][0]
         return [Claim(d, r, outcome, "simulated", st.state, a_reading(s))]
 
+    def short_verdict(self, run_dir: Path) -> str:
+        q = (self._summary(run_dir) or {}).get("qualification") or {}
+        if not q.get("primary_hypothesis_supported"):
+            return "Not supported"
+        qual = [str(x) for x in q.get("qualifying") or []]
+        text = "Supported: " + ", ".join(qual)
+        return text if len(text) <= VERDICT_MAX else f"Supported: {len(qual)} rules qualify"
+
     def headline(self, run_dir: Path) -> str:
         s = self._summary(run_dir) or {}
         best = a_best_vs_static(s)
@@ -1151,6 +1159,91 @@ def b_design_notes(cells: Sequence[Mapping]) -> list[str]:
     return out
 
 
+# B's policies in plain words, for the opening.
+B_POLICY_WORDS = {
+    "query_deadline": "deadline-aware querying",
+    "trust": "trust",
+    "query_first": "ordinary querying",
+    "retry_immediately": "immediate retry",
+}
+
+
+def _b_identical_relays(cells: Sequence[Mapping], pol: str, wl: str, relays) -> bool:
+    """Every fixed-deadline gap gave the same success count under each relay, for this policy
+    and workload (Table B1's cells): one result, not one per relay."""
+    by: dict[str, dict[float, object]] = {}
+    for c in cells:
+        if (c.get("policy"), c.get("workload"), c.get("deadline_mode")) == (pol, wl, "fixed"):
+            by.setdefault(str(c.get("relay")), {})[float(c.get("gap_minutes") or 0)] = c.get(
+                "successes"
+            )
+    got = [by.get(r) for r in relays]
+    return len(got) > 1 and all(g for g in got) and all(g == got[0] for g in got)
+
+
+def b_regime_answers(ranges: Sequence[Mapping], cells: Sequence[Mapping]) -> list[tuple]:
+    """B's fixed-deadline answer per policy and workload: ``(policy, workload, relay text,
+    longest gap or None, identical)``, relays merged when they share a range; ``identical`` when
+    their success counts also agree at every gap."""
+    fixed = [r for r in ranges if r.get("deadline_mode") == "fixed"]
+    out = []
+    pols = sorted({r["policy"] for r in fixed}, key=lambda p: _B_POLICY_ORDER.get(p, 9))
+    for pol in pols:
+        wls = sorted(
+            {r["workload"] for r in fixed if r["policy"] == pol}, key=lambda w: w != "light"
+        )
+        for wl in wls:
+            mine = {
+                r["relay"]: r.get("longest_demonstrated_gap_min")
+                for r in fixed
+                if r["policy"] == pol and r["workload"] == wl
+            }
+            relays = sorted(mine)
+            if len(set(mine.values())) == 1:
+                same = _b_identical_relays(cells, pol, wl, relays)
+                out.append((pol, wl, " and ".join(relays), mine[relays[0]], same))
+            else:
+                out += [(pol, wl, rel, mine[rel], False) for rel in relays]
+    return out
+
+
+def b_headline(ranges: Sequence[Mapping], cells: Sequence[Mapping], parents: int) -> str:
+    """B's answer in minutes for the opening: each policy's demonstrated range under fixed
+    deadlines (the principal result), relays counted once when they gave identical counts, and
+    the policies that fail the target even at gap 0 in every regime."""
+    rows = b_regime_answers(ranges, cells)
+    if not rows:
+        return ""
+    held, none_anywhere = [], []
+    for pol in dict.fromkeys(r[0] for r in rows):
+        mine = [r for r in rows if r[0] == pol]
+        if all(r[3] is None for r in mine):
+            none_anywhere.append(B_POLICY_WORDS.get(pol, pol))
+            continue
+        parts = []
+        for _, wl, rel, gap, same in mine:
+            where = f"under the {wl} workload"
+            relay = (
+                f" ({rel} relays, identical counts)"
+                if same
+                else (f" ({rel} relays)" if " and " in rel else f" ({rel} relay)")
+            )
+            if gap is None:
+                parts.append(f"fails even at gap 0 {where}{relay}")
+            else:
+                parts.append(f"holds {_b_range(gap)} {where}{relay}")
+        held.append(f"{B_POLICY_WORDS.get(pol, pol)} " + ", and ".join(parts))
+    out = f"Fixed deadlines, 95% target, {parents:,} parents per cell (simulated): " + "; ".join(
+        held
+    )
+    if none_anywhere:
+        out += ("; " if held else "") + (
+            f"{_and(none_anywhere)} {'fails' if len(none_anywhere) == 1 else 'fail'} even at gap "
+            "0 in every regime"
+        )
+    return out + "."
+
+
 class BStudy(_Base):
     """Experiment B from ``run_b.sh`` output: ``rows.jsonl`` and ``report/summary.json``
     (python/oal/program/b_gaps.py)."""
@@ -1352,20 +1445,22 @@ class BStudy(_Base):
 
     def headline(self, run_dir: Path) -> str:
         s = self._summary(run_dir) or {}
-        fixed = [r for r in s.get("ranges", []) if r.get("deadline_mode") == "fixed"]
-        regimes = {(r["workload"], r["relay"]) for r in fixed}
-        if not regimes:
-            return ""
-        parts = []
-        for pol in sorted({r["policy"] for r in fixed}, key=lambda p: _B_POLICY_ORDER.get(p, 9)):
-            mine = [r for r in fixed if r["policy"] == pol]
-            n = sum(1 for r in mine if r.get("longest_demonstrated_gap_min") is not None)
-            parts.append(f"{pol} {n} of {len(regimes)}")
         trials = s.get("rows", 0) // max(1, int(s.get("cells") or 1))
-        return (
-            "Fixed-deadline regimes with any demonstrated range (95% target, exact "
-            f"family-wise bounds, {trials} parents per cell): " + ", ".join(parts) + "."
-        )
+        return b_headline(s.get("ranges") or [], self._cells(run_dir), trials)
+
+    def short_verdict(self, run_dir: Path) -> str:
+        """The primary hypothesis's result in a few words."""
+        s = self._summary(run_dir) or {}
+        fixed = [r for r in s.get("ranges", []) if r.get("deadline_mode") == "fixed"]
+        g = {
+            (r["policy"], r["workload"], r["relay"]): r.get("longest_demonstrated_gap_min")
+            for r in fixed
+        }
+        regimes = sorted({(w, rel) for _, w, rel in g})
+        hits = b_primary_regimes(g, regimes)
+        if not hits:
+            return "Hypothesis not observed"
+        return f"Hypothesis holds in {len(hits)} of {len(regimes)} regimes"
 
     def cost(self, run_dir: Path) -> dict | None:
         s = self._summary(run_dir) or {}
@@ -2057,6 +2152,45 @@ class EStudy(_Base):
         from . import e_mission as em
 
         return [em.PERIODIC_NOT_DEMONSTRATED] if a and em.mask_all_false(a) else []
+
+    def short_verdict(self, run_dir: Path) -> str:
+        """The opening's verdict when the periodic comparison could not be made."""
+        from . import e_mission as em
+
+        a = self._analysis(run_dir)
+        if not a:
+            return ""
+        p = (a.get("periodic") or {}).get("storage_125_vs_100") or {}
+        if p.get("status") == "verdict":
+            return ""
+        if e_none_converged(a):
+            return "No verdict: no arm reached a repeating state"
+        if em.mask_all_false(a):
+            return "No verdict: periodic comparisons not eligible"
+        return "No verdict: periodic comparison not available"
+
+    def headline(self, run_dir: Path) -> str:
+        """The primary comparison's exploratory 24-cycle estimate when no periodic verdict
+        exists, labelled as such; the periodic estimate when one does."""
+        a = self._analysis(run_dir) or {}
+        p = (a.get("periodic") or {}).get("storage_125_vs_100") or {}
+        e = p.get("estimate") or {}
+        if p.get("status") == "verdict" and isinstance(e.get("estimate"), (int, float)):
+            lo, hi = e["adjusted"]
+            return (
+                f"Battery 125% minus 100%, nominal cooling, periodic: {e['estimate']:+.2f} points "
+                f"[{lo:+.2f}, {hi:+.2f}] (98.33%), n = {e.get('parents')} parents."
+            )
+        u = (a.get("unconditional") or {}).get("storage_125_vs_100") or {}
+        if not isinstance(u.get("estimate"), (int, float)) or not u.get("nominal"):
+            return ""
+        lo, hi = u["nominal"]
+        state = "no arm converged" if e_none_converged(a) else "not all arms converged"
+        return (
+            f"Exploratory, after 24 cycles ({state}): battery 125% minus 100%, nominal cooling, "
+            f"{u['estimate']:+.2f} points [{lo:+.2f}, {hi:+.2f}] (95%, descriptive), "
+            f"n = {u.get('parents')} parents. Not a verdict."
+        )
 
     def notes(self, run_dir: Path) -> list[str]:
         """Beside the result: what the 24 scripted cycles are and what failing the
@@ -3177,6 +3311,31 @@ class DStudy(_Base):
         d, r = DECISIONS["d"][0]
         return [Claim(d, r, "pilot reported, no ranking", "pilot", st.state, d_rl.NO_ORDERING)]
 
+    def headline(self, run_dir: Path) -> str:
+        """What the pilot found, descriptively: how many training runs reached the decision
+        budget, and the range of the final greedy policies' difference from R*."""
+        from . import d_rl
+
+        rep = self._report(run_dir) or {}
+        runs = rep.get("runs") or []
+        final = [
+            r
+            for r in rep.get("evaluation") or []
+            if r.get("checkpoint") == "final" and isinstance(r.get("minus_rstar_pp"), (int, float))
+        ]
+        if not runs or not final:
+            return ""
+        budget = int(runs[0].get("budget") or d_rl.BUDGET)
+        reached = sum(1 for r in runs if int(r.get("decisions") or 0) >= budget)
+        lo = min(r["minus_rstar_pp"] for r in final)
+        hi = max(r["minus_rstar_pp"] for r in final)
+        n = final[0].get("n_parents", "?")
+        return (
+            f"{reached} of {len(runs)} training runs reached {budget:,} decisions. Final greedy "
+            f"policies minus R*: {lo:+.2f} to {hi:+.2f} points across the {len(final)} runs, "
+            f"n = {n} parents each (pilot, descriptive, no ranking)."
+        )
+
     def cost(self, run_dir: Path) -> dict | None:
         if run_dir.name == "eval":
             # The pilot's own runs: CPU seconds of every trainer over its submitted decisions.
@@ -3533,6 +3692,40 @@ def f_not_scored(run_dir: Path, lock: Mapping | None) -> list[str]:
     return out
 
 
+# Section 7's checks in plain words, keyed by the code name the freeze records (F1 shows the
+# code name beside them) or by the start of an unverified check's own text.
+F_CHECK_WORDS = {
+    "accepted_rows": "accepted rows meet the tier's quota",
+    "index_decided_share": "few labels decided by menu index alone",
+    "largest_action_type_share": "no action type dominates the labels",
+    "test_decisive": "enough decisive rows in the test split",
+    "test_rows": "enough rows in the test split",
+    "test_rule_out": "enough test rows where the rule's choice is not optimal",
+    "tier": "the corpus was built at the registered tier",
+    "all_ten_leakage_checks_pass": "all ten leakage checks pass",
+    "corpus_gates_pass": "every corpus gate passes",
+    "double_assembly_identical": "two independent assemblies are byte-identical",
+    "production_status_frozen": "the production corpus is frozen",
+    "regeneration_1pct_passed": "a 1% regeneration reproduces the rows",
+    "stochastic_probe_passed": "the stochastic probe passes",
+    "weighted 20 versus fresh-process": "exact-resume dry run",
+    "token fit of every accepted prompt": "token fit",
+    "model and tokenizer pins": "model pins, access and licence",
+    "launch and termination rehearsal": "launch rehearsal and watchdog",
+    "fresh quote within": "a fresh price quote",
+}
+
+
+def f_check_words(name: str) -> str:
+    """A section 7 check in plain words: its entry in :data:`F_CHECK_WORDS`, else as written."""
+    if name in F_CHECK_WORDS:
+        return F_CHECK_WORDS[name]
+    for k, v in F_CHECK_WORDS.items():
+        if name.startswith(k):
+            return v
+    return name.replace("_", " ")
+
+
 class FStudy(_Base):
     """Experiment F from ``run_f.sh`` output: ``freeze.json`` (schema ``oal.f.freeze/3``) as
     :func:`oal.program.f_audit.finalize` writes it. Ruling C: until the model lock the report
@@ -3814,6 +4007,66 @@ class FStudy(_Base):
             )
         ]
 
+    def _check_counts(self, run_dir: Path) -> dict | None:
+        f = self._freeze(run_dir)
+        if not f:
+            return None
+        checks = self._checks(run_dir, f)
+        corpus = [c for c in checks if c[3] in ("corpus gate", "condition")]
+        rental = [c for c in checks if c[3] not in ("corpus gate", "condition")]
+        return {
+            "decision": str((f.get("rental") or {}).get("decision", "no-go")),
+            "corpus": corpus,
+            "corpus_failed": [c[0] for c in corpus if c[1] != "pass"],
+            "rental": rental,
+            "rental_passed": [c[0] for c in rental if c[1] == "pass"],
+            "rental_failed": [c[0] for c in rental if c[1] == "fail"],
+            "rental_unverified": [c[0] for c in rental if c[1] == "unverified"],
+        }
+
+    def short_verdict(self, run_dir: Path) -> str:
+        k = self._check_counts(run_dir)
+        if not k:
+            return ""
+        if k["decision"] != "no-go":
+            return k["decision"][:1].upper() + k["decision"][1:]
+        if k["corpus_failed"] or k["rental_failed"]:
+            n = len(k["corpus_failed"]) + len(k["rental_failed"])
+            return f"No-go: {n} check{'s' if n > 1 else ''} failed"
+        n = len(k["rental_unverified"])
+        return f"No-go: corpus passed, {n} rental check{'s' if n != 1 else ''} not attempted"
+
+    def headline(self, run_dir: Path) -> str:
+        """Which checks passed and which were not attempted, by name (pass or fail only: no
+        sealed value)."""
+        k = self._check_counts(run_dir)
+        if not k:
+            return ""
+        nc = len(k["corpus"])
+        bad = k["corpus_failed"]
+        out = (
+            f"Corpus and pipeline: all {nc} checks pass."
+            if not bad
+            else f"Corpus and pipeline: {nc - len(bad)} of {nc} checks pass; failed: "
+            + ", ".join(f_check_words(b) for b in bad)
+            + "."
+        )
+        nr = len(k["rental"])
+        out += f" Rental preparation: {len(k['rental_passed'])} of {nr} checks pass"
+        if k["rental_passed"]:
+            out += " (" + ", ".join(f_check_words(x) for x in k["rental_passed"]) + ")"
+        if k["rental_failed"]:
+            out += "; failed: " + ", ".join(f_check_words(x) for x in k["rental_failed"])
+        if k["rental_unverified"]:
+            out += (
+                f"; {len(k['rental_unverified'])} not attempted on this CPU host ("
+                + ", ".join(f_check_words(x) for x in k["rental_unverified"])
+                + ")"
+            )
+        if k["decision"] == "no-go" and (k["rental_unverified"] or k["rental_failed"] or bad):
+            out += ". Each check not passed is a no-go under G6"
+        return out + "."
+
     def cost(self, run_dir: Path) -> dict | None:
         """F's measured development cost in the plan's unit, a planned corpus decision
         (``plan.SPECS['f']``: the tier's quota total): the build's and the audit's wall time
@@ -3981,6 +4234,9 @@ class Section:
     number: int = 0
     # Sentences the section opens with, before its status line (E: the eligibility mask).
     opening: list[str] = field(default_factory=list)
+    # The opening's verdict written by the study (at most VERDICT_MAX characters), "" to use
+    # the primary decision's outcome.
+    verdict: str = ""
 
 
 def _gate_ok(
@@ -4248,9 +4504,11 @@ def collect(
         figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []
         for f in (*tables, *figures):
             _check_fragment(f)
-        headline = ""
+        headline = verdict = ""
         if st.state == "complete" and hasattr(study, "headline"):
             headline = study.headline(run_dir) or ""
+        if st.state == "complete" and hasattr(study, "short_verdict"):
+            verdict = study.short_verdict(run_dir) or ""
         sec = secs.get(letter)
         out.append(
             Section(
@@ -4269,6 +4527,7 @@ def collect(
                 headline=headline,
                 number=sec.number if sec else 0,
                 opening=opening,
+                verdict=verdict,
             )
         )
     ctx = {
@@ -4540,7 +4799,8 @@ QUESTION_SHORT = {
     "a": "Do adaptive placement rules on the cut-off nodes deliver at least 5 points more split "
     "share than both local-only execution and static placement?",
     "b": "Over how long a communication gap does each lost-receipt recovery policy keep meeting "
-    "the 95% success target?",
+    "the 95% success target? Hypothesis: deadline-aware querying keeps a longer range than "
+    "trust or ordinary querying.",
     "c": "Can a five-point gain of the learned ranker over the age-aware rule R*age be excluded?",
     "d": "Can three reinforcement-learning methods train against the native simulator within "
     "one million decisions each?",
@@ -5100,6 +5360,56 @@ def e_unended_invocations(runs: Path, mode: str) -> list[str]:
             f"invocation started {when} (pid {r.get('pid', '?')}) to run "
             f"{r.get('arms_to_run', '?')} arms, with {r.get('arms_done', '?')} already done, "
             "recorded no end: it was killed, and its cost is in no record"
+        )
+    return out
+
+
+_NUMBER_WORDS = ("No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine")
+
+
+def _count_words(n: int) -> str:
+    return _NUMBER_WORDS[n] if 0 <= n < len(_NUMBER_WORDS) else f"{n:,}"
+
+
+def _step_label(name: str) -> str:
+    base = str(name).split("@")[0]
+    return base.upper() if base in LETTERS else base
+
+
+def integrity_sentences(runs: Path) -> list[str]:
+    """The opening's run-integrity line: per run kind, how many launches were interrupted, of
+    which steps, and whether a later launch of the same step ended normally (resumed). Empty when
+    none was interrupted."""
+    out = []
+    for mode in SPLITS:
+        rows = launch_records(runs, mode)
+        gone = interrupted_launches(rows)
+        if not gone:
+            continue
+        last: dict[str, Mapping] = {}
+        for r in rows:
+            if not _is_start(r):
+                last[str(r.get("name", ""))] = r
+
+        def resumed(g: Mapping, last: Mapping[str, Mapping] = last) -> bool:
+            # The step's last recorded end, after the interruption, is a normal one.
+            e = last.get(str(g.get("name", ""))) or {}
+            return str(e.get("status", "")).lower() != "crashed" and (
+                e.get("exit") == 0 or str(e.get("status", "")).lower() == "done"
+            )
+
+        kind = "held-out" if mode == "eval" else "development"
+        names = list(dict.fromkeys(_step_label(str(g.get("name", "?"))) for g in gone))
+        n = len(gone)
+        back = [g for g in gone if resumed(g)]
+        what = (
+            "and resumed"
+            if len(back) == n
+            else ("and not resumed" if not back else f"; {len(back)} of them resumed")
+        )
+        out.append(
+            f"{_count_words(n)} {kind} launch{'es' if n != 1 else ''} ({_and(names)}) "
+            f"{'were' if n != 1 else 'was'} interrupted {what}".replace(" ;", ";")
         )
     return out
 
@@ -5675,18 +5985,24 @@ def _primary(sec: Section) -> Claim | None:
     return cs[0] if cs else None
 
 
+VERDICT_MAX = 60  # characters of an opening verdict
+
+
 def _verdict(sec: Section) -> str:
-    """The section's answer in a few words: the primary decision's outcome for a complete
+    """The section's answer in a few words, written for the opening (never cut from a longer
+    sentence): the study's own short verdict, else the primary decision's outcome for a complete
     study, otherwise why there is no verdict. Never "Complete", which reads as success."""
     if sec.unregistered:
         return "No verdict: practice seeds, not a registered result"
     if sec.status.state != "complete":
         return f"No verdict: {STATE_TEXT[sec.status.state].lower()}"
+    if sec.verdict:
+        return sec.verdict
     c = _primary(sec)
     if c is None or c.outcome == NOT_AVAILABLE:
-        return "No verdict: " + (c.detail.split(";")[0] if c and c.detail else "not available")
-    out = c.outcome
-    return out[:1].upper() + out[1:]
+        return "No verdict: primary decision not available"
+    out = c.outcome[:1].upper() + c.outcome[1:]
+    return out if len(out) <= VERDICT_MAX else f"Result in section {sec.letter.upper()}"
 
 
 def _overview(sections: Sequence[Section]) -> str:
@@ -5696,7 +6012,8 @@ def _overview(sections: Sequence[Section]) -> str:
         f"<tr><td><a href='#exp-{s.letter}'>{s.letter.upper()}</a></td>"
         f"<td class=prose>{escape(QUESTION_SHORT.get(s.letter, s.title))}</td>"
         f"<td class=prose><strong>{escape(_verdict(s))}</strong></td>"
-        f"<td class=prose>{escape(s.headline or '—')}</td>"
+        f"<td class=prose>{_ev(EVIDENCE_OF[s.letter]) + ' ' if s.headline else ''}"
+        f"{escape(s.headline or '—')}</td>"
         f"<td class=prose>{escape(LIMIT_SHORT.get(s.letter, ''))}</td></tr>"
         for s in sections
     )
@@ -5759,7 +6076,6 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     over = _thread_exceptions(plan, launch_records(runs, mode)) if plan else ""
     if over:
         threads = f"{threads} (plan); {over}"
-    gone = sum(len(interrupted_launches(launch_records(runs, m))) for m in SPLITS)
     pmode = "eval" if plan.get("mode") == "eval" else mode
     peaks = thread_overruns(plan, launch_records(runs, pmode)) if plan else []
     if peaks:
@@ -5782,13 +6098,18 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         ("Thread cap", str(threads)),
         (
             "Interrupted launches",
-            "; ".join(
-                ([f"{gone}, listed under Engineering measurements"] if gone else []) + resumes
-            )
+            "; ".join(integrity_sentences(runs) + resumes)
             or "none logged, and no unexplained resume",
         ),
     ]
-    integrity = dict(meta)["Interrupted launches"]
+    lines = integrity_sentences(runs)
+    integrity = (
+        ". ".join(
+            (["; ".join(lines) + "; details under Engineering measurements"] if lines else [])
+            + [r[:1].upper() + r[1:] for r in resumes]
+        )
+        or "No launch was interrupted"
+    )
     toc = "".join(
         f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "
         f"{escape(_verdict(s))}</li>"
