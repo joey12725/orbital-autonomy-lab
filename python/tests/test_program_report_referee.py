@@ -384,3 +384,341 @@ def test_the_run_plan_shows_measured_minutes_and_how_the_projection_fared(tmp_pa
 @pytest.mark.parametrize("letter", list("abcdef"))
 def test_every_short_question_and_limit_exists(letter):
     assert rp.QUESTION_SHORT[letter] and rp.LIMIT_SHORT[letter]
+
+
+# ---------------------------------------------------------------------------------- E
+
+
+def test_e_arms_and_exploratory_rows_are_named_in_plain_words():
+    assert rp.e_arm_label("E1-tight-0.75") == "75% battery, tight cooling"
+    assert rp.e_arm_label("E3-nominal-1.25") == "E3 cold start, 125% battery"
+    label = rp.e_finite_label(
+        "storage_125_vs_100", "Nominal periodic 1.25 minus 1.00 (primary)", True
+    )
+    assert label == "After 24 cycles, not converged: battery 125% minus 100%, nominal cooling"
+    assert "periodic" not in label and "primary" not in label
+    assert rp.e_finite_label("interaction", "x", False).startswith("After 24 cycles: tight")
+    assert (
+        rp.e_finite_label("e3_125_vs_100", "E3 cold start 1.25 minus 1.00", True)
+        == "E3 cold start: battery 125% minus 100%"
+    )
+
+
+def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywhere(tmp_path):
+    dev = tmp_path / "dev"
+    dev.mkdir()
+    crit = {
+        a: {
+            "converged": 0,
+            "parents": 8,
+            "failing": {"charge": 8, "temperature": 8, "backlog_growth": 7, "pending_work": 0},
+        }
+        for a in ("E1-nominal-1.25", "E1-nominal-1.00")
+    }
+    (dev / "eligibility.json").write_text(json.dumps({"convergence_criteria": crit}))
+    reason = (
+        "locked mask: periodic operation not demonstrated in development: 16 of 16 development "
+        "arms did not converge (E1-nominal-1.25@1 (charge); E1-nominal-1.25@2 (charge); ...)"
+    )
+    out = rp.e_periodic_reason({"development_run": str(dev)}, "storage_125_vs_100", reason)
+    assert out.startswith("None of the 16 development runs (2 arms × 8 parents) settled")
+    assert "the charge and temperature criteria failed in every one" in out
+    assert "locked mask" not in out and "@" not in out and "Table E4" in out
+    assert rp.e_periodic_reason({}, "storage_125_vs_100", "other reason") == "other reason"
+
+
+def test_e_usable_energy_is_the_island_total_in_kwh():
+    rows = [
+        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [1000.0, 500.0]},
+        {"arm": "E3-nominal-1.25", "island_initial_usable_kwh": [2000.0, 1500.0]},
+        {"arm": "E3-nominal-1.00", "island_initial_usable_kwh": None},
+    ]
+    assert rp.e_usable_kwh(rows) == {"E3-nominal-1.25": 2.5}
+
+
+def _e_row(arm, seed, cv, fin, stg, val, ot):
+    return {
+        "arm": arm,
+        "seed": seed,
+        "split_share": val / cv,
+        "score": {
+            "cohort_value": cv,
+            "value_finished": fin,
+            "value_staged": stg,
+            "split_value": val,
+            "value_on_time": ot,
+        },
+    }
+
+
+def test_e_funnel_averages_each_parents_own_share_and_keeps_on_time_apart():
+    rows = [
+        _e_row("E1-nominal-1.00", 1, 10, 8, 7, 6, 10),
+        _e_row("E1-nominal-1.00", 2, 30, 0, 0, 0, 3),
+    ]
+    f = rp.e_funnel(rows)["E1-nominal-1.00"]
+    # (0.8 + 0) / 2, not 8 / 40
+    assert f["finished"] == pytest.approx(0.4) and f["delivered"] == pytest.approx(0.3)
+    assert f["on_time"] == pytest.approx(0.55)
+    svg = rp.e_funnel_figure(rp.e_funnel(rows), ["E1-nominal-1.00", "E1-tight-1.00"])
+    assert "100% battery, nominal cooling" in svg and "E1-nominal" not in svg
+    assert (
+        "class=legend" in svg and "not a stage" in svg and "staged for return by the cut end" in svg
+    )
+    # three legend swatches and three bars of the one arm with rows; no bars for the other
+    assert svg.count('class="bar s') == 6 and 'class="mark s4"' in svg
+    assert "tight cooling" not in svg
+
+
+def test_e_typical_parent_and_its_trajectories_are_read_without_the_others(tmp_path):
+    rows = [
+        {"arm": "E1-nominal-1.00", "seed": s, "split_share": v}
+        for s, v in ((5, 0.9), (3, 0.5), (4, 0.5), (9, 0.1))
+    ]
+    assert rp.e_typical_parent(rows) == 3  # lower median 0.5, lowest seed
+    p = tmp_path / "trajectories.jsonl"
+    p.write_text(
+        json.dumps({"arm": "a", "seed": 3, "ticks": []}, separators=(",", ":"))
+        + "\n"
+        + json.dumps({"arm": "a", "seed": 33, "ticks": []})
+        + "\n"
+        + json.dumps({"arm": "b", "seed": 3, "ticks": []})
+        + "\n"
+    )
+    assert [t["arm"] for t in rp.e_trajectories(p, 3)] == ["a", "b"]
+    assert rp.e_trajectories(tmp_path / "missing.jsonl", 3) == []
+
+
+def test_e_examples_and_diagnostics_use_readable_units():
+    a = {
+        "examples": {
+            "changes": {
+                "seed": 7,
+                "share_1.00": 0.5,
+                "share_1.25": 0.75,
+                "difference_points": 25.0,
+                "island_initial_usable_kwh_1.00": [1500.0, 500.0],
+                "island_reserve_time_cut_s": {"1.00": 30.0, "1.25": 0.0},
+            },
+            "does_not_change": None,
+        }
+    }
+    t = _text(rp.e_examples_table(a))
+    assert "more storage changes the outcome 7 0.500 0.750 +25.00 2.0 30 / 0" in t
+    assert "more storage does not none found" in t
+    diag = {
+        "reserve_time_island_cut_s": {"E1-tight-0.75": 600.0},
+        "thermal_throttle_s_island_run": {"E1-tight-0.75": 7200.0},
+        "thermal_trips": {"E1-tight-0.75": 0.0},
+        "min_reserve_margin_ppm_island": {"E1-tight-0.75": -25000.0},
+        "peak_temp_mk_island": {"E1-tight-0.75": 317539.8},
+    }
+    html, zero = rp.e_resource_table(diag)
+    t = _text(html)
+    assert "75% battery, tight cooling 10.0 2.0 -2.5 317.5" in t
+    assert "peak island temperature (K)" in t and "% of capacity" in t
+    # a column that is zero in every arm is dropped and named; one with no values at all is
+    # dropped without a claim about it
+    assert zero == ["thermal trips"] and "thermal trips" not in t and "payload sheds" not in t
+
+
+def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
+    runs = tmp_path / "program"
+    _, ev = tpr._e_runs(runs)
+    s = rp.EStudy("")
+    caps = [f.caption for f in s.tables(ev)]
+    assert [c.split(":")[0] for c in caps] == [
+        f"Table E{i}" for i in range(1, 6 + (len(caps) > 5))
+    ][: len(caps)]
+    assert caps[1].startswith("Table E2: exploratory. No verdict.")
+    assert "less of it is usable at larger factors" in caps[2]
+    figs = s.figures(ev)
+    nums = [f.caption.split(":")[0] for f in figs]
+    assert nums[:2] == ["Figure E1", "Figure E2"]
+    assert all(re.fullmatch(r"Figure E\d", n) for n in nums)
+
+
+# ---------------------------------------------------------------------------------- D
+
+
+def test_d_notes_matched_initial_weights_and_a_start_that_delivers_nothing():
+    base = {
+        "checkpoint": "init",
+        "decisions": 100,
+        "applied_mismatch": 3,
+        "worst5_mean": 0.0,
+        "p05": 0.0,
+    }
+    rows = [
+        {**base, "algo": "ddqn", "trainer_seed": 1, "mean_split_share": 0.5},
+        {**base, "algo": "ippo", "trainer_seed": 1, "mean_split_share": 0.5},
+        {**base, "algo": "ddqn", "trainer_seed": 2, "mean_split_share": 0.0},
+        {**base, "algo": "ippo", "trainer_seed": 2, "mean_split_share": 0.1},
+    ]
+    note = rp.d_init_note(rows)
+    assert "identical for trainer seed 1." in note and "same weights" in note
+    assert "trainer seed 2 delivers nothing" in note and "not learning" in note
+    assert rp._of(5, 8731) == "5 of 8,731" and rp._of(None, 3) == ""
+
+
+def test_d_runs_table_shows_every_measurement_and_the_restart_check():
+    rep = {
+        "runs": [
+            {
+                "algo": "ddqn",
+                "trainer_seed": 1,
+                "decisions": 1000009,
+                "overshoot": 9,
+                "episodes": 5,
+                "gradient_updates": 6,
+                "cpu_s": 321.6,
+                "peak_rss_mib": 2075.0,
+                "restarts": 0,
+                "train_applied_mismatch": 12,
+            },
+        ],
+        "restart_check": {
+            "equivalent": True,
+            "parents": "integration",
+            "trainer_seed": 7,
+            "methods": {"ddqn": {"metrics_equal": True, "parameters_equal": True, "waves": 3}},
+        },
+    }
+    t = _text(rp.d_runs_table(rep))
+    assert "1,000,009 9 5 6 322 2,075 0 12 of 1,000,009 passed" in t
+    note = rp.d_restart_note(rep)
+    assert note.startswith("restart check passed") and "3 training waves" in note
+    assert rp.d_restart_note({}) == "restart check was not run."
+
+
+# ---------------------------------------------------------------------------------- F
+
+
+def test_f_label_quality_reads_the_sealed_statistics_per_reported_split():
+    sealed = {
+        "statistics": {
+            "splits": {
+                "train": {"rows": 10},
+                "test": {
+                    "rows": 200,
+                    "parents": 50,
+                    "decisive_rows": 90,
+                    "fully_tied_rate": 0.5,
+                    "index_decided_rate": 0.04,
+                    "rule_out_rows": 30,
+                },
+            }
+        }
+    }
+    assert rp.f_label_quality(sealed) == [["test", "200", "50", "90", "50.0%", "4.0%", "15.0%"]]
+
+
+def _fork_row(split, stratum, shares, decisive=True, changed=True):
+    cands = [
+        {
+            "id": i,
+            "input_bytes": 0,
+            "share": s,
+            "receipt": [1] * 4,
+            "trouble": [0] * 4,
+            "violation": [0] * 4,
+        }
+        for i, s in enumerate(shares)
+    ]
+    return {
+        "stratum": stratum,
+        "fork": {
+            "candidates": cands,
+            "decisive": decisive,
+            "rule_action": 0,
+            "audit": {"split": split, "salt_changed_episode": changed},
+        },
+    }
+
+
+def test_f_salt_pairs_count_rows_whose_optimal_set_depends_on_the_salt_pair(tmp_path):
+    rows = [
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]]),  # salts 1-2 pick 0, 3-4 pick 1
+        _fork_row("test", "A2", [[1, 1, 1, 1], [0, 0, 0, 0]]),  # stable
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]], changed=False),  # deterministic
+        _fork_row("test", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]], decisive=False),
+        _fork_row("train", "A2", [[1, 1, 0, 0], [0, 0, 1, 1]]),  # not a reported split
+        _fork_row("dev", "judgment", [[1, 1, 0, 0], [0, 0, 1, 1]]),
+    ]
+    p = tmp_path / "rows.jsonl"
+    _rows(p, rows)
+    assert rp.f_salt_pairs(p) == [
+        ["dev", "judgment", "1", "1", "100.0%"],
+        ["test", "A2", "2", "1", "50.0%"],
+    ]
+
+
+def test_f_a_locked_contender_without_a_logged_scoring_is_listed_as_not_scored(tmp_path):
+    lock = {"contenders": {"c_ranker": {"status": "locked"}, "q": {"status": "withdrawn"}}}
+    (tmp_path / "sealed").mkdir()
+    (notes,) = [rp.f_not_scored(tmp_path, lock)]
+    assert notes == [
+        (
+            "c_ranker is locked, not scored: no offline scoring of it is logged under this model lock "
+            "(sealed/unsealed.jsonl), so no score of it is shown."
+        )
+    ]
+    (tmp_path / "sealed" / "unsealed.jsonl").write_text(
+        json.dumps({"command": "score", "model": "c_ranker", "unsealed_utc": "T"}) + "\n"
+    )
+    assert rp.f_scored(tmp_path, "c_ranker") == "T" and rp.f_not_scored(tmp_path, lock) == []
+    sec = rp.Section(
+        "f",
+        "F",
+        "",
+        rp.Status("complete", {}, "ok"),
+        "eval",
+        None,
+        [],
+        [],
+        [],
+        "",
+        notes=["c_ranker is locked, not scored: x"],
+    )
+    assert "c_ranker is locked, not scored" in rp._not_run_section([sec], {})
+
+
+# ---------------------------------------------------------------------------------- A figures
+
+
+def test_a1_forest_puts_the_aggregate_first_and_fits_a_phone():
+    table = [
+        {"policy": "edf_pull", "condition": "A1 2m ample", "vs_local_pp": "+1.00 [+0.50, +1.50]"},
+        {"policy": "edf_pull", "condition": "A1 2m scarce", "vs_local_pp": "+9.00 [+8.00, +10.00]"},
+        {
+            "policy": "edf_pull",
+            "condition": "PRIMARY aggregate (9 ample, w=1/9)",
+            "vs_local_pp": "+3.00 [+2.00, +4.00]",
+        },
+        {"policy": "local_only", "condition": "A1 2m ample", "vs_local_pp": "n/a"},
+    ]
+    rows = rp.a_forest_data(table, "vs_local_pp")
+    assert [c for c, _ in rows] == ["Aggregate", "A1 2m"]
+    assert rows[0][1] == [("edf_pull", 3.0, 2.0, 4.0)]
+    svg = rp.a_forest_svg(rows, ["local_only", "static_split", "edf_pull"], "local_only")
+    assert (
+        'class="chart fit"' in svg and "edf_pull Aggregate: +3.00 [+2.00, +4.00] (Bonferroni" in svg
+    )
+    assert svg.count('<g class="ref">') == 3 and "edf_pull A1 2m:" in svg
+
+
+def test_a_uncut_comparison_is_a_table_from_the_analysis(a_eval_namespace, tmp_path):
+    runs = tmp_path / "program"
+    ev = _bind(runs, "a")
+    _a_analyse(ev, a_eval_namespace)
+    s = json.loads((ev / "analysis" / "summary.json").read_text())
+    u = s["uncut_ratio"]
+    assert set(u) == {p["name"] for p in s["policies"]}
+    assert all({"pairs", "omitted", "below_1", "p5", "median"} <= set(x) for x in u.values())
+    a = rp.AStudy("")
+    tables = a.tables(ev)
+    assert tables[-1].caption.startswith("Table A2: the uncut comparison of Figure A3")
+    figs = a.figures(ev)
+    assert not any("uncut comparison" in f.caption for f in figs)
+    assert sum(f.caption.startswith("Figure A1") for f in figs) == 2
+    assert 'class="chart fit"' in figs[0].html

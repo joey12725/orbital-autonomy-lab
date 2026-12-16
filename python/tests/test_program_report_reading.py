@@ -152,7 +152,8 @@ def test_d_shows_its_descriptive_intervals_and_a_figure_with_its_own_caption(tmp
     full = tmp_path / "eval"
     d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
     s = rp.DStudy("")
-    t1, t2 = s.tables(full)
+    t1, runs, t2 = s.tables(full)
+    assert "restart check (method)" in runs.html and "gradient updates" in runs.html
     assert "minus R* (pp)" in t1.html and "final minus initial (pp)" in t1.html
     assert re.search(r"[+-]\d+\.\d\d \[[+-]\d+\.\d\d, [+-]\d+\.\d\d\]", t1.html)
     assert "worst 5% mean" in t1.html and "5th percentile" in t1.html
@@ -436,8 +437,8 @@ def test_d_has_a_cost_row_for_its_held_out_pilot(tmp_path):
 
 
 def test_figure_a3_has_no_tick_that_collides_with_its_origin():
-    """A 0.05 quantile tick sat on top of the 0 tick at this width; the bottom 5% is marked by
-    hollow markers and the caption says so."""
+    """A 0.05 quantile tick sat on top of the 0 tick at this width; the bottom 5% is a shaded
+    band and the caption says so."""
     import numpy as np
 
     from oal.program import a_rules
@@ -448,7 +449,7 @@ def test_figure_a3_has_no_tick_that_collides_with_its_origin():
     svg = a_rules.figure_a3(order, ["greedy_pull"], "local_only", scores, "eval")
     ticks = re.findall(r"<text[^>]*>([^<]*)</text>", svg)
     assert {"0", "0.25", "0.5", "0.75", "1"} <= set(ticks) and "0.05" not in ticks
-    assert "hollow markers are the bottom 5%" in svg
+    assert "shaded band is the bottom 5%" in svg and 'class="band"' in svg
 
 
 def test_a_figure_keeps_readable_ticks_on_a_phone():
