@@ -3868,7 +3868,7 @@ td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
 background:var(--surface)}
 .panels{display:flex;flex-wrap:wrap;gap:8px 16px}.panels svg{flex:1 1 280px;max-width:420px}
 .line{fill:none}.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}.line.s3{stroke:var(--s3)}
-.banner{border:2px solid var(--s8);border-radius:6px;padding:8px 12px;margin:8px 0 12px}
+.banner{border:2px solid var(--s8);border-radius:6px;padding:8px 12px;margin:8px 0 12px;overflow-wrap:anywhere}
 .banner p{margin:0 0 4px}.lede{font-size:1rem;margin:6px 0}
 blockquote.quote{border-left:3px solid var(--grid);margin:6px 0;padding:2px 12px;color:var(--ink2)}
 .quote-src{font-size:.85em;font-style:italic}
