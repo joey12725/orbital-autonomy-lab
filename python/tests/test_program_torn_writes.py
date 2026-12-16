@@ -223,3 +223,26 @@ def test_a_fit_cost_record_cut_by_a_kill_resumes_from_the_lock(tmp_path, monkeyp
     again = c.run(_args(tmp_path / "cut"))
     assert again["timings_measured"]["resumed_from_lock"] is True
     assert again["contrasts"] == whole["contrasts"]
+
+
+def test_an_unsealing_killed_while_it_was_logged_opens_again(tmp_path):
+    """The unsealing is logged before anything sealed is returned. A kill while its line was
+    appended leaves the first line of the log cut short: no sealed value was shown, and the
+    next unsealing (which compares its lock with the first one's) must not fail on it for
+    ever. A bad line before the last is still refused."""
+    from test_program_report_reading import _contenders, _f_run
+
+    from oal.program import f_corpus, f_seal
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    f_seal.write_lock(d, _contenders())
+    with killed_writing("unsealed.jsonl"):
+        f_seal.unseal(d, f_corpus.load_config(), command="baselines")
+    log = d / f_seal.UNSEAL_LOG
+    assert log.read_bytes() and not log.read_bytes().endswith(b"\n")
+    doc, _lock = f_seal.unseal(d, f_corpus.load_config(), command="baselines")
+    assert doc and [json.loads(x)["command"] for x in log.read_text().splitlines()] == ["baselines"]
+    log.write_text('{"lock_sha256": "x\n' + log.read_text())
+    with pytest.raises(ValueError):
+        f_seal.unseal(d, f_corpus.load_config(), command="baselines")

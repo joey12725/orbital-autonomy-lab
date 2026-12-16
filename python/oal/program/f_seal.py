@@ -418,8 +418,8 @@ def _first_lock_sha(run_dir: Path) -> str | None:
     log = Path(run_dir) / UNSEAL_LOG
     if not log.exists():
         return None
-    for line in log.read_text().splitlines():
-        if line.strip():
+    for line in log.read_text().splitlines(keepends=True):
+        if line.strip() and line.endswith("\n"):  # not a last line cut short by a kill
             return json.loads(line).get("lock_sha256")
     return None
 
