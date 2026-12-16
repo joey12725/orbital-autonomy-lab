@@ -1231,6 +1231,26 @@ def test_f_shows_nothing_of_a_score_while_the_lock_is_pending(tmp_path):
     assert not [c for c in s.claims(d) if c.decision.startswith("Contender")]
 
 
+def test_the_gate_table_names_each_check_its_result_and_its_studies(tmp_path, a_eval_namespace):
+    """G0 to G6: what section 1.2 requires, the result on the frozen build, the experiments that
+    need each, and the sentence that G6 passing is not the rental conditions being met."""
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    html, _ = rp.build_report(runs)
+    gates = _text(html.split("<section id=gates>")[1].split("</section>")[0])
+    assert "G0 kernel Golden split counts for all 31 window lengths" in gates
+    assert "passed on the frozen build A, B, C, D, E, F" in gates
+    assert "G5 mission" in gates and "passed on the frozen build E" in gates
+    assert "G6 rental preparation Dataset validation, CPU exact resume" in gates
+    assert rp.G6_NOT_RENTAL in gates
+    assert "Its passing is not the rental conditions of section 7 being met" in rp.G6_NOT_RENTAL
+    assert "<a href='#gates'>Entry gates</a>" in html
+    rows = rp.gate_rows({"gates": {"gates": {"G1": {"status": "failed"}}}}, rp._protocol_text())
+    assert [r[0][:2] for r in rows] == list(rp.GATE_NAMES)
+    assert rows[1][2].startswith("failed on commit") and rows[0][2] == "not recorded"
+    assert rows[6][3] == "F's rental decision (not F's scoring)"
+
+
 # ---------------------------------------------------------------------------------- A figures
 
 

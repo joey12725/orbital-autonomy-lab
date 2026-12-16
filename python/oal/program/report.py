@@ -6179,6 +6179,72 @@ def inline_md_plain(text: str) -> str:
     return re.sub(r"(?<![*\w])\*([^*]+)\*(?!\*)", r"\1", t)
 
 
+GATE_NAMES = ("G0", "G1", "G2", "G3", "G4", "G5", "G6")
+G6_NOT_RENTAL = (
+    "Gate G6 is the software gate of rental preparation (dataset validation, CPU exact resume, "
+    "frozen manifest verification). Its passing is not the rental conditions of section 7 being "
+    "met: Experiment F's rental checks that were not attempted on this host stay unverified, and "
+    "each is a no-go."
+)
+
+
+def protocol_gates(text: str) -> dict[str, tuple[str, str]]:
+    """Section 1.2's gate table: gate -> (name, what must hold), quoted from the protocol."""
+    out = {}
+    for m in re.finditer(r"^\| (G\d) — ([^|]+?) \| (.+?) \|\s*$", text, flags=re.MULTILINE):
+        out[m.group(1)] = (m.group(2).strip(), m.group(3).strip())
+    return out
+
+
+def gate_rows(ctx: Mapping, protocol_text: str) -> list[list[str]]:
+    """One row per entry gate: name, what it checks (section 1.2), its result in the gate
+    record, and the experiments that need it before scoring (:data:`GATES`)."""
+    rec = ctx.get("gates") or {}
+    res = rec.get("gates") or {}
+    freeze = ctx.get("freeze") or {}
+    on = ""
+    if rec:
+        rev = str(rec.get("git_revision") or "")
+        frozen = (
+            bool(freeze)
+            and rev == freeze.get("git_revision")
+            and rec.get("freeze_fingerprint") == freeze.get("fingerprint")
+        )
+        on = f" on {'the frozen build' if frozen else 'commit ' + (rev[:12] or '?')}"
+        if rec.get("mode") and rec.get("mode") != "eval":
+            on += f" ({rec.get('mode')} record)"
+    proto = protocol_gates(protocol_text)
+    rows = []
+    for g in GATE_NAMES:
+        name, what = proto.get(g, ("", str((res.get(g) or {}).get("what", ""))))
+        st = (res.get(g) or {}).get("status")
+        users = ", ".join(x.upper() for x in LETTERS if g in GATES[x])
+        if g == "G6":  # no study is scored behind it; F's rental decision reads it
+            users = (users + "; " if users else "") + "F's rental decision (not F's scoring)"
+        rows.append(
+            [
+                f"{g} {name}".strip(),
+                inline_md_plain(what),
+                f"{st}{on}" if st else "not recorded",
+                users or "none",
+            ]
+        )
+    return rows
+
+
+def _gates_section(ctx: Mapping, protocol_text: str) -> str:
+    rows = gate_rows(ctx, protocol_text)
+    return (
+        "<section id=gates><h2>Entry gates</h2><p class=notes>Section 1.2's checks on the "
+        "frozen build. An experiment is scored only after the gates it depends on pass; G0 "
+        "comes before any scored work.</p><div class=table-wrap>"
+        + _table(
+            ("gate", "what it checks (section 1.2)", "result", "experiments that need it"), rows
+        )
+        + f"</div><p class=notes>{escape(G6_NOT_RENTAL)}</p></section>"
+    )
+
+
 def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
     items = []
     for s in sections:
@@ -6359,6 +6425,7 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "refused by the loader and appear nowhere.</p><ul class=legend>"
         + "".join(f"<li>{_ev(k)} <span>{escape(v)}</span></li>" for k, v in EVIDENCE_TEXT.items())
         + f"</ul><nav aria-label='Contents'><ol>{toc}"
+        "<li><a href='#gates'>Entry gates</a></li>"
         "<li><a href='#engineering'>Engineering measurements</a></li>"
         "<li><a href='#deviations'>Deviation log</a></li>"
         "<li><a href='#not-run'>Everything not run</a></li>"
@@ -6367,6 +6434,7 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     body = header + "".join(
         render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
     )
+    body += _gates_section(ctx, protocol_text)
     body += _engineering(sections, ctx, runs)
     body += _deviation_section(parse_deviation_log(protocol_text), freeze)
     body += _not_run_section(sections, ctx)
