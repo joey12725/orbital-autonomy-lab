@@ -349,10 +349,13 @@ def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
 def test_c_ceilings_are_hindsight_and_the_reading_is_computed():
     a = _c_analysis()
     text = rp.c_headroom_reading(a)
-    assert "Oracle minus R*age is 3.00 points, so no choice at the focal decision" in text
-    assert "freshness is worth 0.01 points, less than contrast 2 (+1.00)" in text
+    assert "Oracle minus R*age is 3.00 points, so on these evaluation parents even the" in text
+    assert "in-sample, and no population bound" in text
+    assert "exceeds the age-blind ceiling by 0.01 points, less than contrast 2 (+1.00)" in text
+    # ruling 3: no age mechanism and no claim about the population beyond these parents
+    assert "worth" not in text and "reflects the population" not in text
     a["headroom"]["oracle"] = 0.90
-    assert "no choice at the focal decision" not in rp.c_headroom_reading(a)
+    assert "hindsight choice at the focal decision" not in rp.c_headroom_reading(a)
 
 
 def test_c_baseline_note_names_a_simple_rule_as_high_as_the_ranker_and_r_star_age():
@@ -679,6 +682,24 @@ def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
     nums = [f.caption.split(":")[0] for f in figs]
     assert nums[:2] == ["Figure E1", "Figure E2"]
     assert all(re.fullmatch(r"Figure E\d", n) for n in nums)
+
+
+def test_e3_names_its_usable_energy_column_only_when_the_rows_record_it(tmp_path):
+    """Rows without island_initial_usable_wh drop the column; the caption then says it is not
+    shown instead of describing a last column that is absent."""
+    runs = tmp_path / "program"
+    _, ev = tpr._e_runs(runs)
+    col = "usable energy above reserve at start, larger / smaller (kWh)"
+    e3 = next(f for f in rp.EStudy("").tables(ev) if f.caption.startswith("Table E3"))
+    assert col not in e3.html and "The last column" not in e3.caption
+    assert "is not shown: these rows do not record it in watt-hours" in e3.caption
+    rows = [json.loads(x) for x in (ev / "rows.jsonl").read_text().splitlines()]
+    for r in rows:
+        r["island_initial_usable_wh"] = [1500.0, 500.0]
+    (ev / "rows.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    e3 = next(f for f in rp.EStudy("").tables(ev) if f.caption.startswith("Table E3"))
+    assert col in e3.html and "The last column is the island's total starting energy" in e3.caption
+    assert "is not shown" not in e3.caption
 
 
 # ---------------------------------------------------------------------------------- D

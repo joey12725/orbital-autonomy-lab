@@ -1900,10 +1900,16 @@ class EStudy(_Base):
                 (
                     "Table E3: cold-start sensitivities, never averaged into the periodic outcome. "
                     "E2 starts "
-                    f"every factor at 90% of its capacity. {e3} The last column is the island's "
-                    "total starting energy above the payload reserve, mean over parents, for the "
-                    "larger and the smaller factor (kWh: the rows' watt-hours per island node, "
-                    f"summed over the island). {se}"
+                    f"every factor at 90% of its capacity. {e3} "
+                    + (
+                        "The last column is the island's total starting energy above the payload "
+                        "reserve, mean over parents, for the larger and the smaller factor (kWh: "
+                        "the rows' watt-hours per island node, summed over the island). "
+                        if any(all(x in usable for x in c.arms) for c in em.SENSITIVITY)
+                        else "The usable energy above the reserve at start is not shown: these "
+                        "rows do not record it in watt-hours. "
+                    )
+                    + se
                 ),
             ),
         ):
@@ -1944,7 +1950,7 @@ class EStudy(_Base):
         cm = a.get("convergence_matrix") or {}
         arms = sorted({arm for p in cm.values() for arm in p})
         if cm:
-            # One row per arm (the per-parent matrix is in analysis.json): how many parents
+            # One row per arm (the per-parent matrix is Table E4b): how many parents
             # converged at the incident, and how often each criterion failed.
             rows = []
             for arm in arms:
@@ -2350,18 +2356,19 @@ def c_headroom_reading(a: Mapping) -> str:
         out.append(f"Oracle minus R*age is {gap:.2f} points")
         if gap < 5:
             out[-1] += (
-                ", so no choice at the focal decision could have shown a five-point gain in this "
-                "population: the exclusion reflects the population as much as the ranker"
+                ", so on these evaluation parents even the hindsight choice at the focal decision "
+                "falls short of five points: little realized opportunity, in-sample, and no "
+                "population bound"
             )
         out[-1] += "."
     info = head.get("information_optimal")
     con = _by_number(a.get("contrasts"))
     void = c_void_reasons(a)
-    for k, key, what in (("2", "age_blind", "freshness"), ("3", "message_blind", "messages")):
+    for k, key, what in (("2", "age_blind", "age-blind"), ("3", "message_blind", "message-blind")):
         if isinstance(info, (int, float)) and isinstance(head.get(key), (int, float)):
             g = 100 * (info - head[key])
             c = (con.get(k) or {}).get("estimate")
-            line = f"At the ceiling, {what} {'is' if what == 'freshness' else 'are'} worth {g:.2f} points"
+            line = f"The information-optimal ceiling exceeds the {what} ceiling by {g:.2f} points"
             if isinstance(c, (int, float)) and c > g and not void.get(k):
                 line += (
                     f", less than contrast {k} ({c:+.2f}): contrasts between trained models are "
@@ -4284,6 +4291,7 @@ background:var(--surface)}
 blockquote.quote{border-left:3px solid var(--grid);margin:6px 0;padding:2px 12px;color:var(--ink2)}
 .quote-src{font-size:.85em;font-style:italic}
 .withdrawn{border-left:3px solid var(--s8);padding:4px 10px}
+section p,section li,figcaption{overflow-wrap:break-word}
 .mark circle:not(.hit),.mark rect,.mark polygon{stroke:none}
 .mark.hollow circle:not(.hit),.mark.hollow rect,.mark.hollow polygon{stroke-width:1.5}
 .over{font-weight:600;color:var(--s8)}

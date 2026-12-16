@@ -566,6 +566,12 @@ def test_running_text_in_a_table_keeps_a_readable_width_on_a_phone():
     assert "td.prose{min-width:14em}" in rp.EXTRA_CSS
 
 
+def test_a_long_digest_in_running_text_wraps_on_a_phone():
+    """The F statement names its commitment and the C learner-lock digest (ruling 3): on a
+    narrow screen a 64-character digest wraps inside the section instead of running past it."""
+    assert "section p,section li,figcaption{overflow-wrap:break-word}" in rp.EXTRA_CSS
+
+
 def test_print_is_light_and_scales_every_font_together():
     """Printed from a dark-scheme browser, the page keeps dark ink on white paper; and the
     print size is set on the root, so text sized in rem shrinks with the body text."""
