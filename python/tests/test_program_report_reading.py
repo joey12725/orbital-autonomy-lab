@@ -9,6 +9,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from oal.program import report as rp
 
 FIXTURE = "synthetic test fixture, not a result"
@@ -323,3 +325,97 @@ def test_a_section_answers_first_defines_its_names_and_states_a_shared_rule_once
     ]
     assert order == sorted(order)
     assert "<dt>query_deadline</dt>" in html and "<dt>ranker_full</dt>" not in html
+
+
+# ------------------------------------------------------------------ engineering measurements
+
+
+def _step(name: str, threads: int = 5, **kw) -> dict:
+    row = {"name": name, "exit": 0, "wall_s": 1.0, "threads": threads, "status": "done"}
+    return row | {"attempts": [{"exit": 0}], "restarts": 0, "failures": []} | kw
+
+
+def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
+    """A start row that nothing closes and a row marked crashed are interrupted launches: the
+    header counts them and the engineering section lists them, with what was measured."""
+    rows = [
+        _step("gates"),
+        {"name": "e", "status": "started", "pid": 41, "started_utc": "2026-01-01T00:00:00Z"},
+        {"name": "e", "status": "crashed", "pid": 41, "reason": "no end", "wall_s": 9.5},
+        {"name": "e", "status": "started", "pid": 77, "started_utc": "2026-01-01T01:00:00Z"},
+        _step("e", pid=77),
+        {"name": "c", "status": "started", "pid": 88, "started_utc": "2026-01-01T02:00:00Z"},
+    ]
+    gone = rp.interrupted_launches(rows)
+    assert [(r["name"], r["interruption"]) for r in gone] == [
+        ("e", "crashed"),
+        ("c", "no end recorded"),
+    ]
+    (tmp_path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    text = _text(rp.build_report(tmp_path)[0])
+    assert "Interrupted launches 2, listed under Engineering measurements" in text
+    assert "held-out step e , started 2026-01-01T00:00:00Z, pid 41: crashed: no end" in text
+    assert "measured before it ended: 9.5 s wall" in text
+    assert "step c , started 2026-01-01T02:00:00Z, pid 88: started, and no end" in text
+    assert "run_all step e" in text and "run_all step c" not in text  # a start is no step row
+    (tmp_path / "steps.jsonl").write_text(json.dumps(_step("gates")) + "\n")
+    assert "Interrupted launches none recorded" in _text(rp.build_report(tmp_path)[0])
+
+
+def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_the_plan(tmp_path):
+    runs = tmp_path
+    plan = {"mode": "eval", "workers": 5, "order": ["a", "b", "f", "e", "c", "d"]}
+    plan["experiments"] = {"a": {"threads": 5}, "c": {"threads": 5}, "d": {"threads": 6}}
+    (runs / "plan.json").write_text(json.dumps(plan))
+    rows = [_step("gates"), _step("a"), _step("d", threads=6), _step("c", threads=4)]
+    (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    a = runs / "a" / "eval" / "analysis"
+    a.mkdir(parents=True)
+    cost = {"worker_seconds_per_scored_row": 0.002, "label": "measured (this machine)"}
+    (a / "summary.json").write_text(json.dumps({"cost": cost}))
+    c = runs / "c" / "eval"
+    _c_run(c)
+    an = json.loads((c / "analysis.json").read_text())
+    an["projection"] = {
+        "cpu_s_per_episode": 0.001,
+        "episode_runs_fixed": 10.0,
+        "episode_runs_per_eval_parent": 32.0,
+        "fixed_serial_s": 5.0,
+    }
+    an["timings_measured"] = {
+        "threads": 4,
+        "pair_rows": {"stage_wall_s": 0.3, "resumed": True, "process_wall_s": 0.0},
+        "training": {"stage_wall_s": 9.0, "models": [{"resumed": True}, {"resumed": False}]},
+    }
+    (c / "analysis.json").write_text(json.dumps(an))
+    html, _ = rp.build_report(runs)
+    eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
+    assert "Experiment A (held-out run) 2.00 ms CPU per scored row measured 5 threads" in eng
+    assert "Experiment C (held-out run)" in eng and "projected 4 threads" in eng
+    assert "measured on this held-out run, projected to the full run" in eng
+    assert "? workers" not in eng and "6 workers" not in eng
+    assert (
+        eng.index("run_all step gates")
+        < eng.index("run_all step a")
+        < eng.index("run_all step c")
+        < eng.index("run_all step d")
+    )
+    assert "reused from an earlier invocation (no process time recorded here)" in eng
+    assert "1 of 2 models trained in this invocation, 1 reused" in eng
+    head = _text(html.split("</header>")[0])
+    assert "Thread cap 5 (plan); exceeded by D with 6 threads (three trainers" in head
+
+
+def test_d_has_a_cost_row_for_its_held_out_pilot(tmp_path):
+    from test_d_rl_program import make_pilot
+
+    from oal.program import d_rl
+
+    full = tmp_path / "eval"
+    pilot = make_pilot(full / "pilot")
+    for f in (pilot / "runs").glob("*/summary.json"):
+        f.write_text(json.dumps(json.loads(f.read_text()) | {"cpu_s": 200.0}))
+    d_rl.analyze(pilot, resamples=200)
+    c = rp.DStudy("").cost(full)
+    assert c and c["unit"] == "trainer decision" and c["label"] == "measured"
+    assert c["seconds_per_unit"] == pytest.approx(200.0 / 1_000_037)

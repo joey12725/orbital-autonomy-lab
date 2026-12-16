@@ -58,6 +58,10 @@ EVIDENCE_TEXT = {
     "resource assumptions and planning calculations.",
     "pilot": "Pilot / harness check: limited training, integration or feasibility runs that "
     "do not support comparative performance claims.",
+    "development": "Development: measured or simulated on development seeds, not on held-out "
+    "parents; it sized the plan and supports no verdict.",
+    "projected": "Projected: arithmetic from measured costs (for example a full run's time "
+    "from a development run's throughput); not a measurement.",
 }
 STATE_TEXT = {
     "not_run": "Not run",
@@ -1350,8 +1354,12 @@ class CStudy(_Base):
             else float(p.get("training_s_full_serial") or 0.0)
             + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
-            "threads": 6,
-            "label": "measured (development), projected to the full run",
+            # The threads the analysed run actually used, as its own record states them.
+            "threads": int(
+                ((self._analysis(run_dir) or {}).get("timings_measured") or {}).get("threads") or 0
+            ),
+            "label": f"measured on this {'development' if run_dir.name == 'dev' else 'held-out'} "
+            "run, projected to the full run",
         }
 
 
@@ -1575,6 +1583,22 @@ class DStudy(_Base):
         return [Claim(d, r, "pilot reported, no ranking", "pilot", st.state, d_rl.NO_ORDERING)]
 
     def cost(self, run_dir: Path) -> dict | None:
+        if run_dir.name == "eval":
+            # The pilot's own runs: CPU seconds of every trainer over its submitted decisions.
+            runs = [
+                x
+                for x in (self._report(run_dir) or {}).get("runs") or []
+                if x.get("cpu_s") and x.get("decisions")
+            ]
+            if not runs:
+                return None
+            return {
+                "seconds_per_unit": sum(x["cpu_s"] for x in runs)
+                / sum(x["decisions"] for x in runs),
+                "unit": "trainer decision",
+                "threads": 0,
+                "label": "measured",
+            }
         c = _json(run_dir / "calibrate" / "calibration.json") or {}
         runs = [x for x in c.get("runs") or [] if x.get("cpu_s") and x.get("budget_transitions")]
         if not runs:
@@ -1583,7 +1607,9 @@ class DStudy(_Base):
         return {
             "seconds_per_unit": spu,
             "unit": "trainer decision",
-            "threads": 6,
+            # Trainers times torch threads per trainer, as the calibration records them.
+            "threads": int((c.get("threads") or {}).get("trainers") or 0)
+            * int((c.get("threads") or {}).get("torch_per_trainer") or 0),
             "label": str(c.get("label", "measured")),
         }
 
@@ -2228,7 +2254,8 @@ def _check_fragment(f: Fragment) -> None:
 EXTRA_CSS = """
 .state{font-weight:600}.state-not_run,.state-development{color:var(--ink2)}
 .state-incomplete{color:var(--illustrative)}.state-complete{color:var(--simulated)}
-.ev-pilot{color:var(--s7)}
+.ev-pilot{color:var(--s7)}.ev-development{color:var(--ink2)}
+.ev-projected{color:var(--ink2);border-style:dashed}
 .first{font-size:1rem;margin:4px 0 8px}
 .claim{border-left:3px solid var(--axis);padding:4px 10px;margin:6px 0}
 .limits{border-top:1px solid var(--grid);margin-top:12px;padding-top:8px}
@@ -2564,25 +2591,168 @@ def _protocol_body(text: str, letter: str) -> str:
     return m.group(0) if m else ""
 
 
+def launch_records(runs: Path, mode: str) -> list[dict]:
+    """Every row ``launch`` appended for ``mode`` (``eval`` or ``dev``): ``steps.jsonl`` itself
+    when present, which also holds the launches of a run_all that never reached its timings
+    block, else the copy in ``timings.json``."""
+    suffix = "" if mode == "eval" else "-dev"
+    path = runs / f"steps{suffix}.jsonl"
+    if path.exists():
+        return read_rows(path)
+    t = _json(runs / f"timings{suffix}.json") or {}
+    return [r for r in t.get("steps") or [] if isinstance(r, dict)]
+
+
+def _is_start(r: Mapping) -> bool:
+    if str(r.get("status", "")).lower() in ("started", "start", "running"):
+        return True
+    if str(r.get("event", "")).lower() in ("start", "started"):
+        return True
+    return "exit" not in r and "attempts" not in r and "status" not in r
+
+
+def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
+    """Launches that did not end normally: a row with status ``crashed``, and a start row that
+    no later row of the same step closes (matched by pid when both record one)."""
+    out: list[dict] = []
+    open_: dict[str, list[Mapping]] = {}
+    for r in rows:
+        name = str(r.get("name", "?"))
+        if _is_start(r):
+            open_.setdefault(name, []).append(r)
+            continue
+        starts = open_.get(name) or []
+        start: Mapping = {}
+        if starts:
+            same = [s for s in starts if r.get("pid") is not None and s.get("pid") == r.get("pid")]
+            start = same[-1] if same else starts[-1]
+            starts.remove(start)
+        if str(r.get("status", "")).lower() == "crashed":
+            out.append({**start, **r, "interruption": "crashed"})
+    for starts in open_.values():
+        out += [{**s, "interruption": "no end recorded"} for s in starts]
+    return out
+
+
+def _interrupted_html(rows: Sequence[Mapping], mode: str) -> str:
+    items = []
+    for r in rows:
+        when = r.get("started_utc") or r.get("utc") or r.get("created_utc") or "?"
+        pid = f", pid {r['pid']}" if r.get("pid") is not None else ""
+        cost = [
+            f"{r['wall_s']:,.1f} s wall" if isinstance(r.get("wall_s"), (int, float)) else "",
+            f"{r['cpu_s']:,.1f} s CPU" if isinstance(r.get("cpu_s"), (int, float)) else "",
+        ]
+        cost_s = "; ".join(c for c in cost if c)
+        if r["interruption"] == "crashed":
+            why = f"crashed{': ' + str(r['reason']) if r.get('reason') else ''}"
+        else:
+            why = (
+                "started, and no end was ever recorded: the launch was interrupted (power loss, "
+                "a kill, an out-of-memory kill) or was still running when this report was built"
+            )
+        items.append(
+            f"<li>{escape(mode)} step <strong>{escape(str(r.get('name', '?')))}</strong>, "
+            f"started {escape(str(when))}{escape(pid)}: {escape(why)}"
+            f"{'; measured before it ended: ' + escape(cost_s) if cost_s else ''}.</li>"
+        )
+    return "".join(items)
+
+
+def _plan_order(ctx: Mapping) -> list[str]:
+    order = list((ctx.get("plan") or {}).get("order") or [])
+    return order + [x for x in LETTERS if x not in order]
+
+
+def _step_threads(rows: Sequence[Mapping], letter: str) -> int | None:
+    for r in reversed(rows):
+        same = str(r.get("name", "")).split("@")[0] == letter
+        if same and not _is_start(r) and isinstance(r.get("threads"), int):
+            return r["threads"]
+    return None
+
+
+def _evidence_of_cost(c: Mapping, split: str) -> str:
+    label = str(c.get("label", "")).lower()
+    if "project" in label:
+        return "projected"
+    return "development" if split == "dev" else "measured"
+
+
+def c_stage_origins(a: Mapping) -> list[list[str]]:
+    """Where each of C's measured stages comes from: measured in the invocation that wrote the
+    analysis, or reused from an earlier one (a resume), whose wall time is that invocation's
+    (or not recorded). Invocation ids are shown when the analysis records them."""
+    t = a.get("timings_measured") or {}
+    out = []
+    for key, label in (
+        ("pair_rows", "demonstration pair rows"),
+        ("fitting_inputs", "fitting inputs"),
+        ("training", "training"),
+        ("thresholds", "threshold selection"),
+        ("check8_learner", "learner check 8"),
+        ("evaluation", "evaluation episodes"),
+    ):
+        st = t.get(key)
+        if not isinstance(st, Mapping):
+            continue
+        wall = st.get("stage_wall_s")
+        wall_s = f"{wall:,.1f} s" if isinstance(wall, (int, float)) else "not recorded"
+        models = [m for m in st.get("models") or [] if isinstance(m, Mapping)]
+        if models:
+            reused = sum(1 for m in models if m.get("resumed"))
+            origin = (
+                f"{len(models) - reused} of {len(models)} models trained in this invocation, "
+                f"{reused} reused from an earlier one (their wall times are that invocation's)"
+                if reused
+                else f"all {len(models)} models trained in this invocation"
+            )
+        elif st.get("resumed"):
+            pw = st.get("process_wall_s")
+            origin = "reused from an earlier invocation" + (
+                " (no process time recorded here)" if pw in (0, 0.0, None) else ""
+            )
+        else:
+            origin = "measured in this invocation"
+        inv = st.get("invocation") or st.get("invocation_id")
+        if inv:
+            origin += f" (invocation {inv})"
+        out.append([label, wall_s, origin])
+    return out
+
+
 def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
+    steps = {mode: launch_records(runs, mode) for mode in SPLITS}
     rows = []
-    for letter in LETTERS:
+    for letter in _plan_order(ctx):
         study = study_for(letter)
         if not hasattr(study, "cost"):
             continue
         for split in SPLITS:
             c = study.cost(runs / letter / split)
-            if c:
-                extra = f"; peak RSS {c['peak_rss_mib']:,.0f} MiB" if c.get("peak_rss_mib") else ""
-                spu = c["seconds_per_unit"]
-                per = f"{spu:,.1f} s" if spu >= 1 else f"{spu * 1000:,.2f} ms"
-                rows.append(
-                    [
-                        f"Experiment {letter.upper()} ({split})",
-                        f"{per} CPU per {c['unit']}",
-                        f"{c.get('threads') or '?'} workers{extra}",
-                    ]
-                )
+            if not c:
+                continue
+            spu = c["seconds_per_unit"]
+            per = f"{spu:,.1f} s" if spu >= 1 else f"{spu * 1000:,.2f} ms"
+            threads = c.get("threads") or _step_threads(steps[split], letter)
+            context = [f"{threads} threads" if threads else "threads not recorded"]
+            if c.get("peak_rss_mib"):
+                context.append(f"peak RSS {c['peak_rss_mib']:,.0f} MiB")
+            label = str(c.get("label") or "")
+            if (
+                label
+                and not label.startswith(("measured (this machine", "measured"))
+                or ("project" in label or "calibration" in label)
+            ):
+                context.append(label)
+            rows.append(
+                [
+                    f"Experiment {letter.upper()} ({'held-out' if split == 'eval' else 'development'} run)",
+                    f"{per} CPU per {c['unit']}",
+                    _ev(_evidence_of_cost(c, split)),
+                    "; ".join(context),
+                ]
+            )
     a_cost = ((_json(runs / "a" / "dev" / "analysis" / "summary.json") or {}).get("cost")) or {}
     if a_cost.get("wall_s") or a_cost.get("worker_seconds"):
         # Ruling I: scored rows and engine runs (executed twins and baselines) are distinct.
@@ -2593,8 +2763,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
         rows.append(
             [
-                "Experiment A sweep (dev)",
+                "Experiment A sweep (development run)",
                 f"{spent} for {a_cost.get('rows', 0):,} scored rows",
+                _ev("development"),
                 (
                     f"{a_cost.get('engine_runs', 0):,} engine runs (executed twins and "
                     "baselines included; not a row count)"
@@ -2607,8 +2778,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     if b_t.get("wall_s"):
         rows.append(
             [
-                "Experiment B sweep (dev)",
+                "Experiment B sweep (development run)",
                 f"{b_t['wall_s']:.2f} s wall for {b_t.get('episodes', 0):,} episodes",
+                _ev("development"),
                 f"{b_t.get('episodes_per_wall_s', 0):,.0f} episodes per wall second",
             ]
         )
@@ -2619,46 +2791,93 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         w = proj["wall_minutes_ideal"]
         rows.append(
             [
-                "Experiment E full held-out run (projected from dev)",
+                "Experiment E full held-out run (projected from the development run)",
                 f"{proj.get('core_minutes', 0):,.0f} core-minutes",
+                _ev("projected"),
                 "; ".join(f"{k} threads {v:,.0f} min ideal" for k, v in sorted(w.items())),
             ]
         )
-    t = ctx.get("timings") or {}
-    for step in t.get("steps", []):
-        # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
-        extra = [
-            f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
-            f"peak {step['peak_rss_mib_process']:,.0f} MiB"
-            if step.get("peak_rss_mib_process") is not None
-            else None,
-            f"{step['restarts']} restarts" if step.get("restarts") else None,
-            f"{len(step['failures'])} failures" if step.get("failures") else None,
-            step.get("status"),
-        ]
-        rows.append(
-            [
-                f"run_all step {step.get('name')}",
-                f"{step.get('wall_s', 0):,.1f} s wall",
-                "; ".join(
-                    [f"exit {step.get('exit')}, {step.get('threads', '?')} threads"]
-                    + [x for x in extra if x]
-                ),
+    order = {x: i for i, x in enumerate(["gates", *_plan_order(ctx)])}
+    for mode in SPLITS:
+        ends = [r for r in steps[mode] if not _is_start(r)]
+        ends.sort(key=lambda r: order.get(str(r.get("name", "")).split("@")[0], len(order)))
+        for step in ends:
+            # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
+            extra = [
+                f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
+                f"peak {step['peak_rss_mib_process']:,.0f} MiB"
+                if step.get("peak_rss_mib_process") is not None
+                else None,
+                f"{step['restarts']} restarts" if step.get("restarts") else None,
+                f"{len(step['failures'])} failures" if step.get("failures") else None,
+                step.get("status"),
             ]
-        )
+            rows.append(
+                [
+                    f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
+                    f"{step.get('wall_s', 0):,.1f} s wall",
+                    _ev("measured" if mode == "eval" else "development"),
+                    "; ".join(
+                        [f"exit {step.get('exit')}, {step.get('threads', '?')} threads"]
+                        + [x for x in extra if x]
+                    ),
+                ]
+            )
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
     parts.append(
-        f"<p>{_ev('measured')} On this machine, at the commits named in each run's own "
-        "record. Host timings describe the machine under its load at the time; they are not "
-        "policy costs and support no policy comparison. Geometry measurements belong here only "
-        "(amendment 9) and none are recorded in the run directories.</p>"
+        "<p>On this machine, at the commits named in each run's own record. Each row carries "
+        f"its label: {_ev('measured')} on a held-out run or a run_all launch, "
+        f"{_ev('development')} measured on a development run, {_ev('projected')} arithmetic "
+        "from measured costs, not a measurement. Host timings describe the machine under its "
+        "load at the time; they are not policy costs and support no policy comparison. "
+        "Geometry measurements belong here only (amendment 9) and none are recorded in the run "
+        "directories.</p>"
     )
     if rows:
+        th = "".join(f"<th scope=col>{h}</th>" for h in ("what", "value", "label", "context"))
+        body = "".join(
+            "<tr>"
+            + "".join(f"<td>{c if i == 2 else escape(str(c))}</td>" for i, c in enumerate(r))
+            + "</tr>"
+            for r in rows
+        )
         parts.append(
-            "<div class=table-wrap>" + _table(("what", "measured", "context"), rows) + "</div>"
+            f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
+            "</table></div>"
         )
     else:
         parts.append("<p>No measurements recorded.</p>")
+    gone = {mode: interrupted_launches(steps[mode]) for mode in SPLITS}
+    parts.append("<h3>Interrupted launches</h3>")
+    if any(gone.values()):
+        parts.append(
+            "<p>These launches did not end normally. Their cost is missing from, or only partly "
+            "in, the rows above, and the runs they belong to were resumed.</p><ul>"
+            + "".join(
+                _interrupted_html(gone[m], "held-out" if m == "eval" else "development")
+                for m in SPLITS
+            )
+            + "</ul>"
+        )
+    else:
+        parts.append(
+            "<p>None recorded: every launch in the step records has an end. (Records written "
+            "before launches logged their start cannot show a launch that was killed outright.)"
+            "</p>"
+        )
+    for split in SPLITS:
+        a = _json(runs / "c" / split / "analysis.json") or {}
+        origin = c_stage_origins(a)
+        if origin:
+            parts.append(
+                f"<h3>Experiment C ({'held-out' if split == 'eval' else 'development'} run): "
+                "where each stage was measured</h3><p class=notes>C's projected cost adds these "
+                "stage times. A stage reused from an earlier invocation carries that "
+                "invocation's time and host load, so after a resume the projection mixes "
+                "invocations.</p><div class=table-wrap>"
+                + _table(("stage", "wall time", "measured in"), origin, numeric={1})
+                + "</div>"
+            )
     plan = ctx.get("plan")
     if plan:
         prow = [
@@ -2671,7 +2890,10 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 else p.get("projected_minutes"),
                 p.get("reason", ""),
             ]
-            for e, p in sorted((plan.get("experiments") or {}).items())
+            for e, p in sorted(
+                (plan.get("experiments") or {}).items(),
+                key=lambda kv: _plan_order(ctx).index(kv[0]) if kv[0] in LETTERS else 99,
+            )
         ]
         parts.append(
             "<h3>Run plan</h3>"
@@ -2682,8 +2904,11 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 if plan.get("uncapped")
                 else f"budget {escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
             )
-            + f"{escape(str(plan.get('workers', '')))} threads. Written before any held-out "
-            "row; projections are from measured development throughput with 20% headroom. A "
+            + f"{escape(str(plan.get('workers', '')))} threads"
+            + (f" ({escape(_thread_exceptions(plan))})" if _thread_exceptions(plan) else "")
+            + ". Written before any held-out row; projections ("
+            + _ev("projected")
+            + ") are from measured development throughput with 20% headroom. A "
             "bounded contingency, if any, is recorded separately with its constraint.</p>"
             "<div class=table-wrap>"
             + _table(
@@ -2695,6 +2920,29 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
     parts.append("</section>")
     return "".join(parts)
+
+
+def _thread_exceptions(plan: Mapping, steps: Sequence[Mapping] = ()) -> str:
+    """Steps that run above the plan's thread cap, from the plan and from the launch records:
+    D trains three trainers with two threads each whatever the cap."""
+    cap = plan.get("workers")
+    if not isinstance(cap, int):
+        return ""
+    over: dict[str, int] = {}
+    for x, p in (plan.get("experiments") or {}).items():
+        if isinstance(p.get("threads"), int) and p["threads"] > cap:
+            over[x] = p["threads"]
+    for r in steps:
+        name = str(r.get("name", "")).split("@")[0]
+        if isinstance(r.get("threads"), int) and r["threads"] > cap and not _is_start(r):
+            over[name] = max(over.get(name, 0), r["threads"])
+    if not over:
+        return ""
+    return "exceeded by " + ", ".join(
+        f"{x.upper() if x in LETTERS else x} with {n} threads"
+        + (" (three trainers, two threads each)" if x == "d" and n == 6 else "")
+        for x, n in sorted(over.items())
+    )
 
 
 def _deviation_section(log: DeviationLog) -> str:
@@ -2765,8 +3013,10 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             f"{'NOT FROZEN: ' + not_frozen + '; no confirmatory verdict' if not_frozen else 'frozen'}"
             f"; mode {freeze.get('mode', '?')}; commit {freeze.get('git_revision', '?')}; "
             f"work tree clean {freeze.get('work_tree_clean')}; fingerprint "
-            f"{str(freeze.get('fingerprint') or 'none')[:16]}; "
-            f"{len(freeze.get('resumes') or [])} resume(s), {unfrozen_resumes} not frozen"
+            f"{str(freeze.get('fingerprint') or 'none')[:16]}; re-checked by "
+            f"{len(freeze.get('resumes') or [])} later runner invocation(s), "
+            f"{unfrozen_resumes} of them not frozen (a re-check is not a restart; interrupted "
+            "launches are listed under Engineering measurements)"
         )
     elif fdev:
         fz = f"{sha256_file(runs / 'freeze-dev.json')} (development freeze, not a scored run)"
@@ -2779,6 +3029,11 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     }
     plan = ctx.get("plan") or {}
     threads = plan.get("workers") or (freeze or fdev or {}).get("workers") or "not recorded"
+    mode = "eval" if freeze else "dev"
+    over = _thread_exceptions(plan, launch_records(runs, mode)) if plan else ""
+    if over:
+        threads = f"{threads} (plan); {over}"
+    gone = sum(len(interrupted_launches(launch_records(runs, m))) for m in SPLITS)
     meta = [
         ("Protocol", "OAL-CPU-01, docs/preregistration.md"),
         ("Report commit", f"{rev}{' (work tree has uncommitted changes)' if dirty else ''}"),
@@ -2790,6 +3045,10 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             + (f"; {machine['cpu_model']}" if machine.get("cpu_model") else ""),
         ),
         ("Thread cap", str(threads)),
+        (
+            "Interrupted launches",
+            f"{gone}, listed under Engineering measurements" if gone else "none recorded",
+        ),
     ]
     toc = "".join(
         f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "

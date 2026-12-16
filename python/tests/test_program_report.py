@@ -686,9 +686,12 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
         "e": "development",
     }
     text = _text(html)
-    assert "Experiment E (dev) 30.0 s CPU per E1 arm 2 workers; peak RSS 2,400 MiB" in text
-    assert "Experiment B (dev) 4.00 ms CPU per episode" in text
-    assert "Experiment A (dev)" in text
+    e_row = "Experiment E (development run) 30.0 s CPU per E1 arm development 2 threads"
+    assert f"{e_row}; peak RSS 2,400 MiB" in text
+    assert "Experiment B (development run) 4.00 ms CPU per episode development 4 threads" in text
+    assert (
+        "Experiment A (development run) 11.11 ms CPU per scored row development 8 threads" in text
+    )
 
 
 def test_an_e_claim_needs_the_periodic_estimate_over_all_64_parents(tmp_path):
