@@ -1226,7 +1226,7 @@ def test_the_run_generates_only_fs_train_and_dev_parents(tmp_path, monkeypatch):
     class Stop(Exception):
         pass
 
-    def fake_rows(binary, items, salts, threads, out, rules=None, rstar=None):
+    def fake_rows(binary, items, salts, threads, out, rules=None, rstar=None, **kw):
         if all(cell == "all" for _, cell in items):  # the R*age stage
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text("")
@@ -1305,6 +1305,50 @@ def test_a_rerun_reads_back_the_rows_it_already_generated(tmp_path):
     b.write_text(b.read_text() + "# another build\n")
     c.run_rows(b, items[:1], [0], 2, out, ["local_only"], rstar="edf_pull")
     assert calls() == 5
+
+
+def test_a_resumed_stage_keeps_the_invocation_and_cost_its_own_run_measured(tmp_path):
+    """Each stage records the invocation that measured it. Rows read back on resume carry
+    the invocation and process time of the run that generated them (none recorded reads as
+    None, never as a measured zero), and a model loaded on resume keeps its trainer's."""
+    from oal.ranker.model import RankerConfig
+
+    b = _fake_judgment(tmp_path / "oal-judgment", tmp_path / "calls")
+    out = tmp_path / "run" / "demo_rows.jsonl"
+    items = [(1000, "all")]
+    _, st = c.run_rows(b, items, [0], 2, out, ["local_only"], rstar="edf_pull", invocation="A")
+    assert st["invocation"] == "A" and st["resumed"] is False
+    first_wall = st["process_wall_s"]
+    _, st = c.run_rows(b, items, [0], 2, out, ["local_only"], rstar="edf_pull", invocation="B")
+    assert st["resumed"] is True and st["invocation"] == "A"
+    assert st["process_wall_s"] == first_wall
+    key = Path(str(out) + ".key")
+    key.write_text(key.read_text().split("\n")[0] + "\n")  # a key written before invocations
+    _, st = c.run_rows(b, items, [0], 2, out, ["local_only"], rstar="edf_pull", invocation="B")
+    assert st["resumed"] is True and st["invocation"] is None and st["process_wall_s"] is None
+
+    def fit(invocation):
+        return c.fit_rankers(
+            tmp_path,
+            [{"parent": 1}],
+            {"source": "a" * 64},
+            RankerConfig(epochs=2, threads=1),
+            (2101,),
+            train_fn=lambda ds, cfg, seed: ({"seed": seed}, []),
+            save=lambda path, ens, cfg, meta: (
+                path.parent.mkdir(parents=True, exist_ok=True),
+                path.write_text(json.dumps(ens)),
+            ),
+            load=lambda path: json.loads(path.read_text()),
+            dataset=lambda rows, t: rows,
+            invocation=invocation,
+        )
+
+    _, _, per = fit("A")
+    assert {m["invocation"] for m in per} == {"A"} and not any(m["resumed"] for m in per)
+    _, _, per = fit("B")
+    assert {m["invocation"] for m in per} == {"A"} and all(m["resumed"] for m in per)
+    assert c.new_invocation() != c.new_invocation()
 
 
 def test_a_rerun_loads_the_rankers_it_already_trained(tmp_path):

@@ -80,6 +80,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -325,6 +326,12 @@ def _finish_stage(path: Path, key: str, record: Mapping | None = None) -> None:
     _key_file(path).write_text(key + "\n" + json.dumps(dict(record or {}), sort_keys=True) + "\n")
 
 
+def new_invocation() -> str:
+    """A fresh id for one invocation of C (UTC start time and random bits), recorded beside
+    every stage it measures."""
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
+
+
 def run_rows(
     binary: Path,
     items: Sequence[tuple[int, str]],
@@ -334,13 +341,15 @@ def run_rows(
     rules: Sequence[str] | None = None,
     rstar: str | None = None,
     bound: Mapping[str, Any] | None = None,
+    invocation: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Runs ``oal-judgment rows`` with the frozen ``R*`` (``--rstar``) and loads its output and
-    measured cost.
+    measured cost, recording the ``invocation`` that measured it.
 
     A rerun resumes: rows already written by this binary (its SHA-256) for the same family,
     R*, items, salts and rules (and ``bound``: evaluation rows are bound to the learner lock)
-    are read back instead of generated again (``stats["resumed"]``).
+    are read back instead of generated again (``stats["resumed"]``), with the cost and the
+    invocation id their own run recorded (``None`` where it recorded none).
     The rows do not depend on the thread count. Anything else runs the binary afresh."""
     rstar = rstar if rstar is not None else load_frozen_rstar()["rstar"]
     rules = list(rules or rule_specs())
@@ -364,7 +373,9 @@ def run_rows(
         stats = json.loads(stats_path.read_text())
         if stats.get("rstar") != rstar:
             raise RuntimeError(f"{out}: rows of R* {stats.get('rstar')!r}, not {rstar!r}")
-        stats["process_wall_s"] = 0.0
+        done = stage_record(out)
+        stats["process_wall_s"] = done.get("process_wall_s")
+        stats["invocation"] = done.get("invocation")
         stats["resumed"] = True
         return rows, stats
     _start_stage(out)
@@ -395,8 +406,9 @@ def run_rows(
     stats = json.loads(stats_path.read_text())
     if stats.get("rstar") != rstar:
         raise RuntimeError(f"{binary} ran R* {stats.get('rstar')!r}, not the frozen {rstar!r}")
-    _finish_stage(out, key)
+    _finish_stage(out, key, {"process_wall_s": wall, "invocation": invocation})
     stats["process_wall_s"] = wall
+    stats["invocation"] = invocation
     stats["resumed"] = False
     return rows, stats
 
@@ -411,6 +423,7 @@ def fit_rankers(
     save=None,
     load=None,
     dataset=None,
+    invocation: str | None = None,
 ) -> tuple[dict[str, dict[int, Any]], dict[str, Path], list[dict]]:
     """Trains one ranker per view and training seed on ``train`` (a
     :class:`oal.program.c_corpus.FitSplit`, or whatever ``dataset(train, treatment)`` reads) and
@@ -448,15 +461,19 @@ def fit_rankers(
                 ds = dataset(train, t)
             if resumed:
                 ens = load(path)
-                # The training time measured when the model was trained: the cost projection
-                # stays a measurement of training, not of loading.
-                wall = float(stage_record(path).get("wall_s", time.perf_counter() - m0))
+                # The training time measured when the model was trained, and the invocation that
+                # trained it: the cost projection stays a measurement of training, not of
+                # loading, and knows where it was measured.
+                done = stage_record(path)
+                wall = float(done.get("wall_s", time.perf_counter() - m0))
+                origin = done.get("invocation")
             else:
                 _start_stage(path)
                 ens, _hist = train_fn(ds, cfg, s)
                 wall = time.perf_counter() - m0
                 save(path, ens, cfg, {"treatment": t, "seed": s})
-                _finish_stage(path, key, {"wall_s": wall})
+                _finish_stage(path, key, {"wall_s": wall, "invocation": invocation})
+                origin = invocation
             per_model.append(
                 {
                     "treatment": t,
@@ -466,6 +483,7 @@ def fit_rankers(
                     "epochs": cfg.epochs,
                     "members": cfg.members,
                     "resumed": resumed,
+                    "invocation": origin,
                 }
             )
             files[f"ranker_{t}_s{s}"] = path
@@ -2097,6 +2115,7 @@ def _private_splits(args, binary, threads, out, rstar, rstar_age, timings) -> tu
         out / "demo_rows.jsonl",
         rule_specs(rstar_age),
         rstar=rstar,
+        invocation=timings.get("invocation"),
     )
     rejected = [r for r in rows if "rejected" in r]
     rows = [r for r in rows if "rejected" not in r]
@@ -2171,10 +2190,14 @@ def run(args) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     threads = int(args.threads)
     torch.set_num_threads(min(threads, 8))
+    # Every measured stage records the invocation that measured it; a stage reused on resume
+    # keeps its own (project_cost projects from one invocation's stages only).
+    invocation = new_invocation()
     timings: dict[str, Any] = {
         "threads": threads,
         "host": platform.node(),
         "cpu": platform.processor() or platform.machine(),
+        "invocation": invocation,
     }
     binary = Path(args.bin)
     if args.split == "eval" and not args.scored:
@@ -2227,6 +2250,7 @@ def run(args) -> dict:
         threads,
         out / "rstar_age_rows.jsonl",
         rstar=rstar,
+        invocation=invocation,
     )
     pair_sha = file_sha256(out / "rstar_age_rows.jsonl")
     pair_bad = eval_cell_problems(pair_rows)
@@ -2269,7 +2293,10 @@ def run(args) -> dict:
         splits, corpus, lock_source, k_eff, demo_extra = _private_splits(
             args, binary, threads, out, rstar, rstar_age, timings
         )
-    timings["fitting_inputs"] = {"stage_wall_s": time.perf_counter() - t0}
+    timings["fitting_inputs"] = {
+        "stage_wall_s": time.perf_counter() - t0,
+        "invocation": invocation,
+    }
 
     seeds_ = [int(x) for x in str(args.train_seeds).split(",")]
     cfg = RankerConfig(epochs=int(args.epochs), threads=min(threads, 8))
@@ -2340,13 +2367,17 @@ def run(args) -> dict:
             {"source": c_lock.sha(lock_source), "training": training["train"]},
             cfg,
             seeds_,
+            invocation=invocation,
         )
+        origins = sorted({str(m.get("invocation")) for m in per_model})
         fit_cost = {
             "training": {
                 "stage_wall_s": time.perf_counter() - t0,
                 "models": per_model,
                 "epochs": cfg.epochs,
                 "decisions": len(splits["train"]),
+                "invocation": origins[0] if len(origins) == 1 else None,
+                "invocations": origins,
             }
         }
         t0 = time.perf_counter()
@@ -2362,6 +2393,7 @@ def run(args) -> dict:
         fit_cost["thresholds"] = {
             "stage_wall_s": time.perf_counter() - t0,
             "decisions": len(splits["dev"]),
+            "invocation": invocation,
         }
         if blocked:
             (out / "blocked.json").write_text(
@@ -2370,7 +2402,10 @@ def run(args) -> dict:
             raise Blocked("; ".join(f"{t}: {m}" for t, m in blocked.items()))
         t0 = time.perf_counter()
         check = c_lock.learner_check8(models, thresholds, pair_rows, rstar_age)
-        fit_cost["check8_learner"] = {"stage_wall_s": time.perf_counter() - t0}
+        fit_cost["check8_learner"] = {
+            "stage_wall_s": time.perf_counter() - t0,
+            "invocation": invocation,
+        }
         (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
         if check["status"] != "pass":
             raise Blocked(
@@ -2435,6 +2470,7 @@ def run(args) -> dict:
         rule_specs(rstar_age),
         rstar=rstar,
         bound={"learner_lock_sha256": lock_sha},
+        invocation=invocation,
     )
     # A rejected or errored parent-cell is recorded and voids the contrasts that read it; the
     # analysis is still published with every such cell and its reason (ruling D).
@@ -2605,7 +2641,22 @@ def project_cost(t: Mapping) -> dict:
       parent, at the measured CPU seconds per run.
 
     F's corpus is charged to F, never to C. :func:`projected_wall_s` gives any tier from it; the
-    run plan sizes C with the same function. Labelled a projection."""
+    run plan sizes C with the same function. Labelled a projection.
+
+    Every stage it adds must have been measured in one invocation (:func:`stage_invocations`):
+    after a resume that reused a stage measured in another invocation (other load, other
+    host), or a stage that records no invocation, there is no projection, only the stages'
+    origins and the reason."""
+    origins = stage_invocations(t)
+    ids = set(origins.values())
+    if len(ids) != 1 or None in ids:
+        return {
+            "label": "no projection: the measured stages do not come from one invocation",
+            "invocations": origins,
+            "reason": "a stage reused from another invocation, or measured without an "
+            "invocation id, carries that invocation's time and host load; C projects from "
+            "the stages of one invocation only",
+        }
     ev = t["evaluation"]
     pr = t.get("pair_rows") or {}
     cpu_per_episode = (
@@ -2633,6 +2684,7 @@ def project_cost(t: Mapping) -> dict:
     analysis_s = t.get("analysis_wall_s", 0.0)
     out = {
         "label": "projection from measured costs (development)",
+        "invocation": next(iter(ids)),
         "counts": {
             "training_decisions": REGISTERED_TRAINING_DECISIONS,
             "validation_decisions": REGISTERED_VALIDATION_DECISIONS,
@@ -2664,6 +2716,23 @@ def project_cost(t: Mapping) -> dict:
         "and counted separately from them; serial work is never divided by threads nor scaled "
         "by evaluation parents; F's labelling is charged once, to F"
     )
+    return out
+
+
+def stage_invocations(t: Mapping) -> dict[str, str | None]:
+    """The invocation that measured each stage :func:`project_cost` adds: the evaluation and
+    development pair episode runs, every trained model, threshold selection, the learner check
+    and the analysis (the invocation that writes it). None where a stage records none or is
+    missing."""
+    out: dict[str, str | None] = {"analysis": t.get("invocation")}
+    for name in ("evaluation", "pair_rows", "thresholds", "check8_learner"):
+        st = t.get(name)
+        out[name] = st.get("invocation") if isinstance(st, Mapping) else None
+    models = (t.get("training") or {}).get("models") or []
+    if not models:
+        out["training"] = None
+    for m in models:
+        out[f"model {m.get('treatment')} s{m.get('seed')}"] = m.get("invocation")
     return out
 
 
