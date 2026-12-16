@@ -605,6 +605,43 @@ def a_uncut_table(u: Mapping) -> str:
     )
 
 
+A2_POOLED = (
+    "Figures A2 pool shares by job value over the conditions of each return regime, so long "
+    "cuts count more; they are not comparable with the shares of Table A1, which weights the "
+    "nine ample conditions equally."
+)
+
+
+def _svg_desc(html: str) -> str:
+    m = re.search(r"<desc>(.*?)</desc>", html, flags=re.DOTALL)
+    return unescape(m.group(1)).strip() if m else ""
+
+
+def _sentences(text: str) -> list[str]:
+    return [x for x in re.split(r"(?<=[.;])\s+(?=[A-Z0-9])", text.strip()) if x]
+
+
+def a2_shared_once(figs: Sequence[Fragment]) -> list[Fragment]:
+    """Figure A2's panels share their definitions (weighting, the funnel stages): the first
+    caption states them once with the note that the panels pool by job value; each later panel
+    keeps only what is its own. Each later figure's description is reduced to the same
+    sentences, so the caption it is appended to does not repeat them."""
+    figs = list(figs)
+    if not figs:
+        return figs
+    sents = [_sentences(_svg_desc(f.html)) for f in figs]
+    common = [x for x in sents[0] if any(x in s for s in sents[1:])]
+    out = [replace(figs[0], caption=f"{figs[0].caption.rstrip()} {A2_POOLED}")]
+    for f, own in zip(figs[1:], sents[1:], strict=True):
+        keep = " ".join(x for x in own if x not in common)
+        keep = (keep + " " if keep else "") + "Weighting and stages as in the first Figure A2."
+        html = re.sub(
+            r"<desc>.*?</desc>", f"<desc>{escape(keep)}</desc>", f.html, count=1, flags=re.DOTALL
+        )
+        out.append(replace(f, html=html))
+    return out
+
+
 class AStudy(_Base):
     """Experiment A from ``run_a.sh`` output: ``rows.jsonl`` and ``analysis/summary.json``
     (python/oal/program/a_rules.py)."""
@@ -820,23 +857,29 @@ class AStudy(_Base):
                 d / name,
                 f"Figure A2: funnel stage, {stage}, by return regime"
                 + ("" if by_cut else " (funnel read through staging by the deadline)")
-                + f". {verified}.",
+                + (f". {verified}." if verified and not out else "."),
                 "simulated",
                 st,
             )
             if f:
                 out.append(f)
         if not by_cut:
+            rows_after = c.get("rows_accepted_staged_after_cut", "?")
             f = _svg_fragment(
                 d / "fig_a2_staged.svg",
-                "Figure A2: staging by the cut end, shown separately because it does not nest: "
-                f"in {c.get('rows_accepted_staged_after_cut', '?')} rows accepted results worth "
-                f"{c.get('value_accepted_staged_after_cut', 0):g} were first staged after the "
-                "cut end and still earned credit (amendment 5; credit is never reduced).",
+                "Figure A2: staging by the cut end, shown separately because it does not nest "
+                "(amendment 5; credit is never reduced).",
                 "simulated",
                 st,
             )
             if f:
+                if f"{rows_after} rows" not in _svg_desc(f.html):  # else the figure says it
+                    f = replace(
+                        f,
+                        caption=f.caption[:-1] + f": in {rows_after} rows accepted results "
+                        f"worth {c.get('value_accepted_staged_after_cut', 0):g} were first "
+                        "staged after the cut end and still earned credit.",
+                    )
                 out.append(f)
         f = _svg_fragment(
             d / "fig_a2_on_time.svg",
@@ -846,7 +889,7 @@ class AStudy(_Base):
         )
         if f:
             out.append(f)
-        return out
+        return a2_shared_once(out)
 
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
@@ -1307,8 +1350,8 @@ class BStudy(_Base):
             {k[:3] for k in ranges},
             key=lambda k: (_B_POLICY_ORDER.get(k[0], 9), k[1] != "light", k[2]),
         )
-        body = []
-        for pol, wl, rel in keys:
+
+        def row(pol: str, wl: str, rel: str) -> tuple[list[str], str]:
             fixed = ranges.get((pol, wl, rel, "fixed")) or {}
             ret = next(
                 (
@@ -1327,16 +1370,35 @@ class BStudy(_Base):
             gap0 = next((c for c in mine if float(c.get("gap_minutes") or -1) == 0), None)
             trials = sum(int(c.get("trials") or 0) for c in mine)
             dup = sum(float(c.get("duplicate_worker_min_total") or 0) for c in mine)
-            body.append(
-                [
-                    pol,
-                    f"{wl} workload, {rel} relay",
-                    fixed.get("statement", ""),
-                    f"{gap0['successes']} of {gap0['trials']}" if gap0 else "",
-                    f"{dup / trials:.2f}" if trials else "",
-                    ret.get("statement", ""),
-                ]
-            )
+            return [
+                fixed.get("statement", ""),
+                f"{gap0['successes']} of {gap0['trials']}" if gap0 else "",
+                f"{dup / trials:.2f}" if trials else "",
+                ret.get("statement", ""),
+            ], str(fixed.get("reason", ""))
+
+        body = []
+        groups: dict[tuple[str, str], list[str]] = {}
+        for pol, wl, rel in keys:
+            groups.setdefault((pol, wl), []).append(rel)
+        for (pol, wl), rels in groups.items():
+            got = [row(pol, wl, rel) for rel in rels]
+            # One row for relays that gave identical counts at every fixed gap and the same
+            # results everywhere else: one result, not one per relay.
+            if (
+                len(rels) > 1
+                and all(g == got[0] for g in got)
+                and _b_identical_relays(cells, pol, wl, rels)
+            ):
+                cols, why = got[0]
+                body.append(
+                    [pol, f"{wl} workload, {' and '.join(rels)} relays (identical counts)"]
+                    + cols
+                    + [why]
+                )
+                continue
+            for rel, (cols, why) in zip(rels, got, strict=True):
+                body.append([pol, f"{wl} workload, {rel} relay", *cols, why])
         out = [
             Fragment(
                 "table",
@@ -1348,22 +1410,21 @@ class BStudy(_Base):
                         "fixed, gap 0: successes",
                         "duplicate worker-minutes per episode (fixed)",
                         "return-aligned deadlines: demonstrated range (kept separate)",
+                        "why (fixed deadlines)",
                     ),
                     body,
                     numeric={4},
                 ),
                 "Each policy and regime: the demonstrated range under fixed deadlines (the "
-                "principal result), its successes at gap 0 (627 of 640 needed), the duplicate "
-                "worker-minutes it spent per episode over every fixed-deadline gap (the cost of "
-                "redundancy), and, in its own column, the range under return-aligned deadlines. "
+                "principal result, one registered decision per row) with the reason it ends, its "
+                "successes at gap 0 (627 of 640 needed), the duplicate worker-minutes spent per "
+                "episode over every fixed-deadline gap, and the range under return-aligned "
+                "deadlines. Relays that gave identical counts share one row. "
                 f"{escape(str(s.get('label', '')))} Every cell is in report/table_b1.*.",
                 "simulated",
                 st,
             )
         ]
-        notes = b_design_notes(cells)
-        if notes:
-            out[0] = replace(out[0], caption=out[0].caption + " " + " ".join(notes))
         cap_rows = [
             [
                 c.get("workload", ""),
@@ -1391,6 +1452,10 @@ class BStudy(_Base):
             )
         return out
 
+    def notes(self, run_dir: Path) -> list[str]:
+        """Beside the result: what the fixed-deadline cells show about the design."""
+        return b_design_notes(self._cells(run_dir))
+
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         d = run_dir / "report"
@@ -1411,19 +1476,21 @@ class BStudy(_Base):
             return not_available("b", st)
         s = self._summary(run_dir) or {}
         fixed = [r for r in s.get("ranges", []) if r.get("deadline_mode") == "fixed"]
-        out = []
         d, rule = DECISIONS["b"][0]
-        for r in fixed:
-            out.append(
-                Claim(
-                    f"{d}: {r['policy']}, {r['workload']}/{r['relay']}",
-                    rule,
-                    r["statement"],
-                    "simulated",
-                    st.state,
-                    r.get("reason", ""),
-                )
+        shown = sum(1 for r in fixed if r.get("longest_demonstrated_gap_min") is not None)
+        # One registered decision per policy and regime: each is a row of the range table,
+        # with its reason, not repeated here.
+        out = [
+            Claim(
+                d,
+                rule,
+                f"a demonstrated range in {shown} of {len(fixed)} fixed-deadline decisions",
+                "simulated",
+                st.state,
+                "Each decision, its range and the reason it ends are rows of the range table "
+                "below (relays with identical counts share a row).",
             )
+        ]
         g = {
             (r["policy"], r["workload"], r["relay"]): r.get("longest_demonstrated_gap_min")
             for r in fixed
@@ -2644,6 +2711,34 @@ def c_c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
     return str((a.get("exclusion_rule") or {}).get("c1_reading", ""))
 
 
+def c_contrast_reading(a: Mapping) -> str:
+    """How to read Table C2, beside it in the text: whether the weighted and equal-value
+    intervals agree on their side of zero for the valid contrasts, and contrast 1's reading."""
+    w = _by_number(a.get("contrasts"))
+    eq = _by_number(a.get("contrasts_equal_value"))
+    why = c_void_reasons(a)
+    valid = [k for k in sorted(w) if k in eq and not why.get(k)]
+    agree = [k for k in valid if _side(w[k]) == _side(eq[k])]
+    differ = [k for k in valid if _side(w[k]) != _side(eq[k])]
+    sent = ""
+    if valid:
+        sent = (
+            f"Weighted and equal-value intervals agree on their side of zero for {len(agree)} "
+            f"of {len(valid)} valid contrasts"
+            + (
+                f"; they differ for contrast{'s' if len(differ) > 1 else ''} "
+                + ", ".join(differ)
+                + ", so those weighted results depend on the focal job's posted value"
+                if differ
+                else ""
+            )
+            + ". "
+        )
+    if not w:
+        return sent.strip()
+    return f"{sent}Contrast 1: {c_c1_reading(a, why)}."
+
+
 def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
     """Table C2: the five contrasts with their weighted estimates beside the registered
     sensitivities (ruling D, amendment 6): equal job values and uniform cell weights. Every row
@@ -2666,29 +2761,12 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
         ]
         for k in sorted(w)
     ]
-    valid = [k for k in sorted(w) if k in eq and not why.get(k)]
-    agree = [k for k in valid if _side(w[k]) == _side(eq[k])]
-    differ = [k for k in valid if _side(w[k]) != _side(eq[k])]
-    sent = ""
-    if valid:
-        sent = (
-            f" Weighted and equal-value intervals agree on their side of zero for {len(agree)} "
-            f"of {len(valid)} valid contrasts"
-            + (
-                f"; they differ for contrast{'s' if len(differ) > 1 else ''} "
-                + ", ".join(differ)
-                + ", so those weighted results depend on the focal job's posted value"
-                if differ
-                else ""
-            )
-            + "."
-        )
     void = [k for k in sorted(w) if why.get(k)]
-    if void:
-        sent += (
-            f" Void and not read: contrast{'s' if len(void) > 1 else ''} {', '.join(void)} "
-            "(ruling D)."
-        )
+    sent = (
+        f" Void and not read: contrast{'s' if len(void) > 1 else ''} {', '.join(void)} (ruling D)."
+        if void
+        else ""
+    )
     return Fragment(
         "table",
         _table(
@@ -2706,7 +2784,7 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
         "Experiment C contrasts: two-sided 99% paired bootstrap intervals over parents, in "
         "points. The weighted column is the registered one; the equal-value column re-scores "
         "the same runs with equal job values and the uniform column weights the eight cells "
-        f"equally (amendment 6, ruling D).{sent} Contrast 1: {c_c1_reading(a, why)}.",
+        f"equally (amendment 6, ruling D).{sent}",
         ev,
         st,
     )
@@ -2879,7 +2957,8 @@ class CStudy(_Base):
         a = self._analysis(run_dir)
         if not a:
             return []
-        return [c_judgment.decomposition_text(a.get("decomposition"))]
+        reading = c_contrast_reading(a) if a.get("contrasts") else ""
+        return [x for x in (reading, c_judgment.decomposition_text(a.get("decomposition"))) if x]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
@@ -3217,8 +3296,7 @@ class DStudy(_Base):
                     f"{rows[0].get('n_parents', '?')} evaluation parents for every policy. Split "
                     "share is a fraction from 0 to 1; differences are percentage points (pp) of "
                     f"split share. Applied mismatches count decisions whose applied action "
-                    f"differed from the proposed one. {how} {rep.get('no_ordering', '')}"
-                    + d_init_note(rows),
+                    f"differed from the proposed one. {how} {rep.get('no_ordering', '')}",
                     ev,
                     st,
                 )
@@ -3279,6 +3357,15 @@ class DStudy(_Base):
                 )
             )
         return out
+
+    def notes(self, run_dir: Path) -> list[str]:
+        """Beside the pilot table (only where it is shown): matched initial weights and initial
+        policies that deliver nothing, per method and trainer seed."""
+        rep = self._report(run_dir) or {}
+        if run_dir.name == "eval" and self.status(run_dir).state != "complete":
+            return []
+        note = d_init_note(rep.get("evaluation") or []).strip()
+        return [note] if note else []
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         from . import d_rl
@@ -3920,12 +4007,27 @@ class FStudy(_Base):
             values = ((disc.sealed or {}).get("rental_gates") or {}).get("checks") or {}
         rows = []
         for name, result, need, note in self._checks(run_dir, f):
-            row = [name, result, need]
+            # Plain words first; the code name the freeze records in the last column.
+            kind = {"corpus gate": "corpus gate", "condition": "pipeline condition"}.get(
+                note, "rental preparation"
+            )
+            words = f_check_words(name)
+            row = [
+                words,
+                kind,
+                "not attempted on this CPU host (unverified)" if result == "unverified" else result,
+                need,
+            ]
             if values:
                 v = values.get(name, {}).get("value")
                 row.append("" if v is None else (f"{v:.4f}" if isinstance(v, float) else v))
-            rows.append(row + [note])
-        head = ["check", "result", "required"] + (["value (unsealed)"] if values else []) + ["kind"]
+            how = note if kind == "rental preparation" and result != "unverified" else ""
+            rows.append(row + [how, name if words != name else ""])
+        head = (
+            ["check", "kind", "result", "required"]
+            + (["value (unsealed)"] if values else [])
+            + ["how it was read", "recorded as"]
+        )
         # In full: a released surface carries the commitment whole, never a prefix of it.
         commit = str((f.get("sealed") or {}).get("commitment") or "none")
         sealing = {
@@ -3944,7 +4046,7 @@ class FStudy(_Base):
         out = [
             Fragment(
                 "table",
-                _table(head, rows, numeric={3} if values else ()),
+                _table(head, rows, numeric={4} if values else ()),
                 cap,
                 "measured",
                 st,
@@ -4722,7 +4824,7 @@ def collect(
                     notes.append(note)
         if letter == "f" and isinstance(study, FStudy) and split != "none":
             notes.extend(study.not_scored(run_dir))
-        if letter == "c" and isinstance(study, CStudy) and split != "none":
+        if letter in "bcd" and isinstance(study, (BStudy, CStudy, DStudy)) and split != "none":
             notes.extend(study.notes(run_dir))
         opening: list[str] = []
         if letter == "e" and isinstance(study, EStudy) and split != "none":
@@ -4839,18 +4941,46 @@ def _ev(label: str) -> str:
     return f"<span class='ev ev-{escape(label)}'>{escape(label)}</span>"
 
 
+def _counts_words(counts: Mapping[str, object]) -> str:
+    """A status's counts as words: '1,024 of 1,024 planned parents, 221,184 rows'."""
+    c = dict(counts)
+
+    def n(v: object) -> str:
+        return f"{v:,}" if isinstance(v, int) else str(v)
+
+    out = []
+    for have, plan, what in (
+        ("parents_present", "parents_planned", "planned parents"),
+        ("rows", "rows_planned", "planned rows"),
+        ("runs_complete", "runs_planned", "planned runs"),
+    ):
+        if have in c and plan in c:
+            out.append(f"{n(c.pop(have))} of {n(c.pop(plan))} {what}")
+    if "rows" in c:
+        out.append(f"{n(c.pop('rows'))} rows")
+    for k, v in c.items():
+        out.append(f"{n(v)} {k.replace('_', ' ')}")
+    return ", ".join(out)
+
+
 def _status_line(sec: Section) -> str:
+    """The section's status in one sentence: its state, why, on which parents, and its
+    counts."""
     st = sec.status
     label = STATE_TEXT[st.state]
-    counts = ", ".join(f"{k.replace('_', ' ')} {v:,}" for k, v in st.counts.items())
-    quals = "".join(f" · {escape(q)}" for q in st.qualifiers)
-    split = {"eval": "held-out evaluation", "dev": "development seeds", "none": "no run"}[sec.split]
+    counts = _counts_words(st.counts)
+    quals = f" ({', '.join(st.qualifiers)})" if st.qualifiers else ""
+    where = {
+        "eval": "on the held-out evaluation parents",
+        "dev": "on development seeds",
+        "none": "",
+    }[sec.split]
     if sec.unregistered:
-        split = "practice seeds, not the registered held-out parents"
+        where = "on practice seeds, not the registered held-out parents"
+    tail = ", ".join(x for x in (where, counts) if x)
     return (
-        f"<p class=first><span class='state state-{st.state}'>{escape(label)}.</span> "
-        f"{escape(st.reason)}{quals}. <span class=muted>({escape(split)}"
-        f"{'; ' + escape(counts) if counts else ''})</span></p>"
+        f"<p class=first><span class='state state-{st.state}'>{escape(label)}:</span> "
+        f"{escape(st.reason)}{escape(quals)}{'; ' + escape(tail) if tail else ''}.</p>"
     )
 
 
@@ -5344,9 +5474,15 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
         parts.append(f"<p class=withdrawn><strong>{escape(o)}</strong></p>")
     parts.append(_status_line(sec))
     if sec.dev_status is not None and sec.dev_status.state != "not_run":
+        dev = sec.dev_status
         parts.append(
-            f"<p class=notes>Development run: {escape(STATE_TEXT[sec.dev_status.state])}, "
-            f"{escape(sec.dev_status.reason)}.</p>"
+            "<p class=notes>"
+            + (
+                f"Development run, on separate parents: {escape(dev.reason)}.</p>"
+                if dev.state == "development"
+                else f"The development run is {escape(STATE_TEXT[dev.state].lower())}: "
+                f"{escape(dev.reason)}.</p>"
+            )
         )
     if sec.question:
         q = "".join(
@@ -5783,47 +5919,13 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
     order = {x: i for i, x in enumerate(["gates", *_plan_order(ctx)])}
     ceiling = _thread_ceiling(ctx.get("plan") or {})
+    launches = []
     for mode in SPLITS:
         ends = [r for r in steps[mode] if not _is_start(r)]
         ends.sort(key=lambda r: order.get(str(r.get("name", "")).split("@")[0], len(order)))
+        freeze = (ctx.get("freeze") if mode == "eval" else ctx.get("freeze_dev")) or {}
         for step in ends:
-            # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
-            # Memory and threads of the whole process tree as sampled, not the largest process.
-            tree = step.get("peak_rss_mib_tree_sampled")
-            proc = step.get("peak_rss_mib_process")
-            mem = None
-            if tree is not None or proc is not None:
-                mem = f"peak memory {max(x for x in (tree, proc) if x is not None):,.0f} MiB"
-                mem += " (whole process tree, sampled)" if tree is not None else " (one process)"
-            extra = [
-                f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
-                mem,
-                f"{step['restarts']} restarts" if step.get("restarts") else None,
-                f"{len(step['failures'])} failures" if step.get("failures") else None,
-                step.get("status"),
-                f"ran tier {step['tier']}, planned {step['tier_planned']}"
-                if step.get("tier_planned") not in (None, step.get("tier"))
-                else None,
-                step.get("threads_over_plan"),
-            ]
-            rows.append(
-                [
-                    f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
-                    f"{step.get('wall_s', 0):,.1f} s wall",
-                    _ev("measured" if mode == "eval" else "development"),
-                    "; ".join(
-                        [
-                            (
-                                "no exit recorded (crashed)"
-                                if step.get("status") == "crashed"
-                                else f"exit {step.get('exit')}"
-                            )
-                            + f", {_threads_text(step, ceiling)}"
-                        ]
-                        + [x for x in extra if x]
-                    ),
-                ]
-            )
+            launches.append(_launch_row(step, mode, ceiling, freeze))
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
     parts.append(
         "<p>On this machine, at the commits named in each run's own record. Each row carries "
@@ -5843,10 +5945,45 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             for r in rows
         )
         parts.append(
+            "<h3>Cost per unit</h3>"
             f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
             "</table></div>"
         )
-    else:
+    if launches:
+        heads = (
+            "launch",
+            "wall (s)",
+            "CPU (s)",
+            "peak memory (MiB)",
+            "threads requested",
+            "peak threads",
+            "exit",
+            "label",
+            "notes",
+        )
+        th = "".join(
+            f"<th scope=col{' class=num' if 1 <= i <= 5 else ''}>{h}</th>"
+            for i, h in enumerate(heads)
+        )
+        body = "".join(
+            "<tr>"
+            + "".join(
+                f"<td{' class=num' if 1 <= i <= 5 else ''}>{c if i == 7 else escape(str(c))}</td>"
+                for i, c in enumerate(r)
+            )
+            + "</tr>"
+            for r in launches
+        )
+        parts.append(
+            "<h3>run_all launches</h3><p class=notes>Every launch the step records hold, with "
+            "its own measurements (ruling G). Peak memory and peak threads are sampled over the "
+            "whole process tree; the thread count includes idle pool threads. The ruling G "
+            f"ceiling is {ceiling} threads; a peak above it is marked. A launch of an earlier "
+            "freeze is labelled as such in its notes.</p>"
+            f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
+            "</table></div>"
+        )
+    if not rows and not launches:
         parts.append("<p>No measurements recorded.</p>")
     gone = {mode: interrupted_launches(steps[mode]) for mode in SPLITS}
     parts.append("<h3>Interrupted launches</h3>")
@@ -5940,6 +6077,79 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     return "".join(parts)
 
 
+def _launch_started(step: Mapping) -> str:
+    att = [a for a in step.get("attempts") or [] if isinstance(a, Mapping)]
+    return str(step.get("started_utc") or (att[0].get("started_utc") if att else "") or "")
+
+
+def launch_freeze_note(step: Mapping, freeze: Mapping) -> str:
+    """Whether a launch belongs to an earlier freeze than the one this report reads: bound to
+    another fingerprint, or started before this freeze was written."""
+    if not freeze:
+        return ""
+    fp = step.get("freeze_fingerprint")
+    if fp and fp != freeze.get("fingerprint"):
+        return f"earlier freeze (fingerprint {str(fp)[:12]}), not this run"
+    started, made = _launch_started(step), str(freeze.get("created_utc") or "")
+    if not fp and started and made and started < made:
+        return f"earlier freeze: started {started}, before this freeze ({made})"
+    return ""
+
+
+def _plural(n: object, what: str) -> str:
+    return f"{n} {what}{'s' if n != 1 else ''}" if isinstance(n, int) and n else ""
+
+
+def _over_plan(text: str) -> str:
+    """The launch record's long over-plan sentence, short: the thread note says what a sampled
+    peak counts once, above the table."""
+    m = re.search(r"plan's (\d+) configured threads", text)
+    return f"peak above the plan's {m.group(1)} configured threads" if m else text
+
+
+def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list:
+    """One run_all launch as table cells: wall, CPU, peak memory, threads, exit, label and
+    notes (ruling G: actual threads, CPU, peak memory, failures and restarts of every launch)."""
+    tree = step.get("peak_rss_mib_tree_sampled")
+    proc = step.get("peak_rss_mib_process")
+    mems = [x for x in (tree, proc) if isinstance(x, (int, float))]
+    peak = step.get("peak_threads_sampled")
+    notes = [
+        launch_freeze_note(step, freeze),
+        "memory of one process only" if tree is None and proc is not None else "",
+        _plural(step.get("restarts"), "restart"),
+        _plural(len(step.get("failures") or []), "failure"),
+        str(step.get("status") or "")
+        if step.get("status") not in (None, "done", "crashed")
+        else "",
+        f"ran tier {step['tier']}, planned {step['tier_planned']}"
+        if step.get("tier_planned") not in (None, step.get("tier"))
+        else "",
+        _over_plan(str(step.get("threads_over_plan") or "")),
+    ]
+
+    def num(v: object, fmt: str = "{:,.1f}") -> str:
+        return fmt.format(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+    return [
+        f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
+        num(step.get("wall_s")),
+        num(step.get("cpu_s")),
+        num(max(mems), "{:,.0f}") if mems else "",
+        str(step.get("threads", "")),
+        (
+            f"{peak} (above the {ceiling}-thread ceiling)"
+            if isinstance(peak, int) and peak > ceiling
+            else (str(peak) if isinstance(peak, int) else "not sampled")
+        ),
+        "crashed (no exit recorded)"
+        if step.get("status") == "crashed"
+        else str(step.get("exit", "")),
+        _ev("measured" if mode == "eval" else "development"),
+        "; ".join(x for x in notes if x),
+    ]
+
+
 def _plan_outcome(plan: Mapping, measured_min: Mapping[str, float]) -> str:
     """How the projections fared, from the step log: steps that overran their projection, and
     steps far under it, with the cost each projection was priced from."""
@@ -5982,20 +6192,6 @@ THREAD_CEILING = 20  # ruling G: the total thread ceiling, native and math pools
 def _thread_ceiling(plan: Mapping) -> int:
     v = plan.get("thread_ceiling")
     return int(v) if isinstance(v, int) else THREAD_CEILING
-
-
-def _threads_text(step: Mapping, ceiling: int) -> str:
-    """Requested threads and the sampled peak of the launch's process tree, the peak marked when
-    it exceeds the ruling G ceiling. Sampled counts include idle pool threads."""
-    req = step.get("threads", "?")
-    peak = step.get("peak_threads_sampled")
-    if not isinstance(peak, int):
-        return f"{req} threads requested (peak not sampled)"
-    over = f", above the {ceiling}-thread ceiling" if peak > ceiling else ""
-    return (
-        f"{req} threads requested, sampled peak {peak} threads{over} (counts every thread of the "
-        "process tree, idle pool threads included)"
-    )
 
 
 def thread_overruns(plan: Mapping, steps: Sequence[Mapping]) -> list[tuple[str, int]]:
@@ -6144,9 +6340,9 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
             state = "archived with this freeze, but the file at the report's commit differs"
         rows.append([rel, archived or "none", state])
     parts.append(
-        "<h3>Registration, decision records and the freeze</h3>"
+        "<h3>Registration, decision records and the freeze</h3><div class=table-wrap>"
         + _table(("decision record", "SHA-256 in the freeze", "state"), rows)
-        + f"<p>{escape(decision_record_binding(freeze))}</p>"
+        + f"</div><p>{escape(decision_record_binding(freeze))}</p>"
     )
     entries = deviation_entries()
     if entries:
@@ -6305,8 +6501,8 @@ def _overview(sections: Sequence[Section]) -> str:
     with its interval and n, and the main limit."""
     rows = "".join(
         f"<tr><td><a href='#exp-{s.letter}'>{s.letter.upper()}</a></td>"
-        f"<td class=prose>{escape(QUESTION_SHORT.get(s.letter, s.title))}</td>"
         f"<td class=prose><strong>{escape(_verdict(s))}</strong></td>"
+        f"<td class=prose>{escape(QUESTION_SHORT.get(s.letter, s.title))}</td>"
         f"<td class=prose>{_ev(EVIDENCE_OF[s.letter]) + ' ' if s.headline else ''}"
         f"{escape(s.headline or '—')}</td>"
         f"<td class=prose>{escape(LIMIT_SHORT.get(s.letter, ''))}</td></tr>"
@@ -6314,7 +6510,7 @@ def _overview(sections: Sequence[Section]) -> str:
     )
     return (
         "<h2 id=findings>Findings at a glance</h2><div class=table-wrap><table><thead><tr>"
-        "<th scope=col>exp</th><th scope=col>question</th><th scope=col>verdict</th>"
+        "<th scope=col>exp</th><th scope=col>verdict</th><th scope=col>question</th>"
         "<th scope=col>headline (estimate, interval, n)</th><th scope=col>main limit</th>"
         f"</tr></thead><tbody>{rows}</tbody></table></div>"
     )

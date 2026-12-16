@@ -193,6 +193,11 @@ def test_every_opening_verdict_of_a_rendered_report_is_short_and_balanced(
         assert len(v) <= rp.VERDICT_MAX and _balanced(v), (sec.letter, v)
     cells = re.findall(r"<td class=prose><strong>(.*?)</strong></td>", head)
     assert len(cells) == 6 and all(len(htmllib.unescape(c)) <= rp.VERDICT_MAX for c in cells)
+    # On a phone the verdict is the second column, right after the experiment's letter.
+    assert "<th scope=col>exp</th><th scope=col>verdict</th><th scope=col>question</th>" in head
+    # The decision-record hash table scrolls inside its own wrapper instead of widening the page.
+    dev = html.split("<section id=deviations")[1].split("</section>")[0]
+    assert re.search(r"<div class=table-wrap><table><thead><tr><th scope=col>decision record", dev)
 
 
 def _b_cell(policy, workload, relay, gap, successes, mode="fixed"):
@@ -485,8 +490,16 @@ def test_c2_shows_the_sensitivities_beside_the_weighted_contrasts_and_says_if_th
     f = rp.c_contrast_table(_c_analysis(), "simulated", "complete")
     assert "equal job values (sensitivity)" in f.html and "uniform cell weights" in f.html
     assert "+0.10 [-0.10, +0.20]" in f.html and "+1.50 [+1.20, +1.80]" in f.html
-    assert "agree on their side of zero for 1 of 2 valid contrasts" in f.caption
-    assert "they differ for contrast 1" in f.caption
+    # How to read the table is body text beside it, not its caption (captions say what is shown).
+    reading = rp.c_contrast_reading(_c_analysis())
+    assert "agree on their side of zero for 1 of 2 valid contrasts" in reading
+    assert "they differ for contrast 1" in reading and reading.endswith(
+        "Contrast 1: " + FIXTURE + "."
+    )
+    assert "agree on their side" not in f.caption and "Contrast 1:" not in f.caption
+    study = rp.CStudy("")
+    study._analysis = lambda _d: _c_analysis()  # type: ignore[method-assign]
+    assert reading in study.notes(Path("unused"))
     # The withdrawal is stated once, in the section, never again in a caption.
     assert rp.WITHDRAWN_C not in f.caption and "Withdrawn" not in f.caption
     assert "are published" not in rp.DECISIONS["c"][0][1]
@@ -552,9 +565,10 @@ def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
     }
     f = rp.c_contrast_table(a, "simulated", "complete")
     assert "yes: ablation changed a forbidden input" in f.html
-    assert "for 0 of 1 valid contrasts; they differ for contrast 1" in f.caption
+    reading = rp.c_contrast_reading(a)
+    assert "for 0 of 1 valid contrasts; they differ for contrast 1" in reading
     assert "Void and not read: contrast 2" in f.caption
-    assert "Contrast 1: upper endpoint +1.80" in f.caption
+    assert "Contrast 1: upper endpoint +1.80" in reading
     assert "less than contrast 2" not in rp.c_headroom_reading(a)
     # Contrast 1 on fewer parents than registered: void even if the analysis says nothing.
     a["contrasts"]["c1_full_minus_rule_weighted"] = {
@@ -564,8 +578,9 @@ def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
         "n": 63,
     }
     f = rp.c_contrast_table(a, "simulated", "complete")
-    assert "Contrast 1: void (computed on 63 of 64 registered parents; n = 63)" in f.caption
-    assert "upper endpoint" not in f.caption and "63 of 64" in f.html
+    reading = rp.c_contrast_reading(a)
+    assert "Contrast 1: void (computed on 63 of 64 registered parents; n = 63)" in reading
+    assert "upper endpoint" not in reading and "63 of 64" in f.html
     d = Path("unused")
     study = rp.CStudy("")
     study._analysis = lambda _d: a  # type: ignore[method-assign]
@@ -754,9 +769,17 @@ def test_run_all_rows_show_tree_memory_and_sampled_threads_against_the_ceiling(t
     plan = {"mode": "eval", "workers": 5, "thread_ceiling": 20, "experiments": {}}
     (tmp_path / "plan.json").write_text(json.dumps(plan))
     html, _ = rp.build_report(tmp_path)
-    eng = _text(html.split("<section id=engineering>")[1])
-    assert "5 threads requested, sampled peak 57 threads, above the 20-thread ceiling" in eng
-    assert "peak memory 300 MiB (whole process tree, sampled)" in eng
+    eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
+    # One row per launch with real columns; the thread note is stated once above the table.
+    assert "step gates 1.0 300 5 57 (above the 20-thread ceiling) 0 measured" in eng
+    assert eng.count("idle pool threads") == 1 and "The ruling G ceiling is 20 threads" in eng
+    # A launch bound to another freeze, or started before this one, is labelled as earlier.
+    fz = {"fingerprint": "f" * 64, "created_utc": "2026-01-02T00:00:00Z"}
+    row = rp._launch_row(step | {"freeze_fingerprint": "e" * 64}, "eval", 20, fz)
+    assert row[-1] == "earlier freeze (fingerprint eeeeeeeeeeee), not this run"
+    early = step | {"attempts": [{"exit": 0, "started_utc": "2026-01-01T00:00:00Z"}]}
+    assert rp._launch_row(early, "eval", 20, fz)[-1].startswith("earlier freeze: started")
+    assert rp._launch_row(step | {"freeze_fingerprint": "f" * 64}, "eval", 20, fz)[-1] == ""
     prov = _text(html.split("<section id=provenance>")[1])
     assert "sampled peaks above the 20-thread ceiling" in prov and "gates 57" in prov
 
@@ -1249,6 +1272,127 @@ def test_the_gate_table_names_each_check_its_result_and_its_studies(tmp_path, a_
     assert [r[0][:2] for r in rows] == list(rp.GATE_NAMES)
     assert rows[1][2].startswith("failed on commit") and rows[0][2] == "not recorded"
     assert rows[6][3] == "F's rental decision (not F's scoring)"
+
+
+def _b_study(ranges, cells, state="complete") -> rp.BStudy:
+    b = rp.BStudy("")
+    summary = {"ranges": ranges, "label": FIXTURE, "rows": 640 * len(cells), "cells": len(cells)}
+    b._summary = lambda _d: summary  # type: ignore[method-assign]
+    b._cells = lambda _d: cells  # type: ignore[method-assign]
+    b.status = lambda _d: rp.Status(state, {}, "r")  # type: ignore[method-assign]
+    return b
+
+
+def test_b_range_table_carries_each_decision_and_counts_identical_relays_once():
+    """Table B2 holds each registered decision with its reason; the decision list above it is
+    not repeated, and reserved and shared relays with identical counts share one row."""
+    ranges, cells = [], []
+    for wl in ("light", "heavy"):
+        for rel in ("reserved", "shared"):
+            gap = 30.0 if wl == "light" else None
+            for mode in ("fixed", "next_return"):
+                ranges.append(
+                    {
+                        "policy": "retry_immediately",
+                        "workload": wl,
+                        "relay": rel,
+                        "deadline_mode": mode,
+                        "longest_demonstrated_gap_min": gap,
+                        "statement": "demonstrated from 0 to 30 minutes" if gap else "none",
+                        "reason": f"{wl} reason",
+                    }
+                )
+            for g in (0, 10):
+                n = 640 if gap else (100 if rel == "reserved" else 101)
+                cells.append(_b_cell("retry_immediately", wl, rel, g, n))
+    b = _b_study(ranges, cells)
+    (b2, *_) = b.tables(Path("unused"))
+    text = _text(b2.html)
+    assert "light workload, reserved and shared relays (identical counts)" in text
+    assert "light reason" in text and "why (fixed deadlines)" in text
+    assert "heavy workload, reserved relay" in text and "heavy workload, shared relay" in text
+    assert "Relays that gave identical counts share one row" in b2.caption
+    assert "made no difference" not in b2.caption  # the design reading is body text
+    claims = b.claims(Path("unused"))
+    assert len(claims) == 2 and claims[0].outcome == (
+        "a demonstrated range in 2 of 4 fixed-deadline decisions"
+    )
+
+
+def test_status_lines_are_one_sentence():
+    sec = rp.Section(
+        "a",
+        "A",
+        "",
+        rp.Status(
+            "complete",
+            {"parents_planned": 1024, "parents_present": 1024, "rows": 9, "missing_cells": 0},
+            "complete held-out matrix",
+        ),
+        "eval",
+        rp.Status("development", {}, "development parents only"),
+        [],
+        [],
+        [],
+        "",
+    )
+    line = _text(rp._status_line(sec)).strip()
+    assert line == (
+        "Complete: complete held-out matrix; on the held-out evaluation parents, 1,024 of 1,024 "
+        "planned parents, 9 rows, 0 missing cells."
+    )
+    page = _text(rp.render_section(sec, 1))
+    assert "Development run, on separate parents: development parents only." in page
+    assert "Complete. " not in page and "Development only, " not in page
+
+
+def test_a2_panels_state_shared_definitions_once_and_the_pooling_against_table_a1():
+    def fig(cap, desc):
+        return rp.Fragment("figure", f"<svg><desc>{desc}</desc></svg>", cap, "simulated")
+
+    shared = "Value-weighted over the conditions. Stages are linked by attempt."
+    figs = [
+        fig("Figure A2: finished.", shared + " Finished only."),
+        fig("Figure A2: staged.", shared + " Staged only."),
+        fig("Figure A2: on time.", "Value-weighted over the conditions. On time only."),
+    ]
+    out = [rp._with_desc(f) for f in rp.a2_shared_once(figs)]
+    assert rp.A2_POOLED in out[0].caption and "Stages are linked" in out[0].caption
+    for f in out[1:]:
+        assert rp.A2_POOLED not in f.caption and "Stages are linked" not in f.caption
+        assert "Value-weighted" not in f.caption
+        assert f.caption.endswith("Weighting and stages as in the first Figure A2.")
+    assert "Staged only." in out[1].caption and "On time only." in out[2].caption
+    assert "not comparable with the shares of Table A1" in rp.A2_POOLED
+
+
+def test_f1_names_checks_in_plain_words_with_the_recorded_name_apart(tmp_path):
+    from test_program_report_reading import _f_run
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    (f1, *_) = rp.FStudy("").tables(d)
+    text = _text(f1.html)
+    assert "check kind result required recorded as" in text  # no dry run: no "how" column
+    assert "enough decisive rows in the test split corpus gate pass at least 150" in text
+    assert "test_decisive" in text.split("enough decisive rows in the test split")[1]
+    assert "the production corpus is frozen pipeline condition pass" in text
+    assert "a fresh price quote rental preparation not attempted on this CPU host" in text
+
+
+def test_d_initial_policy_notes_are_body_text_not_the_d1_caption(tmp_path):
+    from test_d_rl_program import make_pilot
+
+    from oal.program import d_rl
+
+    full = tmp_path / "eval"
+    d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
+    s = rp.DStudy("")
+    d1 = s.tables(full)[0]
+    assert "same weights" not in d1.caption and "delivers nothing" not in d1.caption
+    rep = json.loads((full / "pilot" / "report" / "report.json").read_text())
+    note = rp.d_init_note(rep["evaluation"]).strip()
+    assert s.notes(full) == ([note] if note else [])
 
 
 # ---------------------------------------------------------------------------------- A figures

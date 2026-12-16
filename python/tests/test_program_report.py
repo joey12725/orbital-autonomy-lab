@@ -65,7 +65,7 @@ def test_renders_with_every_experiment_not_run(tmp_path):
     secs = _sections(html)
     assert list(secs) == list("abcdef")  # protocol order
     for letter, sec in secs.items():
-        assert _first_line(sec).startswith("Not run."), letter
+        assert _first_line(sec).startswith("Not run:"), letter
         assert "No confirmatory verdict." in sec
         outcomes = re.findall(r"Result: <strong>(.*?)</strong>", sec)
         assert outcomes and set(outcomes) == {rp.NOT_AVAILABLE}, letter
@@ -95,7 +95,7 @@ def test_renders_synthetic_development_rows_for_one_experiment(tmp_path):
         "f": "not_run",
     }
     b = _sections(html)["b"]
-    assert _first_line(b).startswith("Development only.")
+    assert _first_line(b).startswith("Development only:")
     assert "No confirmatory verdict." in b
     assert set(re.findall(r"Result: <strong>(.*?)</strong>", b)) == {rp.NOT_AVAILABLE}
     assert "Development diagnostics" in b and "<svg" in b and "<table" in b
@@ -108,7 +108,7 @@ def test_held_out_rows_without_entry_gates_are_not_run(tmp_path):
     html, sections = rp.build_report(tmp_path)
     b = next(s for s in sections if s.letter == "b")
     assert b.status.state == "not_run" and "gate" in b.status.reason
-    assert _first_line(_sections(html)["b"]).startswith("Not run.")
+    assert _first_line(_sections(html)["b"]).startswith("Not run:")
     assert {c.outcome for c in b.claims} == {rp.NOT_AVAILABLE}
 
 
