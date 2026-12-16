@@ -3,17 +3,44 @@
 Charts use a fixed ``viewBox`` and scale to the container width, so they stay legible at
 phone width. Colors come from CSS custom properties defined by the page (see
 :mod:`oal.report.html`), so one chart serves light and dark schemes. Series identity is
-carried by marker shape as well as color, and every mark has a ``<title>`` tooltip.
+carried by marker shape (points) or dash pattern (lines) as well as color, and every mark has
+a ``<title>`` tooltip.
+
+:func:`label_overflow` checks a drawn figure: no text, rotated axis titles and labels at line
+ends included, may run outside the box it is drawn in.
 """
 
 from __future__ import annotations
 
 import math
+import re
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from html import escape
 
 SHAPES = ("circle", "square", "triangle", "diamond", "down", "cross", "plus", "star")
 MAX_SERIES = 8
+# One dash pattern per series, so lines stay apart without colour (grey print, colour-blind
+# readers): solid, long dash, dot, dash-dot, short dash, dash-dot-dot, very long dash,
+# sparse dot.
+DASHES = ("", "8 4", "2 3", "9 3 2 3", "4 3", "10 3 2 3 2 3", "14 4", "1 4")
+
+
+def series_dash(series: int) -> str:
+    """The stroke-dasharray attribute of a series' line ("" for the solid first series)."""
+    dash = DASHES[series % len(DASHES)]
+    return f' stroke-dasharray="{dash}"' if dash else ""
+
+
+def line_swatch(series: int) -> str:
+    """A short line in a series' colour and dash pattern, for the HTML legend of a line chart
+    (a legend of markers would show shapes the lines do not have)."""
+    k = series % MAX_SERIES + 1
+    return (
+        '<svg class="swatch" viewBox="0 0 32 10" width="32" height="10" aria-hidden="true">'
+        f'<line class="line s{k}" x1="1" x2="31" y1="5" y2="5" stroke="var(--s{k})" '
+        f'stroke-width="2.5"{series_dash(series)}/></svg>'
+    )
 
 
 def nice_ticks(lo: float, hi: float, count: int = 5) -> list[float]:
@@ -195,6 +222,39 @@ class Chart:
         )
         self.layers.append("".join(parts))
 
+    def heading(self, s: str) -> None:
+        """A short heading above the plot, in the top margin (at least 26 units)."""
+        self.layers.append(
+            f'<text class="cat heading" x="{self.left}" y="{max(14, self.top - 10)}" '
+            f'font-weight="600">{escape(s)}</text>'
+        )
+
+    def polyline(self, pts: Sequence[tuple[float, float]], series: int, title: str = "") -> None:
+        """A 2px line through data points in a series' colour and dash pattern."""
+        path = " ".join(f"{_num(self.sx(x))},{_num(self.sy(y))}" for x, y in pts)
+        k = series % MAX_SERIES + 1
+        tip = f"<title>{escape(title)}</title>" if title else ""
+        self.layers.append(
+            f'<g class="line s{k}" tabindex="0">{tip}<polyline points="{path}" fill="none" '
+            f'stroke="var(--s{k})" stroke-width="2"{series_dash(series)}/></g>'
+        )
+
+    def vband(self, x0: float, x1: float, title: str, cls: str = "band") -> None:
+        """A shaded band over the plot height between data values x0 and x1."""
+        a, b = self.sx(x0), self.sx(x1)
+        self.layers.append(
+            f'<g class="{cls}"><title>{escape(title)}</title><rect x="{_num(min(a, b))}" '
+            f'y="{_num(self.top)}" width="{_num(abs(b - a))}" height="{_num(self.plot_h)}"/></g>'
+        )
+
+    def vline(self, x: float, cls: str = "ref") -> None:
+        """A dashed vertical reference line over the plot height at data value x."""
+        xx = self.sx(x)
+        self.layers.append(
+            f'<g class="{cls}"><line x1="{_num(xx)}" x2="{_num(xx)}" y1="{_num(self.top)}" '
+            f'y2="{_num(self.top + self.plot_h)}"/></g>'
+        )
+
     def hline(self, y: float, label: str = "", cls: str = "ref") -> None:
         """A dashed reference line with its label in the right margin."""
         yy = self.sy(y)
@@ -314,3 +374,158 @@ def bar_chart(
         chart.hbar(yc, v, row * 0.55, s, f"{lab}: {value_fmt(v)}")
         chart.text(chart.sx(v) + 4, yc + 4, value_fmt(v), cls="value")
     return chart.render(title, description)
+
+
+# ----------------------------------------------------------------------------- label fit
+
+# Advance widths of Liberation Sans, metric-compatible with Arial and Helvetica (the fonts a
+# sans-serif page resolves to), in thousandths of an em. Any other character counts as 0.6 em.
+_ADVANCE = dict(
+    zip(
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
+        "abcdefghijklmnopqrstuvwxyz{|}~",
+        (
+            int(w)
+            for w in (
+                "278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 "
+                + "556 " * 10
+                + "278 278 584 584 584 556 1015 "
+                "667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 "
+                "778 722 667 611 722 667 944 667 667 611 278 278 278 469 556 333 "
+                "556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 "
+                "556 333 500 278 556 500 722 500 500 500 334 260 334 584"
+            ).split()
+        ),
+        strict=True,
+    )
+)
+# Headroom for a system sans-serif face somewhat wider than Arial.
+_WIDER = 1.08
+# Font sizes the report's stylesheet gives chart text (oal.report.html.CSS): they override
+# the font-size attribute of any text inside an ``svg.chart``.
+_CSS_SIZE = 14.0
+_CSS_SIZE_CLASSES = {"direct": 13.0, "value": 13.0, "cat": 13.0}
+
+
+def text_width(s: str, size: float) -> float:
+    """An estimate of the advance width of ``s`` set at ``size`` in a sans-serif face."""
+    return size * _WIDER * sum(_ADVANCE.get(c, 600) for c in s) / 1000
+
+
+def _matmul(a: tuple, b: tuple) -> tuple:
+    """Compose 2x3 affine matrices (a after b), each as (a, b, c, d, e, f)."""
+    return (
+        a[0] * b[0] + a[2] * b[1],
+        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],
+        a[1] * b[2] + a[3] * b[3],
+        a[0] * b[4] + a[2] * b[5] + a[4],
+        a[1] * b[4] + a[3] * b[5] + a[5],
+    )
+
+
+_IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def _transform(attr: str | None) -> tuple:
+    m = _IDENTITY
+    for name, args in re.findall(r"(\w+)\s*\(([^)]*)\)", attr or ""):
+        v = [float(x) for x in re.split(r"[\s,]+", args.strip()) if x]
+        if name == "translate":
+            t = (1.0, 0.0, 0.0, 1.0, v[0], v[1] if len(v) > 1 else 0.0)
+        elif name == "scale":
+            t = (v[0], 0.0, 0.0, v[1] if len(v) > 1 else v[0], 0.0, 0.0)
+        elif name == "rotate":
+            a = math.radians(v[0])
+            c, s = math.cos(a), math.sin(a)
+            t = (c, s, -s, c, 0.0, 0.0)
+            if len(v) == 3:
+                t = _matmul(
+                    _matmul((1.0, 0.0, 0.0, 1.0, v[1], v[2]), t),
+                    (1.0, 0.0, 0.0, 1.0, -v[1], -v[2]),
+                )
+        else:
+            raise ValueError(f"unsupported transform {name!r}")
+        m = _matmul(m, t)
+    return m
+
+
+def _first(v: str | None) -> float:
+    return float(re.split(r"[\s,]+", v.strip())[0]) if v and v.strip() else 0.0
+
+
+def _size(v: str | None) -> float | None:
+    return float(v.removesuffix("px")) if v else None
+
+
+def _top_level_svgs(markup: str) -> list[str]:
+    out, depth, start = [], 0, 0
+    for m in re.finditer(r"<svg\b|</svg>", markup):
+        if m.group() == "</svg>":
+            depth -= 1
+            if depth == 0:
+                out.append(markup[start : m.end()])
+        else:
+            if depth == 0:
+                start = m.start()
+            depth += 1
+    return out
+
+
+def label_overflow(markup: str, tolerance: float = 0.5) -> list[str]:
+    """Every text of the SVG figures in ``markup`` (an SVG, or HTML holding SVGs) that runs out
+    of the box it is drawn in: its ``<svg>``'s viewBox, which clips it. Rotated axis titles,
+    labels at line ends and reference-line labels are checked like any other text, after their
+    transforms, with font sizes as the report's stylesheet sets them. Widths are estimated
+    from sans-serif advance widths with headroom (:func:`text_width`). Returns one line per
+    text that does not fit; an empty list when every text fits."""
+    problems: list[str] = []
+
+    def tag(el: ET.Element) -> str:
+        return el.tag.rsplit("}", 1)[-1]
+
+    def walk(el, box, m, size, anchor, chart, name):
+        t = tag(el)
+        if t == "svg":
+            vb = el.get("viewBox")
+            if vb:
+                _, _, w, h = (float(x) for x in re.split(r"[\s,]+", vb.strip()))
+            else:
+                w, h = _size(el.get("width")) or box[0], _size(el.get("height")) or box[1]
+            box, m = (w, h), _IDENTITY
+            chart = chart or "chart" in (el.get("class") or "").split()
+            title = el.find("./{*}title") if el.find("./{*}title") is not None else el.find("title")
+            if title is not None and title.text:
+                name = title.text.strip()[:60]
+        if t in ("title", "desc", "style"):
+            return
+        m = _matmul(m, _transform(el.get("transform")))
+        size = _size(el.get("font-size")) or size
+        anchor = el.get("text-anchor") or anchor
+        if t == "text":
+            s = "".join(x for x in el.itertext()).strip()
+            fs = size
+            if chart:
+                classes = (el.get("class") or "").split()
+                fs = next(
+                    (_CSS_SIZE_CLASSES[c] for c in classes if c in _CSS_SIZE_CLASSES), _CSS_SIZE
+                )
+            w = text_width(s, fs)
+            x, y = _first(el.get("x")), _first(el.get("y"))
+            x0 = {"middle": x - w / 2, "end": x - w}.get(anchor, x)
+            corners = [(a, b) for a in (x0, x0 + w) for b in (y - 0.72 * fs, y + 0.21 * fs)]
+            pts = [(m[0] * a + m[2] * b + m[4], m[1] * a + m[3] * b + m[5]) for a, b in corners]
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            out = max(-min(xs), max(xs) - box[0], -min(ys), max(ys) - box[1])
+            if s and out > tolerance:
+                problems.append(
+                    f"{name!r}: text {s!r} runs {out:.1f} units outside its "
+                    f"{box[0]:g} x {box[1]:g} box"
+                )
+            return
+        for child in el:
+            walk(child, box, m, size, anchor, chart, name)
+
+    for block in _top_level_svgs(markup):
+        walk(ET.fromstring(block), (0.0, 0.0), _IDENTITY, 16.0, "start", False, "figure")
+    return problems
