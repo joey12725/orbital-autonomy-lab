@@ -763,7 +763,8 @@ reused only from the same build, recomputed otherwise. Each run checkpoints ever
 resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
 decisions and refuses any other budget. The pilot is uncapped by default (ruling G: no
 trainer deadline); only a contingency passes a positive `--cap-min`, and no block starts past
-it. A run still training at such a cap is checkpointed,
+it. A retry with the same cap (the launcher's, after a crash) keeps the first launch's deadline
+from `plan.json` instead of counting the cap again. A run still training at such a cap is checkpointed,
 marked incomplete and never evaluated on the 256 parents. `oal.program.d_rl` prints the
 section 5 caption and the pilot evidence label only for a complete matrix whose restart check
 is present and equivalent, whose tree was clean and whose runs are all pilot-mode runs at the
@@ -812,10 +813,15 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    for `eval`; `--gates` for `dev`. They run with this tree's private native module, whose
    SHA-256 must equal the freeze record's, and record it beside the freeze fingerprint and
    `complete: true`. A gate passes only when its tests ran: a skipped test fails it, except the
-   documented `tests/test_env_mock.py`. A complete gates record of a freeze is final, pass or
-   fail: a resumed `run_all.sh` never reruns it, and an evaluation record is never overwritten
-   (development: `--fresh`); only a gates step that crashed before writing its verdict runs
-   again. `--only` is development only. A held-out experiment whose gates did not pass on the
+   documented `tests/test_env_mock.py`; skips are counted from pytest's `SKIPPED [n]` lines,
+   which `-q` twice (the gate's and pyproject's `addopts`) leaves in place of the summary line.
+   A complete gates record of a freeze is final, pass or fail: a resumed `run_all.sh` never
+   reruns it, and an evaluation record is never overwritten (development: `--fresh`); only a
+   gates step that crashed before writing its verdict runs again. A crash is a test command
+   killed by a signal, cargo reporting rustc or a test binary killed from outside (SIGKILL, as
+   the out-of-memory killer sends, SIGTERM, SIGINT, SIGHUP; cargo itself exits 101), or pytest
+   failing itself (exit 3 or 4, or 2 without a collection error); a fault of the code under
+   test (SIGSEGV, SIGABRT) or a collection error fails the gate. `--only` is development only. A held-out experiment whose gates did not pass on the
    frozen build is **not run**; each study has its own entry gates, and C also needs F
    complete at its full tier.
 3. `python -m oal.program.plan make` writes `plan.json` (`plan-dev.json`) before the first
@@ -824,7 +830,10 @@ python -m oal.program.checklist --runs runs/program                  # the freez
 4. A, B, F, E, C, D, one after another (ruling G). Each launch goes through
    `python -m oal.program.launch`, which retries an infrastructure failure (a crash, a kill, a
    missing program) at most twice with identical inputs, never a refusal (exit 2), a blocked
-   check (exit 3) or a policy result. It appends a `started` line before the first attempt (a
+   check (exit 3) or a policy result. A study whose last launch under this freeze ended
+   blocked (exit 3) is final: every line records the freeze fingerprint, and a resumed
+   `run_all.sh` does not launch it again for that freeze (`python -m oal.program.launch
+   blocked`; development `--fresh` does). It appends a `started` line before the first attempt (a
    study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
    a sampled process-tree peak), peak threads, attempts, restarts and failures. Both lines
@@ -956,8 +965,19 @@ a run it has none. The audit's time includes the reference-path regeneration of 
 ## From a clean commit to the report
 
 The operator sequence for the held-out run, in order. Commands run from the repository root;
-`py` stands for `(cd python && "$OAL_PYTHON" -m ...)` with the interpreter of "The runners".
-Each step says what it must show before the next one starts.
+`py` stands for `(cd python && PYTHONPATH="$NATIVE" "$OAL_PYTHON" -m ...)` with the interpreter
+of "The runners", where `NATIVE` is the directory of the private native module the freeze
+record names (from step 8 on; before it, `py` runs without it):
+
+```sh
+NATIVE=$(dirname "$(dirname "$("$OAL_PYTHON" -c 'import json, sys
+print(json.load(open(sys.argv[1]))["native_module"]["path"])' runs/program/freeze.json)")")
+```
+
+Without it, `c_judgment answers` refuses (exit 2) because the module loaded is not the one that
+made F's corpus. Each step says what it must show before the next one starts; every command
+exits 0 when it is done, 2 when it refused before doing anything and 3 when a registered check
+failed or a gate blocks.
 
 1. **A clean commit.** Commit every change; `git status --short` prints nothing. Steps 4 and 5
    add commits that change frozen files only; no other commit follows.
@@ -992,10 +1012,13 @@ Each step says what it must show before the next one starts.
 6. **Relock E's mask.** Move `runs/program/e/dev` aside again if one was written before this
    commit, then `experiments/program/run_e.sh dev --workers 8` on the clean tree: twelve arms
    on the eight development parents, whose analysis locks `runs/program/e/dev/eligibility.json`
-   to this commit and this `oal-mission`. For the development costs the plan freezes for a
-   contingency, `experiments/program/run_all.sh dev` then runs every study at
-   development scale (finished steps are skipped); `git status --short` must still print
-   nothing.
+   to this commit and this `oal-mission`. Move `runs/program/c/dev` aside too: step 5 wrote it
+   on step 4's commit, and its learner lock binds that commit's development freeze, so C would
+   refuse it (exit 2, "the lock's build is not this run's"). For the development costs the plan
+   freezes for a contingency, `experiments/program/run_all.sh dev --workers 20` then runs every
+   study at development scale (finished steps are skipped; 20 because D's pools total 20, and
+   a smaller cap is refused while D is planned); every study must end `done`, and `git status
+   --short` must still print nothing (C rewrites `frozen/rstar_age.json` with the same bytes).
 7. **Attestations.** For each checklist item no check observes, write
    `runs/program/checklist/<item>.json` of this commit naming its evidence.
 8. **Freeze, gates and plan.** `experiments/program/run_all.sh eval --prepare` builds this
