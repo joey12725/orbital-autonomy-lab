@@ -997,7 +997,7 @@ def figure_a3(
         height=320,
         margin=(14, 60, 48, 58),
     )
-    chart.axes([0, 0.05, 0.25, 0.5, 0.75, 1.0], yt)
+    chart.axes([0, 0.25, 0.5, 0.75, 1.0], yt)  # a 0.05 tick collides with 0; hollow marks it
     chart.hline(0.0, "0")
     k = len(adaptive)
     for i, p in enumerate(adaptive):

@@ -400,9 +400,17 @@ def _svg_fragment(path: Path, caption: str, evidence: str, state: str) -> Fragme
     return Fragment("figure", svg, caption, evidence, state)
 
 
+def _prose(cell: object) -> str:
+    return " class=prose" if len(str(cell)) > PROSE_CHARS else ""
+
+
+PROSE_CHARS = 40
+
+
 def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) -> str:
     """An HTML table. A column that is empty in every row is dropped (its header alone says
-    nothing); the first column always stays."""
+    nothing); the first column always stays. A cell of running text is marked ``prose`` so a
+    narrow screen scrolls the table instead of squeezing that text into a column a word wide."""
     rows = [list(r) for r in rows]
     keep = [
         i
@@ -420,7 +428,7 @@ def _table(header: Sequence[str], rows: Iterable[Sequence[object]], numeric=()) 
     body = "".join(
         "<tr>"
         + "".join(
-            f"<td{' class=num' if i in numeric else ''}>{escape(str(c))}</td>"
+            f"<td{' class=num' if i in numeric else _prose(c)}>{escape(str(c))}</td>"
             for i, c in enumerate(r)
         )
         + "</tr>"
@@ -2267,6 +2275,7 @@ td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
 background:var(--surface)}
 .panels{display:flex;flex-wrap:wrap;gap:8px 16px}.panels svg{flex:1 1 280px;max-width:420px}
 .line{fill:none}.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}.line.s3{stroke:var(--s3)}
+@media (max-width:640px){figure .chart-box>svg{min-width:480px}td.prose{min-width:14em}}
 @media print{body{font-size:11px;background:#fff}main{max-width:none;padding:0}
 section,header{border:0;padding:0;margin:0 0 12px}.table-wrap{overflow:visible}
 table{font-size:9px}th,td{padding:2px 4px}figure,tr{break-inside:avoid}
@@ -2483,14 +2492,15 @@ def _plain(html: str) -> str:
 
 
 def _claims_html(claims: Sequence[Claim]) -> list[str]:
-    """Each decision with its result; decisions that share one rule (B's sixteen curves) are
-    one rule and one table, not the rule sixteen times."""
+    """Each decision with its result, the primary hypothesis first; decisions that share one
+    rule (B's sixteen curves, E's two secondary contrasts) are one rule and one table, not the
+    rule repeated."""
     groups: dict[str, list[Claim]] = {}
-    for c in claims:
+    for c in sorted(claims, key=lambda c: not c.decision.lower().startswith("primary")):
         groups.setdefault(c.rule, []).append(c)
     parts = []
     for rule, cs in groups.items():
-        if len(cs) <= 3:
+        if len(cs) == 1:
             for c in cs:
                 parts.append(
                     f"<div class=claim><p><strong>{escape(c.decision)}</strong> "
@@ -2502,7 +2512,8 @@ def _claims_html(claims: Sequence[Claim]) -> list[str]:
         head = cs[0].decision.split(":")[0]
         rows = "".join(
             f"<tr><td>{escape(c.decision.split(':', 1)[-1].strip())}</td>"
-            f"<td><strong>{escape(c.outcome)}</strong></td><td>{escape(c.detail)}</td></tr>"
+            f"<td><strong>{escape(c.outcome)}</strong></td>"
+            f"<td{_prose(c.detail)}>{escape(c.detail)}</td></tr>"
             for c in cs
         )
         parts.append(
@@ -2516,9 +2527,10 @@ def _claims_html(claims: Sequence[Claim]) -> list[str]:
 
 
 def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
-    """One experiment, answer first: the status, the registered question, the names it uses,
-    the result of every registered decision in its registered words, what the study cannot
-    establish, and only then the tables and figures, numbered in the protocol's scheme."""
+    """One experiment, answer first: the status, the registered question, the result of every
+    registered decision in its registered words (the primary hypothesis first), what the study
+    cannot establish, the names it uses, and only then the tables and figures, numbered in the
+    protocol's scheme."""
     st = sec.status
     parts = [f"<section id='exp-{sec.letter}' aria-labelledby='h-{sec.letter}'>"]
     parts.append(
@@ -2578,8 +2590,7 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
             f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
             f"<strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
         )
-    parts.append(_terms("".join(answer + evidence)))
-    parts += answer + evidence
+    parts += [*answer, _terms("".join(answer + evidence)), *evidence]
     parts.append("</section>")
     return "".join(parts)
 

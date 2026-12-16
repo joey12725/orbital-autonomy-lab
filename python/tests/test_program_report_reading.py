@@ -206,7 +206,7 @@ def test_c_publishes_every_condition_of_its_exclusion_rule_and_its_diagnostics(t
     _c_run(d)
     html = " ".join(f.html for f in rp.CStudy("").tables(d))
     for _, text in (*rp.C_CONDITIONS, *rp.C_VALIDITY):
-        assert f"<td>{text}</td><td>met</td>" in html, text
+        assert f">{text}</td><td>met</td>" in html, text
     assert "missing 0, unexpected 0, duplicated 0" in html
     assert "ranker_full_s2101" in html and "minus R*age (points)" in html
     assert "information-optimal" in html
@@ -214,7 +214,7 @@ def test_c_publishes_every_condition_of_its_exclusion_rule_and_its_diagnostics(t
     _c_run(d, exclusion_rule={"requirements": reqs, "unmet": ["no_msgs_valid"]}, validity={})
     frags = rp.CStudy("").tables(d)
     html = " ".join(f.html for f in frags)
-    assert "<td>valid no-messages ablation (advertisement-invariant)</td><td>not met</td>" in html
+    assert ">valid no-messages ablation (advertisement-invariant)</td><td>not met</td>" in html
     assert "<td>complete held-out matrix</td><td>not recorded</td>" in html
     assert any("Unmet conditions: no_msgs_valid" in f.caption for f in frags)
 
@@ -298,7 +298,7 @@ def _section(claims, tables=(), figures=()) -> rp.Section:
     )
 
 
-def test_a_section_answers_first_defines_its_names_and_states_a_shared_rule_once():
+def test_a_section_answers_first_then_defines_its_names_and_states_a_shared_rule_once():
     claims = [
         rp.Claim(
             f"Ranges: query_deadline, w{i}",
@@ -310,16 +310,23 @@ def test_a_section_answers_first_defines_its_names_and_states_a_shared_rule_once
         )
         for i in range(5)
     ]
+    claims.append(
+        rp.Claim("Primary hypothesis", "THE AIM", "not observed", "simulated", "complete")
+    )
+    pair = [rp.Claim(f"Second: {x}", "TWICE", "n/a", "simulated", "complete") for x in "pq"]
     table = rp.Fragment("table", "<table><tr><td>x</td></tr></table>", "A table.", "simulated")
-    html = rp.render_section(_section(claims, [table]), 2)
+    html = rp.render_section(_section(claims + pair, [table]), 2)
     assert html.count("THE RULE") == 1 and html.count("no demonstrated range") == 5
+    assert html.count("TWICE") == 1  # two decisions under one rule state it once
     order = [
         html.index(k)
         for k in (
             "Question",
-            "Names used",
             "decision rule and result",
+            "THE AIM",  # the primary hypothesis answers before the per-curve decisions
+            "THE RULE",
             "What it cannot establish",
+            "Names used",
             "Table B1.",
         )
     ]
@@ -419,3 +426,32 @@ def test_d_has_a_cost_row_for_its_held_out_pilot(tmp_path):
     c = rp.DStudy("").cost(full)
     assert c and c["unit"] == "trainer decision" and c["label"] == "measured"
     assert c["seconds_per_unit"] == pytest.approx(200.0 / 1_000_037)
+
+
+def test_figure_a3_has_no_tick_that_collides_with_its_origin():
+    """A 0.05 quantile tick sat on top of the 0 tick at this width; the bottom 5% is marked by
+    hollow markers and the caption says so."""
+    import numpy as np
+
+    from oal.program import a_rules
+
+    rng = np.random.default_rng(0)
+    order = ["local_only", "static_split", "greedy_pull"]
+    scores = {p: rng.uniform(size=50) for p in order}
+    svg = a_rules.figure_a3(order, ["greedy_pull"], "local_only", scores, "eval")
+    ticks = re.findall(r"<text[^>]*>([^<]*)</text>", svg)
+    assert {"0", "0.25", "0.5", "0.75", "1"} <= set(ticks) and "0.05" not in ticks
+    assert "hollow markers are the bottom 5%" in svg
+
+
+def test_a_figure_keeps_readable_ticks_on_a_phone():
+    """On a narrow screen a figure scrolls inside its box instead of shrinking its tick labels
+    below reading size."""
+    assert "@media (max-width:640px){figure .chart-box>svg{min-width:480px}" in rp.EXTRA_CSS
+
+
+def test_running_text_in_a_table_keeps_a_readable_width_on_a_phone():
+    why = "gap 0 does not pass (214/640 with lower bound 0.2683 < target 0.95)"
+    html = rp._table(["policy", "n", "first failure"], [["trust", 640, why]], numeric=(1,))
+    assert f"<td class=prose>{why}" in html.replace("&lt;", "<") and "<td>trust</td>" in html
+    assert "td.prose{min-width:14em}" in rp.EXTRA_CSS
