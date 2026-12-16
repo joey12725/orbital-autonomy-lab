@@ -34,6 +34,7 @@ harness checks and never enter a fragment, a claim or the report.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -109,4 +110,26 @@ class Study(Protocol):
     def limits(self) -> str: ...
 
 
-__all__ = ["EVIDENCE", "NOT_AVAILABLE", "STATES", "Claim", "Fragment", "Status", "Study"]
+def write_atomic(path: str | Path, data: str | bytes) -> Path:
+    """Write the whole file ``path`` through a temporary file beside it, flushed to disk, and a
+    rename, so a kill leaves the old file or the new one, never one cut short or empty."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(data.encode() if isinstance(data, str) else data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+__all__ = [
+    "EVIDENCE",
+    "NOT_AVAILABLE",
+    "STATES",
+    "Claim",
+    "Fragment",
+    "Status",
+    "Study",
+    "write_atomic",
+]

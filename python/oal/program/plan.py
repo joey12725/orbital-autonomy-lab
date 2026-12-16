@@ -68,6 +68,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from oal.program import write_atomic
+
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = "oal.program.plan/3"
 CONTINGENCY_SCHEMA = "oal.program.contingency/1"
@@ -666,7 +668,7 @@ def write_contingency(runs: Path, rec: dict) -> tuple[Path, str]:
     if path.exists():
         return path, "kept"
     runs.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(rec, indent=2) + "\n")
+    write_atomic(path, json.dumps(rec, indent=2) + "\n")
     return path, "written"
 
 
@@ -886,7 +888,7 @@ def write_plan(runs: Path, plan: dict, *, replan: bool = False) -> tuple[Path, s
                 "first scored row and is never re-planned after it"
             )
     runs.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(plan, indent=2) + "\n")
+    write_atomic(path, json.dumps(plan, indent=2) + "\n")
     return path, "written"
 
 

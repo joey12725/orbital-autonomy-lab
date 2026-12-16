@@ -60,6 +60,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from oal.program import write_atomic
+
 COMMIT_SCHEME = "oal.f.commit/1"
 SEALED_SCHEMA = "oal.f.sealed/1"
 LOCK_SCHEMA = "oal.f.model_lock/1"
@@ -408,7 +410,7 @@ def write_lock(
     out = Path(out) if out else run_dir / LOCK_FILE
     if out.exists():
         raise SealError(f"{out} exists: a model lock is written once")
-    out.write_text(json.dumps(lock, indent=2, sort_keys=True) + "\n")
+    write_atomic(out, json.dumps(lock, indent=2, sort_keys=True) + "\n")
     return out
 
 

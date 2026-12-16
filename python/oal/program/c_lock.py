@@ -35,6 +35,8 @@ from typing import Any
 
 import numpy as np
 
+from oal.program import write_atomic
+
 LOCK_SCHEMA = "oal.program.c.learner_lock/1"
 LOCK_FILE = "learner_lock.json"
 CHECK_SCHEME = "oal.program.c.check8_learner/1"
@@ -171,7 +173,7 @@ def write(out: Path, doc: Mapping) -> Path:
                 f"{path} exists and differs: a learner lock is written once and never changed"
             )
         return path
-    path.write_text(text)
+    write_atomic(path, text)
     return path
 
 

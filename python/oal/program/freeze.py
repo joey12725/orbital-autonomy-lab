@@ -40,6 +40,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from oal.program import write_atomic
+
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = "oal.program.freeze/1"
 ANALYSIS_CODE = (
@@ -537,9 +539,9 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
                 old["frozen"] = False
             if record.get("work_tree_clean") is not True:
                 old["work_tree_clean"] = False
-            path.write_text(json.dumps(old, indent=2) + "\n")
+            write_atomic(path, json.dumps(old, indent=2) + "\n")
             return path, "resumed"
-    path.write_text(json.dumps(record, indent=2) + "\n")
+    write_atomic(path, json.dumps(record, indent=2) + "\n")
     return path, "written"
 
 
@@ -588,7 +590,7 @@ def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path
             old.setdefault("invocations", []).append(entry)
             if not record["frozen"]:
                 old["frozen"] = False
-            path.write_text(json.dumps(old, indent=2) + "\n")
+            write_atomic(path, json.dumps(old, indent=2) + "\n")
             return path, "resumed"
         if record["mode"] == "eval":
             raise FreezeError(
@@ -599,7 +601,8 @@ def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path
         how_bound = "rebound"
     else:
         how_bound = "bound"
-    path.write_text(
+    write_atomic(
+        path,
         json.dumps(
             {
                 "schema": BINDING_SCHEMA,
@@ -614,7 +617,7 @@ def bind_run(runs: Path, record: dict, letter: str, run_dir: Path) -> tuple[Path
             },
             indent=2,
         )
-        + "\n"
+        + "\n",
     )
     return path, how_bound
 

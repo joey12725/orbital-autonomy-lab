@@ -107,6 +107,7 @@ import numpy as np
 
 from oal.program import freeze as programfreeze
 from oal.program import seeds as registry
+from oal.program import write_atomic
 from oal.ranker.calibration import calibration_report
 from oal.ranker.demonstrations import DemoDataset
 from oal.stats.paired import bootstrap_means, percentile_interval
@@ -337,7 +338,9 @@ def _start_stage(path: Path) -> None:
 
 
 def _finish_stage(path: Path, key: str, record: Mapping | None = None) -> None:
-    _key_file(path).write_text(key + "\n" + json.dumps(dict(record or {}), sort_keys=True) + "\n")
+    write_atomic(
+        _key_file(path), key + "\n" + json.dumps(dict(record or {}), sort_keys=True) + "\n"
+    )
 
 
 def new_invocation() -> str:
@@ -2447,7 +2450,7 @@ def run(args) -> dict:
         # resumed from this lock does, so both write the same analysis bytes.
         lock = c_lock.read(out)
         thresholds, tables, check = locked_choices(lock)
-        fit_cost_path.write_text(json.dumps(fit_cost, indent=1) + "\n")
+        write_atomic(fit_cost_path, json.dumps(fit_cost, indent=1) + "\n")
         timings.update(fit_cost)
         timings["resumed_from_lock"] = False
     lock_sha = lock["lock_sha256"]

@@ -64,7 +64,7 @@ from pathlib import Path
 
 import numpy as np
 
-from oal.program import seeds
+from oal.program import seeds, write_atomic
 from oal.program.freeze import _sha as _sha256
 from oal.program.freeze import analysis_binding
 from oal.report.html import CSS
@@ -1068,7 +1068,7 @@ def lock_mask(dev_dir: Path, *, now: str | None = None, binary: Path | None = No
         "note": "an all-false mask is valid: it permits the finite-duration and cold-start "
         "descriptions only",
     }
-    path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
+    write_atomic(path, json.dumps(record, indent=1, sort_keys=True) + "\n")
     return record
 
 
