@@ -148,16 +148,37 @@ def toolchain(ctx: Context) -> Check:
 
 
 def seed_registry(ctx: Context) -> Check:
+    """The checkout's registry, expanded and disjoint, is the reviewed one (its SHA-256 is
+    ``seeds.REVIEWED_SHA256``), and so is the one the evaluation freeze of this commit holds:
+    an edited registry fails even when the run and the checkout agree on it."""
     from oal.program import seeds
 
-    what = "disjoint expanded seed registry"
+    what = "the reviewed seed registry, expanded and disjoint"
+    path = ctx.root / "experiments/program/seeds.toml"
     try:
-        sizes = seeds.check(seeds.load(ctx.root / "experiments/program/seeds.toml"))
+        sizes = seeds.check(seeds.load(path))
+        pins = [seeds.pin_problem(path)]
     except ValueError as e:
         return Check(what, FAIL, str(e), "observed")
     except Exception as e:  # noqa: BLE001 - an unreadable registry is missing evidence
         return Check(what, MISSING, f"registry could not be read: {e}", "none")
-    return Check(what, PASS, f"{len(sizes)} namespaces, no overlap", "observed")
+    fr = _eval_freeze(ctx)
+    if fr is not None:
+        held = fr.get("seed_registry_sha256")
+        pins.append(None if held is None else seeds.pin_problem(digest=held))
+        if held is None:
+            pins.append("the evaluation freeze record holds no seed registry hash")
+    bad = [p for p in pins if p]
+    if bad:
+        return Check(what, FAIL, "; ".join(bad), "observed")
+    where = " and the evaluation freeze of this commit" if fr is not None else ""
+    return Check(
+        what,
+        PASS,
+        f"{len(sizes)} namespaces, no overlap; SHA-256 {seeds.REVIEWED_SHA256[:16]} of the "
+        f"reviewed registry in the checkout{where}",
+        "observed",
+    )
 
 
 def _eval_freeze(ctx: Context) -> dict | None:

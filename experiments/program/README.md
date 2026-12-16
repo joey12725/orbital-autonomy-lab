@@ -40,7 +40,12 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
   test_program_integration.py` holds the convention across the merged modules.
 - Parents come from the seed registry `seeds.toml` and nowhere else: the runners list them with
   `python -m oal.program.seeds --list NAME`, and the Rust generators compile the same file in
-  (`crates/oal-scenario/src/seed_registry.rs`).
+  (`crates/oal-scenario/src/seed_registry.rs`). The registry is pinned to the reviewed one:
+  `seeds --check`, the evaluation freeze and the checklist's `registry` item compare its
+  SHA-256 with `oal.program.seeds.REVIEWED_SHA256` (`c0a1065c...`) and refuse any other file,
+  even when the run and the checkout agree on it; `python/tests/test_program_seed_registry.py`
+  compares it with the namespaces of sections 1.3 and 5 written out as literals and expands the
+  demonstration and trainer streams against every held-out namespace.
 - B and E hold placement at the frozen strongest rule R* in `frozen/rstar.json`, written by
   `run_a.sh dev`. Its `rstar` key is the full spec, the rule and every parameter as the
   engine ran it (`rstar_as_run` is the same rule as spelled in `a_policies.toml`). They refuse
