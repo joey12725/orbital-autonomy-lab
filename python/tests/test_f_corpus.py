@@ -406,6 +406,7 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
     assert freeze["teacher"]["tie_break"] == ["rule", "input_bytes", "index"]
     integ = freeze["checks"]["integrity"]
     assert integ["regeneration"] and integ["selected_barrier_probe"] and integ["double_assembly"]
+    assert integ["tensors_match_rows"]
     leak = freeze["checks"]["leakage"]
     assert sorted(leak, key=int) == [str(i) for i in range(1, 11)]
     assert leak["8"]["status"] == "fail" and any(
@@ -792,6 +793,154 @@ def test_the_reference_path_uses_no_generator_fast_path(corpus, monkeypatch):
         stored = [r for r in rows if r["parent"] == parent]
         ref = f_audit.reference_parent(_audit_task(cfg, out, rows, parent))
         assert f_audit.regen_mismatches(stored, ref["rows"]) == [], parent
+
+
+class _InProcess:
+    """The generator's worker pool run in this process, so a defect patched in here reaches
+    the generator (the regeneration's own pool still spawns fresh workers)."""
+
+    def __init__(self, max_workers=None, mp_context=None, initializer=None):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+
+        fut = Future()
+        fut.set_result(fn(*args))
+        return fut
+
+
+def _rejecting_fork_outcomes(monkeypatch):
+    """A fork fast-path defect that only rejects: every continuation of a decision with exactly
+    three candidates reads back as violating, so those decisions become
+    `all_candidates_violate` and some parents give no row; every row that remains is
+    correct."""
+    import oal.env as E
+
+    def bad(self, keys):
+        rows = list(self._inner.fork_outcomes(keys))
+        per = Counter(map(tuple, keys))
+        return [
+            (ep, share, 1 if per[tuple(keys[ep])] == 3 * 4 else viol, dig, lbl)
+            for ep, share, viol, dig, lbl in rows
+        ]
+
+    monkeypatch.setattr(E.NativeEnv, "fork_outcomes", bad, raising=False)
+
+
+def test_the_regeneration_catches_a_defect_that_only_rejects(corpus, tmp_path, monkeypatch):
+    """A defect that only rejects decisions leaves every stored row correct, so comparing the
+    accepted rows alone passes it. The regeneration compares everything the generator decided
+    for its sample (every selected decision's entry, status and reason, and parents with no
+    row), drawn from every parent considered: it reports the rejections."""
+    from oal.program import f_audit
+
+    cfg, clean, _ = corpus
+    out = tmp_path / "run"
+    with monkeypatch.context() as m:
+        _rejecting_fork_outcomes(m)
+        m.setattr(F, "ProcessPoolExecutor", _InProcess)
+        F.run(cfg, "development", out, jobs=2, max_parents=12, log=lambda *a, **k: None)
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    status = Counter(e["status"] for e in ledger if e["kind"] == "decision")
+    assert status["all_candidates_violate"] > 0
+    rows = F.read_jsonl(out / "rows.jsonl")
+    clean_rows = {f_audit.F._canon(r) for r in F.read_jsonl(clean / "rows.jsonl")}
+    # Every stored row is still a correct row: the old comparison had nothing to report.
+    assert rows and all(F._canon(r) in clean_rows for r in rows)
+    with_rows = {r["parent"] for r in rows}
+    assert len(with_rows) < 12  # some parents gave no row at all
+    res = f_audit.regenerate(out, cfg, rows, 1.0, jobs=2)
+    assert not res["passed"]
+    rejected = {e["example_id"] for e in ledger if e["status"] == "all_candidates_violate"}
+    flagged = {k for k, what in res["mismatches"] if what == "status"}
+    assert flagged == rejected
+    assert set(res["parents"]) - with_rows  # parents with no row were drawn and compared
+    assert res["rows_compared"] == len(rows) and res["ledger_problems"] == []
+    # The clean generation passes the same comparison.
+    clean_res = f_audit.regenerate(clean, cfg, F.read_jsonl(clean / "rows.jsonl"), 1.0, jobs=2)
+    assert clean_res["passed"] and clean_res["mismatches"] == [], clean_res["mismatches"][:5]
+    assert clean_res["decisions_compared"] == sum(
+        1 for e in F.read_jsonl(clean / "ledger.jsonl") if e["kind"] == "decision"
+    )
+    assert clean_res["rule"] == f_audit.REGEN_RULE and clean_res["scheme"] == "oal.f.regen/2"
+
+
+def test_the_regeneration_sample_draws_from_every_parent_considered():
+    """The sample is fixed by the parent's hash over every parent considered, whatever the
+    generator decided: rejected parents and parents with no row are drawn as often as any, and
+    the prefix grows only until it holds its share of processed parents and a parent with a
+    row."""
+    from oal.program import f_audit
+
+    considered = [str(p) for p in range(1000, 1400)]
+    order = sorted(considered, key=lambda p: F.keyed_u64(f_audit.REGEN_SCHEME, p))
+    # Every parent processed and with rows: exactly the first round(1%) of the keyed order.
+    every = set(considered)
+    assert f_audit.regen_sample(considered, every, every, 0.01) == order[:4]
+    # No row in the first four: the prefix extends to the first parent with a row.
+    none_rows = set(considered) - set(order[:4])
+    assert f_audit.regen_sample(considered, every, none_rows, 0.01) == order[:5]
+    # Few processed parents: the prefix extends in keyed order until it holds its share.
+    processed = set(order[100:])
+    got = f_audit.regen_sample(considered, processed, processed, 0.01)
+    assert got == order[: 100 + 3]
+    assert len(set(got) - processed) == 100  # parents the generator never processed are drawn
+    # A different fraction or population keeps the hash order.
+    half = set(considered[::2])
+    assert (
+        f_audit.regen_sample(considered[::2], half, half, 0.02)
+        == [p for p in order if p in half][:4]
+    )
+
+
+def test_the_ledger_replay_checks_the_order_in_which_quotas_closed(corpus, monkeypatch):
+    """The bookkeeping the generator did without the engine is replayed over the whole
+    ledger: the parents considered and their assignment, which quota was full when, repeated
+    states, and the accepted decisions against rows.jsonl."""
+    import copy
+
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    info = json.loads((out / "run.json").read_text())
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    clean = f_audit.ledger_replay(out, cfg, info, ledger, rows)
+    assert clean["problems"] == [] and len(clean["considered"]) == 12
+
+    def problems(edit, rows=rows, info=info):
+        led = copy.deepcopy(ledger)
+        edit(led)
+        return f_audit.ledger_replay(out, cfg, info, led, rows)["problems"]
+
+    ok = [i for i, e in enumerate(ledger) if e["status"] == "ok"]
+    first_parent = next(i for i, e in enumerate(ledger) if e["kind"] == "parent")
+
+    def set_status(i, st):
+        return lambda led: led[i].update(status=st)
+
+    # An acceptable decision marked as a full quota or a repeated state, an accepted one
+    # dropped, a parent skipped, a parent's assignment changed, a parent dropped.
+    assert any("expected ok" in p for p in problems(set_status(ok[0], "quota_full")))
+    assert any("expected ok" in p for p in problems(set_status(ok[0], "duplicate_state")))
+    assert any("rows.jsonl" in p for p in problems(set_status(ok[0], "oversize")))
+    assert any("expected" in p for p in problems(set_status(first_parent, "quota_full_parent")))
+    assert any("assignment" in p for p in problems(lambda led: led[first_parent].update(
+        regime="c99_other")))  # fmt: skip
+    assert any("source parent" in p for p in problems(lambda led: led.pop(first_parent)))
+    # The quotas: with every cell already full, the first parent should not have been processed
+    # and nothing should have been considered after it.
+    real = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: dict.fromkeys(real(c, t), 0))
+    got = f_audit.ledger_replay(out, cfg, info, ledger, rows)["problems"]
+    assert any("after every open quota closed" in p for p in got)
 
 
 def test_rows_and_the_ledger_do_not_depend_on_the_checkout_path(corpus, tmp_path, monkeypatch):
@@ -1326,6 +1475,56 @@ def test_the_export_reader_opens_only_verified_fitting_splits(corpus, tmp_path, 
     refused(parents, "sealed partition")
     monkeypatch.setattr(F, "quotas", lambda c, t: {k: v + 1 for k, v in quotas(c, t).items()})
     refused(lambda d: None, "quotas")
+
+
+def test_the_audit_compares_the_stored_tensors_with_the_rows(corpus, tmp_path, monkeypatch):
+    """tensors.npz is checked against rows.jsonl from the stored arrays themselves: two rows'
+    tensors swapped (as a generator writing them out of step would leave them), or one row's
+    blocks cast, fail the builder's integrity and the verifier, with the generation rebound."""
+    import numpy as np
+
+    from oal.program import f_audit
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    with np.load(run / "tensors.npz") as z:
+        tens = {k: z[k] for k in z.files}
+    clean = f_audit.tensor_check(rows, tens)
+    assert clean["passed"] and clean["hash_equal"] == clean["encoding_equal"] == len(rows)
+    i, j = next(
+        (i, j)
+        for i in range(len(rows))
+        for j in range(i + 1, len(rows))
+        if rows[i]["stratum"] == rows[j]["stratum"]
+        and not np.array_equal(tens["peers"][i], tens["peers"][j])
+    )
+    swapped = {k: v.copy() for k, v in tens.items()}
+    for k in F.OBS:
+        swapped[k][[i, j]] = swapped[k][[j, i]]
+    bad = f_audit.tensor_check(rows, swapped)
+    assert not bad["passed"] and bad["problem_count"] == 4
+    cast = {k: v.copy() for k, v in tens.items()}
+    cast["candidates"][i] = cast["candidates"][i].astype(np.float16).astype(np.float32) + 1e-3
+    assert not f_audit.tensor_check(rows, cast)["passed"]
+    assert not f_audit.tensor_check(rows, {k: v[:-1] for k, v in tens.items()})["passed"]
+    assert not f_audit.tensor_check(rows, {k: v for k, v in tens.items() if k != "valid"})["passed"]
+
+    # The builder: the same corpus with its tensors swapped fails integrity, the clean one passes.
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: have.get(k, 0) for k in real_quotas(c, t)})
+    released = _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    assert released["checks"]["integrity"]["tensors_match_rows"]
+    assert f_audit.verify_freeze(run, cfg)
+    bad_run = _copy_run(corpus, tmp_path / "swapped")
+    np.savez_compressed(bad_run / "tensors.npz", **swapped)
+    released = _bound_finalize(bad_run, cfg, monkeypatch, tmp_path)
+    assert not released["checks"]["integrity"]["tensors_match_rows"]
+    assert "integrity check tensors_match_rows did not pass" in released["reasons"]
+    # The verifier recomputes it too: tensors swapped after a clean freeze are reported.
+    np.savez_compressed(run / "tensors.npz", **swapped)
+    assert not f_audit.verify_freeze(run, cfg)
 
 
 def test_the_assembly_refuses_a_split_that_is_not_fs_assignment(corpus, tmp_path, monkeypatch):
