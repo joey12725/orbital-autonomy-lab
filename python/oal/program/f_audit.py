@@ -669,18 +669,261 @@ def regen_sample(rows: list[dict], fraction: float) -> list[str]:
     return parents[:k]
 
 
+# What the regeneration compares, field by field, between a stored row and its reference row:
+# the row's own fields, the label block and the audit fields that pin the barrier, the inputs and
+# every continuation (its digest per salt and the action the engine applied).
+REGEN_ROW_FIELDS = ("local", "target", "weight")
+REGEN_FORK_FIELDS = (
+    "candidates",
+    "label",
+    "salts",
+    "revision",
+    "rule_action",
+    "rule",
+    "focal_rule_spec",
+    "decisive",
+    "tie_break",
+)
+REGEN_AUDIT_FIELDS = (
+    "node",
+    "seq",
+    "barrier",
+    "time_us",
+    "n_valid",
+    "assets",
+    "physics_digest",
+    "behaviour_digest",
+    "snapshot_sha256",
+    "record_sha256",
+    "tensor_sha256",
+    "requested_applied",
+    "continuation_digests",
+)
+
+
+def _text_env(manifest: str, rule: str, n: int = 1):
+    """An engine parsed from the manifest text (never an in-process generated episode), every
+    role deciding by `rule` unless the caller submits otherwise."""
+    from oal.env import make_env
+
+    return make_env(
+        manifest, n, controlled="all", workers=1, backend="native",
+        overrides={"policy.default": rule},
+    )  # fmt: skip
+
+
+def _step_to_end(env, rule: str, batch) -> None:
+    """Step every remaining decision with `rule`'s choices, one barrier at a time in Python."""
+    while len(batch):
+        batch = env.step(np.asarray(env.rule_choices(rule), np.int16))
+
+
+def reference_parent(task: dict) -> dict:
+    """One parent's rows recomputed on the reference path, which shares none of the generator's
+    fast paths:
+
+    - the manifest is the binaries' text (`f_corpus.generate_manifest`: `oal episode`, or
+      `oal-judgment manifest` for the judgment family), parsed by the engine from text, never
+      the in-process `SplitFamilies` or `JudgmentFamily` episode; the focal decision is read
+      from that text (`resolve_focal`);
+    - the behaviour pass and the replay step one barrier at a time in Python with
+      `rule_choices` (no `run_to_end_with_rule`);
+    - every (candidate, salt) continuation has an engine of its own with one slot, restored with
+      `restore` and re-keyed with `reseed_future` (no `restore_many`), and is stepped to its end
+      in Python with `rule_choices`;
+    - its outcomes are read in Python from `outcomes()` (no `fork_outcomes`).
+
+    Selection (the keyed priority), the label rule (`fork_v1_label`) and the input bytes are the
+    registered definitions, not fast paths. Returns {"rows": [row-shaped dicts carrying the
+    compared fields], "seconds": wall time}."""
+    from oal.env import outcome_rows
+    from oal.ranker.demonstrations import (
+        FORK_V1,
+        FORK_V1_REVISION,
+        SHARE_TIE_TOLERANCE,
+        TIE_BREAK,
+        candidate_means,
+        fork_v1_label,
+        tensor_row_sha256,
+        transferred_input_bytes,
+    )
+
+    t0 = time.perf_counter()
+    seed, parent, rule, focal_rule = task["seed"], task["parent"], task["rule"], task["focal_rule"]
+    manifest = F.generate_manifest(
+        Path(task["oal_bin"]), task["family_file"], task["family"], task["regime"], seed
+    )
+    assets = F.role_assets(manifest)
+    asset_role = {a: r for r, a in assets.items()}
+    env = _text_env(manifest, rule)
+    physics = str(env.physics_digest)
+    eligible, _rows, _barriers, beh = F.behaviour_pass(
+        env, seed, rule, focal_rule, asset_role, tuple(task["decision_roles"]),
+        task["min_feasible_actions"], F.resolve_focal(task.get("focal"), manifest),
+    )  # fmt: skip
+    info = {(n, s): (r, role, nv) for _, n, s, r, role, nv in eligible}
+    prio = {(n, s): F.keyed_u64(F.SELECT_SCHEME, parent, n, s) for _, n, s, *_ in eligible}
+    chosen = sorted(eligible, key=lambda e: (prio[(e[1], e[2])], e[1], e[2]))
+    chosen = chosen[: task["max_decisions_per_parent"]]
+    want: dict[int, list] = defaultdict(list)
+    for barrier, n, s, *_ in chosen:
+        want[barrier].append((n, s))
+    # The replay, stepped to the very end in Python.
+    captured: dict[tuple[int, int], dict] = {}
+    b = env.reset(np.array([seed], np.uint64))
+    barrier = 0
+    while len(b):
+        if barrier in want:
+            blob = env.snapshot(0)
+            for n, s in want[barrier]:
+                (i,) = np.flatnonzero((b.keys[:, 1] == n) & (b.keys[:, 2] == s))
+                captured[(n, s)] = {
+                    "barrier": barrier,
+                    "blob": blob,
+                    "record_json": env.records_json([int(i)])[0],
+                    "tensor_sha256": tensor_row_sha256(b, int(i)),
+                    "time_us": int(b.time_us[i]),
+                    "valid": [int(x) for x in np.flatnonzero(b.valid[i])],
+                }
+        ch = np.asarray(env.rule_choices(rule), np.int16).copy()
+        if focal_rule != rule:
+            for i in range(len(b)):
+                key = (int(b.keys[i, 1]), int(b.keys[i, 2]))
+                if key in info:
+                    ch[i] = info[key][0]
+        b = env.step(ch)
+        barrier += 1
+    (replay,) = outcome_rows(env.outcomes())
+    if replay["digest"] != beh["digest"]:
+        raise RuntimeError("the reference replay diverged from its behaviour pass")
+
+    rows = []
+    for _, n, s, *_ in chosen:
+        cap = captured[(n, s)]
+        r_action, role, n_valid = info[(n, s)]
+        record = json.loads(cap["record_json"])
+        cands, applied, digests = [], [], []
+        for c in cap["valid"]:
+            per = {"share": [], "receipt": [], "trouble": [], "violation": [], "digest": []}
+            got = []
+            for salt in task["salts"]:
+                fenv = _text_env(manifest, rule)
+                fenv.restore(0, cap["blob"])
+                fenv.reseed_future(0, int(salt))
+                fb = fenv.observe()
+                (i,) = np.flatnonzero((fb.keys[:, 1] == n) & (fb.keys[:, 2] == s))
+                if fenv.records_json([int(i)])[0] != cap["record_json"]:
+                    raise RuntimeError(f"{parent} n{n}s{s}: the restored record differs")
+                if tensor_row_sha256(fb, int(i)) != cap["tensor_sha256"]:
+                    raise RuntimeError(f"{parent} n{n}s{s}: the restored tensors differ")
+                ch = np.asarray(fenv.rule_choices(rule), np.int16).copy()
+                ch[i] = c
+                fb = fenv.step(ch)
+                got.append(int(np.asarray(fenv.last_applied, np.int16)[i]))
+                _step_to_end(fenv, rule, fb)
+                (o,) = outcome_rows(fenv.outcomes())
+                receipt, trouble = o["decision_outcomes"][(n, s)]
+                per["share"].append(float(o["split_share"]))
+                per["receipt"].append(int(bool(receipt)))
+                per["trouble"].append(int(bool(trouble)))
+                per["violation"].append(int(o["hard_violations"] > 0))
+                per["digest"].append(str(o["digest"]))
+            applied.append([c, got])
+            digests.append(per.pop("digest"))
+            e = {"id": c, "input_bytes": transferred_input_bytes(record, c)}
+            e |= {k: per[k] for k in ("share", "receipt", "trouble", "violation")}
+            cands.append(e | {"mean": candidate_means(e)})
+        menu = [c["id"] for c in record["candidates"]]
+        label = fork_v1_label(cands, SHARE_TIE_TOLERANCE, r_action, TIE_BREAK)
+        decisive = label is not None and len(label["optimal"]) < len(menu)
+        weight = (
+            float(task["qwen_decisive_train"]) if decisive and task["split"] == "train" else 1.0
+        )
+        rows.append(
+            {
+                "parent": parent,
+                "episode": task["regime"],
+                "decision": f"n{n}s{s}",
+                "local": record,
+                "target": None if label is None else label["target"],
+                "teacher": FORK_V1,
+                "weight": weight,
+                "fork": {
+                    "revision": FORK_V1_REVISION,
+                    "rule": rule,
+                    "focal_rule_spec": focal_rule,
+                    "rule_action": r_action,
+                    "salts": list(task["salts"]),
+                    "tie_break": list(TIE_BREAK),
+                    "candidates": cands,
+                    "label": label,
+                    "decisive": decisive,
+                    "audit": {
+                        "node": n,
+                        "seq": s,
+                        "barrier": cap["barrier"],
+                        "time_us": cap["time_us"],
+                        "n_valid": n_valid,
+                        "role": role,
+                        "assets": assets,
+                        "physics_digest": physics,
+                        "behaviour_digest": beh["digest"],
+                        "snapshot_sha256": F._sha(cap["blob"]),
+                        "record_sha256": F._sha(F._canon(record)),
+                        "tensor_sha256": cap["tensor_sha256"],
+                        "requested_applied": applied,
+                        "continuation_digests": digests,
+                    },
+                },
+            }
+        )
+    return {"rows": rows, "seconds": time.perf_counter() - t0}
+
+
+def regen_mismatches(stored: list[dict], regenerated: list[dict]) -> list[tuple[str, str]]:
+    """(example key, field) for every compared field where a regenerated row differs from the
+    stored row, and every stored row with no regenerated counterpart."""
+    from oal.qwen.canonical import canonical_bytes
+
+    def key(r: dict) -> str:
+        return f"{r['parent']}:{r['episode']}:{r['decision']}"
+
+    regen = {key(r): r for r in regenerated}
+    out = []
+    for r in stored:
+        k = key(r)
+        g = regen.get(k)
+        if g is None:
+            out.append((k, "not regenerated"))
+            continue
+        for field in REGEN_ROW_FIELDS:
+            if canonical_bytes(g[field]) != canonical_bytes(r[field]):
+                out.append((k, field))
+        for field in REGEN_FORK_FIELDS:
+            if canonical_bytes(g["fork"][field]) != canonical_bytes(r["fork"][field]):
+                out.append((k, f"fork.{field}"))
+        for field in REGEN_AUDIT_FIELDS:
+            a, b = g["fork"]["audit"].get(field), r["fork"]["audit"].get(field)
+            if canonical_bytes(a) != canonical_bytes(b):
+                out.append((k, f"fork.audit.{field}"))
+    return out
+
+
 def _regen_task(task: dict) -> dict:
-    res = F._process_parent(task)
-    keys = [
-        (r["row"]["fork"]["audit"]["node"], r["row"]["fork"]["audit"]["seq"]) for r in res["rows"]
-    ]
-    barriers = sorted({r["row"]["fork"]["audit"]["barrier"] for r in res["rows"]})
+    """One sampled parent in a fresh worker: its rows on the reference path
+    (`reference_parent`) and the probes at its selected barriers. A parent the reference path
+    cannot reproduce (a restored record that differs, a replay that diverges, a generator
+    refusal) is a failed regeneration, reported with its reason, never a crash of the audit."""
+    try:
+        ref = reference_parent(task)
+    except (RuntimeError, ValueError, KeyError, F.GeneratorRejected) as e:
+        failed = {"swap_identical": False, "salt0_identity": False}
+        probe = failed | {"barriers": 0, "rows": 0, "selected": 0, "scenario_name_invariant": False}
+        return {"rows": [], "probe": probe, "seconds": 0.0, "error": f"{type(e).__name__}: {e}"}
+    keys = [(r["fork"]["audit"]["node"], r["fork"]["audit"]["seq"]) for r in ref["rows"]]
+    barriers = sorted({r["fork"]["audit"]["barrier"] for r in ref["rows"]})
     probe = selected_barrier_probe(task, barriers, keys)
-    return {
-        "rows": [r["row"] for r in res["rows"]],
-        "statuses": [r["status"] for r in res["rows"]],
-        "probe": probe,
-    }
+    return {"rows": ref["rows"], "probe": probe, "seconds": ref["seconds"]}
 
 
 def _replay_to(task: dict, manifest: str, barriers: list[int]):
@@ -800,12 +1043,11 @@ def selected_barrier_probe(task: dict, barriers: list[int], keys: list) -> dict:
 
 
 def regenerate(run_dir: Path, cfg: dict, rows: list[dict], fraction: float, jobs: int) -> dict:
-    """Independently regenerate the rows of a keyed sample of parents from scratch and
-    compare records, r, O, labels, costs, weights and candidate outcomes byte for byte; probe
-    the actual selected barriers (hidden-future swap, salt-0 identity, scenario-name
-    perturbation)."""
-    from oal.qwen.canonical import canonical_bytes
-
+    """Independently regenerate the rows of a keyed sample of parents from scratch on the
+    reference path (`reference_parent`: none of the generator's fast paths) and compare records,
+    r, O, labels, costs, weights, candidate outcomes, continuation digests, applied actions and
+    the barrier's inputs byte for byte (`regen_mismatches`); probe the actual selected barriers
+    (hidden-future swap, salt-0 identity, scenario-name perturbation)."""
     info = json.loads((run_dir / "run.json").read_text())
     sample = regen_sample(rows, fraction)
     by_parent = defaultdict(list)
@@ -841,31 +1083,11 @@ def regenerate(run_dir: Path, cfg: dict, rows: list[dict], fraction: float, jobs
     compared, mismatches = 0, []
     probes = []
     for p, res in zip(sample, results, strict=True):
-        regen = {f"{r['parent']}:{r['episode']}:{r['decision']}": r for r in res["rows"]}
         probes.append(res["probe"])
-        for r in by_parent[p]:
-            key = f"{r['parent']}:{r['episode']}:{r['decision']}"
-            g = regen.get(key)
-            compared += 1
-            if g is None:
-                mismatches.append((key, "not regenerated"))
-                continue
-            for field in ("local", "target", "weight"):
-                if canonical_bytes(g[field]) != canonical_bytes(r[field]):
-                    mismatches.append((key, field))
-            for field in (
-                "candidates",
-                "label",
-                "salts",
-                "revision",
-                "rule_action",
-                "rule",
-                "focal_rule_spec",
-                "decisive",
-                "tie_break",
-            ):
-                if canonical_bytes(g["fork"][field]) != canonical_bytes(r["fork"][field]):
-                    mismatches.append((key, f"fork.{field}"))
+        compared += len(by_parent[p])
+        if res.get("error"):
+            mismatches.append((p, f"reference path failed: {res['error'][:300]}"))
+        mismatches += regen_mismatches(by_parent[p], res["rows"])
     probe = {
         "barriers": sum(x["barriers"] for x in probes),
         "rows": sum(x["rows"] for x in probes),
@@ -876,8 +1098,11 @@ def regenerate(run_dir: Path, cfg: dict, rows: list[dict], fraction: float, jobs
     }
     return {
         "scheme": REGEN_SCHEME,
+        "path": "reference: binary text manifests, one restored slot per continuation, "
+        "Python stepping with rule_choices, outcomes from outcomes()",
         "fraction": fraction,
         "parents": sample,
+        "seconds": [round(float(res["seconds"]), 3) for res in results],
         "rows_compared": compared,
         "mismatches": mismatches,
         "selected_barrier_probe": probe,
@@ -1087,7 +1312,30 @@ def collect_evidence(
     return {"checks": checks, "regeneration": regen, "stochastic_probe": stochastic_probe(rows)}
 
 
+def audit_refusals(run_dir: Path, cfg: dict) -> list[str]:
+    """Why the sealed builder must not run on `run_dir` with `cfg`: the rows must be a complete
+    generation (`f_corpus.generation_problems`) bound to this configuration and to the program
+    freeze the directory is bound to now, and nothing sealed may have been locked or opened."""
+    from oal.program import freeze as programfreeze
+
+    run_dir = Path(run_dir)
+    used = [name for name in F.USED if (run_dir / name).exists()]
+    if used:
+        why = f"{used} exist: a corpus whose sealed contents were locked or opened is never "
+        return [why + "re-audited"]
+    bound = programfreeze.binding(run_dir) or {}
+    want = {
+        "config_sha256": F.config_sha256(cfg),
+        "program_freeze_fingerprint": bound.get("fingerprint"),
+    }
+    return F.generation_problems(run_dir, want)
+
+
 def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
+    """The sealed builder on a complete, bound generation (refused otherwise: exit 2)."""
+    problems = audit_refusals(run_dir, cfg)
+    if problems:
+        raise F.Refused("the sealed builder refuses this corpus: " + "; ".join(problems))
     t0 = _clock()
     rows = F.read_jsonl(run_dir / "rows.jsonl")
     ledger = F.read_jsonl(run_dir / "ledger.jsonl")
@@ -1528,3 +1776,9 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
         )
     )
     return not problems
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(F.library_only_main("f_audit", sys.argv[1:]))

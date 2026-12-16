@@ -140,16 +140,36 @@ def test_test_only_answers_and_seed_gaps_are_charged_to_their_own_seed(corpus, t
     assert seeds["2"]["missing"] == 0 and seeds["2"]["set"] == pytest.approx((n - 1) / n)
 
 
-def _freeze_and_seal(d: Path, profile: str) -> dict:
-    """A released freeze record of schema /3 over this corpus, its baseline table sealed."""
+def _freeze_and_seal(d: Path, profile: str, config: Path | None = None) -> dict:
+    """A released freeze record of schema /3 over this corpus, its baseline table sealed, frozen
+    with `config` (default: the frozen configuration) and its planned contenders."""
     from oal.program import f_audit, f_seal
+    from oal.program import f_corpus as F
 
+    cfg = F.load_config(config or F.CONFIG)
     sealed = f_seal.write_sealed(
         d, {"baselines": json.loads(json.dumps(f_score.baseline_table(d)))}
     )
-    doc = {"schema": f_audit.FREEZE_SCHEMA, "profile": profile, "tier": "smoke", "sealed": sealed}
+    doc = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "profile": profile,
+        "tier": "smoke",
+        "sealed": sealed,
+        "config": {"path": "experiments/program/f_corpus.toml", "sha256": F.config_sha256(cfg)},
+        "model_lock": {"planned_contenders": list(f_seal.planned_contenders(cfg))},
+    }
     (d / "freeze.json").write_text(json.dumps(doc))
     return doc
+
+
+def _config_variant(tmp_path: Path, name: str, old: str, new: str) -> Path:
+    from oal.program import f_corpus as F
+
+    text = F.CONFIG.read_text()
+    assert old in text
+    path = tmp_path / name
+    path.write_text(text.replace(old, new))
+    return path
 
 
 def _contenders(model: str = "qwen3.5-0.8b", seeds=(0, 1, 2)) -> dict:
@@ -208,16 +228,17 @@ def test_sealed_values_need_unseal_the_model_lock_and_a_logged_unsealing(corpus,
         "score",
         "baselines",
     ]
-    # An answer for an example outside the corpus, or a second answer for one (example, seed),
-    # is refused before any unsealing.
+    # A second answer for one (example, seed) is refused before any unsealing. An answer for an
+    # example outside the corpus is refused too, but only after a logged unsealing: whether an
+    # example is in the corpus is sealed.
     good = answers.read_text()
-    for extra in (
-        {"example_id": "nowhere", "answer": 0, "seed": 0},
-        json.loads(good.splitlines()[0]),
-    ):
-        answers.write_text(good + json.dumps(extra) + "\n")
-        assert f_score.main([*score, "--unseal"]) == 2
+    answers.write_text(good + json.dumps(json.loads(good.splitlines()[0])) + "\n")
+    assert f_score.main([*score, "--unseal"]) == 2
     assert len(log.read_text().splitlines()) == 2
+    answers.write_text(good + json.dumps({"example_id": "nowhere", "answer": 0, "seed": 0}) + "\n")
+    assert f_score.main([*score, "--unseal"]) == 2
+    assert len(log.read_text().splitlines()) == 3
+    answers.write_text(good)
     # A lock edited after the first unsealing is refused, even if complete.
     edited = json.loads(lock.read_text())
     edited["contenders"][model]["seeds"] = [0, 1]
@@ -240,3 +261,88 @@ def test_the_seed_list_is_parsed_exactly():
     for bad in ("", "1,1"):
         with pytest.raises(ValueError):
             f_score.parse_seeds(bad)
+
+
+def test_sealed_values_use_the_frozen_configuration_only(corpus, tmp_path, capsys):
+    """Unsealing takes the planned contenders from the freeze record and the
+    scoring draws and seed from the frozen configuration: a configuration that plans only
+    C's ranker, or that changes the bootstrap seed, is refused before anything is shown or
+    logged, and every granted unsealing logs the configuration's hash."""
+    from oal.program import f_corpus as F
+    from oal.program import f_seal
+
+    d, rows = corpus
+    _freeze_and_seal(d, "production")
+    log = d / f_seal.UNSEAL_LOG
+    out = tmp_path / "out.json"
+    only_c = _config_variant(
+        tmp_path,
+        "only_c.toml",
+        'contenders = ["c_ranker", "qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b"]',
+        'contenders = ["c_ranker"]',
+    )
+    other_seed = _config_variant(tmp_path, "seed.toml", "seed = 20261214", "seed = 1")
+    # C's lock alone, written against the freeze record (every Qwen size pending).
+    contenders = {"c_ranker": _contenders("c_ranker")["c_ranker"]}
+    lock = {
+        "schema": f_seal.LOCK_SCHEMA,
+        "corpus": {
+            "freeze_sha256": f_seal.file_sha256(d / "freeze.json"),
+            "sealed_commitment": json.loads((d / "freeze.json").read_text())["sealed"][
+                "commitment"
+            ],
+        },
+        "contenders": contenders,
+    }
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(lock))
+    base = ["baselines", str(d), "--unseal", "--out", str(out)]
+    capsys.readouterr()
+    assert f_score.main([*base, "--config", str(only_c)]) == 2
+    err = capsys.readouterr().err
+    assert "frozen configuration only" in err and "pending" in err
+    assert f_score.main(base) == 2  # the frozen configuration: three contenders pending
+    assert "qwen3.5-4b is pending" in capsys.readouterr().err
+    with pytest.raises(f_seal.SealError, match="pending"):
+        f_seal.write_lock(d, contenders, out=tmp_path / "lock.json")
+    assert not out.exists() and not log.exists()
+
+    # A complete lock opens the corpus under the frozen configuration only.
+    (d / f_seal.LOCK_FILE).unlink()
+    f_seal.write_lock(d, _contenders("qwen3.5-2b"))
+    answers = tmp_path / "a.jsonl"
+    _answers(answers, _oracle_lines(rows))
+    score = ["score", str(d), str(answers), "--model", "qwen3.5-2b", "--unseal"]
+    for cfg in (other_seed, only_c):
+        assert f_score.main([*score, "--out", str(out), "--config", str(cfg)]) == 2
+        assert f_score.main([*base, "--config", str(cfg)]) == 2
+    assert not out.exists() and not log.exists()
+    assert f_score.main([*score, "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["decisive_test_advantage"]["draws"] == 50000
+    (entry,) = [json.loads(x) for x in log.read_text().splitlines()]
+    assert entry["config_sha256"] == F.config_sha256(F.load_config())
+    # A record that releases no planned contenders opens nothing.
+    freeze = json.loads((d / "freeze.json").read_text())
+    del freeze["model_lock"]
+    assert f_seal.lock_problems(json.loads((d / f_seal.LOCK_FILE).read_text()), freeze, "0") == [
+        "the freeze record releases no distinct planned contenders"
+    ]
+
+
+def test_corpus_membership_stays_sealed_before_a_logged_unsealing(corpus, tmp_path, capsys):
+    """Before the model lock, `score` answers the same refusal whether or not an
+    example is in the corpus (a test row versus an invented ID), and logs nothing."""
+    from oal.program import f_seal
+
+    d, rows = corpus
+    _freeze_and_seal(d, "production")
+    test_row = next(r for r in rows if r.split == "test")
+    errs = []
+    for eid in (test_row.example_id, test_row.example_id + "x"):
+        answers = tmp_path / "a.jsonl"
+        answers.write_text(json.dumps({"example_id": eid, "answer": 0, "seed": 0}) + "\n")
+        capsys.readouterr()
+        rc = f_score.main(["score", str(d), str(answers), "--model", "qwen3.5-2b", "--unseal"])
+        errs.append((rc, capsys.readouterr().err))
+    assert errs[0] == errs[1] and errs[0][0] == 2, errs
+    assert "corpus" not in errs[0][1]
+    assert not (d / f_seal.UNSEAL_LOG).exists()

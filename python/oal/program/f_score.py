@@ -605,7 +605,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     s.add_argument("--out", type=Path, default=None)
     for p in (b, s):
-        p.add_argument("--config", type=Path, default=F.CONFIG)
+        p.add_argument(
+            "--config",
+            type=Path,
+            default=F.CONFIG,
+            help="must be the configuration the corpus was frozen with (any other is refused)",
+        )
         p.add_argument("--unseal", action="store_true", help="required: sealed values are shown")
         p.add_argument("--lock", type=Path, default=None, help="default RUN_DIR/model_lock.json")
     args = ap.parse_args(argv)
@@ -616,22 +621,23 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    cfg = F.load_config(args.config)
+    try:
+        cfg = F.load_config(args.config)
+    except (ValueError, KeyError, OSError) as e:
+        print(f"f_score: configuration refused: {e}", file=sys.stderr)
+        return 2
     detail, answers = {}, None
     if args.cmd == "score":
-        detail = {"answers_sha256": _file_sha256(args.answers)}
         try:  # a malformed or duplicated answers file is refused before any unsealing
+            detail = {"answers_sha256": _file_sha256(args.answers)}
             answers = read_answers(args.answers)
-        except (ValueError, KeyError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as e:
             print(f"f_score: {e}", file=sys.stderr)
             return 2
-        unknown = sorted(set(answers) - {r.example_id for r in load_rows(args.dir)})
-        if unknown:
-            print(
-                f"f_score: answers for examples not in the corpus: {unknown[:3]}", file=sys.stderr
-            )
-            return 2
-        # So is a --seeds that is not the lock's declared set (the lock itself is not sealed).
+        # Whether an example is in the corpus is itself sealed (the held-out parent lists and
+        # the outcome-dependent rejections): answers for unknown examples are refused only
+        # after the logged unsealing (score_answers), never before it.
+        # A --seeds that is not the lock's declared set is refused here (the lock is not sealed).
         lock_file = args.lock or args.dir / f_seal.LOCK_FILE
         try:
             pre = json.loads(lock_file.read_text())["contenders"][args.model]["seeds"]

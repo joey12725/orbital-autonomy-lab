@@ -1,11 +1,28 @@
-//! Split-family parents generated in process: the text `oal episode` prints, without a
-//! subprocess and without re-reading the family files for every parent.
+//! Split-family and judgment parents generated in process: the text `oal episode` (or
+//! `oal-judgment manifest`) prints, without a subprocess and without re-reading the family files
+//! for every parent.
+//!
+//! These episodes are built through the generators' TOML text path, not the direct one:
+//! [`Family::episode_with`] renders the drawn episode as TOML text and parses it back
+//! (`split_gen::generate`: `to_toml_text`, `manifest_from_text`, `resolve`), and
+//! [`SplitFamilies::episode_with_text`] serializes the blocks once more for the exact text. What is
+//! saved is the subprocess and the second parse of that text by the engine (the episode reaches
+//! `BatchEnv` already resolved). [`Family::episode_direct_with`], which `oal sweep` and `oal
+//! parents` use, is a separate builder that never renders TOML; Experiment F's generator and
+//! Experiment D's mixture environment do not use it. The two builders agree on the resolved
+//! scenario and its digests over 500 development parents of every split family
+//! (`direct_and_text_episode_paths_match_over_500_dev_parents_of_every_family` in
+//! oal-conformance).
 //!
 //! [`SplitFamilies::manifest_text`] must stay byte-identical to `oal episode --families DIR
 //! --family F --regime R --seed S` (`oal_cli::sweep::cli_episode` without `--uncut`): the same
 //! generator call, the same absolute fleet path and the same two header lines. The Python
 //! suite compares the two over 208 parents of every primary Experiment D condition
-//! (`test_native_generator_matches_oal_episode`).
+//! (`test_native_generator_matches_oal_episode`). The absolute fleet path is for loading only:
+//! the digests hash it as the scenarios-relative path the family files write
+//! (`oal_scenario::Manifest::digests`), so they do not depend on the checkout's location.
+//! Experiment F's audit regenerates its sample from the binaries' text instead of these
+//! episodes (`f_audit.reference_parent`).
 
 use oal_scenario::families::Family;
 use oal_scenario::judgment_gen::{self, Cell, JudgmentFamily};
@@ -14,7 +31,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-/// One resolved split or judgment episode generated directly in memory (without a TOML round-trip).
+/// One resolved split or judgment episode generated in process through the generator's TOML
+/// text path (rendered and parsed once inside the generator; the engine does not parse it again).
 #[derive(Clone)]
 pub struct GeneratedEpisode {
     pub loaded: Arc<Loaded>,
@@ -127,8 +145,9 @@ impl SplitFamilies {
         })
     }
 
-    /// Generates and resolves one episode directly in memory, with the fleet path made absolute
-    /// and `overrides` applied identically to [`crate::load_manifest`] over [`Self::manifest_text`].
+    /// Generates and resolves one episode in process (through the generator's TOML text path),
+    /// with the fleet path made absolute and `overrides` applied identically to
+    /// [`crate::load_manifest`] over [`Self::manifest_text`].
     pub fn episode_loaded<S: AsRef<str>>(
         &self,
         name: &str,

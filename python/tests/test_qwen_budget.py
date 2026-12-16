@@ -163,6 +163,17 @@ def test_rental_file_requires_every_money_field_explicitly():
         budget.money(1.09)
 
 
+def test_cli_refuses_a_fractional_duration_with_exit_2():
+    # a refusal exits 2, never 1 (which reads as an infrastructure failure)
+    out = subprocess.run(
+        [sys.executable, str(LAMBDA_DIR / "budget.py"), "cost", "--rate", "1.09", "--hours", "0.01"],
+        check=False, capture_output=True, text=True,
+    )  # fmt: skip
+    assert out.returncode == 2
+    assert "whole number of minutes" in out.stderr
+    assert out.stdout == ""
+
+
 def test_cli_cost_and_plan(tmp_path):
     out = subprocess.run(
         [sys.executable, str(LAMBDA_DIR / "budget.py"), "cost", "--rate", "1.09", "--hours", "18"],

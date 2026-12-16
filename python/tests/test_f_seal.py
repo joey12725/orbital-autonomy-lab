@@ -12,7 +12,10 @@ import pytest
 from oal.program import f_audit, f_seal
 
 PLANNED = ("c_ranker", "qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b")
-CFG = {"model_lock": {"contenders": list(PLANNED)}}
+# The frozen configuration as unsealing sees it: its file (whose SHA-256 the freeze record holds)
+# and the contenders it plans. The fixture's freeze records hold this file's hash.
+CONFIG_FILE = Path(__file__).resolve().parents[2] / "experiments" / "program" / "f_corpus.toml"
+CFG = {"model_lock": {"contenders": list(PLANNED)}, "_path": str(CONFIG_FILE)}
 
 
 def _locked(seeds=(1101, 1102, 1103)) -> dict:
@@ -28,7 +31,13 @@ def _run(tmp_path: Path, doc: dict | None = None, schema: str = f_audit.FREEZE_S
     d = tmp_path / "run"
     d.mkdir(parents=True)
     sealed = f_seal.write_sealed(d, doc or {"baselines": {"test": {"rule": 0.25}}})
-    (d / "freeze.json").write_text(json.dumps({"schema": schema, "sealed": sealed}))
+    freeze = {
+        "schema": schema,
+        "sealed": sealed,
+        "config": {"sha256": f_seal.file_sha256(CONFIG_FILE)},
+        "model_lock": {"planned_contenders": list(PLANNED)},
+    }
+    (d / "freeze.json").write_text(json.dumps(freeze))
     return d
 
 
@@ -124,7 +133,7 @@ def test_the_model_lock_refuses_anything_short_of_every_planned_contender(tmp_pa
     assert not (d / f_seal.UNSEAL_LOG).exists()
 
 
-def test_the_lock_is_bound_to_its_freeze_and_planned_contenders_come_from_the_config(tmp_path):
+def test_the_lock_is_bound_to_its_freeze_and_planned_contenders_come_from_the_record(tmp_path):
     d = _run(tmp_path)
     freeze = json.loads((d / "freeze.json").read_text())
     lock = _lock(d, _all())
@@ -138,6 +147,21 @@ def test_the_lock_is_bound_to_its_freeze_and_planned_contenders_come_from_the_co
     for bad in ({}, {"model_lock": {"contenders": ["a", "a"]}}):
         with pytest.raises(f_seal.SealError, match="distinct"):
             f_seal.planned_contenders(bad)
+    # The freeze record's contenders decide, whatever a configuration plans: a configuration
+    # that drops the Qwen sizes neither opens C's lock alone nor agrees with the record.
+    only_c = {"c_ranker": _locked()}
+    fewer = {"model_lock": {"contenders": ["c_ranker"]}}
+    assert any("pending" in p for p in f_seal.lock_problems(_lock(d, only_c), freeze, sha))
+    problems = f_seal.lock_problems(_lock(d, only_c), freeze, sha, fewer)
+    assert "the configuration plans other contenders than the freeze record" in problems
+    assert any("pending" in p for p in problems)
+    for bad in ([], ["a", "a"], None):
+        rec = dict(freeze, model_lock={"planned_contenders": bad})
+        with pytest.raises(f_seal.SealError, match="releases no"):
+            f_seal.frozen_contenders(rec)
+        assert f_seal.lock_problems(_lock(d, _all()), rec, sha) == [
+            "the freeze record releases no distinct planned contenders"
+        ]
     from oal.program import f_corpus as F
 
     # The frozen configuration plans the ranker and every Qwen size the kit can train.
@@ -155,6 +179,7 @@ def test_unsealing_is_logged_and_fixes_the_lock(tmp_path):
     (entry,) = [json.loads(x) for x in log.read_text().splitlines()]
     assert entry["command"] == "baselines" and entry["note"] == "display"
     assert entry["lock_sha256"] == f_seal.file_sha256(d / f_seal.LOCK_FILE)
+    assert entry["config_sha256"] == f_seal.file_sha256(CONFIG_FILE)
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
     # Scoring needs a locked contender.
     with pytest.raises(f_seal.SealError, match="not a locked contender"):
@@ -175,3 +200,22 @@ def test_an_older_freeze_schema_is_never_unsealed(tmp_path):
     with pytest.raises(f_seal.SealError, match="freeze/3"):
         f_seal.unseal(d, CFG, command="baselines")
     assert f_audit.FREEZE_SCHEMA == "oal.f.freeze/3"
+
+
+def test_unsealing_refuses_any_configuration_but_the_frozen_one(tmp_path):
+    """The configuration's file must hash to the freeze record's `config.sha256`;
+    a copy that differs in any byte (here only the scoring seed) is refused and nothing is
+    logged, as is a record without a configuration hash."""
+    d = _run(tmp_path)
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(_lock(d, _all())))
+    other = tmp_path / "other.toml"
+    other.write_text(CONFIG_FILE.read_text().replace("seed = 20261214", "seed = 1"))
+    for cfg in (CFG | {"_path": str(other)}, {k: v for k, v in CFG.items() if k != "_path"}):
+        with pytest.raises(f_seal.SealError, match="frozen configuration only"):
+            f_seal.unseal(d, cfg, command="baselines")
+    freeze = json.loads((d / "freeze.json").read_text())
+    del freeze["config"]
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    with pytest.raises(f_seal.SealError, match="no configuration hash"):
+        f_seal.unseal(d, CFG, command="baselines")
+    assert not (d / f_seal.UNSEAL_LOG).exists()

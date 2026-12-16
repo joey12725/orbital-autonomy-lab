@@ -98,6 +98,57 @@ fn digest_of(v: &Value) -> Digest {
     Digest(*blake3::hash(&bytes).as_bytes())
 }
 
+/// The population block as [`Manifest::digests`] hashes it. A fleet path that a generator made
+/// absolute (`oal episode`, the in-process episodes of `oal_batch::generate`, the gap
+/// generator) is hashed as the path relative to the scenarios directory ([`scenarios_dir`]),
+/// which is how the family files and the direct generator write it. The same episode then has
+/// the same population and physics digests wherever the checkout is, and whether its manifest
+/// names the fleet relatively or absolutely. A relative path, and an absolute path outside the
+/// repository, is hashed as written, so no manifest that never named an absolute fleet changes
+/// its digests.
+fn portable_population(pop: &Value) -> std::borrow::Cow<'_, Value> {
+    use std::borrow::Cow;
+    let Some(fleet) = pop.get("fleet").and_then(Value::as_str) else {
+        return Cow::Borrowed(pop);
+    };
+    let path = Path::new(fleet);
+    if !path.is_absolute() {
+        return Cow::Borrowed(pop);
+    }
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (path, repo, base) = (canon(path), canon(&repo_dir()), canon(&scenarios_dir()));
+    if !repo.is_absolute() || !path.starts_with(&repo) || !base.starts_with(&repo) {
+        return Cow::Borrowed(pop);
+    }
+    let Some(rel) = relative_path(&path, &base) else {
+        return Cow::Borrowed(pop);
+    };
+    let mut out = pop.clone();
+    if let Some(t) = out.as_table_mut() {
+        t.insert("fleet".into(), Value::String(rel));
+    }
+    Cow::Owned(out)
+}
+
+/// `path` relative to `base` (both absolute and free of `.` and `..`), with `/` separators.
+fn relative_path(path: &Path, base: &Path) -> Option<String> {
+    use std::path::Component;
+    let p: Vec<Component> = path.components().collect();
+    let b: Vec<Component> = base.components().collect();
+    let common = p.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    if common == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = vec!["..".into(); b.len() - common];
+    for c in &p[common..] {
+        match c {
+            Component::Normal(s) => parts.push(s.to_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
 /// Parses an override value: integer, float, boolean, else string.
 fn parse_value(s: &str) -> Value {
     if let Ok(i) = s.parse::<i64>() {
@@ -200,7 +251,7 @@ impl Manifest {
         let d = |b: &str| digest_of(&self.blocks[b]);
         let (s, p, f, o, c) = (
             d("scenario"),
-            d("population"),
+            digest_of(&portable_population(&self.blocks["population"])),
             d("fidelity"),
             d("policy"),
             d("capture"),
@@ -1220,5 +1271,48 @@ mod tests {
         assert_eq!((f.opens, f.closes), (Time::secs(600), Time::secs(607)));
         assert_eq!(sc.treatments.power, Constraint::Unconstrained);
         assert_eq!(l.params["return_window_s"], 7);
+    }
+
+    /// A fleet path made absolute hashes as the scenarios-relative path the family files and
+    /// the direct generator write, so digests do not depend on where the checkout is; relative
+    /// paths and paths outside the repository hash as written.
+    #[test]
+    fn an_absolute_fleet_path_inside_the_repository_hashes_as_the_relative_one() {
+        let rel = "../experiments/fleet/mixed.toml";
+        let text = std::fs::read_to_string(scenarios_dir().join("split24.toml")).unwrap();
+        assert!(text.contains(&format!("fleet = \"{rel}\"")));
+        let base = scenarios_dir();
+        let relative = Manifest::parse(&text, &base).unwrap();
+        let abs = base.join(rel).canonicalize().unwrap();
+        let abs_text = text.replace(rel, &abs.display().to_string());
+        // Parsed from elsewhere, as a text manifest from `oal episode` is.
+        let absolute = Manifest::parse(&abs_text, Path::new("/")).unwrap();
+        assert_eq!(relative.digests(), absolute.digests());
+        assert_eq!(
+            relative.resolve().unwrap().scenario.nodes,
+            absolute.resolve().unwrap().scenario.nodes
+        );
+        // The same fleet reached through a symbolic link to the repository hashes the same.
+        let link = std::env::temp_dir().join(format!("oal-digest-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&link);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo_dir().canonicalize().unwrap(), &link).unwrap();
+            let via = link.join("experiments/fleet/mixed.toml");
+            let linked = Manifest::parse(&text.replace(rel, &via.display().to_string()), &base);
+            assert_eq!(relative.digests(), linked.unwrap().digests());
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A fleet outside the repository is hashed as written.
+        let outside = text.replace(rel, "/nonexistent/fleet/mixed.toml");
+        let outside = Manifest::parse(&outside, &base).unwrap().digests();
+        assert_ne!(outside.population, relative.digests().population);
+        assert_eq!(
+            relative_path(
+                Path::new("/r/experiments/f.toml"),
+                Path::new("/r/scenarios")
+            ),
+            Some("../experiments/f.toml".into())
+        );
     }
 }

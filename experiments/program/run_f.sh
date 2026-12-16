@@ -20,9 +20,19 @@
 #       (128/32/32/16) unless --tier pilot|quarter|half|full; --parents N caps the parents.
 # eval: the production corpus, parents from stream `demonstrations` (index cap 100,000), tier
 #       full (3,584/768/768/512) unless --tier half|quarter; needs a clean work tree
-#       (OAL_ALLOW_DIRTY=1 records it as not frozen) and refuses to overwrite an existing
-#       corpus. Neither split touches a held-out evaluation namespace; F's own test split and
-#       hardware holdout are part of the corpus.
+#       (OAL_ALLOW_DIRTY=1 records it as not frozen). Neither split touches a held-out
+#       evaluation namespace; F's own test split and hardware holdout are part of the corpus.
+#
+# Resuming (`f_corpus run`, `prepare_generation`): the generation's files are renamed into place
+# whole and bound by $OUT/generation.json to the program freeze, the configuration, the rules,
+# the profile, tier and parent cap. A rerun with the same binding skips generation and redoes
+# the audit, the verification and the dry run. A rerun under another binding is refused (exit 2)
+# for eval and starts over for dev. A directory without a complete generation (an interrupted
+# one) restarts from nothing, which gives the same bytes. A corpus with a model lock or a logged
+# unsealing is never regenerated or re-audited (exit 2).
+#
+# Exit codes: 0 done; 2 refused before anything was done; 3 a registered check failed or a stop
+# condition was reached (a result, never retried); anything else is an infrastructure failure.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh. OAL_THREADS sets the dry run's threads per
@@ -70,13 +80,6 @@ fi
 program_require_clean
 program_rstar >/dev/null
 
-if [[ -e $OUT/rows.jsonl ]]; then
-    if [[ $PROGRAM_SPLIT == eval ]]; then
-        echo "refusing to overwrite the production corpus $OUT; move it away first" >&2
-        exit 1
-    fi
-    rm -rf "$OUT"
-fi
 mkdir -p "$OUT"
 
 program_py -m oal.program.seeds --check >/dev/null
@@ -87,7 +90,7 @@ program_freeze
 T0=$(date +%s)
 rc=0
 program_py -m oal.program.f_corpus run --profile "$PROFILE" "${TIER[@]}" --out "$OUT" \
-    --jobs "$PROGRAM_WORKERS" "${MAXP[@]}" || rc=$?
+    --jobs "$PROGRAM_WORKERS" "${MAXP[@]+"${MAXP[@]}"}" || rc=$?
 if [[ $rc != 0 && $rc != 3 ]]; then exit "$rc"; fi
 [[ $rc == 3 ]] && echo "stop condition reached; see $OUT/run.json (audited, not frozen)" >&2
 T1=$(date +%s)

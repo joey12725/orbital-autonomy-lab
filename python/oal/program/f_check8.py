@@ -578,3 +578,9 @@ def to_jsonable(obj: Any) -> Any:
     if isinstance(obj, np.generic):
         return obj.item()
     return obj
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(F.library_only_main("f_check8", sys.argv[1:]))

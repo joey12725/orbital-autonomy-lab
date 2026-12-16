@@ -23,18 +23,23 @@ Large files (rows, tensors, ledger) are committed by their plain SHA-256. Sealed
 and their assemblies are owner-only (mode 0600, directories 0700).
 
 **Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock`): before any
-sealed value is shown, every planned contender of `[model_lock] contenders` in
-experiments/program/f_corpus.toml (the full section 4 ranker and every planned Qwen size) has
-either its final checkpoints, preprocessing, thresholds, decoding and scoring choices and its
-declared prediction seed set recorded, or an irrevocable withdrawal. The lock names the freeze
-record it belongs to (its SHA-256 and the sealed commitment). Experiment C's own lock alone does
-not open F while another contender is pending.
+sealed value is shown, every planned contender has either its final checkpoints, preprocessing,
+thresholds, decoding and scoring choices and its declared prediction seed set recorded, or an
+irrevocable withdrawal. The planned contenders are the ones the freeze record released
+(`model_lock.planned_contenders` of freeze.json, written from `[model_lock] contenders` of
+experiments/program/f_corpus.toml when the corpus was frozen: the full section 4 ranker and
+every planned Qwen size), never a list a caller supplies later. The lock names the freeze record
+it belongs to (its SHA-256 and the sealed commitment). Experiment C's own lock alone does not
+open F while another contender is pending.
 
 **Unsealing** (`unseal`, used by `oal.program.f_score` for both scoring and baseline display)
-requires that lock, verifies the commitment, appends the event to the log and only then returns
-the sealed document. The first unsealing fixes the lock: a later unsealing with any other lock
-file contents is refused, so a withdrawal cannot be revoked and a locked choice cannot be
-revised after values were seen. Nothing here refills, rebalances or tunes anything.
+requires that lock and the frozen configuration (the configuration file must hash to the
+freeze record's `config.sha256`; any other is refused, so the scoring draws and seed are the
+registered ones), verifies the commitment, appends the event to the log (with the
+configuration's hash) and only then returns the sealed document. The first unsealing fixes the
+lock: a later unsealing with any other lock file contents is refused, so a withdrawal cannot be
+revoked and a locked choice cannot be revised after values were seen. Nothing here refills,
+rebalances or tunes anything.
 """
 
 from __future__ import annotations
@@ -140,17 +145,79 @@ def file_sha256(path: Path) -> str:
 
 
 def planned_contenders(cfg: dict) -> tuple[str, ...]:
+    """The contenders `[model_lock]` of a configuration plans: what the sealed builder releases
+    in the freeze record. Every later check reads them from that record (`frozen_contenders`)."""
     names = tuple((cfg.get("model_lock") or {}).get("contenders") or ())
     if not names or len(set(names)) != len(names):
         raise SealError("f_corpus.toml [model_lock] contenders must list distinct names")
     return names
 
 
-def lock_problems(lock: Any, freeze_doc: dict, freeze_sha: str, cfg: dict) -> list[str]:
-    """Why `lock` cannot open this freeze's sealed contents. Empty when it can."""
+def frozen_contenders(freeze_doc: dict) -> tuple[str, ...]:
+    """The planned contenders the freeze record released (`model_lock.planned_contenders`)."""
+    names = (freeze_doc.get("model_lock") or {}).get("planned_contenders")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(n, str) and n for n in names)
+        or len(set(names)) != len(names)
+    ):
+        raise SealError("the freeze record releases no distinct planned contenders")
+    return tuple(names)
+
+
+def frozen_config_problems(freeze_doc: dict, cfg: Any) -> list[str]:
+    """Why `cfg` is not the configuration this corpus was frozen with. Empty when it is: the
+    loaded configuration's file hashes to the freeze record's `config.sha256`."""
+    want = (freeze_doc.get("config") or {}).get("sha256")
+    if not isinstance(want, str) or len(want) != 64:
+        return ["the freeze record holds no configuration hash"]
+    got = config_sha256(cfg)
+    if got != want:
+        why = (
+            "the configuration is not the one the corpus was frozen with (sha256 "
+            f"{str(got)[:16]} is not {want[:16]}): sealed values use the frozen configuration only"
+        )
+        return [why]
+    return []
+
+
+def config_sha256(cfg: Any) -> str | None:
+    """SHA-256 of a loaded configuration's file (`f_corpus.config_sha256`), or None."""
+    path = cfg.get("_path") if isinstance(cfg, dict) else None
+    if not path:
+        return None
+    try:
+        return file_sha256(Path(path))
+    except OSError:
+        return None
+
+
+def lock_problems(
+    lock: Any, freeze_doc: dict, freeze_sha: str, cfg: dict | None = None
+) -> list[str]:
+    """Why `lock` cannot open this freeze's sealed contents. Empty when it can.
+
+    The planned contenders are the freeze record's own (`frozen_contenders`). `cfg` is consulted
+    only for a record that releases none (a test fixture, never a schema /3 freeze: `unseal`
+    and `write_lock` refuse such a record outright); when both name contenders they must
+    agree."""
     if not isinstance(lock, dict):
         return ["no model lock: every planned contender must be locked or withdrawn first"]
     out = []
+    if (freeze_doc.get("model_lock") or {}).get("planned_contenders") is not None or cfg is None:
+        try:
+            planned = frozen_contenders(freeze_doc)
+        except SealError as e:
+            return [str(e)]
+        if (
+            cfg is not None
+            and (cfg.get("model_lock") or {}).get("contenders") is not None
+            and planned_contenders(cfg) != planned
+        ):
+            out.append("the configuration plans other contenders than the freeze record")
+    else:
+        planned = planned_contenders(cfg)
     if lock.get("schema") != LOCK_SCHEMA:
         out.append(f"model lock schema {lock.get('schema')!r} is not {LOCK_SCHEMA}")
     corpus = lock.get("corpus") or {}
@@ -160,7 +227,6 @@ def lock_problems(lock: Any, freeze_doc: dict, freeze_sha: str, cfg: dict) -> li
         out.append("the model lock names another sealed commitment")
     contenders = lock.get("contenders")
     contenders = contenders if isinstance(contenders, dict) else {}
-    planned = planned_contenders(cfg)
     for name in planned:
         c = contenders.get(name)
         if not isinstance(c, dict):
@@ -184,19 +250,23 @@ def lock_problems(lock: Any, freeze_doc: dict, freeze_sha: str, cfg: dict) -> li
             out.append(f"contender {name}: status must be locked or withdrawn")
     extra = sorted(set(contenders) - set(planned))
     if extra:
-        out.append(f"contenders not planned in f_corpus.toml: {extra}")
+        out.append(f"contenders not planned in the freeze record: {extra}")
     return out
 
 
 def write_lock(run_dir: Path, contenders: dict, out: Path | None = None) -> Path:
     """Bind a contenders record to this corpus's freeze and write the lock (refusing an
-    incomplete one)."""
-    from oal.program import f_corpus as F
+    incomplete one). The planned contenders are the freeze record's."""
+    from oal.program import f_audit
 
     run_dir = Path(run_dir)
-    cfg = F.load_config()
     freeze_path = run_dir / "freeze.json"
     freeze_doc = json.loads(freeze_path.read_text())
+    if freeze_doc.get("schema") != f_audit.FREEZE_SCHEMA:
+        raise SealError(
+            f"freeze schema {freeze_doc.get('schema')!r} is refused: {f_audit.FREEZE_SCHEMA} "
+            "is required"
+        )
     lock = {
         "schema": LOCK_SCHEMA,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -208,7 +278,7 @@ def write_lock(run_dir: Path, contenders: dict, out: Path | None = None) -> Path
         },
         "contenders": contenders,
     }
-    problems = lock_problems(lock, freeze_doc, file_sha256(freeze_path), cfg)
+    problems = lock_problems(lock, freeze_doc, file_sha256(freeze_path))
     if problems:
         raise SealError("model lock refused: " + "; ".join(problems))
     out = Path(out) if out else run_dir / LOCK_FILE
@@ -238,9 +308,11 @@ def unseal(
     detail: dict | None = None,
 ) -> tuple[dict, dict]:
     """Open the sealed document for `command` (`baselines` or `score`): the freeze record must be
-    the current schema, the model lock complete and bound to it (and the same lock as every
-    earlier unsealing), the commitment must verify; the event is logged before anything is
-    returned. Returns (sealed document, lock). For `score`, `model` must be a locked contender."""
+    the current schema, `cfg` the configuration it was frozen with (its file's SHA-256 is the
+    record's `config.sha256`), the model lock complete for the record's planned contenders and
+    bound to it (and the same lock as every earlier unsealing), the commitment must verify; the
+    event is logged, with the configuration's hash, before anything is returned. Returns
+    (sealed document, lock). For `score`, `model` must be a locked contender."""
     from oal.program import f_audit
 
     run_dir = Path(run_dir)
@@ -259,7 +331,8 @@ def unseal(
         lock = json.loads(lock_path.read_text())
     except (OSError, json.JSONDecodeError):
         lock = None
-    problems = lock_problems(lock, freeze_doc, file_sha256(freeze_path), cfg)
+    problems = frozen_config_problems(freeze_doc, cfg)
+    problems += lock_problems(lock, freeze_doc, file_sha256(freeze_path))
     lock_sha = file_sha256(lock_path) if lock is not None else None
     first = _first_lock_sha(run_dir)
     if first is not None and lock_sha != first:
@@ -271,14 +344,16 @@ def unseal(
     if problems:
         raise SealError("unsealing refused: " + "; ".join(problems))
     doc = read_sealed(run_dir, freeze_doc)
+    # The caller's detail never replaces a field of the event itself.
     entry = {
+        **(detail or {}),
         "unsealed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "command": command,
         "model": model,
         "lock_sha256": lock_sha,
+        "config_sha256": config_sha256(cfg),
         "freeze_sha256": file_sha256(freeze_path),
         "commitment": freeze_doc["sealed"]["commitment"],
-        **(detail or {}),
     }
     log = run_dir / UNSEAL_LOG
     with open(log, "a") as fh:
