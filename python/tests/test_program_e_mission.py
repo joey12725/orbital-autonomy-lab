@@ -531,7 +531,7 @@ def test_a_prebuilt_oal_mission_of_another_build_never_locks_this_trees_mask(tmp
 
 
 def test_the_analysis_does_not_depend_on_the_order_arms_finished(tmp_path):
-    """x3r-reh-e-order: the same rows written in another order (the order workers finished, or a
+    """The same rows written in another order (the order workers finished, or a
     crash and a resume) give the same analysis, every simulated number to the last bit; only the
     file hash and the measured analysis time can differ, and oal-mission writes the final files
     in canonical (seed, arm) order, so on a real run the hash matches too."""

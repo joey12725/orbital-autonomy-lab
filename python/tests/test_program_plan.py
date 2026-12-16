@@ -661,7 +661,7 @@ def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
 
 
 def test_a_study_blocked_under_this_freeze_is_never_launched_again(tmp_path):
-    """x3cb-blocked-relaunched: a study whose registered check failed (exit 3) was launched
+    """A study whose registered check failed (exit 3) was launched
     again by every resumed run_all, a genuine result rerun. Blocked under this freeze it is
     final; under another freeze, or in development with --fresh, it runs again."""
     root = _tree(tmp_path, body={"f": "exit 3"})
@@ -1159,7 +1159,7 @@ def test_a_launch_records_its_launcher_and_keeps_a_heartbeat_until_its_end(tmp_p
 
 
 def test_an_unmatched_start_becomes_a_crashed_attempt_that_counts_as_a_restart(tmp_path):
-    """x3r-reh-crash-invisible: a whole run killed during a launch leaves a start and no end.
+    """A whole run killed during a launch leaves a start and no end.
     The next run_all records it as a crashed attempt: wall time from its start to the last
     heartbeat, CPU time unknown (a sampled lower bound kept apart), one restart; the report
     lists it with that cost."""

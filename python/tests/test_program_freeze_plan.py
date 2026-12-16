@@ -96,7 +96,7 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "change")
     with pytest.raises(fz.FreezeError, match="never resumed against a different build") as e:
         fz.write_freeze(runs, fz.build_record("eval", root=root))
-    # x3r-reh-dev-dirs-after-commit: the refusal names the remedy. No held-out directory is
+    # After a new commit the refusal names the remedy. No held-out directory is
     # bound to the old freeze, so its freeze, gates and plan are moved aside together ...
     assert "No held-out run directory is bound to it" in str(e.value)
     assert "freeze.json, gates.json and plan.json together aside" in str(e.value)

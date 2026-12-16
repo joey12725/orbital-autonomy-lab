@@ -822,7 +822,7 @@ def test_a_crashed_trainer_makes_the_pilot_exit_for_a_retry_and_stops_later_bloc
 
 
 def test_a_retried_pilot_keeps_the_first_launchs_deadline(tmp_path, stubbed_pilot, monkeypatch):
-    """x3cb-pilot-deadline-retry: the launcher retries a crashed pilot with the same
+    """The launcher retries a crashed pilot with the same
     --cap-min. The retry used to count the cap again from its own start, moving the trainers'
     deadline past the contingency window's end. It keeps the first launch's deadline; a new
     cap (a later run_all passes what is left of the window) counts from now."""
