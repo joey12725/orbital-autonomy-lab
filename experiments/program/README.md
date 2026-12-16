@@ -479,6 +479,16 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   resumed in a fresh process and ran on the frozen Qwen export (the freeze record's
   `exports.qwen.dataset_sha256`); `run_f.sh` exits 3 otherwise. The freeze record, written
   before the dry run, still lists the condition as unverified; `dryrun.json` settles it.
+- **A failed rental check alone never blocks C** (ruling C: "A failed rental gate alone leaves
+  a valid full corpus usable for C"). A failed dry run, or a defect of the Qwen bundle alone,
+  ends F blocked (recorded as failed) and makes the rental no-go. `run_all.sh` then asks the
+  corpus itself: `python -m oal.program.f_corpus c-admission RUN` (exit 0 admits C, 3 blocks
+  it; `--development` for a rehearsal) admits C when the released record passes every corpus
+  check C relies on (production, full tier, status frozen, the ten leakage checks, integrity,
+  quotas, strata, a clean tree, the commitment and the build binding), every verification of
+  the stored inputs against it passes except the Qwen files and bundle, and the verifying
+  reader opens both exports C reads; it prints the rental's state beside its verdict. A
+  missing audit, a bad corpus or a defect in an export C reads blocks C.
 - **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
   shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
   manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per

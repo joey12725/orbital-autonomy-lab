@@ -1681,6 +1681,15 @@ def main(argv: list[str] | None = None) -> int:
         help="the dry run's standard output (without it: read back the recorded result only)",
     )
     d.add_argument("--config", type=Path, default=CONFIG)
+    k = sub.add_parser(
+        "c-admission",
+        help="exit 0 when the corpus admits Experiment C on its own evidence, 3 otherwise",
+    )
+    k.add_argument("dir", type=Path)
+    k.add_argument("--config", type=Path, default=CONFIG)
+    k.add_argument(
+        "--development", action="store_true", help="accept a development corpus (a rehearsal)"
+    )
     args = ap.parse_args(argv)
     try:
         # The configuration's own checks raise ValueError (tomllib's errors are ValueErrors).
@@ -1723,6 +1732,13 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "audit":
             ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
             return 0 if ok else EXIT_BLOCKED
+        if args.cmd == "c-admission":
+            problems, rental = f_audit.c_admission(args.dir, cfg, production=not args.development)
+            print(
+                json.dumps({"c_admitted": not problems, "problems": problems, "rental": rental}),
+                file=sys.stderr,
+            )
+            return 0 if not problems else EXIT_BLOCKED
         if args.cmd == "dryrun-record":
             if args.output is not None:
                 f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))

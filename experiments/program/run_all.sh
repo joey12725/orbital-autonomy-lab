@@ -238,14 +238,22 @@ PY
 }
 
 # dep_ok LETTER: eval needs each study the plan names (C needs F's full production run, ruling
-# G and the F-to-C dependency); development C draws its own demonstrations.
+# G and the F-to-C dependency); development C draws its own demonstrations. F done (every
+# check passed, the rental's dry run included) admits C. So does an F that ended otherwise when
+# its production corpus admits C on its own evidence: audit decision, leakage, integrity,
+# quotas, commitment and the exports C reads all verify (python -m oal.program.f_corpus
+# c-admission). A failed check that concerns only the language-model rental (the exact-resume
+# dry run, the Qwen bundle) leaves F blocked and the rental no-go, never C; a bad corpus, a
+# defect in an export C reads or a missing audit blocks C.
 dep_ok() {
     [[ $MODE == dev ]] && return 0
     local deps
     deps=$(pget "$1" depends_on | tr -d "[]',\"")
     for dep in $deps; do
-        done_before "$dep" || return 1
         [[ $(pget "$dep" tier) == full ]] || return 1
+        done_before "$dep" && continue
+        [[ $dep == f ]] || return 1
+        program_py -m oal.program.f_corpus c-admission "$RUNS/f/$MODE" || return 1
     done
     return 0
 }
@@ -270,7 +278,7 @@ launch() {
     fi
     if ! dep_ok "$x"; then
         record "$x" 0 "not run" "needs $(pget "$x" depends_on) complete at its full tier"
-        echo "-- $x: not run (F did not complete its full production run: C is blocked)" >&2
+        echo "-- $x: not run (F's full production corpus does not admit it: C is blocked)" >&2
         return 0
     fi
     until=$(pget "$x" window_end_epoch)

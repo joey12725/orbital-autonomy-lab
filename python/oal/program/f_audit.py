@@ -2285,6 +2285,74 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
     """Recompute the assembly and the exports from the stored inputs, check the sealed
     commitment and compare with freeze.json. Refuses an older freeze schema. Prints only
     verdicts and the names of what differs."""
+    run_dir = Path(run_dir)
+    freeze = _read_json(run_dir / "freeze.json")
+    problems = verify_problems(run_dir, cfg)
+    print(
+        json.dumps(
+            {
+                "verified": not problems,
+                "problems": problems,
+                "status": freeze.get("status"),
+                # A successful reassembly of a development manifest cannot pass the rental gate.
+                "rental_decision": (freeze.get("rental") or {}).get("decision", "no-go"),
+            }
+        )
+    )
+    return not problems
+
+
+# What `verify_problems` names for the rental alone: the Qwen files of the assembly and the
+# rental bundle exports/qwen. Experiment C reads neither.
+RENTAL_ONLY = ("qwen_files", "exports/qwen/")
+
+
+def rental_only(problem: str) -> bool:
+    return problem == RENTAL_ONLY[0] or problem.startswith(RENTAL_ONLY[1])
+
+
+def c_admission(
+    run_dir: Path, cfg: dict, *, production: bool = True, build: dict | None = None
+) -> tuple[list[str], dict]:
+    """Whether F's corpus admits Experiment C, on its own evidence and whatever F's exit status
+    was: (problems, rental). Empty problems admit C: a completed audit decision whose released
+    record passes every corpus check C relies on (`f_export.freeze_problems`: status frozen,
+    all ten leakage checks, integrity, quotas, strata, a clean tree, the sealed commitment and
+    the build binding), every verification of the stored inputs against it except the ones that
+    concern the rental alone (`rental_only`: the Qwen files and bundle), and both exports C reads
+    opened by the verifying reader. A failed exact-resume dry run or a defect of the Qwen bundle
+    leaves the rental no-go and C admitted; `rental` states both. A missing audit, a bad corpus
+    or a defect in an export C reads is a problem. Prints nothing."""
+    from oal.program import f_export
+
+    run_dir = Path(run_dir)
+    if not (run_dir / "freeze.json").exists():
+        return ["no audit decision (freeze.json): F's audit is missing"], {}
+    freeze = _read_json(run_dir / "freeze.json")
+    problems = f_export.freeze_problems(freeze, production=production)
+    verified = verify_problems(run_dir, cfg)
+    problems += [f"verification: {p}" for p in verified if not rental_only(p)]
+    if not problems:
+        for split in f_export.FIT_SPLITS:
+            try:
+                f_export.open_split(run_dir, split, production=production, build=build)
+            except f_export.ExportError as e:
+                problems.append(f"export {split}: {e}")
+    dryrun, why = dryrun_condition(run_dir, freeze)
+    rental = {
+        "decision": (freeze.get("rental") or {}).get("decision", "no-go"),
+        "dryrun": dryrun,
+        "dryrun_why": why,
+        "rental_only_verification_problems": [p for p in verified if rental_only(p)],
+    }
+    if dryrun != "pass" or rental["rental_only_verification_problems"]:
+        rental["decision"] = "no-go"
+    return problems, rental
+
+
+def verify_problems(run_dir: Path, cfg: dict) -> list[str]:
+    """What `verify_freeze` finds different between freeze.json and its stored inputs (names
+    only, never a value); empty when everything verifies."""
     from oal.program import f_export, f_score, f_seal
 
     run_dir = Path(run_dir)
@@ -2336,18 +2404,7 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
         except f_seal.SealError:
             problems.append("sealed commitment")
         f_seal.restrict(run_dir / "assembly-verify")
-    print(
-        json.dumps(
-            {
-                "verified": not problems,
-                "problems": problems,
-                "status": freeze.get("status"),
-                # A successful reassembly of a development manifest cannot pass the rental gate.
-                "rental_decision": (freeze.get("rental") or {}).get("decision", "no-go"),
-            }
-        )
-    )
-    return not problems
+    return problems
 
 
 if __name__ == "__main__":

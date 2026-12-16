@@ -1699,6 +1699,82 @@ def test_the_export_reader_opens_only_verified_fitting_splits(corpus, tmp_path, 
     refused(lambda d: None, "quotas")
 
 
+def test_a_rental_only_failure_leaves_a_valid_corpus_admitting_c(corpus, tmp_path, monkeypatch):
+    """Ruling C: "A failed rental gate alone leaves a valid full corpus usable for C." A failed
+    exact-resume dry run or a defect of the Qwen bundle alone is recorded and makes the rental
+    no-go, while the corpus still admits C (`c_admission`, what run_all.sh asks when F did not
+    end done). A bad corpus, a defect in an export C reads or a missing audit blocks C."""
+    import shutil
+
+    from oal.program import f_audit, f_export
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: have.get(k, 0) for k in real_quotas(c, t)})
+    _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    build = f_export.current_build()
+
+    def admission(d):
+        return f_audit.c_admission(d, cfg, production=False, build=build)
+
+    problems, rental = admission(run)
+    assert problems == [] and rental["decision"] == "no-go" and rental["dryrun"] == "unverified"
+    # The dry run failed: recorded (exit 3, dryrun.json), the rental no-go, C admitted.
+    frozen = json.loads((run / "freeze.json").read_text())["exports"]["qwen"]["dataset_sha256"]
+    failed = {
+        "passed": False,
+        "checks": {"resumed_in_fresh_process": False, "weighted_loss_matches": True},
+        "dataset": {"dataset_sha256": frozen},
+    }
+    out = tmp_path / "dryrun.out"
+    out.write_text(json.dumps(failed) + "\nFAIL - pipeline correctness only\n")
+    assert F.main(["dryrun-record", str(run), str(out)]) == 3
+    problems, rental = admission(run)
+    assert problems == [] and rental["dryrun"] == "fail" and rental["decision"] == "no-go"
+    assert F.main(["c-admission", str(run), "--development"]) == 0
+    assert F.main(["c-admission", str(run)]) == 3  # a development corpus admits no held-out C
+
+    def trial(edit):
+        d = tmp_path / f"trial-{len(list(tmp_path.glob('trial-*')))}"
+        shutil.copytree(run, d)
+        edit(d)
+        return d
+
+    def append(rel):
+        def edit(d):
+            with open(d / rel, "a") as f:
+                f.write("\n")
+
+        return edit
+
+    # The Qwen bundle alone is damaged: the verification fails (F ends blocked), C admitted.
+    bundle = min((run / "exports" / "qwen").glob("*.jsonl")).name
+    d = trial(append(f"exports/qwen/{bundle}"))
+    assert f_audit.verify_problems(d, cfg) == [f"exports/qwen/{bundle}"]
+    problems, rental = admission(d)
+    assert problems == [] and rental["rental_only_verification_problems"]
+    assert rental["decision"] == "no-go"
+    # An export C reads, the corpus itself, or the audit: C is blocked.
+    d = trial(append("exports/train/rows.jsonl"))
+    assert admission(d)[0]
+    assert F.main(["c-admission", str(d), "--development"]) == 3
+    d = trial(append("rows.jsonl"))
+    assert any("verification: rows" in p for p in admission(d)[0])
+
+    def failing_leakage(d):
+        doc = json.loads((d / "freeze.json").read_text())
+        doc["checks"]["leakage"]["3"]["status"] = "fail"
+        (d / "freeze.json").write_text(json.dumps(doc))
+
+    assert any("leakage checks [3]" in p for p in admission(trial(failing_leakage))[0])
+    d = trial(lambda d: (d / "freeze.json").unlink())
+    assert admission(d)[0] == ["no audit decision (freeze.json): F's audit is missing"]
+    assert F.main(["c-admission", str(d), "--development"]) == 3
+
+
 def test_the_audit_compares_the_stored_tensors_with_the_rows(corpus, tmp_path, monkeypatch):
     """tensors.npz is checked against rows.jsonl from the stored arrays themselves: two rows'
     tensors swapped (as a generator writing them out of step would leave them), or one row's
