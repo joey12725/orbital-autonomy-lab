@@ -936,7 +936,8 @@ in `docs/amendments-before-freeze.md`. Each check observes something now (work t
 toolchain, private paths, seed registry, named tests) or reads a named record (gates, freeze
 record, plan, eligibility mask, the R*age pin); it reports pass, fail or missing, a pass of
 another commit is missing, and a requirement no check observes passes only through an
-attestation `runs/program/checklist/<item>.json` of this commit naming its evidence. It builds
+attestation `runs/program/checklist/<item>.json` of this commit with every provenance field
+("From a clean commit to the report", step 7; one lacking any is refused). It builds
 this tree's binaries (`--no-build` skips that) and compares every frozen pin with them, freeze
 or none; gates count only when bound to the evaluation freeze of this commit (its fingerprint
 and native module), and the plan only when it holds all six studies at their full tier bound
@@ -1048,8 +1049,47 @@ failed or a gate blocks.
    study at development scale (finished steps are skipped; 20 because D's pools total 20, and
    a smaller cap is refused while D is planned); every study must end `done`, and `git status
    --short` must still print nothing (C rewrites `frozen/rstar_age.json` with the same bytes).
-7. **Attestations.** For each checklist item no check observes, write
-   `runs/program/checklist/<item>.json` of this commit naming its evidence.
+7. **Attestations.** For each requirement no check observes, the operator who did the work, or
+   verified it directly from inspectable records, writes `runs/program/checklist/<slot>.json`
+   of this commit: a person, or an identified agent, whose record is then agent-recorded (an
+   agent never impersonates a person, claims another's work or supplies consent). Each file
+   holds `status` (`pass` or `fail`), `git_revision` (the exact revision, HEAD), `scope` (what
+   was done or verified and what was not), `commands` (every command, each `{"command": ...,
+   "exit_status": N}`), `artifacts` (every artifact, each `{"path": ..., "sha256": ...}`),
+   `results` (what was observed), `limitations`, `operator` (the responsible operator) and
+   `recorded_by` (`person`, or `agent` when an agent did it). The checklist refuses an
+   attestation that lacks any of these (missing: a nonempty evidence string alone satisfies a
+   parser only) and fails one whose artifact, present here, no longer has its hash. The nine
+   slots before the freeze:
+   - `history`: public files and history scrubbed; every applicable dagger item of every
+     decision record mapped to its test and artifact, or its scope explicitly blocked.
+   - `build`: the hashes of the three release executables and of the loaded private compiled
+     extension reproduced at a second clean location with locked dependencies.
+   - `gate`: the full repository gate (`check.sh`), native release conformance, unchanged
+     goldens, invariant replay and full versus lean parity on both prescribed fixtures, on this
+     build.
+   - `repairs`: every review repair, refusal, genuine failure, interrupted resume, reduced
+     launch and the uncapped trainer invocation, with C's partition membership, fixed versus
+     scalable C costs, lean staging parity and the refusal rehearsals.
+   - `a`: A's 15,120 development rows (30 x 36 x 14), grid, parity, guards, ties and the
+     pre-opening 1.34 x SD flags for both decisions.
+   - `b`: B's 5,760 development rows (30 x 192) under the rule and all twelve fixtures.
+   - `age`: the 128 x 8 age refit and replay with a changed remote choice, direct fork parity,
+     both ablations and the byte-identical replay.
+   - `cdf`: D's calibration at 20,000 submitted decisions per method (weights discarded) and
+     its exact restart on integration data; the actual F-export-to-C path with both check 8
+     passes, the lock refusals and the disclosure tests; no protected statistic on a release
+     surface.
+   - `registry`: the reviewed registry (its SHA-256 the checklist observes), verified
+     disjointness and documented prior usage kept apart from any unverifiable claim about every
+     possible past execution, and the archived mappings, scenarios, hardware, schemas,
+     policies, capture, analysis and generation rules.
+   The same standard applies later to `after-ab`, `after-f` and `after-c`. Gaps outside the
+   operator's own evidence need the responsible custodian's record; an unsupported slot stays
+   missing. No rehearsal stand-ins, inherited passes, attestations over failed machine checks
+   or blanket "all clear". The E mask, the freeze, the gates and the plan have direct checks
+   and no slot; publication consent, purchase authorization and an irrevocable withdrawal are
+   decisions outside these slots.
 8. **Freeze, gates and plan.** `experiments/program/run_all.sh eval --prepare` builds this
    tree's binaries and native module, writes `runs/program/freeze.json` (refused, exit 2, on a
    dirty tree, another Rust release or a stale pin), runs the entry gates once on that build
@@ -1068,14 +1108,26 @@ failed or a gate blocks.
     study keeps its tier. No `--fresh`, no new commit, no moved or edited `eval` directory.
     Only a documented loss of resources independent of outcomes adds `--budget-minutes M
     --constraint TEXT`, recorded once.
-12. **Model lock.** After C's evaluation, write every contender planned in F's freeze record
+
+    **After the program, F's joint lock stays pending by default.** Steps 12 and 13 (the
+    model lock, C's answers, the unsealing and the scoring) are done only when every contender
+    planned in F's freeze record (`model_lock.planned_contenders`: C's ranker and every planned
+    Qwen size) is trained and locked or irrevocably withdrawn; otherwise both are skipped and
+    the sequence goes from step 11 to step 14. While no GPU rental is authorized the Qwen sizes
+    stay pending, so the default path skips them: no partial model lock, no placeholder
+    checkpoint, no answers file, no unsealing, no baseline display and no offline scoring. C's
+    learner lock and checkpoints are kept, and C's own verdict is released from its own
+    evaluation. A withdrawal is never made to complete this sequence.
+12. **Model lock (only when every planned contender is trained or irrevocably withdrawn;
+    skipped otherwise).** After C's evaluation, write every contender planned in F's freeze record
     (`freeze.json` `model_lock.planned_contenders`) other than `c_ranker`, locked or withdrawn,
     into one JSON file (the format is under "Model lock and unsealing" above), then
     `py oal.program.f_seal lock ../runs/program/f/eval CONTENDERS.json --c-run
     ../runs/program/c/eval` writes `model_lock.json`, once, with C's entry recomputed from C's
     learner lock (`py oal.program.c_judgment contender ../runs/program/c/eval` prints the same
     entry).
-13. **Unsealing.** `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
+13. **Answers, unsealing and scoring (only after step 12; skipped otherwise).**
+    `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
     `py oal.program.f_score score ../runs/program/f/eval ANSWERS --model NAME --unseal` for
     each locked contender, with the frozen configuration only (another `--config` is refused,
     exit 2). C's answers file is written first by `py oal.program.c_judgment answers
@@ -1083,4 +1135,5 @@ failed or a gate blocks.
     (itself an unsealing) and scored with `--model c_ranker`. Each unsealing is logged in
     `sealed/unsealed.jsonl` with the configuration's hash before anything is shown.
 14. **The report.** `py oal.program.report --runs ../runs/program --out
-    ../runs/program/report.html` rebuilds the report with everything since step 10.
+    ../runs/program/report.html` rebuilds the report with everything since step 10 (on the
+    default path, with steps 12 and 13 skipped: the joint lock pending and nothing unsealed).
