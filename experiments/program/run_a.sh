@@ -164,10 +164,13 @@ for cat, t in (s.get("traces") or {}).items():
                         "--regime", t["regime"], "--seed", str(t["seed"])], stdout=fh, check=True)
     for pol in dict.fromkeys([rstar, "local_only", "static_split"]):
         tdir = os.path.join(d, pol.split("[")[0])
-        if os.path.exists(tdir):
+        # The summary is renamed into place after its trace is whole: a kill leaves none.
+        if os.path.exists(tdir + ".summary.json"):
             continue
         r = subprocess.run([binary, "run", m, "--policy", pol, "--seed", str(t["seed"]),
                             "--trace", tdir], capture_output=True, text=True)
-        open(tdir + ".summary.json", "w").write(r.stdout)
+        with open(tdir + ".summary.json.tmp", "w") as fh:
+            fh.write(r.stdout)
+        os.replace(tdir + ".summary.json.tmp", tdir + ".summary.json")
 EOF
 echo "== done: $OUT/analysis/a_report.html" >&2

@@ -246,3 +246,72 @@ def test_an_unsealing_killed_while_it_was_logged_opens_again(tmp_path):
     log.write_text('{"lock_sha256": "x\n' + log.read_text())
     with pytest.raises(ValueError):
         f_seal.unseal(d, f_corpus.load_config(), command="baselines")
+
+
+# A stand-in `oal`: `episode` prints a manifest; `run --trace DIR` writes the trace's two files
+# and prints its summary. With KILL_AT set it writes half the first file of the policy named
+# there and kills its parent (A's trace step) and itself, as a kill of the run would.
+_FAKE_OAL = """import os, signal, sys
+a = sys.argv[1:]
+if a[0] == "episode":
+    print("[episode]")
+    sys.exit(0)
+pol, d = a[a.index("--policy") + 1], a[a.index("--trace") + 1]
+os.makedirs(d, exist_ok=True)
+for name in ("header.json", "events.jsonl"):
+    text = f"{name} of {pol}\\n" * 50
+    with open(os.path.join(d, name), "w") as fh:
+        if os.environ.get("KILL_AT") == pol:
+            fh.write(text[: len(text) // 2])
+            fh.flush()
+            os.kill(os.getppid(), signal.SIGKILL)
+            os.kill(os.getpid(), signal.SIGKILL)
+        fh.write(text)
+print('{"policy": "%s"}' % pol)
+"""
+
+
+def _a_trace_step(tmp_path: Path, out: Path, kill_at: str = "") -> int:
+    import re
+    import subprocess
+    import sys
+
+    text = (
+        Path(__file__).resolve().parents[2] / "experiments" / "program" / "run_a.sh"
+    ).read_text()
+    script = re.search(
+        r"""<<'EOF'\n(import json, os, subprocess, sys\n.*?)\nEOF\n""", text, re.DOTALL
+    )
+    binary = tmp_path / "oal"
+    binary.write_text(f"#!{sys.executable}\n{_FAKE_OAL}")
+    binary.chmod(0o755)
+    frozen = tmp_path / "rstar.json"
+    frozen.write_text('{"rstar": "edf_pull"}')
+    (out / "analysis").mkdir(parents=True, exist_ok=True)
+    (out / "analysis" / "summary.json").write_text(
+        json.dumps({"traces": {"success": {"family": "f", "regime": "r", "seed": 1}}})
+    )
+    return subprocess.run(
+        [sys.executable, "-", str(out), str(binary), "fams", str(frozen)],
+        check=False,
+        input=script.group(1),
+        text=True,
+        env={**os.environ, "KILL_AT": kill_at},
+    ).returncode
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
+def test_a_trace_cut_by_a_kill_is_written_again_not_kept(tmp_path):
+    whole = tmp_path / "whole"
+    assert _a_trace_step(tmp_path, whole) == 0
+    cut = tmp_path / "cut"
+    assert _a_trace_step(tmp_path, cut, kill_at="local_only") != 0
+    assert (cut / "traces" / "success" / "local_only").is_dir()
+    assert not (cut / "traces" / "success" / "local_only.summary.json").exists()
+    assert _a_trace_step(tmp_path, cut) == 0
+    assert _tree(cut) == _tree(whole)
