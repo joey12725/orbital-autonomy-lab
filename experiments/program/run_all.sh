@@ -180,7 +180,8 @@ if [[ $PLANNED != "$WORKERS" ]]; then
     WORKERS=$PLANNED
 fi
 if [[ $PREPARE == 1 ]]; then
-    echo "== prepared: $FREEZE_RECORD, $GATES_RECORD and the plan; no study started." >&2
+    echo "== prepared: $FREEZE_RECORD, $([[ $GATES == 1 ]] && echo "$GATES_RECORD, ")and the" \
+        "plan; no study started." >&2
     echo "   next: python -m oal.program.checklist --runs $RUNS (from python/), then this" \
         "command without --prepare" >&2
     exit 0
