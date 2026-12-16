@@ -881,6 +881,8 @@ class AStudy(_Base):
             return None
         return {
             "seconds_per_unit": float(c["worker_seconds_per_scored_row"]),
+            # Wall time times the sweep's workers, not process CPU time.
+            "clock": "worker",
             "unit": "scored row",
             "threads": int(c.get("workers") or 0),
             "label": c.get("label", "measured"),
@@ -2332,8 +2334,7 @@ def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
                 _table(("hindsight ceiling", "weighted mean split share"), hrow, {1}),
                 f"Hindsight ceilings over {head.get('parents', '?')} parents: each row picks the "
                 "best focal action per parent after seeing that parent's realised outcomes, with "
-                "less information row by row (c_judgment.headroom). No policy working from the "
-                "local record could reach these values. " + c_headroom_reading(a),
+                "less information row by row (c_judgment.headroom). " + c_headroom_reading(a),
                 ev,
                 st,
             )
@@ -2345,37 +2346,20 @@ def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
 
 
 def c_headroom_reading(a: Mapping) -> str:
-    """What the hindsight ceilings imply, computed: the oracle's margin over R*age against the
-    five-point target, and the ceiling gaps beside the ablation contrasts they do not bound."""
+    """What the hindsight ceilings show, as entry 114 allows: the oracle's mean margin over
+    R*age on these parents, descriptive and in-sample, bounding no contrast. No claim about what
+    a policy could reach and none about a population beyond these parents."""
     head = a.get("headroom") or {}
-    pol = a.get("policies") or {}
-    age = (pol.get("rstar_age") or {}).get("weighted_mean")
-    out = []
-    if isinstance(head.get("oracle"), (int, float)) and isinstance(age, (int, float)):
-        gap = 100 * (head["oracle"] - age)
-        out.append(f"Oracle minus R*age is {gap:.2f} points")
-        if gap < 5:
-            out[-1] += (
-                ", so on these evaluation parents even the hindsight choice at the focal decision "
-                "falls short of five points: little realized opportunity, in-sample, and no "
-                "population bound"
-            )
-        out[-1] += "."
-    info = head.get("information_optimal")
-    con = _by_number(a.get("contrasts"))
-    void = c_void_reasons(a)
-    for k, key, what in (("2", "age_blind", "age-blind"), ("3", "message_blind", "message-blind")):
-        if isinstance(info, (int, float)) and isinstance(head.get(key), (int, float)):
-            g = 100 * (info - head[key])
-            c = (con.get(k) or {}).get("estimate")
-            line = f"The information-optimal ceiling exceeds the {what} ceiling by {g:.2f} points"
-            if isinstance(c, (int, float)) and c > g and not void.get(k):
-                line += (
-                    f", less than contrast {k} ({c:+.2f}): contrasts between trained models are "
-                    "not bounded by ceiling gaps"
-                )
-            out.append(line + ".")
-    return " ".join(out)
+    age = ((a.get("policies") or {}).get("rstar_age") or {}).get("weighted_mean")
+    if not isinstance(head.get("oracle"), (int, float)) or not isinstance(age, (int, float)):
+        return ""
+    gap = 100 * (head["oracle"] - age)
+    n = head.get("parents")
+    where = f"In these {n:,} parents" if isinstance(n, int) else "In these parents"
+    return (
+        f"{where} the best hindsight choice averages {gap:.2f} points above R*age. This is "
+        "descriptive and in-sample, and bounds no contrast (entry 114)."
+    )
 
 
 def c_diagnostic_table(a: Mapping) -> tuple[str, str] | None:
@@ -2588,11 +2572,32 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
         "Experiment C contrasts: two-sided 99% paired bootstrap intervals over parents, in "
         "points. The weighted column is the registered one; the equal-value column re-scores "
         "the same runs with equal job values and the uniform column weights the eight cells "
-        f"equally (amendment 6, ruling D).{sent} Contrast 1: {c_c1_reading(a, why)}. "
-        f"{WITHDRAWN_C}",
+        f"equally (amendment 6, ruling D).{sent} Contrast 1: {c_c1_reading(a, why)}.",
         ev,
         st,
     )
+
+
+def c_decision_line(a: Mapping) -> str:
+    """C's decision in one line: contrast 1 (full ranker minus R*age, weighted) with its 99%
+    interval and n, and where its upper end lies against +5; a void or unavailable contrast
+    with its reasons. The withdrawal of the affirmative claims is stated once, in the section,
+    not here."""
+    c1 = _by_number(a.get("contrasts")).get("1")
+    if not c1 or not isinstance(c1.get("estimate"), (int, float)):
+        return "Full ranker minus R*age was not computed."
+    why = c_void_reasons(a).get("1")
+    if why:
+        return f"Full ranker minus R*age is void ({'; '.join(why)}) and is not read (ruling D)."
+    n = c1.get("n")
+    hi = c1.get("upper")
+    side = (
+        "the upper end is below +5"
+        if isinstance(hi, (int, float)) and hi < 5
+        else "the upper end is not below +5"
+    )
+    size = f", n = {n:,}" if isinstance(n, int) else ""
+    return f"Full ranker minus R*age {_ci3(c1)} points, 99%{size}; {side}."
 
 
 def c_baseline_note(a: Mapping) -> str:
@@ -2748,7 +2753,7 @@ class CStudy(_Base):
             return not_available("c", st)
         a = self._analysis(run_dir) or {}
         d, r = DECISIONS["c"][0]
-        return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state, WITHDRAWN_C)]
+        return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state, c_decision_line(a))]
 
     def headline(self, run_dir: Path) -> str:
         a = self._analysis(run_dir) or {}
@@ -2842,16 +2847,46 @@ def d_init_note(rows: Sequence[Mapping]) -> str:
             "matched seeds start from the same weights: their initial rows are identical for "
             f"trainer seed{'s' if len(same) > 1 else ''} {', '.join(str(x) for x in same)}."
         )
-    dead = sorted(
-        {str(s) for (_, s), r in init.items() if s is not None and r.get("mean_split_share") == 0}
-    )
-    if dead:
-        out += (
-            f" The initial policy of trainer seed{'s' if len(dead) > 1 else ''} "
-            f"{', '.join(dead)} delivers nothing (mean split share 0), so final minus initial "
-            "there measures the distance from a non-working start, not learning."
-        )
+    out += d_dead_start_note(init)
     return out
+
+
+def _and(xs: Sequence[str]) -> str:
+    xs = list(xs)
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " and " + xs[-1]
+
+
+def d_dead_start_note(init: Mapping[tuple, Mapping]) -> str:
+    """Initial policies that deliver nothing, per method and trainer seed: methods that start
+    from different networks can differ at the same seed, so each sentence names its methods."""
+    from . import d_rl
+
+    order = list(d_rl.METHOD_NAMES)
+    dead: dict[object, list[str]] = {}
+    for (algo, seed), r in init.items():
+        if seed is not None and r.get("mean_split_share") == 0:
+            dead.setdefault(seed, []).append(str(algo))
+    if not dead:
+        return ""
+    groups: dict[tuple[str, ...], list[str]] = {}
+    for seed, algos in sorted(dead.items(), key=lambda kv: str(kv[0])):
+        key = tuple(sorted(algos, key=lambda a: order.index(a) if a in order else 99))
+        groups.setdefault(key, []).append(str(seed))
+    parts = []
+    for algos, seeds in groups.items():
+        names = _and([d_rl.METHOD_NAMES.get(a, a) for a in algos])
+        plural = len(seeds) > 1
+        parts.append(
+            f"For {names}, the initial polic{'ies' if plural else 'y'} of trainer "
+            f"seed{'s' if plural else ''} {_and(seeds)} deliver{'' if plural else 's'} nothing "
+            "(mean split share 0)."
+        )
+    return (
+        " "
+        + " ".join(parts)
+        + " For those runs final minus initial measures the distance from a non-working start, "
+        "not learning."
+    )
 
 
 def d_runs_table(rep: Mapping) -> str:

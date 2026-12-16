@@ -307,9 +307,56 @@ def test_c2_shows_the_sensitivities_beside_the_weighted_contrasts_and_says_if_th
     assert "equal job values (sensitivity)" in f.html and "uniform cell weights" in f.html
     assert "+0.10 [-0.10, +0.20]" in f.html and "+1.50 [+1.20, +1.80]" in f.html
     assert "agree on their side of zero for 1 of 2 valid contrasts" in f.caption
-    assert "they differ for contrast 1" in f.caption and rp.WITHDRAWN_C in f.caption
+    assert "they differ for contrast 1" in f.caption
+    # The withdrawal is stated once, in the section, never again in a caption.
+    assert rp.WITHDRAWN_C not in f.caption and "Withdrawn" not in f.caption
     assert "are published" not in rp.DECISIONS["c"][0][1]
     assert "64 of 64" in f.html and "void" not in f.caption
+
+
+def _c_registered(d: Path) -> None:
+    """Move a _c_run fixture's row onto the first registered held-out judgment parent."""
+    from oal.program import seeds
+
+    ns = next(e for e in seeds.load()["namespace"] if e["name"] == "judgment_eval")
+    (d / "eval_rows.jsonl").write_text(json.dumps({"parent": int(ns["start"])}) + "\n")
+    a = json.loads((d / "analysis.json").read_text())
+    a["eval_rows_sha256"] = rp.sha256_file(d / "eval_rows.jsonl")
+    (d / "analysis.json").write_text(json.dumps(a))
+
+
+def test_c_decision_line_gives_estimate_interval_n_and_the_withdrawal_once(tmp_path):
+    """The result of C's decision reads as the estimate with its 99% interval and n and where the
+    upper end lies against +5; the withdrawal of the affirmative claims appears once."""
+    a = _c_analysis()
+    a["contrasts"]["c1_full_minus_rule_weighted"] = {
+        "estimate": 1.5, "lower": 1.2, "upper": 1.8, "n": 64
+    }
+    assert rp.c_decision_line(a) == (
+        "Full ranker minus R*age +1.50 [+1.20, +1.80] points, 99%, n = 64; the upper end is "
+        "below +5."
+    )
+    a["contrasts"]["c1_full_minus_rule_weighted"]["upper"] = 5.2
+    assert rp.c_decision_line(a).endswith("the upper end is not below +5.")
+    a["contrasts"]["c1_full_minus_rule_weighted"]["n"] = 63
+    assert "is void (computed on 63 of 64 registered parents)" in rp.c_decision_line(a)
+    from test_program_report_reading import _c_run
+
+    runs = tmp_path / "program"
+    d = _bind(runs, "c")
+    c1 = {"estimate": 1.0, "lower": 0.5, "upper": 1.5, "n": 1024}
+    _c_run(d, verdict="five-point gain excluded", contrasts={"c1_full_minus_rule_weighted": c1})
+    _c_registered(d)
+    html, c = _section(runs, "c")
+    assert c.status.state == "complete", c.status
+    (claim,) = c.claims
+    assert claim.detail == (
+        "Full ranker minus R*age +1.00 [+0.50, +1.50] points, 99%, n = 1,024; the upper end is "
+        "below +5."
+    )
+    sec = _text(html.split("<section id='exp-c'")[1].split("</section>")[0])
+    assert sec.count(rp.WITHDRAWN_C) == 1
+    assert "Result: five-point gain excluded — Full ranker minus R*age +1.00" in sec
 
 
 def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
@@ -347,15 +394,24 @@ def test_c2_a_void_contrast_is_published_with_its_reasons_and_never_read():
 
 
 def test_c_ceilings_are_hindsight_and_the_reading_is_computed():
+    """Entry 114: the headroom table is descriptive and in-sample and bounds no contrast. The
+    caption states the oracle's margin over R*age on these parents and nothing more: no bound on
+    what a choice or a policy could show, no population claim."""
     a = _c_analysis()
+    a["headroom"]["parents"] = 64
     text = rp.c_headroom_reading(a)
-    assert "Oracle minus R*age is 3.00 points, so on these evaluation parents even the" in text
-    assert "in-sample, and no population bound" in text
-    assert "exceeds the age-blind ceiling by 0.01 points, less than contrast 2 (+1.00)" in text
-    # ruling 3: no age mechanism and no claim about the population beyond these parents
-    assert "worth" not in text and "reflects the population" not in text
-    a["headroom"]["oracle"] = 0.90
-    assert "hindsight choice at the focal decision" not in rp.c_headroom_reading(a)
+    assert text == (
+        "In these 64 parents the best hindsight choice averages 3.00 points above R*age. This is "
+        "descriptive and in-sample, and bounds no contrast (entry 114)."
+    )
+    for withdrawn in ("falls short", "could reach", "could have", "population", "less than contrast"):
+        assert withdrawn not in text, withdrawn
+    frags = rp.c_diagnostics(a, "simulated", "complete")
+    (c5,) = [f for f in frags if "Hindsight ceilings" in f.caption]
+    assert "No policy working from the local record" not in c5.caption
+    assert c5.caption.endswith("bounds no contrast (entry 114).")
+    a["headroom"].pop("oracle")
+    assert rp.c_headroom_reading(a) == ""
 
 
 def test_c_baseline_note_names_a_simple_rule_as_high_as_the_ranker_and_r_star_age():
@@ -486,6 +542,20 @@ def test_f_cost_is_printed_as_worker_time_per_planned_decision_with_what_it_cove
     assert "450.00 ms worker time per planned corpus decision" in eng
     assert "CPU per planned corpus decision" not in eng
     assert "plus 30.0 s fixed serial wall per run" in eng
+
+
+def test_a_cost_is_printed_as_worker_time_per_scored_row_never_cpu(tmp_path):
+    """A's cost per scored row is wall time times the sweep's workers (a_rules), not process CPU
+    time: both the held-out and the development row name worker time."""
+    for split in ("eval", "dev"):
+        d = tmp_path / "a" / split / "analysis"
+        d.mkdir(parents=True)
+        cost = {"worker_seconds_per_scored_row": 0.004, "workers": 6, "label": "measured"}
+        (d / "summary.json").write_text(json.dumps({"cost": cost}))
+    assert rp.AStudy("").cost(tmp_path / "a" / "eval")["clock"] == "worker"
+    eng = _text(rp._engineering([], {}, tmp_path))
+    assert eng.count("4.00 ms worker time per scored row") == 2
+    assert "CPU per scored row" not in eng
 
 
 def test_run_all_rows_show_tree_memory_and_sampled_threads_against_the_ceiling(tmp_path):
@@ -721,7 +791,17 @@ def test_d_notes_matched_initial_weights_and_a_start_that_delivers_nothing():
     ]
     note = rp.d_init_note(rows)
     assert "identical for trainer seed 1." in note and "same weights" in note
-    assert "trainer seed 2 delivers nothing" in note and "not learning" in note
+    assert "For Independent Double DQN, the initial policy of trainer seed 2 delivers nothing" in note
+    assert "not learning" in note
+    # Per method and seed: a method whose start at that seed works is never named as dead.
+    rows += [
+        {**base, "algo": "ippo", "trainer_seed": 3, "mean_split_share": 0.0},
+        {**base, "algo": "ddqn", "trainer_seed": 3, "mean_split_share": 0.0},
+        {**base, "algo": "rippo", "trainer_seed": 3, "mean_split_share": 0.389},
+    ]
+    note = rp.d_init_note(rows)
+    assert "For Independent Double DQN and IPPO, the initial policy of trainer seed 3" in note
+    assert "Recurrent IPPO" not in note and "The initial policy of trainer seed" not in note
     assert rp._of(5, 8731) == "5 of 8,731" and rp._of(None, 3) == ""
 
 
