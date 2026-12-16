@@ -74,8 +74,11 @@ def _contenders() -> dict:
 
     names = f_seal.planned_contenders(f_corpus.load_config())
     locked = {k: {"fixture": FIXTURE} for k in f_seal.LOCKED_FIELDS}
-    out = {names[0]: {"status": "locked", "seeds": [1, 2, 3], **locked}}
-    for n in names[1:]:
+    # C's entry is never written by hand (it is recomputed from C's learner lock, which this
+    # fixture has none of): C is withdrawn here and a language-model contender locked.
+    other = [n for n in names if n != f_seal.C_CONTENDER]
+    out = {other[0]: {"status": "locked", "seeds": [1, 2, 3], **locked}}
+    for n in [f_seal.C_CONTENDER, *other[1:]]:
         out[n] = {"status": "withdrawn", "irrevocable": True, "reason": FIXTURE}
     return out
 
