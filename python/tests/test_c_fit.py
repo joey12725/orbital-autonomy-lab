@@ -361,6 +361,59 @@ def test_cs_contender_entry_opens_f_only_with_every_other_contender_settled(tmp_
         c_lock.contender(broken)
 
 
+def test_the_model_lock_recomputes_cs_entry_from_cs_own_learner_lock(tmp_path):
+    """F's model lock takes C's entry from C's own learner lock (`f_seal lock --c-run`): a
+    locked c_ranker without C's run, an entry that differs from the lock's, or a learner lock
+    fitted on another freeze is refused; and unsealing re-derives the entry, so a learner lock
+    changed after the model lock opens nothing."""
+    from oal.program import f_seal
+    from tests.test_f_seal import CFG, WITHDRAWN, _run
+
+    d = _run(tmp_path / "f")
+    freeze = json.loads((d / "freeze.json").read_text())
+    source = {
+        "source": "f_frozen_corpus",
+        "freeze_sha256": f_seal.file_sha256(d / "freeze.json"),
+        "sealed_commitment": freeze["sealed"]["commitment"],
+    }
+    crun = tmp_path / "c"
+    crun.mkdir()
+    lock = _lock(crun, source=source)
+    c_lock.write(crun, lock)
+    entry = c_lock.contender(lock)
+    qwen = {n: WITHDRAWN for n in f_seal.planned_contenders(CFG) if n != "c_ranker"}
+    out = tmp_path / "trial.json"
+    with pytest.raises(f_seal.SealError, match="names no learner lock"):
+        f_seal.write_lock(d, qwen | {"c_ranker": entry}, out, cfg=CFG)
+    junk = {"status": "locked", "seeds": [1]} | {k: "junk" for k in f_seal.LOCKED_FIELDS}
+    with pytest.raises(f_seal.SealError, match="differs from C's own learner lock"):
+        f_seal.write_lock(d, qwen | {"c_ranker": junk}, out, cfg=CFG, c_run=crun)
+    elsewhere = tmp_path / "c-elsewhere"
+    elsewhere.mkdir()
+    c_lock.write(elsewhere, _lock(elsewhere, source=source | {"freeze_sha256": "a" * 64}))
+    with pytest.raises(f_seal.SealError, match="not fitted on this freeze"):
+        f_seal.write_lock(d, qwen, out, cfg=CFG, c_run=elsewhere)
+    assert not out.exists()
+    # Omitted from the contenders file, the entry is C's own; the lock opens the corpus.
+    path = f_seal.write_lock(d, qwen, cfg=CFG, c_run=crun)
+    written = json.loads(path.read_text())
+    assert written["contenders"]["c_ranker"] == entry
+    assert written["c_ranker_source"]["learner_lock_sha256"] == lock["lock_sha256"]
+    f_seal.unseal(d, CFG, command="baselines")
+    # A learner lock rewritten after the model lock is refused at the next unsealing.
+    text = (crun / c_lock.LOCK_FILE).read_text()
+    (crun / c_lock.LOCK_FILE).write_text(json.dumps(json.loads(text)) + "\n")
+    with pytest.raises(f_seal.SealError, match="changed after the model lock"):
+        f_seal.unseal(d, CFG, command="baselines")
+    # A hand-written lock that names no C run cannot open the corpus either.
+    (crun / c_lock.LOCK_FILE).write_text(text)
+    bare = dict(written)
+    del bare["c_ranker_source"]
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(bare))
+    with pytest.raises(f_seal.SealError, match="names no learner lock"):
+        f_seal.unseal(d, CFG, command="baselines")
+
+
 # ----- the learner pass of check 8 ----------------------------------------------------------
 
 
@@ -463,10 +516,10 @@ def test_the_run_locks_before_evaluating_resumes_from_the_lock_and_refuses_a_cha
     real_rows = c.run_rows
     order = []
 
-    def rows_spy(binary, items, salts, threads, out, rules=None, rstar=None, bound=None):
+    def rows_spy(binary, items, salts, threads, out, rules=None, rstar=None, bound=None, **kw):
         lock = c_lock.read(Path(out).parent)
         order.append((Path(out).name, lock is not None and not c_lock.problems(lock), bound))
-        return real_rows(binary, items, salts, threads, out, rules, rstar, bound)
+        return real_rows(binary, items, salts, threads, out, rules, rstar, bound, **kw)
 
     monkeypatch.setattr(c, "run_rows", rows_spy)
     a = c.run(_args(tmp_path))
@@ -547,8 +600,8 @@ def test_a_rejected_or_errored_evaluation_cell_is_published_not_fatal(tmp_path, 
     real_rows = c.run_rows
     hit = {}
 
-    def damaged(binary, items, salts, threads, out, rules=None, rstar=None, bound=None):
-        rows, st = real_rows(binary, items, salts, threads, out, rules, rstar, bound)
+    def damaged(binary, items, salts, threads, out, rules=None, rstar=None, bound=None, **kw):
+        rows, st = real_rows(binary, items, salts, threads, out, rules, rstar, bound, **kw)
         if Path(out).name == "eval_rows.jsonl":
             rows[0] = {"parent": rows[0]["parent"], "cell": rows[0]["cell"], "rejected": "test"}
             hit["k"] = min(rows[9]["outcomes"])
@@ -577,7 +630,7 @@ def test_a_rejected_development_pair_cell_blocks_with_exit_3(tmp_path, monkeypat
     if _binary() is None:
         pytest.skip("oal-judgment is not built")
 
-    def rows(binary, items, salts, threads, out, rules=None, rstar=None, bound=None):
+    def rows(binary, items, salts, threads, out, rules=None, rstar=None, bound=None, **kw):
         Path(out).write_text("{}\n")
         return [{"parent": 300000, "cell": c.CELLS[0], "rejected": "no release at T"}], {}
 
@@ -635,19 +688,43 @@ def test_evaluation_rows_without_a_lock_are_never_fitted_after(tmp_path, monkeyp
 # ----- ruling G: the cost projection --------------------------------------------------------
 
 
-def test_the_cost_projection_keeps_the_fixed_serial_part_apart_at_the_real_counts():
-    t = {
-        "evaluation": {"wall_s": 2.0, "threads": 4, "episode_runs": 400, "rows": 100},
-        "pair_rows": {"wall_s": 1.0, "threads": 4, "episode_runs": 200},
+def _measured(inv: str = "i1") -> dict:
+    """Stage timings as one invocation `inv` of C records them."""
+    return {
+        "invocation": inv,
+        "evaluation": {
+            "wall_s": 2.0,
+            "threads": 4,
+            "episode_runs": 400,
+            "rows": 100,
+            "invocation": inv,
+        },
+        "pair_rows": {"wall_s": 1.0, "threads": 4, "episode_runs": 200, "invocation": inv},
         "training": {
             "epochs": 2,
-            "models": [{"wall_s": 1.0, "decisions": 100, "epochs": 2} for _ in range(9)],
+            "models": [
+                {
+                    "wall_s": 1.0,
+                    "decisions": 100,
+                    "epochs": 2,
+                    "treatment": t,
+                    "seed": s,
+                    "invocation": inv,
+                }
+                for t in c.TREATMENTS
+                for s in (2101, 2102, 2103)
+            ],
         },
-        "thresholds": {"stage_wall_s": 3.0, "decisions": 30},
-        "check8_learner": {"stage_wall_s": 5.0},
+        "thresholds": {"stage_wall_s": 3.0, "decisions": 30, "invocation": inv},
+        "check8_learner": {"stage_wall_s": 5.0, "invocation": inv},
         "analysis_wall_s": 7.0,
     }
+
+
+def test_the_cost_projection_keeps_the_fixed_serial_part_apart_at_the_real_counts():
+    t = _measured()
     p = c.project_cost(t)
+    assert p["invocation"] == "i1"
     fit = 9 * (1.0 / (100 * 2)) * 3584 * 60
     assert p["fixed_serial"]["fit_s"] == pytest.approx(fit)
     assert p["fixed_serial"]["validation_s"] == pytest.approx(3.0 / 30 * 768)
@@ -675,6 +752,33 @@ def test_the_cost_projection_keeps_the_fixed_serial_part_apart_at_the_real_count
 
     cost = _A("").cost(Path("."))
     assert cost["fixed_serial_s"] == pytest.approx(serial)
+
+
+def test_the_cost_projection_uses_the_stages_of_one_invocation_or_says_it_could_not():
+    """After a resume, reused stages carry another invocation's time and host load: the
+    projection adds stages of one invocation only, and otherwise gives none, naming each
+    stage's origin (the report then has no measured C cost to show or plan with)."""
+    from oal.program.report import CStudy
+
+    assert c.project_cost(_measured())["cpu_s_per_episode"] > 0
+    mixed = _measured("i2")
+    mixed["training"]["models"][0]["invocation"] = "i1"  # one model reused from i1
+    lost = _measured()
+    lost["pair_rows"]["invocation"] = None  # rows read back from a run that recorded none
+    gone = _measured()
+    del gone["thresholds"]  # a lock resumed without its fit costs
+    for t in (mixed, lost, gone):
+        p = c.project_cost(t)
+        assert p["label"].startswith("no projection") and "cpu_s_per_episode" not in p, p
+        assert set(p["invocations"]) >= {"analysis", "evaluation", "pair_rows"}
+
+        class _A(CStudy):
+            @staticmethod
+            def _analysis(run_dir, p=p):
+                return {"projection": p}
+
+        assert _A("").cost(Path(".")) is None
+    assert c.project_cost(mixed)["invocations"]["model full s2101"] == "i1"
 
 
 # ----- ruling D: wording --------------------------------------------------------------------

@@ -9,6 +9,20 @@ Under ruling D the only verdicts a scored run can give are **"five-point gain ex
         [--threads 8] [--parents N] [--f-corpus DIR] [--demo-parents N] \
         [--train-seeds 2101,2102,2103] [--epochs 60] [--freeze RECORD]
     python -m oal.program.c_judgment contender DIR     # C's entry for F's model lock
+    python -m oal.program.c_judgment answers C_RUN F_RUN --out FILE [--lock L] [--config C]
+
+``answers`` runs after F's model lock (``f_seal lock --c-run C_RUN``) and through F's logged
+unsealing. Before unsealing it verifies C's learner lock, that F's lock holds the ``c_ranker``
+entry recomputed from that very file, the locked full-view checkpoints (file and weights
+hashes), threshold triple, preprocessing and native module, and F's stored rows and tensors
+against the freeze record; any difference is refused (exit 2) and nothing is logged. It then
+writes, owner-only and once, one JSONL answer ``{"example_id", "answer", "seed"}`` per sealed
+(offline test and holdout) example and declared seed: the full section-4 ranker's applied
+choice, fallback included, on the views, tensors and fallback rule
+:func:`oal.program.c_corpus.from_export` builds, the function C fits and selects its thresholds
+with, decided by :func:`ranker_act_blocks`, C's own decision. Rows that are not C's inputs block
+(exit 3). ``python -m oal.program.f_score score F_RUN FILE --model c_ranker --unseal`` scores
+the file.
 
 Stages (each timed; every number labelled ``simulated`` or ``measured``):
 
@@ -80,6 +94,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -325,6 +340,12 @@ def _finish_stage(path: Path, key: str, record: Mapping | None = None) -> None:
     _key_file(path).write_text(key + "\n" + json.dumps(dict(record or {}), sort_keys=True) + "\n")
 
 
+def new_invocation() -> str:
+    """A fresh id for one invocation of C (UTC start time and random bits), recorded beside
+    every stage it measures."""
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + secrets.token_hex(4)
+
+
 def run_rows(
     binary: Path,
     items: Sequence[tuple[int, str]],
@@ -334,13 +355,15 @@ def run_rows(
     rules: Sequence[str] | None = None,
     rstar: str | None = None,
     bound: Mapping[str, Any] | None = None,
+    invocation: str | None = None,
 ) -> tuple[list[dict], dict]:
     """Runs ``oal-judgment rows`` with the frozen ``R*`` (``--rstar``) and loads its output and
-    measured cost.
+    measured cost, recording the ``invocation`` that measured it.
 
     A rerun resumes: rows already written by this binary (its SHA-256) for the same family,
     R*, items, salts and rules (and ``bound``: evaluation rows are bound to the learner lock)
-    are read back instead of generated again (``stats["resumed"]``).
+    are read back instead of generated again (``stats["resumed"]``), with the cost and the
+    invocation id their own run recorded (``None`` where it recorded none).
     The rows do not depend on the thread count. Anything else runs the binary afresh."""
     rstar = rstar if rstar is not None else load_frozen_rstar()["rstar"]
     rules = list(rules or rule_specs())
@@ -364,7 +387,9 @@ def run_rows(
         stats = json.loads(stats_path.read_text())
         if stats.get("rstar") != rstar:
             raise RuntimeError(f"{out}: rows of R* {stats.get('rstar')!r}, not {rstar!r}")
-        stats["process_wall_s"] = 0.0
+        done = stage_record(out)
+        stats["process_wall_s"] = done.get("process_wall_s")
+        stats["invocation"] = done.get("invocation")
         stats["resumed"] = True
         return rows, stats
     _start_stage(out)
@@ -395,8 +420,9 @@ def run_rows(
     stats = json.loads(stats_path.read_text())
     if stats.get("rstar") != rstar:
         raise RuntimeError(f"{binary} ran R* {stats.get('rstar')!r}, not the frozen {rstar!r}")
-    _finish_stage(out, key)
+    _finish_stage(out, key, {"process_wall_s": wall, "invocation": invocation})
     stats["process_wall_s"] = wall
+    stats["invocation"] = invocation
     stats["resumed"] = False
     return rows, stats
 
@@ -411,6 +437,7 @@ def fit_rankers(
     save=None,
     load=None,
     dataset=None,
+    invocation: str | None = None,
 ) -> tuple[dict[str, dict[int, Any]], dict[str, Path], list[dict]]:
     """Trains one ranker per view and training seed on ``train`` (a
     :class:`oal.program.c_corpus.FitSplit`, or whatever ``dataset(train, treatment)`` reads) and
@@ -448,15 +475,19 @@ def fit_rankers(
                 ds = dataset(train, t)
             if resumed:
                 ens = load(path)
-                # The training time measured when the model was trained: the cost projection
-                # stays a measurement of training, not of loading.
-                wall = float(stage_record(path).get("wall_s", time.perf_counter() - m0))
+                # The training time measured when the model was trained, and the invocation that
+                # trained it: the cost projection stays a measurement of training, not of
+                # loading, and knows where it was measured.
+                done = stage_record(path)
+                wall = float(done.get("wall_s", time.perf_counter() - m0))
+                origin = done.get("invocation")
             else:
                 _start_stage(path)
                 ens, _hist = train_fn(ds, cfg, s)
                 wall = time.perf_counter() - m0
                 save(path, ens, cfg, {"treatment": t, "seed": s})
-                _finish_stage(path, key, {"wall_s": wall})
+                _finish_stage(path, key, {"wall_s": wall, "invocation": invocation})
+                origin = invocation
             per_model.append(
                 {
                     "treatment": t,
@@ -466,6 +497,7 @@ def fit_rankers(
                     "epochs": cfg.epochs,
                     "members": cfg.members,
                     "resumed": resumed,
+                    "invocation": origin,
                 }
             )
             files[f"ranker_{t}_s{s}"] = path
@@ -2097,6 +2129,7 @@ def _private_splits(args, binary, threads, out, rstar, rstar_age, timings) -> tu
         out / "demo_rows.jsonl",
         rule_specs(rstar_age),
         rstar=rstar,
+        invocation=timings.get("invocation"),
     )
     rejected = [r for r in rows if "rejected" in r]
     rows = [r for r in rows if "rejected" not in r]
@@ -2171,10 +2204,14 @@ def run(args) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     threads = int(args.threads)
     torch.set_num_threads(min(threads, 8))
+    # Every measured stage records the invocation that measured it; a stage reused on resume
+    # keeps its own (project_cost projects from one invocation's stages only).
+    invocation = new_invocation()
     timings: dict[str, Any] = {
         "threads": threads,
         "host": platform.node(),
         "cpu": platform.processor() or platform.machine(),
+        "invocation": invocation,
     }
     binary = Path(args.bin)
     if args.split == "eval" and not args.scored:
@@ -2227,6 +2264,7 @@ def run(args) -> dict:
         threads,
         out / "rstar_age_rows.jsonl",
         rstar=rstar,
+        invocation=invocation,
     )
     pair_sha = file_sha256(out / "rstar_age_rows.jsonl")
     pair_bad = eval_cell_problems(pair_rows)
@@ -2269,7 +2307,10 @@ def run(args) -> dict:
         splits, corpus, lock_source, k_eff, demo_extra = _private_splits(
             args, binary, threads, out, rstar, rstar_age, timings
         )
-    timings["fitting_inputs"] = {"stage_wall_s": time.perf_counter() - t0}
+    timings["fitting_inputs"] = {
+        "stage_wall_s": time.perf_counter() - t0,
+        "invocation": invocation,
+    }
 
     seeds_ = [int(x) for x in str(args.train_seeds).split(",")]
     cfg = RankerConfig(epochs=int(args.epochs), threads=min(threads, 8))
@@ -2340,13 +2381,17 @@ def run(args) -> dict:
             {"source": c_lock.sha(lock_source), "training": training["train"]},
             cfg,
             seeds_,
+            invocation=invocation,
         )
+        origins = sorted({str(m.get("invocation")) for m in per_model})
         fit_cost = {
             "training": {
                 "stage_wall_s": time.perf_counter() - t0,
                 "models": per_model,
                 "epochs": cfg.epochs,
                 "decisions": len(splits["train"]),
+                "invocation": origins[0] if len(origins) == 1 else None,
+                "invocations": origins,
             }
         }
         t0 = time.perf_counter()
@@ -2362,6 +2407,7 @@ def run(args) -> dict:
         fit_cost["thresholds"] = {
             "stage_wall_s": time.perf_counter() - t0,
             "decisions": len(splits["dev"]),
+            "invocation": invocation,
         }
         if blocked:
             (out / "blocked.json").write_text(
@@ -2370,7 +2416,10 @@ def run(args) -> dict:
             raise Blocked("; ".join(f"{t}: {m}" for t, m in blocked.items()))
         t0 = time.perf_counter()
         check = c_lock.learner_check8(models, thresholds, pair_rows, rstar_age)
-        fit_cost["check8_learner"] = {"stage_wall_s": time.perf_counter() - t0}
+        fit_cost["check8_learner"] = {
+            "stage_wall_s": time.perf_counter() - t0,
+            "invocation": invocation,
+        }
         (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
         if check["status"] != "pass":
             raise Blocked(
@@ -2435,6 +2484,7 @@ def run(args) -> dict:
         rule_specs(rstar_age),
         rstar=rstar,
         bound={"learner_lock_sha256": lock_sha},
+        invocation=invocation,
     )
     # A rejected or errored parent-cell is recorded and voids the contrasts that read it; the
     # analysis is still published with every such cell and its reason (ruling D).
@@ -2605,7 +2655,22 @@ def project_cost(t: Mapping) -> dict:
       parent, at the measured CPU seconds per run.
 
     F's corpus is charged to F, never to C. :func:`projected_wall_s` gives any tier from it; the
-    run plan sizes C with the same function. Labelled a projection."""
+    run plan sizes C with the same function. Labelled a projection.
+
+    Every stage it adds must have been measured in one invocation (:func:`stage_invocations`):
+    after a resume that reused a stage measured in another invocation (other load, other
+    host), or a stage that records no invocation, there is no projection, only the stages'
+    origins and the reason."""
+    origins = stage_invocations(t)
+    ids = set(origins.values())
+    if len(ids) != 1 or None in ids:
+        return {
+            "label": "no projection: the measured stages do not come from one invocation",
+            "invocations": origins,
+            "reason": "a stage reused from another invocation, or measured without an "
+            "invocation id, carries that invocation's time and host load; C projects from "
+            "the stages of one invocation only",
+        }
     ev = t["evaluation"]
     pr = t.get("pair_rows") or {}
     cpu_per_episode = (
@@ -2633,6 +2698,7 @@ def project_cost(t: Mapping) -> dict:
     analysis_s = t.get("analysis_wall_s", 0.0)
     out = {
         "label": "projection from measured costs (development)",
+        "invocation": next(iter(ids)),
         "counts": {
             "training_decisions": REGISTERED_TRAINING_DECISIONS,
             "validation_decisions": REGISTERED_VALIDATION_DECISIONS,
@@ -2667,6 +2733,23 @@ def project_cost(t: Mapping) -> dict:
     return out
 
 
+def stage_invocations(t: Mapping) -> dict[str, str | None]:
+    """The invocation that measured each stage :func:`project_cost` adds: the evaluation and
+    development pair episode runs, every trained model, threshold selection, the learner check
+    and the analysis (the invocation that writes it). None where a stage records none or is
+    missing."""
+    out: dict[str, str | None] = {"analysis": t.get("invocation")}
+    for name in ("evaluation", "pair_rows", "thresholds", "check8_learner"):
+        st = t.get(name)
+        out[name] = st.get("invocation") if isinstance(st, Mapping) else None
+    models = (t.get("training") or {}).get("models") or []
+    if not models:
+        out["training"] = None
+    for m in models:
+        out[f"model {m.get('treatment')} s{m.get('seed')}"] = m.get("invocation")
+    return out
+
+
 def projected_wall_s(p: Mapping, parents: int, threads: int) -> float:
     """Projected wall seconds of a C run on ``parents`` held-out parents at ``threads`` threads
     from a :func:`project_cost` projection: every episode run in parallel (the fixed development
@@ -2678,6 +2761,239 @@ def projected_wall_s(p: Mapping, parents: int, threads: int) -> float:
     if serial is None:
         serial = p["training_s_full_serial"] + p.get("python_s_full", 0.0)
     return sim + serial
+
+
+# ----- C's answers for F's sealed examples --------------------------------------------------
+
+# The view F scores: the full section-4 ranker (amendments-experiment-f.md, "Use the full §4
+# ranker"), its locked models and threshold triple, with the full record's fallback.
+ANSWER_TREATMENT = "full"
+TRIPLE_KEYS = ("std_max", "margin_min", "trouble_max")
+
+
+def locked_answerer(
+    c_run: Path,
+    f_run: Path,
+    cfg: Mapping,
+    *,
+    lock_path: Path | None = None,
+    build: Mapping | None = None,
+) -> dict:
+    """Everything the answers need, verified before F is unsealed: C's intact learner lock in
+    ``c_run``; F's model lock whose ``c_ranker`` entry is the one recomputed from that learner
+    lock (``c_lock.contender``) and whose ``c_ranker_source`` names this very file; the native
+    module that made F's corpus (``build``: default this process's); the locked full-view
+    checkpoints (file and weights hashes), their seeds equal to the declared ones; the
+    locked threshold triple; the preprocessing the lock holds; and F's stored rows and tensors
+    with the hashes the freeze record holds. Raises :class:`Refused`."""
+    from oal.program import c_corpus, c_lock, f_export, f_seal
+    from oal.program import f_corpus as F
+
+    c_run, f_run = Path(c_run), Path(f_run)
+    try:
+        learner = c_lock.read(c_run)
+    except c_lock.LockRefused as e:
+        raise Refused(str(e)) from e
+    if learner is None:
+        raise Refused(f"{c_run}: no {c_lock.LOCK_FILE} (C's learner lock)")
+    bad = c_lock.problems(learner)
+    if bad:
+        raise Refused("C's learner lock: " + "; ".join(bad))
+    entry = c_lock.contender(learner)
+    lock_path = Path(lock_path) if lock_path else f_run / f_seal.LOCK_FILE
+    try:
+        model_lock = json.loads(lock_path.read_text())
+        freeze = json.loads((f_run / "freeze.json").read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise Refused(f"F's model lock or freeze record unreadable: {e}") from e
+    if not isinstance(model_lock, dict) or not isinstance(freeze, dict):
+        raise Refused("F's model lock and freeze record must be JSON objects")
+    held = (model_lock.get("contenders") or {}).get(f_seal.C_CONTENDER)
+    if not isinstance(held, dict) or held.get("status") != "locked":
+        raise Refused(f"F's model lock holds no locked {f_seal.C_CONTENDER}")
+    if c_lock.canonical(held) != c_lock.canonical(entry):
+        raise Refused(
+            f"F's model lock's {f_seal.C_CONTENDER} entry is not the one C's learner lock in "
+            f"{c_run} gives"
+        )
+    src = model_lock.get("c_ranker_source") or {}
+    if src.get("learner_lock_file_sha256") != c_lock.file_sha256(c_run / c_lock.LOCK_FILE):
+        raise Refused(f"{c_run / c_lock.LOCK_FILE} is not the learner lock F's model lock names")
+    source = learner.get("source") or {}
+    if source.get("freeze_sha256") != file_sha256(f_run / "freeze.json") or source.get(
+        "sealed_commitment"
+    ) != (freeze.get("sealed") or {}).get("commitment"):
+        raise Refused("C's learner lock was not fitted on this F corpus's freeze")
+    native = freeze.get("native") or {}
+    build = f_export.current_build() if build is None else build
+    if build is None or build.get("module_sha256") != native.get("module_sha256"):
+        raise Refused("the native module differs from the one that made F's corpus")
+    prep = learner.get("preprocessing") or {}
+    if c_lock.canonical(c_corpus.preprocessing_record(prep.get("feature_dim"))) != (
+        c_lock.canonical(prep)
+    ):
+        raise Refused(
+            "the projection, encoding or features this build gives are not the preprocessing "
+            "C's learner lock holds"
+        )
+    try:
+        models = c_lock.load_models(c_run, learner)
+    except (c_lock.LockRefused, OSError) as e:
+        raise Refused(f"C's locked checkpoints: {e}") from e
+    seeds = sorted((models.get(ANSWER_TREATMENT) or {}).keys())
+    if seeds != list(entry["seeds"]):
+        raise Refused(
+            f"the locked {ANSWER_TREATMENT} models have seeds {seeds}, not the declared seed "
+            f"set {entry['seeds']}"
+        )
+    th = learner["thresholds"].get(ANSWER_TREATMENT) or {}
+    if set(th) != set(TRIPLE_KEYS):
+        raise Refused(f"the learner lock holds no {ANSWER_TREATMENT} threshold triple")
+    rules = learner.get("rules") or {}
+    if not rules.get("rstar") or not rules.get("rstar_age"):
+        raise Refused("the learner lock names no fallback rules")
+    inputs = freeze.get("inputs") or {}
+    if file_sha256(f_run / "rows.jsonl") != inputs.get("rows_sha256"):
+        raise Refused("rows.jsonl is not the rows the freeze record holds")
+    with np.load(f_run / "tensors.npz") as z:
+        tensors = {k: z[k] for k in z.files}
+    if F.arrays_sha256(tensors) != inputs.get("tensors_sha256"):
+        raise Refused("tensors.npz is not the tensors the freeze record holds")
+    return {
+        "learner": learner,
+        "entry": entry,
+        "models": models[ANSWER_TREATMENT],
+        "triple": tuple(float(th[k]) for k in TRIPLE_KEYS),
+        "rules": {"rstar": rules["rstar"], "rstar_age": rules["rstar_age"]},
+        "seeds": seeds,
+        "tensors": tensors,
+        "lock_path": lock_path,
+        "cfg": cfg,
+    }
+
+
+def split_answers(
+    rows: Sequence[Mapping],
+    tensors: Mapping[str, np.ndarray],
+    split: str,
+    rules: Mapping[str, str],
+    models: Mapping[int, Any],
+    triple,
+) -> list[dict]:
+    """The locked full ranker's answer for every row of one split and every seed: the views,
+    tensors and fallback are built by :func:`oal.program.c_corpus.from_export`, the function C
+    fits and selects its thresholds with, and the choice is :func:`ranker_act_blocks`, C's own
+    decision. ``rows`` and ``tensors`` are row-aligned; the answer is the chosen candidate's
+    menu ID."""
+    from oal.program import c_corpus, f_export
+    from oal.qwen.dataset import example_id
+
+    ids = [example_id(r) for r in rows]
+    export = f_export.Export(split, list(rows), dict(tensors), None, {"example_ids": ids}, {})
+    try:
+        fs = c_corpus.from_export(export, rules)
+    except c_corpus.CorpusRefused as e:
+        raise Blocked(f"the {split} rows are not C's inputs: {e}") from e
+    out = []
+    at = np.arange(len(fs))
+    for seed, ens in sorted(models.items()):
+        act = ranker_act_blocks(
+            ens, fs.views[ANSWER_TREATMENT], fs.fallback[ANSWER_TREATMENT], triple
+        )
+        ch = act["choices"]
+        if len(fs) and not fs.forked[at, ch].all():
+            raise Blocked(f"{split} seed {seed}: a choice outside the forked menu")
+        for i, c in enumerate(ch):
+            cand = rows[i]["local"]["candidates"][int(c)]
+            out.append({"example_id": ids[i], "answer": int(cand["id"]), "seed": int(seed)})
+    return out
+
+
+def sealed_answers(a: Mapping, f_run: Path) -> list[dict]:
+    """The answers for every sealed (offline test and holdout) row of ``f_run``, read only after
+    the unsealing. One per example and declared seed, in row order then seed order."""
+    from oal.program import f_corpus as F
+    from oal.qwen.dataset import example_id
+
+    rows = F.read_jsonl(Path(f_run) / "rows.jsonl")
+    tens = a["tensors"]
+    if any(len(v) != len(rows) for v in tens.values()):
+        raise Blocked("rows.jsonl and tensors.npz are not row-aligned")
+    by_split: dict[str, list[int]] = defaultdict(list)
+    for i, r in enumerate(rows):
+        s = r["fork"]["audit"]["split"]
+        if s == "test" or s.startswith("holdout-"):
+            by_split[s].append(i)
+    if not by_split.get("test"):
+        raise Blocked("the corpus holds no offline test rows")
+    out = []
+    for split in sorted(by_split, key=lambda s: (s != "test", s)):
+        idx = np.asarray(by_split[split])
+        out += split_answers(
+            [rows[i] for i in idx],
+            {k: v[idx] for k, v in tens.items()},
+            split,
+            a["rules"],
+            a["models"],
+            a["triple"],
+        )
+    pos = {example_id(r): i for i, r in enumerate(rows)}
+    return sorted(out, key=lambda r: (pos[r["example_id"]], r["seed"]))
+
+
+def write_answers(path: Path, answers: Sequence[Mapping]) -> str:
+    """Write the answers file (owner-only) once; an existing file must be byte-identical.
+    Returns its SHA-256."""
+    from oal.program import f_seal
+
+    path = Path(path)
+    text = "".join(json.dumps(dict(r), sort_keys=True) + "\n" for r in answers)
+    if path.exists():
+        if path.read_text() != text:
+            raise Refused(f"{path} exists and differs: answers are written once")
+        return file_sha256(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".partial")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+    f_seal.restrict(path)
+    return file_sha256(path)
+
+
+def answers_command(
+    c_run: Path,
+    f_run: Path,
+    out: Path,
+    cfg: Mapping,
+    *,
+    lock_path: Path | None = None,
+    build: Mapping | None = None,
+) -> dict:
+    """Verify everything (:func:`locked_answerer`), unseal F through its logged unsealing, then
+    write the locked ranker's answers for F's sealed examples. Raises :class:`Refused` before
+    the unsealing, :class:`Blocked` after it."""
+    from oal.program import f_seal
+
+    out = Path(out)
+    if out.exists() and out.is_dir():
+        raise Refused(f"{out} is a directory")
+    a = locked_answerer(c_run, f_run, cfg, lock_path=lock_path, build=build)
+    try:
+        f_seal.unseal(
+            f_run,
+            dict(cfg),
+            command="answers",
+            lock_path=lock_path,
+            model=f_seal.C_CONTENDER,
+            detail={"learner_lock_sha256": a["learner"]["lock_sha256"]},
+        )
+    except f_seal.SealError as e:
+        raise Refused(str(e)) from e
+    answers = sealed_answers(a, f_run)
+    sha = write_answers(out, answers)
+    return {"answers": str(out), "sha256": sha, "model": f_seal.C_CONTENDER, "seeds": a["seeds"]}
 
 
 def _json_default(o):
@@ -2734,7 +3050,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     k = sub.add_parser("contender", help="C's entry for F's model lock, from a learner lock")
     k.add_argument("dir", help="a C run directory holding learner_lock.json")
+    w = sub.add_parser(
+        "answers",
+        help="after F's model lock, through its logged unsealing: the locked ranker's answers "
+        "for F's sealed test and holdout examples (scored by f_score score --model c_ranker)",
+    )
+    w.add_argument("c_run", help="C's run directory holding the learner lock F's lock names")
+    w.add_argument("f_run", help="F's frozen corpus directory holding model_lock.json")
+    w.add_argument("--out", required=True, help="the answers file (JSONL), written once")
+    w.add_argument("--lock", default=None, help="F's model lock (default F_RUN/model_lock.json)")
+    w.add_argument(
+        "--config",
+        default=None,
+        help="F's configuration; must be the one the corpus was frozen with (default "
+        "f_corpus.toml)",
+    )
     args = ap.parse_args(argv)
+    if args.cmd == "answers":
+        from oal.program import f_corpus as F
+
+        try:
+            fcfg = F.load_config(Path(args.config)) if args.config else F.load_config()
+        except (ValueError, KeyError, OSError) as e:
+            return _refuse(f"c_judgment refused: F's configuration: {e}", EXIT_REFUSED)
+        try:
+            doc = answers_command(
+                Path(args.c_run),
+                Path(args.f_run),
+                Path(args.out),
+                fcfg,
+                lock_path=Path(args.lock) if args.lock else None,
+            )
+        except Blocked as e:
+            return _refuse(f"c_judgment blocked: {e}", EXIT_BLOCKED)
+        except Refused as e:
+            return _refuse(f"c_judgment refused: {e}", EXIT_REFUSED)
+        print(json.dumps(doc, indent=1))
+        return 0
     if args.cmd == "contender":
         from oal.program import c_lock
 

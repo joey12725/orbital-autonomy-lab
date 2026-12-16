@@ -406,6 +406,7 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
     assert freeze["teacher"]["tie_break"] == ["rule", "input_bytes", "index"]
     integ = freeze["checks"]["integrity"]
     assert integ["regeneration"] and integ["selected_barrier_probe"] and integ["double_assembly"]
+    assert integ["tensors_match_rows"]
     leak = freeze["checks"]["leakage"]
     assert sorted(leak, key=int) == [str(i) for i in range(1, 11)]
     assert leak["8"]["status"] == "fail" and any(
@@ -435,14 +436,236 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
     assert set(rep["splits"]) == {"train", "dev"} and rep["label_statistics"] == "sealed"
     assert not (out / "audit" / "leakage.json").exists()
     assert f_audit.verify_freeze(out, cfg)
-    # The verifier refuses an older schema.
+    # The verifier refuses an older schema, and a record whose planned contenders are not the
+    # frozen configuration's.
     old = out / "freeze.json"
     keep = old.read_text()
     old.write_text(json.dumps(json.loads(keep) | {"schema": "oal.f.freeze/2"}))
     try:
         assert not f_audit.verify_freeze(out, cfg)
+        edited = json.loads(keep)
+        edited["model_lock"]["planned_contenders"] = ["c_ranker"]
+        old.write_text(json.dumps(edited))
+        assert not f_audit.verify_freeze(out, cfg)
     finally:
         old.write_text(keep)
+
+
+def _c_learner_lock(crun: Path, fdir: Path, cfg: dict) -> dict:
+    """A development learner lock fitted on the corpus's training rows exactly as C fits (its
+    views from c_corpus.from_export, two tiny full-view models) and its threshold chosen on the
+    development rows by C's own selection; bound to the corpus's freeze."""
+    import numpy as np
+
+    from oal.program import c_corpus, c_lock, f_export
+    from oal.program import c_judgment as c
+    from oal.qwen.dataset import example_id
+    from oal.ranker.model import RankerConfig, save_ranker, train_ranker
+
+    rows = F.read_jsonl(fdir / "rows.jsonl")
+    with np.load(fdir / "tensors.npz") as z:
+        tens = {k: z[k] for k in z.files}
+    rules = {"rstar": cfg["_rules"]["rstar"], "rstar_age": cfg["_rules"]["rstar_age"]}
+    fit = {}
+    for split in ("train", "dev"):
+        idx = [i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == split]
+        sub = [rows[i] for i in idx]
+        ex = f_export.Export(
+            split,
+            sub,
+            {k: v[idx] for k, v in tens.items()},
+            None,
+            {"example_ids": [example_id(r) for r in sub]},
+            {},
+        )
+        fit[split] = c_corpus.from_export(ex, rules)
+    rcfg = RankerConfig(epochs=3, threads=1)
+    models, files = {}, {}
+    for s in (2101, 2102):
+        ens = train_ranker(fit["train"].dataset("full"), rcfg, s)[0]
+        path = crun / "models" / f"ranker_full_s{s}.pt"
+        save_ranker(path, ens, rcfg, {"treatment": "full", "seed": s})
+        models[s] = ens
+        files[f"ranker_full_s{s}"] = {
+            "path": f"models/{path.name}",
+            "sha256": c_lock.file_sha256(path),
+            "weights_sha256": c_lock.weights_sha256(ens),
+            "treatment": "full",
+            "seed": s,
+        }
+    table = c.threshold_table(models, fit["dev"], "full")
+    triple = min(table, key=lambda t: (t["violations"], -t["mean_share"]))
+    freeze = json.loads((fdir / "freeze.json").read_text())
+    lock = c_lock.build(
+        profile="dev",
+        source={
+            "source": c_corpus.F_CORPUS_SOURCE,
+            "freeze_sha256": c_lock.file_sha256(fdir / "freeze.json"),
+            "sealed_commitment": freeze["sealed"]["commitment"],
+        },
+        training={"train": {"decisions": len(fit["train"])}},
+        rules=rules,
+        build={},
+        learner={"seeds": [2101, 2102]},
+        preprocessing=c_corpus.preprocessing_record(int(models[2101].features)),
+        models=files,
+        thresholds={"full": {k: triple[k] for k in c.TRIPLE_KEYS}},
+        tables={"full": table},
+        selection_rule=c.SELECTION_RULE,
+        check8={"status": "pass"},
+    )
+    c_lock.write(crun, lock)
+    return {"lock": lock, "fit": fit, "models": models, "rules": rules, "triple": triple}
+
+
+def test_cs_answers_for_the_sealed_examples_are_its_own_choices_and_f_scores_them(
+    corpus, tmp_path, capsys
+):
+    """`c_judgment answers` refuses before F's model lock and anything not locked, opens F only
+    through the logged unsealing, writes one answer per sealed example and declared seed, built
+    by the projection, tensors and fallback C fits with and decided by C's own decision, and
+    `f_score score` scores the file with no missing prediction."""
+    import shutil
+
+    import numpy as np
+
+    from oal.env import DecisionBatch
+    from oal.program import c_judgment as c
+    from oal.program import c_lock, f_audit, f_score, f_seal
+    from oal.qwen.dataset import example_id
+    from oal.ranker.model import RankerPolicy
+
+    cfg, src, _ = corpus
+    if not (src / "freeze.json").exists():
+        f_audit.audit_and_freeze(src, cfg, jobs=2, sample=0.2)
+    d = tmp_path / "f"
+    shutil.copytree(src, d)
+    crun = tmp_path / "c"
+    crun.mkdir()
+    fit = _c_learner_lock(crun, d, cfg)
+    out = tmp_path / "answers.jsonl"
+    argv = ["answers", str(crun), str(d), "--out", str(out)]
+    # Before F's model lock: refused, nothing unsealed.
+    assert c.main(argv) == c.EXIT_REFUSED
+    assert not out.exists() and not (d / f_seal.UNSEAL_LOG).exists()
+    qwen = {
+        n: {"status": "withdrawn", "irrevocable": True, "reason": "rehearsal"}
+        for n in f_seal.planned_contenders(cfg)
+        if n != "c_ranker"
+    }
+    f_seal.write_lock(d, qwen, cfg=cfg, c_run=crun)
+    # A checkpoint that is not the locked one, or another C run, is refused before unsealing.
+    model = crun / "models" / "ranker_full_s2102.pt"
+    keep = model.read_bytes()
+    model.write_bytes(keep + b"\0")
+    assert c.main(argv) == c.EXIT_REFUSED
+    model.write_bytes(keep)
+    other = tmp_path / "c-other"
+    shutil.copytree(crun, other)
+    lk = json.loads((other / c_lock.LOCK_FILE).read_text())
+    (other / c_lock.LOCK_FILE).write_text(json.dumps(lk) + "\n")
+    assert c.main(["answers", str(other), str(d), "--out", str(out)]) == c.EXIT_REFUSED
+    assert "is not the learner lock F's model lock names" in capsys.readouterr().err
+    assert not out.exists() and not (d / f_seal.UNSEAL_LOG).exists()
+
+    capsys.readouterr()
+    assert c.main(argv) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["sha256"] == f_seal.file_sha256(out) and printed["seeds"] == [2101, 2102]
+    assert (out.stat().st_mode & 0o777) == 0o600
+    log = F.read_jsonl(d / f_seal.UNSEAL_LOG)
+    assert [(e["command"], e["model"]) for e in log] == [("answers", "c_ranker")]
+    answers = f_score.read_answers(out)
+    rows = F.read_jsonl(d / "rows.jsonl")
+    sealed = [
+        i
+        for i, r in enumerate(rows)
+        if r["fork"]["audit"]["split"] == "test"
+        or r["fork"]["audit"]["split"].startswith("holdout-")
+    ]
+    assert sealed and set(answers) == {example_id(rows[i]) for i in sealed}
+    assert all(set(v) == {2101, 2102} for v in answers.values())
+    # C's own decision, independently: the locked policy on F's stored full-view tensors with
+    # the rule F stored as the fallback, gives the same answer for every example and seed.
+    with np.load(d / "tensors.npz") as z:
+        tens = {k: z[k][sealed] for k in z.files}
+    triple = fit["triple"]
+    for seed, ens in fit["models"].items():
+        keys = np.zeros((len(sealed), 3), np.uint64)
+        keys[:, 0] = np.arange(len(sealed))
+        fb = np.asarray([rows[i]["fork"]["rule_action"] for i in sealed])
+        pol = RankerPolicy(
+            ens,
+            std_max=triple["std_max"],
+            margin_min=triple["margin_min"],
+            trouble_max=triple["trouble_max"],
+            fallback=c._Precomputed(fb),
+        )
+        ch = pol.act(DecisionBatch(keys=keys, **{k: tens[k] for k in c.OBS}))
+        for j, i in enumerate(sealed):
+            want = rows[i]["local"]["candidates"][int(ch[j])]["id"]
+            assert answers[example_id(rows[i])][seed] == want
+    # The same where the ranker itself chooses (the loosest grid triple, never falling back on
+    # disagreement or margin): the answers path equals the policy on the stored tensors.
+    loose = (0.10, 0.0, 1.0)
+    split_rows = [rows[i] for i in sealed]
+    for split in sorted({r["fork"]["audit"]["split"] for r in split_rows}):
+        at = [j for j, r in enumerate(split_rows) if r["fork"]["audit"]["split"] == split]
+        got = c.split_answers(
+            [split_rows[j] for j in at],
+            {k: v[at] for k, v in tens.items()},
+            split,
+            fit["rules"],
+            fit["models"],
+            loose,
+        )
+        for seed, ens in fit["models"].items():
+            keys = np.zeros((len(at), 3), np.uint64)
+            keys[:, 0] = np.arange(len(at))
+            fb = np.asarray([split_rows[j]["fork"]["rule_action"] for j in at])
+            pol = RankerPolicy(ens, *loose, fallback=c._Precomputed(fb))
+            ch, info = pol.act_with_info(
+                DecisionBatch(keys=keys, **{k: tens[k][at] for k in c.OBS})
+            )
+            assert (~info["policy_fallback"]).any()
+            want = [split_rows[j]["local"]["candidates"][int(x)]["id"] for j, x in zip(at, ch)]
+            assert [a["answer"] for a in got if a["seed"] == seed] == want
+    # The same path on the development rows reproduces C's own threshold selection of the locked
+    # triple seed by seed (its mean share and fallback rate on those views).
+    dev = [i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == "dev"]
+    with np.load(d / "tensors.npz") as z:
+        dt = {k: z[k][dev] for k in z.files}
+    got = c.split_answers(
+        [rows[i] for i in dev],
+        dt,
+        "dev",
+        fit["rules"],
+        fit["models"],
+        tuple(triple[k] for k in c.TRIPLE_KEYS),
+    )
+
+    def four_fork_share(i, a):
+        cand = next(x for x in rows[i]["fork"]["candidates"] if x["id"] == a)
+        return np.float32(np.mean(cand["share"]))
+
+    for seed in (2101, 2102):
+        mine = [a["answer"] for a in got if a["seed"] == seed]
+        means = [four_fork_share(i, a) for i, a in zip(dev, mine, strict=True)]
+        share = float(np.mean(np.asarray(means, np.float32)))
+        assert share == triple["per_seed"][str(seed)]["mean_share"]
+    # F scores the file: every (test row, seed) answered, none missing or invalid.
+    scored = tmp_path / "score.json"
+    rc = f_score.main(
+        ["score", str(d), str(out), "--model", "c_ranker", "--unseal", "--out", str(scored)]
+    )
+    assert rc == 0
+    doc = json.loads(scored.read_text())
+    assert doc["declared_seeds"] == [2101, 2102]
+    assert not any("missing or invalid" in r for r in doc["reasons"])
+    # Written once: a second run gives the same bytes; a different file is never overwritten.
+    assert c.main(argv) == 0
+    out.write_text("{}\n")
+    assert c.main(argv) == c.EXIT_REFUSED
 
 
 def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(corpus):
@@ -792,6 +1015,154 @@ def test_the_reference_path_uses_no_generator_fast_path(corpus, monkeypatch):
         stored = [r for r in rows if r["parent"] == parent]
         ref = f_audit.reference_parent(_audit_task(cfg, out, rows, parent))
         assert f_audit.regen_mismatches(stored, ref["rows"]) == [], parent
+
+
+class _InProcess:
+    """The generator's worker pool run in this process, so a defect patched in here reaches
+    the generator (the regeneration's own pool still spawns fresh workers)."""
+
+    def __init__(self, max_workers=None, mp_context=None, initializer=None):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def submit(self, fn, *args):
+        from concurrent.futures import Future
+
+        fut = Future()
+        fut.set_result(fn(*args))
+        return fut
+
+
+def _rejecting_fork_outcomes(monkeypatch):
+    """A fork fast-path defect that only rejects: every continuation of a decision with exactly
+    three candidates reads back as violating, so those decisions become
+    `all_candidates_violate` and some parents give no row; every row that remains is
+    correct."""
+    import oal.env as E
+
+    def bad(self, keys):
+        rows = list(self._inner.fork_outcomes(keys))
+        per = Counter(map(tuple, keys))
+        return [
+            (ep, share, 1 if per[tuple(keys[ep])] == 3 * 4 else viol, dig, lbl)
+            for ep, share, viol, dig, lbl in rows
+        ]
+
+    monkeypatch.setattr(E.NativeEnv, "fork_outcomes", bad, raising=False)
+
+
+def test_the_regeneration_catches_a_defect_that_only_rejects(corpus, tmp_path, monkeypatch):
+    """A defect that only rejects decisions leaves every stored row correct, so comparing the
+    accepted rows alone passes it. The regeneration compares everything the generator decided
+    for its sample (every selected decision's entry, status and reason, and parents with no
+    row), drawn from every parent considered: it reports the rejections."""
+    from oal.program import f_audit
+
+    cfg, clean, _ = corpus
+    out = tmp_path / "run"
+    with monkeypatch.context() as m:
+        _rejecting_fork_outcomes(m)
+        m.setattr(F, "ProcessPoolExecutor", _InProcess)
+        F.run(cfg, "development", out, jobs=2, max_parents=12, log=lambda *a, **k: None)
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    status = Counter(e["status"] for e in ledger if e["kind"] == "decision")
+    assert status["all_candidates_violate"] > 0
+    rows = F.read_jsonl(out / "rows.jsonl")
+    clean_rows = {f_audit.F._canon(r) for r in F.read_jsonl(clean / "rows.jsonl")}
+    # Every stored row is still a correct row: the old comparison had nothing to report.
+    assert rows and all(F._canon(r) in clean_rows for r in rows)
+    with_rows = {r["parent"] for r in rows}
+    assert len(with_rows) < 12  # some parents gave no row at all
+    res = f_audit.regenerate(out, cfg, rows, 1.0, jobs=2)
+    assert not res["passed"]
+    rejected = {e["example_id"] for e in ledger if e["status"] == "all_candidates_violate"}
+    flagged = {k for k, what in res["mismatches"] if what == "status"}
+    assert flagged == rejected
+    assert set(res["parents"]) - with_rows  # parents with no row were drawn and compared
+    assert res["rows_compared"] == len(rows) and res["ledger_problems"] == []
+    # The clean generation passes the same comparison.
+    clean_res = f_audit.regenerate(clean, cfg, F.read_jsonl(clean / "rows.jsonl"), 1.0, jobs=2)
+    assert clean_res["passed"] and clean_res["mismatches"] == [], clean_res["mismatches"][:5]
+    assert clean_res["decisions_compared"] == sum(
+        1 for e in F.read_jsonl(clean / "ledger.jsonl") if e["kind"] == "decision"
+    )
+    assert clean_res["rule"] == f_audit.REGEN_RULE and clean_res["scheme"] == "oal.f.regen/2"
+
+
+def test_the_regeneration_sample_draws_from_every_parent_considered():
+    """The sample is fixed by the parent's hash over every parent considered, whatever the
+    generator decided: rejected parents and parents with no row are drawn as often as any, and
+    the prefix grows only until it holds its share of processed parents and a parent with a
+    row."""
+    from oal.program import f_audit
+
+    considered = [str(p) for p in range(1000, 1400)]
+    order = sorted(considered, key=lambda p: F.keyed_u64(f_audit.REGEN_SCHEME, p))
+    # Every parent processed and with rows: exactly the first round(1%) of the keyed order.
+    every = set(considered)
+    assert f_audit.regen_sample(considered, every, every, 0.01) == order[:4]
+    # No row in the first four: the prefix extends to the first parent with a row.
+    none_rows = set(considered) - set(order[:4])
+    assert f_audit.regen_sample(considered, every, none_rows, 0.01) == order[:5]
+    # Few processed parents: the prefix extends in keyed order until it holds its share.
+    processed = set(order[100:])
+    got = f_audit.regen_sample(considered, processed, processed, 0.01)
+    assert got == order[: 100 + 3]
+    assert len(set(got) - processed) == 100  # parents the generator never processed are drawn
+    # A different fraction or population keeps the hash order.
+    half = set(considered[::2])
+    assert (
+        f_audit.regen_sample(considered[::2], half, half, 0.02)
+        == [p for p in order if p in half][:4]
+    )
+
+
+def test_the_ledger_replay_checks_the_order_in_which_quotas_closed(corpus, monkeypatch):
+    """The bookkeeping the generator did without the engine is replayed over the whole
+    ledger: the parents considered and their assignment, which quota was full when, repeated
+    states, and the accepted decisions against rows.jsonl."""
+    import copy
+
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    info = json.loads((out / "run.json").read_text())
+    rows = F.read_jsonl(out / "rows.jsonl")
+    ledger = F.read_jsonl(out / "ledger.jsonl")
+    clean = f_audit.ledger_replay(out, cfg, info, ledger, rows)
+    assert clean["problems"] == [] and len(clean["considered"]) == 12
+
+    def problems(edit, rows=rows, info=info):
+        led = copy.deepcopy(ledger)
+        edit(led)
+        return f_audit.ledger_replay(out, cfg, info, led, rows)["problems"]
+
+    ok = [i for i, e in enumerate(ledger) if e["status"] == "ok"]
+    first_parent = next(i for i, e in enumerate(ledger) if e["kind"] == "parent")
+
+    def set_status(i, st):
+        return lambda led: led[i].update(status=st)
+
+    # An acceptable decision marked as a full quota or a repeated state, an accepted one
+    # dropped, a parent skipped, a parent's assignment changed, a parent dropped.
+    assert any("expected ok" in p for p in problems(set_status(ok[0], "quota_full")))
+    assert any("expected ok" in p for p in problems(set_status(ok[0], "duplicate_state")))
+    assert any("rows.jsonl" in p for p in problems(set_status(ok[0], "oversize")))
+    assert any("expected" in p for p in problems(set_status(first_parent, "quota_full_parent")))
+    assert any("assignment" in p for p in problems(lambda led: led[first_parent].update(
+        regime="c99_other")))  # fmt: skip
+    assert any("source parent" in p for p in problems(lambda led: led.pop(first_parent)))
+    # The quotas: with every cell already full, the first parent should not have been processed
+    # and nothing should have been considered after it.
+    real = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: dict.fromkeys(real(c, t), 0))
+    got = f_audit.ledger_replay(out, cfg, info, ledger, rows)["problems"]
+    assert any("after every open quota closed" in p for p in got)
 
 
 def test_rows_and_the_ledger_do_not_depend_on_the_checkout_path(corpus, tmp_path, monkeypatch):
@@ -1328,6 +1699,56 @@ def test_the_export_reader_opens_only_verified_fitting_splits(corpus, tmp_path, 
     refused(lambda d: None, "quotas")
 
 
+def test_the_audit_compares_the_stored_tensors_with_the_rows(corpus, tmp_path, monkeypatch):
+    """tensors.npz is checked against rows.jsonl from the stored arrays themselves: two rows'
+    tensors swapped (as a generator writing them out of step would leave them), or one row's
+    blocks cast, fail the builder's integrity and the verifier, with the generation rebound."""
+    import numpy as np
+
+    from oal.program import f_audit
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    with np.load(run / "tensors.npz") as z:
+        tens = {k: z[k] for k in z.files}
+    clean = f_audit.tensor_check(rows, tens)
+    assert clean["passed"] and clean["hash_equal"] == clean["encoding_equal"] == len(rows)
+    i, j = next(
+        (i, j)
+        for i in range(len(rows))
+        for j in range(i + 1, len(rows))
+        if rows[i]["stratum"] == rows[j]["stratum"]
+        and not np.array_equal(tens["peers"][i], tens["peers"][j])
+    )
+    swapped = {k: v.copy() for k, v in tens.items()}
+    for k in F.OBS:
+        swapped[k][[i, j]] = swapped[k][[j, i]]
+    bad = f_audit.tensor_check(rows, swapped)
+    assert not bad["passed"] and bad["problem_count"] == 4
+    cast = {k: v.copy() for k, v in tens.items()}
+    cast["candidates"][i] = cast["candidates"][i].astype(np.float16).astype(np.float32) + 1e-3
+    assert not f_audit.tensor_check(rows, cast)["passed"]
+    assert not f_audit.tensor_check(rows, {k: v[:-1] for k, v in tens.items()})["passed"]
+    assert not f_audit.tensor_check(rows, {k: v for k, v in tens.items() if k != "valid"})["passed"]
+
+    # The builder: the same corpus with its tensors swapped fails integrity, the clean one passes.
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: have.get(k, 0) for k in real_quotas(c, t)})
+    released = _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    assert released["checks"]["integrity"]["tensors_match_rows"]
+    assert f_audit.verify_freeze(run, cfg)
+    bad_run = _copy_run(corpus, tmp_path / "swapped")
+    np.savez_compressed(bad_run / "tensors.npz", **swapped)
+    released = _bound_finalize(bad_run, cfg, monkeypatch, tmp_path)
+    assert not released["checks"]["integrity"]["tensors_match_rows"]
+    assert "integrity check tensors_match_rows did not pass" in released["reasons"]
+    # The verifier recomputes it too: tensors swapped after a clean freeze are reported.
+    np.savez_compressed(run / "tensors.npz", **swapped)
+    assert not f_audit.verify_freeze(run, cfg)
+
+
 def test_the_assembly_refuses_a_split_that_is_not_fs_assignment(corpus, tmp_path, monkeypatch):
     """The unfinished point of the last review: nothing in F may follow an earlier partition.
     A row whose stored split disagrees with F's whole-parent assignment refuses the assembly,
@@ -1514,6 +1935,52 @@ def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):
     with pytest.raises(F.Refused, match="rows.jsonl is not the file"):
         f_audit.audit_and_freeze(d, F.load_config(), jobs=1)
     assert not (d / "freeze.json").exists()
+
+
+def test_the_dry_run_result_is_json_alone_and_read_back_as_its_rental_condition(tmp_path, capsys):
+    """run_f.sh keeps the dry run's JSON object alone in dryrun.json (its verdict line goes to
+    stderr) and reads it back: pass only when it passed, resumed in a fresh process and ran on
+    the frozen Qwen export; exit 3 otherwise."""
+    from oal.program import f_audit
+
+    d = tmp_path / "run"
+    d.mkdir()
+    frozen = "d" * 64
+    (d / "freeze.json").write_text(json.dumps({"exports": {"qwen": {"dataset_sha256": frozen}}}))
+    good = {
+        "passed": True,
+        "checks": {"resumed_in_fresh_process": True, "weighted_loss_matches": True},
+        "dataset": {"dataset_sha256": frozen},
+    }
+    out = tmp_path / "dryrun.out"
+
+    def record(doc, tail="PASS - pipeline correctness only\n"):
+        out.write_text(json.dumps(doc, indent=2) + "\n" + tail)
+        return F.main(["dryrun-record", str(d), str(out)])
+
+    assert record(good) == 0
+    assert json.loads((d / "dryrun.json").read_text()) == good  # JSON alone
+    assert f_audit.dryrun_condition(d)[0] == "pass"
+    assert '"dryrun": "pass"' in capsys.readouterr().err
+    failed = good | {"passed": False, "checks": good["checks"] | {"weighted_loss_matches": False}}
+    assert record(failed, "FAIL - pipeline correctness only\n") == 3
+    assert f_audit.dryrun_condition(d) == ("fail", "dryrun.json: weighted_loss_matches failed")
+    not_fresh = good | {"checks": {"resumed_in_fresh_process": False}}
+    assert record(not_fresh) == 3
+    other = good | {"dataset": {"dataset_sha256": "e" * 64}}
+    assert record(other) == 3 and f_audit.dryrun_condition(d)[0] == "unverified"
+    # Output that is not one object and its verdict is refused, and nothing is written.
+    (d / "dryrun.json").unlink()
+    assert record(good, "PASS - pipeline correctness only\nmore\n") == 2
+    out.write_text("Traceback (most recent call last):\n")
+    assert F.main(["dryrun-record", str(d), str(out)]) == 2
+    assert not (d / "dryrun.json").exists()
+    assert f_audit.dryrun_condition(d)[0] == "unverified"
+    # A file holding the verdict line after the object (the old runner's) is not JSON: fail.
+    (d / "dryrun.json").write_text(json.dumps(good) + "\nPASS - pipeline correctness only\n")
+    assert f_audit.dryrun_condition(d)[0] == "fail"
+    runner = (F.PROGRAM / "run_f.sh").read_text()
+    assert '>"$OUT/dryrun.json"' not in runner and "f_corpus dryrun-record" in runner
 
 
 def test_progress_is_elapsed_time_on_a_wall_clock_cadence(tmp_path):

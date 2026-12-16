@@ -3048,27 +3048,16 @@ def f_disclosure(run_dir: Path, freeze: Mapping) -> FDisclosure:
 
 def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
     """The exact-resume dry run (``dryrun.json``, written by run_f.sh after the freeze record)
-    as ``(result, why)``: ``pass`` only when it passed, resumed in a fresh process and ran on
-    the frozen Qwen export; None when there is no file. A file that also holds the runner's
-    trailing verdict line is read up to the end of its JSON object."""
-    p = run_dir / "dryrun.json"
-    if not p.exists():
+    as ``(result, why)``, read exactly as F reads its rental condition
+    (:func:`oal.program.f_audit.dryrun_condition`): ``pass`` only when the file is one JSON
+    object that passed, resumed in a fresh process and ran on the frozen Qwen export; a file
+    holding anything else (such as an old runner's trailing verdict line) fails. None when
+    there is no file."""
+    from oal.program import f_audit
+
+    if not (run_dir / f_audit.DRYRUN_FILE).exists():
         return None
-    try:
-        doc, _ = json.JSONDecoder().raw_decode(p.read_text(encoding="utf-8").lstrip())
-    except (OSError, ValueError):
-        return "fail", "dryrun.json holds no readable JSON object"
-    if not isinstance(doc, Mapping):
-        return "fail", "dryrun.json holds no JSON object"
-    frozen = ((freeze.get("exports") or {}).get("qwen") or {}).get("dataset_sha256")
-    used = (doc.get("dataset") or {}).get("dataset_sha256")
-    if not frozen or used != frozen:
-        return "unverified", "dryrun.json ran on other rows than the frozen Qwen export"
-    checks = doc.get("checks") or {}
-    bad = sorted(k for k, v in checks.items() if v is not True)
-    if doc.get("passed") is True and checks.get("resumed_in_fresh_process") is True and not bad:
-        return "pass", "dryrun.json: passed, resumed in a fresh process, on the frozen export"
-    return "fail", "dryrun.json: " + (", ".join(bad) + " failed" if bad else "not passed")
+    return f_audit.dryrun_condition(run_dir, dict(freeze))
 
 
 def _gate_need(g: Mapping) -> str:
@@ -4992,10 +4981,11 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         if origin:
             parts.append(
                 f"<h3>Experiment C ({'held-out' if split == 'eval' else 'development'} run): "
-                "where each stage was measured</h3><p class=notes>C's projected cost adds these "
-                "stage times. A stage reused from an earlier invocation carries that "
-                "invocation's time and host load, so after a resume the projection mixes "
-                "invocations.</p><div class=table-wrap>"
+                "where each stage was measured</h3><p class=notes>A stage reused from an "
+                "earlier invocation carries that invocation's time and host load. C projects "
+                "its cost only from stages measured in one invocation; after a resume that "
+                "reused another invocation's stage there is no projection.</p>"
+                "<div class=table-wrap>"
                 + _table(("stage", "wall time", "measured in"), origin, numeric={1})
                 + "</div>"
             )

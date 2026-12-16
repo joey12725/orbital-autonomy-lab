@@ -1668,6 +1668,13 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("verify", help="recompute the hashes of a freeze")
     v.add_argument("dir", type=Path)
     v.add_argument("--config", type=Path, default=CONFIG)
+    d = sub.add_parser(
+        "dryrun-record",
+        help="write RUN/dryrun.json from the exact-resume dry run's output and read it back",
+    )
+    d.add_argument("dir", type=Path)
+    d.add_argument("output", type=Path, help="the dry run's standard output")
+    d.add_argument("--config", type=Path, default=CONFIG)
     args = ap.parse_args(argv)
     try:
         # The configuration's own checks raise ValueError (tomllib's errors are ValueErrors).
@@ -1710,6 +1717,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "audit":
             ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
             return 0 if ok else EXIT_BLOCKED
+        if args.cmd == "dryrun-record":
+            f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))
+            result, why = f_audit.dryrun_condition(args.dir)
+            print(json.dumps({"dryrun": result, "why": why}), file=sys.stderr)
+            return 0 if result == "pass" else EXIT_BLOCKED
         ok = f_audit.verify_freeze(args.dir, cfg)
         return 0 if ok else EXIT_BLOCKED
     except (Refused, FileNotFoundError) as e:

@@ -14,7 +14,8 @@
 # barriers, two assembly passes, the train/dev exports, every value sealed under a nonce
 # commitment, the released freeze.json of schema oal.f.freeze/3); `f_corpus verify`; then the
 # weighted exact-resume dry run of the LoRA pipeline on the rental bundle (`oal.qwen.dryrun
-# --data RUN/exports/qwen`, train and dev rows only).
+# --data RUN/exports/qwen`, train and dev rows only), its JSON result alone in RUN/dryrun.json
+# and read back (`f_corpus dryrun-record`: exit 3 unless it passed on the frozen export).
 #
 # dev:  development profile, parents from the integration namespace (1000-1999); tier smoke
 #       (128/32/32/16) unless --tier pilot|quarter|half|full; --parents N caps the parents.
@@ -98,10 +99,17 @@ program_py -m oal.program.f_corpus audit "$OUT" --jobs "$PROGRAM_WORKERS" --samp
 program_py -m oal.program.f_corpus verify "$OUT"
 T2=$(date +%s)
 if [[ $DRYRUN == 1 ]]; then
-    rm -rf "$OUT/dryrun"
+    # dryrun.json holds the dry run's JSON object alone (`f_corpus dryrun-record`), read back
+    # as the rental condition: exit 3 unless it passed, resumed in a fresh process and ran on
+    # the frozen Qwen export. The verdict line goes to stderr.
+    rm -rf "$OUT/dryrun" "$OUT/dryrun.json" "$OUT/dryrun.out"
+    drc=0
     program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
-        --data "$OUT/exports/qwen" >"$OUT/dryrun.json"
-    tail -n 1 "$OUT/dryrun.json" >&2
+        --data "$OUT/exports/qwen" >"$OUT/dryrun.out" || drc=$?
+    if [[ $drc != 0 && $drc != 3 ]]; then exit "$drc"; fi
+    tail -n 1 "$OUT/dryrun.out" >&2
+    program_py -m oal.program.f_corpus dryrun-record "$OUT" "$OUT/dryrun.out"
+    rm -f "$OUT/dryrun.out"
 fi
 T3=$(date +%s)
 echo "{\"corpus_s\": $((T1 - T0)), \"audit_s\": $((T2 - T1)), \"dryrun_s\": $((T3 - T2))}" \

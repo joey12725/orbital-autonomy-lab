@@ -124,9 +124,14 @@ def test_f_reads_the_dry_run_and_keeps_the_scope_apart_from_the_decision(tmp_pat
         "checks": {"resumed_in_fresh_process": True, "losses_bit_identical": True},
     }
     doc["dataset"] = {"dataset_sha256": DATASET}
+    # dryrun.json holds the dry run's JSON object alone; the old runner's trailing verdict
+    # line makes it no JSON object, read as F reads its rental condition: a failure.
     (d / "dryrun.json").write_text(
         json.dumps(doc, indent=2) + "\nPASS - pipeline correctness only\n"
     )
+    row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
+    assert row[1] == "fail" and "not one JSON object" in row[3]
+    (d / "dryrun.json").write_text(json.dumps(doc, indent=2) + "\n")
     row = next(r for r in s._checks(d, s._freeze(d)) if r[0] == DRYRUN_TEXT)
     assert row[1] == "pass"
     doc["dataset"] = {"dataset_sha256": "b" * 64}

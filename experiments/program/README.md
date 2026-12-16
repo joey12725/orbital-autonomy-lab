@@ -470,15 +470,39 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
+- **The exact-resume dry run** (`oal.qwen.dryrun` on `RUN/exports/qwen`) runs after the freeze.
+  Its JSON result, alone, is `RUN/dryrun.json` (`f_corpus dryrun-record`, which refuses output
+  that is not one JSON object and its verdict line; the verdict goes to stderr). It is then read
+  back as the rental condition "weighted 20 versus fresh-process 10+10 exact resume on the
+  frozen rows" (`f_audit.dryrun_condition`): pass only when it passed with every check true,
+  resumed in a fresh process and ran on the frozen Qwen export (the freeze record's
+  `exports.qwen.dataset_sha256`); `run_f.sh` exits 3 otherwise. The freeze record, written
+  before the dry run, still lists the condition as unverified; `dryrun.json` settles it.
 - **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
   shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
   manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per
   (candidate, salt) continuation restored with `restore` and re-keyed with `reseed_future`,
-  Python stepping with `rule_choices`, and outcomes read from `outcomes()`. It compares records,
-  r, O, labels, weights, every continuation's outcomes and digest, the applied actions, the
-  physics digest and the barrier's snapshot, record and tensor hashes. A wrong multi-slot
-  continuation, batched restore, fork-outcome mapping or in-process episode changes the
-  generator's rows and is reported (`test_the_regeneration_catches_a_wrong_generator_fast_path`).
+  Python stepping with `rule_choices`, and outcomes read from `outcomes()`. The sample is drawn
+  from every parent the generation considered, whatever it decided for them, by the parent's
+  keyed hash (`oal.f.regen/2`, the rule stated in the sealed record as `regeneration.rule`):
+  the shortest prefix of the hash order holding 1% of the parents considered, 1% of the parents
+  processed and one parent with a row. First the whole ledger's bookkeeping is replayed
+  (`ledger_replay`): the parents considered, their assignment, the order in which the quotas
+  closed (which parents and decisions met a full quota or a repeated state) and the accepted
+  decisions against `rows.jsonl`. Then, for every sampled parent the generator processed or
+  rejected, every selected decision is recomputed with its status and reason (accepted, all
+  candidates violating, oversize, ...) and compared with the ledger's entry field by field
+  (records, r, O, labels, weights, every continuation's outcomes and digest, the applied
+  actions, the physics digest and the barrier's snapshot, record and tensor hashes), as are the
+  parent entry and the stored rows: a decision rejected, missing or extra, or a parent with no
+  row, is a mismatch. A wrong multi-slot continuation, batched restore, fork-outcome mapping or
+  in-process episode changes the generator's rows and is reported
+  (`test_the_regeneration_catches_a_wrong_generator_fast_path`), and so is a defect that only
+  rejects (`test_the_regeneration_catches_a_defect_that_only_rejects`). Every detail of the
+  regeneration, rejections included, is sealed; only its pass or fail is released.
+- **Tensors.** The builder and `f_corpus verify` recompute, for every row, the SHA-256 of its
+  stored tensor blocks in `tensors.npz` and the contract encoding of its stored record, and
+  compare both with the row (`f_audit.tensor_check`, integrity `tensors_match_rows`).
 - The teacher (`fork_v1_label`, revision `fork-v1/2`) forks each focal barrier into every valid
   action under salts 1-4 (salt 0 is the identity, kept for the identity check). It continues
   with R* and keeps, in order: no hard violation, best share, best receipt, least reserve
@@ -630,20 +654,69 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `f_corpus.assign` and `parents.json`, and the seed registry's other namespaces.
   `production=False` accepts a development rehearsal and nothing else changes.
 - **Model lock and unsealing** (`python/oal/program/f_seal.py`). `python -m oal.program.f_seal
-  lock RUN CONTENDERS.json` writes `RUN/model_lock.json` (`oal.f.model_lock/1`), once. It binds
-  the freeze record's SHA-256 and the commitment. Every contender the freeze record plans
-  (`model_lock.planned_contenders`, written from `[model_lock]` of `f_corpus.toml` at the
-  freeze: `c_ranker`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`) is either locked or
-  withdrawn:
-  - locked: checkpoints, preprocessing, thresholds, decoding and scoring choices, and a
-    declared seed set;
-  - withdrawn: irrevocably, with a reason.
+  lock RUN CONTENDERS.json --c-run C_RUN` writes `RUN/model_lock.json` (`oal.f.model_lock/1`),
+  once. It binds the freeze record's SHA-256 and the commitment. Every contender the freeze
+  record plans (`model_lock.planned_contenders`, written from `[model_lock]` of `f_corpus.toml`
+  at the freeze: `c_ranker`, `qwen3.5-0.8b`, `qwen3.5-2b`, `qwen3.5-4b`) is either locked or
+  withdrawn. The lock and every unsealing also refuse a record whose planned contenders are
+  not the frozen configuration's, so editing that field of `freeze.json` opens nothing, and
+  `f_corpus verify` reports such an edit.
 
-  C's lock alone opens nothing. Unsealing (`f_score` for both scoring and baseline display)
-  refuses an older schema, any configuration but the frozen one, an incomplete or foreign lock,
-  a lock that differs from the first unsealing's, and an unlocked model. It verifies the
-  commitment and appends to `sealed/unsealed.jsonl` (with the configuration's SHA-256) before
-  showing anything.
+  `CONTENDERS.json` is one JSON object, contender name to entry:
+
+  ```json
+  {
+    "qwen3.5-0.8b": {"status": "withdrawn", "irrevocable": true, "reason": "no GPU rental"},
+    "qwen3.5-2b": {"status": "withdrawn", "irrevocable": true, "reason": "no GPU rental"},
+    "qwen3.5-4b": {
+      "status": "locked",
+      "checkpoints": {"adapter": "<sha256>"},
+      "preprocessing": {"renderer": "<revision>"},
+      "thresholds": "<choices>",
+      "decoding": "<rule>",
+      "scoring": "<rule>",
+      "seeds": [1101, 1102, 1103]
+    }
+  }
+  ```
+
+  - locked: non-empty `checkpoints`, `preprocessing`, `thresholds`, `decoding` and `scoring`,
+    and `seeds`, a declared list of distinct prediction seeds;
+  - withdrawn: `"irrevocable": true` and a non-empty `"reason"` (a withdrawal without either
+    is refused, naming both keys).
+
+  `c_ranker` is never written by hand. `--c-run C_RUN` recomputes its entry from C's own
+  learner lock (`C_RUN/learner_lock.json`, as `python -m oal.program.c_judgment contender
+  C_RUN` prints it): the entry is taken from it when the file omits `c_ranker`, and any
+  difference is refused, as is a learner lock fitted on another freeze (its
+  `source.freeze_sha256` and commitment must be this record's). The lock records that learner
+  lock (`c_ranker_source`: its path, `lock_sha256` and file SHA-256), and every unsealing
+  recomputes the entry from it again: a learner lock changed or missing after the model lock
+  opens nothing. A withdrawn `c_ranker` needs no C run.
+
+  C's lock alone opens nothing. Unsealing (`f_score` for both scoring and baseline display, and
+  `c_judgment answers`) refuses an older schema, any configuration but the frozen one, an
+  incomplete or foreign lock, a lock that differs from the first unsealing's, and an unlocked
+  model. It verifies the commitment and appends to `sealed/unsealed.jsonl` (with the
+  configuration's SHA-256) before showing anything.
+- **C's answers** (`python -m oal.program.c_judgment answers C_RUN F_RUN --out FILE`). The
+  only producer of the `c_ranker` answers `f_score score --model c_ranker` scores. Before it
+  unseals anything it refuses (exit 2): a learner lock in `C_RUN` that is broken or is not the
+  file the model lock's `c_ranker_source` names; a `c_ranker` entry that differs from the one
+  recomputed from it; a learner lock fitted on another freeze; a checkpoint whose file or
+  weights hash differs from the locked one; full-view models whose seeds are not the declared
+  seed set; preprocessing (projection, encoding layout, feature code) or a native module other
+  than the locked ones; and `rows.jsonl` or `tensors.npz` other than the freeze record's. It
+  then unseals through `f_seal` (command `answers`, logged) and writes, once and owner-only,
+  one line `{"example_id", "answer", "seed"}` per offline test and holdout example and
+  declared seed. The answer is the full section-4 ranker's applied choice, fallback included,
+  under the locked full-view threshold triple. Its inputs come from `c_corpus.from_export`,
+  the function C fits and selects thresholds with: the projected record, the contract tensors
+  and the fallback (R*age on the judgment stratum, R* elsewhere, on the projected record). The
+  choice comes from `c_judgment.ranker_act_blocks`, C's own decision. Rows that are not C's
+  inputs block (exit 3). The test checks two things. The answers equal the locked policy
+  applied to F's stored tensors with F's stored rule as the fallback. On the development rows,
+  the same path reproduces C's selection-table share for the locked triple, seed by seed.
 - **Rental.** `jobs/lambda/freeze.py` reads `RUN/exports/qwen` and `RUN/freeze.json` (schema
   /3). It needs all ten checks, integrity, quotas and the commitment on top of the earlier
   conditions. It refuses any directory holding a test or holdout file, rehearsal or not, and so
@@ -943,16 +1016,19 @@ Each step says what it must show before the next one starts.
     study keeps its tier. No `--fresh`, no new commit, no moved or edited `eval` directory.
     Only a documented loss of resources independent of outcomes adds `--budget-minutes M
     --constraint TEXT`, recorded once.
-12. **Model lock.** After C's evaluation, `py oal.program.c_judgment contender
-    ../runs/program/c/eval` prints C's entry (`c_ranker`); with every other contender planned in
-    F's freeze record (`freeze.json` `model_lock.planned_contenders`, not the configuration)
-    locked or withdrawn in the same JSON file,
-    `py oal.program.f_seal lock ../runs/program/f/eval CONTENDERS.json` writes
-    `model_lock.json`, once.
+12. **Model lock.** After C's evaluation, write every contender planned in F's freeze record
+    (`freeze.json` `model_lock.planned_contenders`) other than `c_ranker`, locked or withdrawn,
+    into one JSON file (the format is under "Model lock and unsealing" above), then
+    `py oal.program.f_seal lock ../runs/program/f/eval CONTENDERS.json --c-run
+    ../runs/program/c/eval` writes `model_lock.json`, once, with C's entry recomputed from C's
+    learner lock (`py oal.program.c_judgment contender ../runs/program/c/eval` prints the same
+    entry).
 13. **Unsealing.** `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
     `py oal.program.f_score score ../runs/program/f/eval ANSWERS --model NAME --unseal` for
     each locked contender, with the frozen configuration only (another `--config` is refused,
-    exit 2). Each unsealing is logged in `sealed/unsealed.jsonl` with the configuration's hash
-    before anything is shown.
+    exit 2). C's answers file is written first by `py oal.program.c_judgment answers
+    ../runs/program/c/eval ../runs/program/f/eval --out ../runs/program/f/eval/answers/c_ranker.jsonl`
+    (itself an unsealing) and scored with `--model c_ranker`. Each unsealing is logged in
+    `sealed/unsealed.jsonl` with the configuration's hash before anything is shown.
 14. **The report.** `py oal.program.report --runs ../runs/program --out
     ../runs/program/report.html` rebuilds the report with everything since step 10.

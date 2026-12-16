@@ -219,3 +219,36 @@ def test_unsealing_refuses_any_configuration_but_the_frozen_one(tmp_path):
     with pytest.raises(f_seal.SealError, match="no configuration hash"):
         f_seal.unseal(d, CFG, command="baselines")
     assert not (d / f_seal.UNSEAL_LOG).exists()
+
+
+def test_an_edited_list_of_planned_contenders_opens_nothing(tmp_path):
+    """The planned contenders are released in freeze.json, an unrestricted file: a record
+    edited to plan one Qwen size alone, with a lock that settles only that size, is refused by
+    the lock and by unsealing, because the frozen configuration (whose hash the record holds and
+    unsealing verifies) plans the full list."""
+    d = _run(tmp_path)
+    freeze = json.loads((d / "freeze.json").read_text())
+    freeze["model_lock"]["planned_contenders"] = ["qwen3.5-2b"]
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    alone = {"qwen3.5-2b": _locked()}
+    sha = f_seal.file_sha256(d / "freeze.json")
+    assert f_seal.lock_problems(_lock(d, alone), freeze, sha) == []  # the record alone agrees
+    why = "planned contenders are not the frozen configuration's"
+    with pytest.raises(f_seal.SealError, match=why):
+        f_seal.write_lock(d, alone, cfg=CFG)
+    (d / f_seal.LOCK_FILE).write_text(json.dumps(_lock(d, alone)))
+    with pytest.raises(f_seal.SealError, match=why):
+        f_seal.unseal(d, CFG, command="baselines")
+    assert not (d / f_seal.UNSEAL_LOG).exists()
+    assert f_seal.contender_plan_problems(freeze, CFG)
+    freeze["model_lock"]["planned_contenders"] = list(PLANNED)
+    assert f_seal.contender_plan_problems(freeze, CFG) == []
+
+
+def test_a_refused_withdrawal_names_the_keys_it_needs(tmp_path):
+    d = _run(tmp_path)
+    freeze = json.loads((d / "freeze.json").read_text())
+    sha = f_seal.file_sha256(d / "freeze.json")
+    plain = {"status": "withdrawn", "reason": "no GPU rental"}
+    problems = f_seal.lock_problems(_lock(d, _all(c_ranker=plain)), freeze, sha, CFG)
+    assert any('"irrevocable": true' in p and '"reason"' in p for p in problems), problems

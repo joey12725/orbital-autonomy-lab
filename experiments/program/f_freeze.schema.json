@@ -298,6 +298,7 @@
             "selected_barrier_probe",
             "stochastic_probe",
             "double_assembly",
+            "tensors_match_rows",
             "distinct_parents_per_split",
             "stop_conditions"
           ],

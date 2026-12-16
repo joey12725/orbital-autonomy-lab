@@ -251,10 +251,13 @@ def contender(doc: Mapping) -> dict:
         "checkpoints": {k: m["sha256"] for k, m in doc["models"].items()},
         "preprocessing": {"sha256": doc["preprocessing_sha256"], **doc["preprocessing"]},
         "thresholds": doc["thresholds"],
-        "decoding": "deterministic: the eligible candidate with the highest ensemble mean share "
-        "(lowest index on ties); the treatment's projected-record fallback otherwise",
-        "scoring": "each training seed's model answers every example once; one answer per "
-        "example and seed",
+        "decoding": "the full view's locked models and threshold triple (the full section-4 "
+        "ranker), deterministic: the eligible candidate with the highest ensemble mean share "
+        "(lowest index on ties); otherwise the fallback on the full record (R*age on the "
+        "judgment stratum, R* elsewhere)",
+        "scoring": "each declared seed's full-view model answers every sealed example once "
+        "(python -m oal.program.c_judgment answers, after the model lock and through the "
+        "logged unsealing); one answer per example and seed",
         "seeds": seeds,
     }
 
