@@ -31,7 +31,10 @@
 //!
 //! **Resume and provenance.** Each finished arm is appended to `DIR/rows.jsonl` (one JSON object
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
-//! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Every row
+//! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Each line is
+//! written with one write. A resume removes a final line cut short by an interrupted write from
+//! each of the three files (as the sweep does), and keeps one trajectory and one timing line per
+//! finished row, so an arm interrupted before its row is run again without a duplicate. Every row
 //! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
 //! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
 //! configuration digest, generator revision, the placement rule with the digest of its frozen
@@ -596,13 +599,85 @@ fn run_one(
 
 // ----- files ---------------------------------------------------------------------------------
 
+/// Appends one JSON line with a single `write_all` of the whole serialized line (newline
+/// included), never a series of small writes, so an interrupted append leaves at most one
+/// final line cut short, which [`drop_partial_tail`] removes on resume.
 fn append(path: &Path, v: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(v).map_err(|e| e.to_string())?;
+    line.push('\n');
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(f, "{v}").map_err(|e| e.to_string())
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Removes a final line cut short by an interrupted write (text after the last newline), as
+/// the sweep does (`crates/oal-cli/src/sweep.rs`, `existing`). Returns whether it removed one.
+fn drop_partial_tail(path: &Path) -> Result<bool, String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(false);
+    };
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(false);
+    }
+    let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.set_len(keep as u64)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!(
+        "{}: removed a final line cut short by an interrupted write ({} bytes)",
+        path.display(),
+        bytes.len() - keep
+    );
+    Ok(true)
+}
+
+/// Keeps in `path` (trajectories or timing) exactly one line per finished arm of `done`, the
+/// first: lines of an arm whose row was never written (the run stopped between the two) are
+/// removed, so the rerun of that arm writes them once. A line that is not JSON with a seed and
+/// an arm is refused, as for rows.
+fn keep_finished(path: &Path, done: &BTreeSet<(u64, String)>) -> Result<usize, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(0);
+    };
+    let mut seen = BTreeSet::new();
+    let mut kept = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for (i, line) in text.lines().enumerate() {
+        let at = format!("{} line {}", path.display(), i + 1);
+        let v: Value = serde_json::from_str(line).map_err(|e| {
+            format!("{at} is not a record ({e}): remove it or use a fresh directory")
+        })?;
+        let key = (
+            v["seed"].as_u64().ok_or(format!("{at}: no seed"))?,
+            v["arm"]
+                .as_str()
+                .ok_or(format!("{at}: no arm"))?
+                .to_string(),
+        );
+        if done.contains(&key) && seen.insert(key) {
+            kept.push_str(line);
+            kept.push('\n');
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, kept).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "{}: removed {dropped} line(s) of arms without a finished row or repeated",
+            path.display()
+        );
+    }
+    Ok(dropped)
 }
 
 /// The finished arms of `rows.jsonl`, each checked against the current run: every line a row,
@@ -760,7 +835,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .flat_map(|s| o.arms.iter().map(move |a| (*s, a.label())))
         .collect();
     let rows = o.out.join("rows.jsonl");
+    // An interrupted append leaves at most a final line cut short in each file; the arm it
+    // belonged to has no finished row and runs again.
+    for name in ["rows.jsonl", "trajectories.jsonl", "timing.jsonl"] {
+        drop_partial_tail(&o.out.join(name))?;
+    }
     let done = finished(&rows, &fp, &cfg, &parents, &selected)?;
+    for name in ["trajectories.jsonl", "timing.jsonl"] {
+        keep_finished(&o.out.join(name), &done)?;
+    }
     std::fs::write(
         &run_json,
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,

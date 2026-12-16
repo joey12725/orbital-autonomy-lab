@@ -169,8 +169,10 @@ fn every_row_carries_the_run_fingerprint_and_a_resume_refuses_another_run() {
     let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("scenario digest"));
-    // A torn line is not silently skipped.
-    std::fs::write(out.join("rows.jsonl"), &text[..text.len() / 2]).unwrap();
+    // A complete line that is not a row is not silently skipped.
+    let first_len = text.find('\n').unwrap() + 1;
+    let garbled = format!("{}{{\"seed\": 1, \"arm\":\n", &text[..first_len]);
+    std::fs::write(out.join("rows.jsonl"), garbled).unwrap();
     let o = run_with(&out, &["--arms", "E2-nominal-1.00,E2-nominal-1.25"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("not a row"));
@@ -232,5 +234,63 @@ fn a_memory_budget_that_cannot_hold_an_arm_is_refused() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("memory budget"));
     assert!(!out.join("rows.jsonl").exists());
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+fn lines_of(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn keys(v: &[Value]) -> Vec<(u64, String)> {
+    let mut k: Vec<(u64, String)> = v
+        .iter()
+        .map(|r| {
+            (
+                r["seed"].as_u64().unwrap(),
+                r["arm"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    k.sort();
+    k
+}
+
+/// An interrupted append (a full disk, an out-of-memory kill, the contingency's kill-after) can
+/// leave a final row cut short, or an arm's trajectory and timing without its row. A resume
+/// removes the cut line, runs that arm again and keeps exactly one row, trajectory and timing
+/// line per arm, with the rows identical to an uninterrupted run.
+#[test]
+fn a_resume_after_an_interrupted_append_reruns_the_arm_without_duplicates() {
+    let out = out_dir("torn");
+    let arms = ["--arms", "E2-nominal-1.00,E2-nominal-1.25"];
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let rs = rows(&out);
+    let text = std::fs::read_to_string(out.join("rows.jsonl")).unwrap();
+    let first_len = text.find('\n').unwrap() + 1;
+    // The second row cut short after 300 bytes, as a kill during its write leaves it.
+    std::fs::write(out.join("rows.jsonl"), &text[..first_len + 300]).unwrap();
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("cut short"));
+    assert_eq!(rows(&out), rs);
+    for name in ["trajectories.jsonl", "timing.jsonl"] {
+        assert_eq!(keys(&lines_of(&out.join(name))), keys(&rs), "{name}");
+    }
+    // Stopped between an arm's trajectory and timing and its row, with the timing line itself
+    // cut short: the arm runs again and each file keeps one line per arm.
+    std::fs::write(out.join("rows.jsonl"), &text[..first_len]).unwrap();
+    let timing = std::fs::read_to_string(out.join("timing.jsonl")).unwrap();
+    std::fs::write(out.join("timing.jsonl"), &timing[..timing.len() - 20]).unwrap();
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(rows(&out), rs);
+    for name in ["trajectories.jsonl", "timing.jsonl"] {
+        assert_eq!(keys(&lines_of(&out.join(name))), keys(&rs), "{name}");
+    }
     let _ = std::fs::remove_dir_all(&out);
 }
