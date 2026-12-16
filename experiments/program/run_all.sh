@@ -121,13 +121,36 @@ if [[ $DRY == 1 ]]; then
         "then the report)" >&2
     exit 0
 fi
-[[ -n ${OAL_BIN:-} ]] || program_build
-export OAL_BIN
+# The build: eval always builds from the clean tree (a given OAL_BIN must be byte-identical);
+# development keeps a given OAL_BIN. The native module is always this tree's private build
+# (program_native), so the freeze record, the gates and every study load the same oal_engine.
+program_build
+[[ -n ${PROGRAM_NATIVE_SHA:-} ]] || program_native
+export OAL_BIN PROGRAM_NATIVE_SHA
 "$HERE/freeze.sh" "$MODE" --workers "$WORKERS"
-if [[ $GATES == 1 ]] && ! done_before gates; then
-    program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
-        --tier "G0-G6" --retries 0 --reason "entry gates G0-G6" -- \
-        "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
+FREEZE_RECORD=$RUNS/freeze$SUFFIX.json
+GATES_RECORD=$RUNS/gates$SUFFIX.json
+
+# gates_final: the gates record of this freeze is complete. It is final, pass or fail: only a
+# gates step that crashed before writing its verdict runs again (development: --fresh reruns).
+gates_final() {
+    "$PROGRAM_PY" - "$GATES_RECORD" "$FREEZE_RECORD" <<'PY'
+import json, sys
+try:
+    g, f = (json.load(open(p)) for p in sys.argv[1:3])
+except (OSError, ValueError):
+    sys.exit(1)
+sys.exit(0 if g.get("complete") is True and g.get("freeze_fingerprint") == f.get("fingerprint") else 1)
+PY
+}
+if [[ $GATES == 1 ]]; then
+    if gates_final && ! [[ $FRESH == 1 && $MODE == dev ]]; then
+        echo "-- gates: the record of this freeze is complete and final ($GATES_RECORD)" >&2
+    else
+        program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
+            --tier "G0-G6" --reason "entry gates G0-G6" -- \
+            "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
+    fi
 fi
 replan=()
 [[ $MODE == dev ]] && replan=(--replan)
@@ -148,15 +171,21 @@ elif [[ -f $CONT ]]; then
     echo "   a contingency is recorded ($CONT): following it, its window end unchanged" >&2
 fi
 
-gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen commit
+gate_ok() { # gate_ok G0 G1 ...: eval needs every named gate passed on the frozen build
     [[ $MODE == dev ]] && return 0
-    "$PROGRAM_PY" - "$RUNS/gates.json" "$@" <<'PY'
+    "$PROGRAM_PY" - "$GATES_RECORD" "$FREEZE_RECORD" "$@" <<'PY'
 import json, sys
 try:
-    g = json.load(open(sys.argv[1]))["gates"]
+    rec, f = (json.load(open(p)) for p in sys.argv[1:3])
+    g = rec["gates"]
 except (OSError, KeyError, ValueError):
     sys.exit(1)
-sys.exit(0 if all(g.get(n, {}).get("status") == "passed" for n in sys.argv[2:]) else 1)
+same = (
+    rec.get("complete") is True
+    and rec.get("freeze_fingerprint") == f.get("fingerprint")
+    and rec.get("native_module_sha256") == f.get("native_module_sha256")
+)
+sys.exit(0 if same and all(g.get(n, {}).get("status") == "passed" for n in sys.argv[3:]) else 1)
 PY
 }
 

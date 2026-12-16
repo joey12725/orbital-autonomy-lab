@@ -119,7 +119,10 @@ def test_held_out_rows_from_another_commit_carry_no_verdict(tmp_path):
     frozen |= {"native_module_sha256": "9" * 64, "binaries_sha256": PRODUCTION_BINARIES}
     (tmp_path / "freeze.json").write_text(json.dumps({"git_revision": "2" * 40, **frozen}))
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
-    (tmp_path / "gates.json").write_text(json.dumps({"git_revision": "2" * 40, "gates": gates}))
+    bound = {"complete": True, "freeze_fingerprint": "f" * 64, "native_module_sha256": "9" * 64}
+    (tmp_path / "gates.json").write_text(
+        json.dumps({"git_revision": "2" * 40, "gates": gates, **bound})
+    )
     _, sections = rp.build_report(tmp_path)
     b = next(s for s in sections if s.letter == "b")
     assert b.status.state == "incomplete"
@@ -401,9 +404,15 @@ def _bind(runs: Path, letter: str, frozen: bool = True) -> Path:
     from oal.program import freeze as fz
 
     d = runs / letter / "eval"
-    fz.bind_run(runs, _record(frozen), letter, d)
+    rec = _record(frozen)
+    fz.bind_run(runs, rec, letter, d)
     gates = {g: {"status": "passed"} for g in GATES_ALL}
-    (runs / "gates.json").write_text(json.dumps({"git_revision": REV, "gates": gates}))
+    bound = {
+        "complete": True,
+        "freeze_fingerprint": rec["fingerprint"],
+        "native_module_sha256": rec["native_module_sha256"],
+    }
+    (runs / "gates.json").write_text(json.dumps({"git_revision": REV, "gates": gates, **bound}))
     return d
 
 
@@ -752,3 +761,22 @@ def test_the_report_shows_scored_rows_and_engine_runs_apart(tmp_path):
     text = _text(rp.build_report(runs)[0])
     assert "3.5 worker-seconds for 1,008 scored rows" in text
     assert "1,764 engine runs (executed twins and baselines included; not a row count)" in text
+
+
+def test_a_gate_record_of_another_freeze_or_native_module_opens_nothing(tmp_path, a_eval_namespace):
+    """The gates must have run on the frozen build: a record bound to another freeze
+    fingerprint or another native module, or one that never completed, is no gate record."""
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    _a_analyse(d, a_eval_namespace)
+    good = json.loads((runs / "gates.json").read_text())
+    assert _section(runs, "a")[1].status.state == "complete"
+    for key, value in (
+        ("freeze_fingerprint", "0" * 64),
+        ("native_module_sha256", "0" * 64),
+        ("complete", None),
+    ):
+        (runs / "gates.json").write_text(json.dumps({**good, key: value}))
+        _, a = _section(runs, "a")
+        assert a.status.state == "not_run" and "frozen build" in a.status.reason, key
+        assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}

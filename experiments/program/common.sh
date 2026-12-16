@@ -236,6 +236,7 @@ PY
         mv -T "$tmp" "$CARGO_TARGET_DIR/program-pyext/$sha" 2>/dev/null || rm -rf "$tmp"
     fi
     export PYTHONPATH="$CARGO_TARGET_DIR/program-pyext/$sha${PYTHONPATH:+:$PYTHONPATH}"
+    export PROGRAM_NATIVE_SHA=$sha
 }
 
 # program_same_binary A B: succeeds when both files exist and have the same SHA-256.

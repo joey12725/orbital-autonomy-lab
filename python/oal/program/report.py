@@ -1562,6 +1562,19 @@ def _gate_ok(
         return False, "no gate record (gates.json)"
     if freeze and gates.get("git_revision") != freeze.get("git_revision"):
         return False, "the gate record is not for the frozen commit"
+    if freeze and (
+        gates.get("complete") is not True
+        or gates.get("freeze_fingerprint") != freeze.get("fingerprint")
+        or (
+            # A freeze without a native module is no production freeze (freeze_problem).
+            freeze.get("native_module_sha256")
+            and gates.get("native_module_sha256") != freeze.get("native_module_sha256")
+        )
+    ):
+        return False, (
+            "the gate record is not a complete record of the frozen build (freeze fingerprint "
+            "and native module)"
+        )
     res = gates.get("gates") or {}
     bad = [g for g in names if (res.get(g) or {}).get("status") != "passed"]
     if bad:

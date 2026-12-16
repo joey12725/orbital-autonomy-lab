@@ -459,7 +459,32 @@ def test_a_window_ends_an_attempt_through_a_real_timeout_and_is_not_retried(tmp_
 # ----------------------------------------------------------------------------- run_all.sh
 
 
-def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) -> Path:
+def _python_with(root: Path, modules: dict[str, str]) -> None:
+    """``root/python``: this checkout's python/ with stand-ins for some ``oal.program`` modules
+    (by file name), every other file a symlink to the real one."""
+    py = root / "python"
+    py.mkdir()
+    for e in (REPO / "python").iterdir():
+        if e.name != "oal":
+            (py / e.name).symlink_to(e)
+    (py / "oal").mkdir()
+    for e in (REPO / "python/oal").iterdir():
+        if e.name != "program":
+            (py / "oal" / e.name).symlink_to(e)
+    (py / "oal/program").mkdir()
+    for e in (REPO / "python/oal/program").iterdir():
+        if e.name not in modules and e.name != "__pycache__":
+            (py / "oal/program" / e.name).symlink_to(e)
+    for name, text in modules.items():
+        (py / "oal/program" / name).write_text(text)
+
+
+def _tree(
+    tmp_path: Path,
+    runners="abcdef",
+    body: dict[str, str] | None = None,
+    modules: dict[str, str] | None = None,
+) -> Path:
     """A copy of run_all.sh and common.sh beside stand-in runners that record how they were
     called and whether a `timeout` is their parent."""
     root = tmp_path / "root"
@@ -467,7 +492,10 @@ def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) 
     prog.mkdir(parents=True)
     for name in ("run_all.sh", "common.sh"):
         shutil.copy(PROGRAM / name, prog / name)
-    (root / "python").symlink_to(REPO / "python")
+    if modules:
+        _python_with(root, modules)
+    else:
+        (root / "python").symlink_to(REPO / "python")
     calls = tmp_path / "calls.log"
     for x in runners:
         extra = (body or {}).get(x, "")
@@ -476,10 +504,47 @@ def _tree(tmp_path: Path, runners="abcdef", body: dict[str, str] | None = None) 
             f'echo "$(basename "$0") $* parent=$(cat /proc/$PPID/comm)" >> "{calls}"\n'
             f"{extra}\n"
         )
-    (prog / "freeze.sh").write_text("#!/bin/sh\nexit 0\n")
-    for p in prog.glob("*.sh"):
+    # A stand-in freeze: one record of this fixture's build, as freeze.sh writes it.
+    (prog / "freeze.sh").write_text(
+        "#!/bin/sh\n"
+        'r="$OAL_RUNS/program"; mkdir -p "$r"\n'
+        'f="$r/freeze.json"; [ "$1" = dev ] && f="$r/freeze-dev.json"\n'
+        f"echo '{json.dumps(FREEZE)}' > \"$f\"\n"
+    )
+    # Stand-ins for cargo and maturin: run_all.sh always builds (program_build) and always
+    # loads this tree's private native module (program_native).
+    fake = root / "fakebin"
+    fake.mkdir()
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    for p in [*prog.glob("*.sh"), *fake.iterdir()]:
         p.chmod(0o755)
     return root
+
+
+# The stand-in freeze record and a complete gates record bound to it.
+FREEZE = {"fingerprint": "fp-fixture", "native_module_sha256": "m-fixture", "git_revision": "r"}
+
+
+def _gates_record(prog: Path, gates: dict, **extra) -> None:
+    rec = {
+        "complete": True,
+        "freeze_fingerprint": FREEZE["fingerprint"],
+        "native_module_sha256": FREEZE["native_module_sha256"],
+        "gates": gates,
+        **extra,
+    }
+    (prog / "gates.json").write_text(json.dumps(rec))
 
 
 def _run_all(root: Path, runs: Path, *args: str, env: dict | None = None):
@@ -488,10 +553,12 @@ def _run_all(root: Path, runs: Path, *args: str, env: dict | None = None):
         capture_output=True,
         text=True,
         env={
-            **_HOST_ENV,
+            **{k: v for k, v in _HOST_ENV.items() if k != "PYTHONPATH"},
+            "HOME": str(root.parent),
+            "PATH": f"{root / 'fakebin'}:{os.environ['PATH']}",
+            "CARGO_TARGET_DIR": str(root.parent / "target"),
             "OAL_PYTHON": sys.executable,
             "OAL_RUNS": str(runs),
-            "OAL_BIN": "/bin/true",
             **(env or {}),
         },
         check=False,
@@ -568,7 +635,7 @@ def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_pa
         + "\n"
     )
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
-    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    _gates_record(prog, gates)
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
     calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
@@ -600,7 +667,7 @@ def test_run_all_retries_an_infrastructure_failure_and_blocks_c_without_f(tmp_pa
         + "\n"
     )
     gates["G5"] = {"status": "failed"}
-    (prog / "gates.json").write_text(json.dumps({"gates": gates}))
+    _gates_record(prog, gates)
     (tmp_path / "calls.log").unlink()
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
@@ -741,3 +808,68 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
     assert "uncapped and sequential at full allocation" in html
     assert "80.5 s CPU; peak 321 MiB; 1 restarts; 1 failures; done" in html
     assert "cap (min)" not in html
+
+
+# A stand-in for the gates module: records each call; fails G0 on its first call and passes
+# every gate after; ``crash`` makes a call die before writing anything.
+_GATES_STANDIN = """
+import json, os, pathlib, sys
+runs = pathlib.Path(sys.argv[sys.argv.index("--runs") + 1])
+mode = sys.argv[sys.argv.index("--mode") + 1]
+log = pathlib.Path(os.environ["GATES_LOG"])
+calls = len(log.read_text().splitlines()) if log.exists() else 0
+with log.open("a") as fh:
+    fh.write("gates\\n")
+if os.environ.get("GATES_CRASH_FIRST") and calls == 0:
+    os.kill(os.getpid(), 9)
+f = json.loads((runs / ("freeze.json" if mode == "eval" else "freeze-dev.json")).read_text())
+first = calls == 0 and not os.environ.get("GATES_CRASH_FIRST")
+gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+if first:
+    gates["G0"] = {"status": "failed"}
+rec = {"complete": True, "freeze_fingerprint": f["fingerprint"],
+       "native_module_sha256": f["native_module_sha256"], "gates": gates}
+(runs / ("gates.json" if mode == "eval" else "gates-dev.json")).write_text(json.dumps(rec))
+sys.exit(3 if first else 0)
+"""
+
+
+def test_a_completed_gates_record_of_the_freeze_is_final_pass_or_fail(tmp_path):
+    """G0 fails on the frozen build. A resumed run_all (the documented resume after any
+    interruption) never reruns the gates for the same freeze, so a later pass of a flaky test
+    cannot open the studies the failure blocked. Only a gates step that crashed before writing
+    its verdict runs again."""
+    root = _tree(tmp_path, modules={"gates.py": _GATES_STANDIN})
+    runs = tmp_path / "out"
+    log = tmp_path / "gates.log"
+    env = {"GATES_LOG": str(log)}
+    for _ in range(2):
+        r = _run_all(root, runs, "eval", env=env)
+        assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates"]  # run once, never rerolled
+    rec = json.loads((runs / "program/gates.json").read_text())
+    assert rec["gates"]["G0"]["status"] == "failed"
+    assert not (tmp_path / "calls.log").exists()  # G0 failed: no study runs
+    by = [s for s in _steps(runs / "program/steps.jsonl") if s["name"] == "a"]
+    assert by and all(s["status"] == "not run" and "G0" in s["reason"] for s in by)
+    assert "complete and final" in r.stderr
+
+    # A gates step that crashed wrote no verdict: it runs again (the launcher's retry), and
+    # its verdict, once written, decides.
+    root2 = _tree(tmp_path / "second", modules={"gates.py": _GATES_STANDIN})
+    runs2, log2 = tmp_path / "out2", tmp_path / "gates2.log"
+    r = _run_all(root2, runs2, "eval", env={"GATES_LOG": str(log2), "GATES_CRASH_FIRST": "1"})
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log2.read_text().splitlines() == ["gates", "gates"]
+    gates = [s for s in _steps(runs2 / "program/steps.jsonl") if s["name"] == "gates"]
+    assert gates[0]["restarts"] == 1 and gates[0]["status"] == "done"
+    calls = (tmp_path / "second/calls.log").read_text()
+    assert "run_a.sh" in calls
+
+    # A gates record of another freeze is not this freeze's record: the gates run.
+    rec = json.loads((runs / "program/gates.json").read_text())
+    rec["freeze_fingerprint"] = "another build"
+    (runs / "program/gates.json").write_text(json.dumps(rec))
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates", "gates"]
