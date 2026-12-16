@@ -907,11 +907,35 @@ def print_calibration(report: dict) -> None:
     )
 
 
+def first_deadline(root: Path, tier: str, cap_min: float | None) -> float | None:
+    """The training deadline of a capped pilot: ``cap_min`` minutes from the first launch
+    given that cap, kept in ``plan.json``. A retry of a crashed pilot (the launcher's, with
+    identical inputs, so the same ``--cap-min``) keeps the first launch's deadline instead of
+    counting the cap again from its own start, which would push the trainers past the end of
+    the contingency window. A new cap (``run_all.sh`` resumed later passes what is left of the
+    window) counts from now. None when uncapped."""
+    if cap_min is None:
+        return None
+    try:
+        old = json.loads((root / "plan.json").read_text())
+    except (OSError, ValueError):
+        old = None
+    if (
+        isinstance(old, dict)
+        and old.get("tier") == tier
+        and old.get("cap_min") == cap_min
+        and isinstance(old.get("deadline"), (int, float))
+    ):
+        return float(old["deadline"])
+    return time.time() + 60 * cap_min
+
+
 def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     """The registered pilot: the checkpoint restart check, R* on the 256 parents, then the
     tier's matched blocks in seed order, three runs at a time. Uncapped unless ``cap_min``
     (a contingency only, positive): a run stopped by the cap is checkpointed and incomplete,
-    and a block is not started once the deadline has passed.
+    and a block is not started once the deadline has passed. A retry with the same cap keeps
+    the first launch's deadline (:func:`first_deadline`).
 
     R* rows and the restart check are reused only when they carry this build's fingerprint
     (BUILD_KEYS) and the frozen R*; otherwise they are recomputed. A restart check that is not
@@ -930,7 +954,7 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "manifests"
     parents = evaluation_parents("pilot")
-    deadline = time.time() + 60 * cap_min if cap_min is not None else None
+    deadline = first_deadline(root, tier, cap_min)
     src = ManifestSource(oal_bin, workers=2, cache_dir=cache)
     build = build_fingerprint(src)
     plan = {

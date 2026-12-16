@@ -821,6 +821,33 @@ def test_a_crashed_trainer_makes_the_pilot_exit_for_a_retry_and_stops_later_bloc
     assert P.main(["pilot", "--out", str(tmp_path / "s"), "--tier", "full", "--cap-min", "0"]) == 2
 
 
+def test_a_retried_pilot_keeps_the_first_launchs_deadline(tmp_path, stubbed_pilot, monkeypatch):
+    """x3cb-pilot-deadline-retry: the launcher retries a crashed pilot with the same
+    --cap-min. The retry used to count the cap again from its own start, moving the trainers'
+    deadline past the contingency window's end. It keeps the first launch's deadline; a new
+    cap (a later run_all passes what is left of the window) counts from now."""
+    deadlines = []
+
+    def blocks(seed, mode, root, budget, n, deadline, *a, **k):
+        deadlines.append(deadline)
+        return _block(seed, "complete", 0, crash="ippo")
+
+    monkeypatch.setattr(P, "run_block", blocks)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(P.time, "time", lambda: clock[0])
+    out = str(tmp_path / "p")
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "10"]) == 1
+    first = json.loads((tmp_path / "p" / "plan.json").read_text())["deadline"]
+    assert first == 1_000_000.0 + 600
+    clock[0] += 240  # the retry starts four minutes later
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "10"]) == 1
+    assert deadlines == [first, first]
+    assert json.loads((tmp_path / "p" / "plan.json").read_text())["deadline"] == first
+    # A new cap: counted from this launch.
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "5"]) == 1
+    assert deadlines[-1] == clock[0] + 300
+
+
 class _Exit:
     def __init__(self, code):
         self.code = code
