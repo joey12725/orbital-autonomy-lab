@@ -1763,11 +1763,76 @@ def audit_refusals(run_dir: Path, cfg: dict) -> list[str]:
     return F.generation_problems(run_dir, want)
 
 
+def decision_passed(released: dict) -> bool:
+    """The audit's pass bits as a released record states them: all ten leakage checks pass and
+    the regeneration, the double assembly and the stored tensors check out."""
+    checks = released.get("checks") or {}
+    leak = checks.get("leakage") or {}
+    integ = checks.get("integrity") or {}
+    return (
+        bool(leak)
+        and all((c or {}).get("status") == "pass" for c in leak.values())
+        and all(
+            integ.get(k) is True for k in ("regeneration", "double_assembly", "tensors_match_rows")
+        )
+    )
+
+
+def completed_decision(run_dir: Path, cfg: dict) -> dict | None:
+    """The released record of the audit decision already completed in `run_dir` (pass or fail),
+    verified against its sealed commitment, or None when no decision exists (no freeze.json: the
+    audit never finished writing one, which `finalize` does last and atomically). A decision
+    that exists is never recomputed or replaced: one that cannot be read, does not verify
+    against its commitment or was made on other rows, another configuration or another program
+    freeze is refused (exit 2), never re-adjudicated."""
+    from oal.program import f_seal
+    from oal.program import freeze as programfreeze
+
+    run_dir = Path(run_dir)
+    path = run_dir / "freeze.json"
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        doc = None
+    problems = []
+    if not isinstance(doc, dict) or doc.get("schema") != FREEZE_SCHEMA:
+        problems.append(f"freeze.json is not one {FREEZE_SCHEMA} record")
+    else:
+        try:
+            f_seal.read_sealed(run_dir, doc)
+        except f_seal.SealError as e:
+            problems.append(f"it does not verify against its commitment ({e})")
+        if (doc.get("config") or {}).get("sha256") != F.config_sha256(cfg):
+            problems.append("it was made with another configuration")
+        if (doc.get("inputs") or {}).get("rows_sha256") != F._file_sha256(run_dir / "rows.jsonl"):
+            problems.append("it was made on other rows")
+        bound = (programfreeze.binding(run_dir) or {}).get("fingerprint")
+        if (doc.get("program_freeze") or {}).get("fingerprint") != bound:
+            problems.append("it was made under another program freeze")
+    if problems:
+        raise F.Refused(
+            f"{path} holds a completed audit decision that is never recomputed or replaced, "
+            "but " + "; ".join(problems) + ": move the corpus away"
+        )
+    return doc
+
+
 def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
-    """The sealed builder on a complete, bound generation (refused otherwise: exit 2)."""
+    """The sealed builder on a complete, bound generation (refused otherwise: exit 2). Once a
+    decision is complete (`completed_decision`), a later call verifies it against its
+    commitment and returns its pass bits: it never adjudicates again, writes no new nonce,
+    commitment or freeze.json, so a failure stays a failure and a pass a pass. An audit
+    interrupted before its decision existed is completed."""
     problems = audit_refusals(run_dir, cfg)
     if problems:
         raise F.Refused("the sealed builder refuses this corpus: " + "; ".join(problems))
+    decided = completed_decision(run_dir, cfg)
+    if decided is not None:
+        kept = {"decision": "kept: completed earlier and verified against its commitment"}
+        print(json.dumps(kept | console_summary(decided), indent=2))
+        return decision_passed(decided)
     t0 = _clock()
     rows = F.read_jsonl(run_dir / "rows.jsonl")
     ledger = F.read_jsonl(run_dir / "ledger.jsonl")
@@ -1775,10 +1840,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         tens = {k: z[k] for k in F.OBS}
     evidence = collect_evidence(run_dir, cfg, rows, ledger, tens, jobs=jobs, sample=sample)
     released = finalize(run_dir, cfg, evidence, t0=t0, jobs=jobs)
-    integ = released["checks"]["integrity"]
-    return all(c["status"] == "pass" for c in released["checks"]["leakage"].values()) and all(
-        integ[k] for k in ("regeneration", "double_assembly", "tensors_match_rows")
-    )
+    return decision_passed(released)
 
 
 def released_gates(gates: dict | None) -> dict:
@@ -2102,7 +2164,9 @@ def finalize(
             "audit_jobs": jobs,
         },
     }
-    (run_dir / "freeze.json").write_text(json.dumps(released, indent=2, sort_keys=True) + "\n")
+    # The decision exists once this file does: written whole (renamed into place), last.
+    text = json.dumps(released, indent=2, sort_keys=True) + "\n"
+    F._atomic_write(run_dir / "freeze.json", lambda f: f.write(text.encode()))
     f_seal.restrict(*(run_dir / p for p in RESTRICTED if (run_dir / p).exists()))
     print(json.dumps(console_summary(released), indent=2))
     return released

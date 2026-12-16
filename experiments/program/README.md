@@ -568,7 +568,11 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   refused before anything was done; 3 a registered check failed, a stop condition was reached
   or the exact-resume dry run failed; anything else is an infrastructure failure, which
   `run_all.sh` retries with identical inputs: a retried `run_f.sh` resumes a complete generation
-  (audit, verification and dry run are redone) and restarts an interrupted one. `f_audit`,
+  and restarts an interrupted one. A completed audit decision (freeze.json, pass or fail, with
+  its commitment) is never recomputed or replaced: the audit verifies it against its
+  commitment and returns its result, the verification runs again and a recorded dry run is
+  read back (`f_corpus dryrun-record RUN` without an output), never rerun; an audit
+  interrupted before its decision existed is completed. `f_audit`,
   `f_check8` and `f_export` have no command line and refuse `python -m` with exit 2.
 
 ### The sealed builder, schema `oal.f.freeze/3` (rulings A to C of the decisions before the freeze)

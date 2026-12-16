@@ -1673,7 +1673,13 @@ def main(argv: list[str] | None = None) -> int:
         help="write RUN/dryrun.json from the exact-resume dry run's output and read it back",
     )
     d.add_argument("dir", type=Path)
-    d.add_argument("output", type=Path, help="the dry run's standard output")
+    d.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="the dry run's standard output (without it: read back the recorded result only)",
+    )
     d.add_argument("--config", type=Path, default=CONFIG)
     args = ap.parse_args(argv)
     try:
@@ -1718,7 +1724,10 @@ def main(argv: list[str] | None = None) -> int:
             ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
             return 0 if ok else EXIT_BLOCKED
         if args.cmd == "dryrun-record":
-            f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))
+            if args.output is not None:
+                f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))
+            elif not (args.dir / f_audit.DRYRUN_FILE).exists():
+                raise Refused(f"no recorded dry run in {args.dir} and no output to record")
             result, why = f_audit.dryrun_condition(args.dir)
             print(json.dumps({"dryrun": result, "why": why}), file=sys.stderr)
             return 0 if result == "pass" else EXIT_BLOCKED
