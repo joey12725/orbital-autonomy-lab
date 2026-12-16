@@ -1596,6 +1596,63 @@ def headroom(rows: Sequence[Mapping]) -> dict:
     }
 
 
+# What C withholds from every surface it offers for release when its rankers were fitted on
+# Experiment F's corpus (ruling C): what F's sealed record holds back (oal.program.f_seal: "per-split
+# and pooled label statistics, action balance, ties, rule agreement, the four-baseline table with
+# its reconstructible subtotals", quota fill and parent lists) can be read or reconstructed from
+# these C internals on F's development and training splits. Each: (what, why it is protected).
+WITHHELD_F_DETAIL = (
+    (
+        (
+            "the ten-bin calibration tables (bin counts and observed fractions), the number of "
+            "forked development candidates and their outcome variance"
+        ),
+        (
+            "outcome counts in bins of F's development split are reconstructible from them: F's "
+            "per-split label statistics"
+        ),
+    ),
+    (
+        (
+            "the threshold selection tables and each triple's development mean share, fallback "
+            "rate and violations, pooled and per training seed"
+        ),
+        (
+            "scores, rule agreement and violation counts on F's development split, which F "
+            "seals with its baseline table"
+        ),
+    ),
+    (
+        (
+            "the learner lock's training and validation example ids, native decision keys, "
+            "distinct-parent counts by split and preprocessing statistics"
+        ),
+        "split memberships and split statistics of F's corpus",
+    ),
+)
+RELEASED_C_DETAIL = (
+    "the locked threshold triples; on the development decisions, each head's Brier score and "
+    "ten-bin expected calibration error and the split-share error; the learner lock, model and "
+    "weight digests"
+)
+
+
+def withholds_f_detail(corpus: Mapping | None) -> bool:
+    """Whether the rankers were fitted on anything but C's own private demonstrations, so that
+    :data:`WITHHELD_F_DETAIL` stays off every release surface."""
+    return (corpus or {}).get("source") != PRIVATE_SOURCE
+
+
+def withheld_text() -> str:
+    """The sentence naming what C defers as protected F information, and what it releases."""
+    return (
+        "Deferred as protected Experiment F information (ruling C), kept out of every report: "
+        + "; ".join(f"{what} ({why})" for what, why in WITHHELD_F_DETAIL)
+        + ". They are released, if at all, only after F's joint model lock and a logged "
+        "unsealing. Released here: " + RELEASED_C_DETAIL + "."
+    )
+
+
 DECOMPOSITION_LABEL = (
     "descriptive, after the fact, at salt zero on these evaluation rows: no bound on any "
     "population, no change to any verdict"
@@ -2298,11 +2355,19 @@ def render(a: Mapping) -> str:
     lines += ["", f"## Per training seed (study_status {st})", ""] + [
         f"- {k}: {v}" for k, v in a["per_seed"].items()
     ]
+    protected = withholds_f_detail(a.get("training_corpus"))
     lines += ["", f"## Thresholds (development decisions, study_status {st})", ""] + [
-        f"- {t}: std_max={v['std_max']}, margin_min={v['margin_min']}, trouble_max={v['trouble_max']} "
-        f"(validation mean {v['mean_share']:.4f}, fallback {v['fallback_rate']:.3f}, violations {v['violations']})"
+        f"- {t}: std_max={v['std_max']}, margin_min={v['margin_min']}, trouble_max={v['trouble_max']}"
+        + (
+            ""
+            if protected
+            else f" (validation mean {v['mean_share']:.4f}, fallback {v['fallback_rate']:.3f}, "
+            f"violations {v['violations']})"
+        )
         for t, v in a["thresholds"].items()
     ]
+    if protected:
+        lines += ["", withheld_text()]
     lines += [
         "",
         "## Measured cost",

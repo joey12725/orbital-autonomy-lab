@@ -312,11 +312,18 @@ def test_c_baseline_note_names_a_simple_rule_as_high_as_the_ranker_and_r_star_ag
     assert "also scores above R*age (0.7800)" in rp.c_baseline_note(a)
 
 
+def c_judgment_withheld() -> str:
+    from oal.program import c_judgment
+
+    return c_judgment.withheld_text()
+
+
 def test_c_diagnostics_table_and_the_withdrawn_claims_are_shown(tmp_path):
     html, cap = rp.c_diagnostic_table(_c_analysis())
     assert "50.0% (25–75%)" in html and "defer 75%, offer:F 25%" in html
     assert "disagreement 2" in html and "0.1250 / 0.0625" in html
-    assert "calibration.*.bins" in cap
+    assert "calibration.*.bins" not in cap and "analysis.json" not in cap
+    assert c_judgment_withheld() in cap  # F's corpus: the protected detail is deferred
     sec = rp.Section("c", "C", "Q?", rp.Status("not_run"), "none", None, [], [], [], "LIM")
     page = _text(rp.render_section(sec, 3))
     assert rp.WITHDRAWN_C in page and "Ruling D adds" in page

@@ -2229,7 +2229,8 @@ def c_diagnostic_table(a: Mapping) -> tuple[str, str] | None:
     """The section 4 diagnostics (amendment 6): per policy, how often F is chosen (mean over the
     eight cells and the range across cells), the first-action shares and fallback causes; per
     model, the Brier score and calibration error of the receipt and trouble heads and the error
-    of the predicted split share. The ten-bin calibration tables stay in analysis.json."""
+    of the predicted split share. The ten-bin calibration tables and the other C internals
+    that carry protected F information are deferred (:func:`oal.program.c_judgment.withheld_text`)."""
     d = a.get("diagnostics") or {}
     fsel = d.get("f_selection_by_cell") or {}
     first = d.get("first_action") or {}
@@ -2283,15 +2284,22 @@ def c_diagnostic_table(a: Mapping) -> tuple[str, str] | None:
         ),
         rows,
     )
+    from . import c_judgment
+
     part = a.get("calibration_partition") or "not recorded"
+    deferred = (
+        c_judgment.withheld_text()
+        if c_judgment.withholds_f_detail(a.get("training_corpus"))
+        else "Not shown here: the ten-bin calibration tables (private development "
+        "demonstrations, no F information)."
+    )
     cap = (
         "Section 4 diagnostics (amendment 6): how often each policy offers the focal job to F "
         "(mean over the eight cells, with the range across cells), its first actions and the "
         "causes of fallback; and for each trained model, Brier scores reconstructed from the "
         "four-fork fractions and the ten-bin expected calibration error of the receipt and "
         "trouble heads, and the error of the predicted split share. Calibration data: "
-        f"{part}. Not shown here: the ten-bin calibration tables and per-cell F selections, in "
-        "c/eval/analysis.json (calibration.*.bins, diagnostics.f_selection_by_cell)."
+        f"{part}. Not shown here: the per-cell F selections on the judgment parents. " + deferred
     )
     return html, cap
 
@@ -3074,6 +3082,126 @@ def f_disclosure(run_dir: Path, freeze: Mapping) -> FDisclosure:
     return FDisclosure(F_UNSEALED, "", lock, str(ok[0].get("unsealed_utc", "")), sealed)
 
 
+# The registered quotas of section 7 (training, development, ordinary test, hardware holdout).
+F_REGISTERED_QUOTAS = {"train": 3584, "dev": 768, "test": 768, "holdout": 512}
+
+
+def _contender_names(names: Sequence[str]) -> str:
+    """``qwen3.5-0.8b``, ``qwen3.5-2b`` → "Qwen3.5 0.8B and 2B"; other names as written."""
+    sizes = [n.split("-", 1)[1].upper() for n in names if n.startswith("qwen3.5-")]
+    if len(sizes) == len(names) and sizes:
+        body = sizes[0] if len(sizes) == 1 else ", ".join(sizes[:-1]) + " and " + sizes[-1]
+        return "Qwen3.5 " + body
+    return ", ".join(names)
+
+
+def f_pending_statement(run_dir: Path, freeze: Mapping) -> str | None:
+    """The statement F's section carries while the joint model lock is incomplete (the
+    adviser's section 3), every field filled only from what this report verifies: the audit
+    status and quotas the freeze record releases, the commitment checked against the sealed
+    files (verification only, nothing shown or logged), C's own learner lock and whether it was
+    fitted on this freeze, and each planned contender's state in the model lock. Nothing
+    protected is shown. None once a complete lock bound to this freeze exists."""
+    from . import c_lock, f_seal
+
+    disc = f_disclosure(run_dir, freeze)
+    if disc.state in (F_LOCKED, F_UNSEALED):
+        return None
+    status, profile = freeze.get("status"), freeze.get("profile")
+    if profile != "production":
+        audit = f"not run: this is a {profile or 'unknown'}-profile corpus (status {status})"
+    elif status == "frozen":
+        audit = "complete: the production corpus is frozen"
+    else:
+        why = "; ".join(str(r) for r in freeze.get("reasons") or []) or "no reason released"
+        audit = f"not passed (status {status}: {why})"
+    out = [f"F production audit {audit}."]
+    quotas = {k: int(v) for k, v in (freeze.get("tier_quotas") or {}).items()}
+    if quotas == F_REGISTERED_QUOTAS:
+        out.append(
+            "The frozen quotas are 3,584 training, 768 development, 768 ordinary test and 512 "
+            "hardware holdout decisions."
+        )
+    else:
+        out.append(
+            "The released quotas are not the registered 3,584 training, 768 development, 768 "
+            f"ordinary test and 512 hardware holdout decisions ({quotas or 'none released'})."
+        )
+    commit = (freeze.get("sealed") or {}).get("commitment")
+    if not commit:
+        out.append("No commitment is released.")
+    else:
+        try:
+            f_seal.read_sealed(run_dir, dict(freeze))
+            out.append(f"The commitment is {commit}, verified against the sealed files.")
+        except (f_seal.SealError, ValueError) as e:
+            out.append(f"The released commitment {commit} does not verify: {e}.")
+    out.append("Outcome-dependent checks are shown as pass or fail only.")
+    c_dir = run_dir.parent.parent / "c" / run_dir.name
+    try:
+        doc = c_lock.read(c_dir)
+    except c_lock.LockRefused as e:
+        doc, bad = None, [str(e)]
+    else:
+        bad = c_lock.problems(doc) if doc is not None else []
+    if doc is None and not bad:
+        ranker = "has no learner lock yet"
+    elif bad:
+        ranker = f"has a learner lock that does not verify ({'; '.join(bad)})"
+    else:
+        src = doc.get("source") or {}
+        fitted = (
+            src.get("freeze_sha256") == sha256_file(run_dir / "freeze.json")
+            and src.get("sealed_commitment") == commit
+        )
+        ranker = f"is locked by its own learner lock (sha256 {doc.get('lock_sha256')}, " + (
+            "fitted on this freeze's corpus)" if fitted else "not fitted on this freeze's corpus)"
+        )
+    out.append(f"The C ranker {ranker} and is separate from the joint F model lock.")
+    try:
+        planned = list(f_seal.frozen_contenders(dict(freeze)))
+    except f_seal.SealError as e:
+        planned = []
+        out.append(f"The planned contenders cannot be read: {e}.")
+    lock = disc.lock if isinstance(disc.lock, Mapping) else {}
+    entries = lock.get("contenders") if isinstance(lock.get("contenders"), Mapping) else {}
+    others = [n for n in planned if n != f_seal.C_CONTENDER]
+    pending = [n for n in others if not isinstance(entries.get(n), Mapping)]
+    withdrawn = [
+        n
+        for n in others
+        if isinstance(entries.get(n), Mapping) and entries[n].get("status") == "withdrawn"
+    ]
+    if pending:
+        out.append(
+            f"{_contender_names(pending)} remain{'s' if len(pending) == 1 else ''} pending "
+            "because no GPU rental has been authorized."
+        )
+    out.append(
+        "None has been withdrawn."
+        if not withdrawn
+        else f"Withdrawn: {_contender_names(withdrawn)}."
+    )
+    log = run_dir / f_seal.UNSEAL_LOG
+    unsealed = log.exists() and any(x.strip() for x in log.read_text().splitlines())
+    lock_text = (
+        "The joint lock is incomplete"
+        if disc.state == F_SEALED or pending
+        else f"The joint lock is refused ({disc.detail})"
+    )
+    out.append(
+        lock_text
+        + (" and no unsealing has occurred." if not unsealed else "; an unsealing is logged.")
+    )
+    rental = (freeze.get("rental") or {}).get("decision", "no-go")
+    out.append(
+        "Gate values, label statistics, four baselines, test and hardware results, ranker "
+        f"offline score and offline calibration remain sealed. Rental is {rental}. C's native "
+        "result concerns separate judgment parents and the prespecified five-point margin only."
+    )
+    return " ".join(out)
+
+
 def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
     """The exact-resume dry run (``dryrun.json``, written by run_f.sh after the freeze record)
     as ``(result, why)``, read exactly as F reads its rental condition
@@ -3407,7 +3535,10 @@ class FStudy(_Base):
         if not f:
             return []
         disc = f_disclosure(run_dir, f)
-        return f_not_scored(run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None)
+        pending = f_pending_statement(run_dir, f)
+        return ([pending] if pending else []) + f_not_scored(
+            run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
+        )
 
     @staticmethod
     def _baselines(sealed: Mapping, st: str) -> list[Fragment]:

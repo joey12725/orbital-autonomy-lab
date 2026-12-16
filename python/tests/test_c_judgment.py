@@ -815,6 +815,54 @@ def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_a
     assert "Plain R* is reported separately" in wording
 
 
+def test_c_withholds_protected_f_detail_from_its_release_surfaces(tmp_path):
+    """Ruling C: fitted on F's corpus, C's report.md and the program report name what is
+    deferred and show none of it: no threshold summaries on F's development decisions, no
+    calibration bins or bin counts, no number of forked candidates, no learner-lock
+    memberships; the locked triples, Brier scores and calibration errors are released. A pilot
+    on C's private demonstrations carries no F information and keeps its summaries."""
+    from oal.program import report as rp
+
+    _rows, prows = _synthetic_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows)
+    a["thresholds"]["full"] |= {"mean_share": 0.671717, "fallback_rate": 0.448811, "violations": 0}
+    a["calibration"] = {
+        "full": {
+            "2101": {
+                "ontime": {
+                    "n": 26691,
+                    "brier": 0.1281,
+                    "ece": 0.0545,
+                    "outcome_variance": 0.00631997,
+                    "bins": [{"count": 64271, "mean_observed": 0.0993311}],
+                },
+                "trouble": {"n": 26691, "brier": 0.0412, "ece": 0.0101, "bins": []},
+                "share_error": {"mean_abs": 0.1706, "bias": -0.0377, "rmse": 0.2253, "n": 26691},
+            }
+        }
+    }
+    assert c.withholds_f_detail(a["training_corpus"])
+    md = c.render(a)
+    run = tmp_path / "eval"
+    run.mkdir()
+    (run / "eval_rows.jsonl").write_text("{}\n")
+    doc = json.loads(json.dumps(a, default=c._json_default))
+    doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+    (run / "analysis.json").write_text(json.dumps(doc))
+    frags = rp.CStudy("").tables(run)
+    html = md + " ".join(f.html + f.caption for f in frags) + " ".join(rp.CStudy("").notes(run))
+    for protected in ("0.6717", "0.4488", "26691", "64271", "0.0993", "0.00631", "validation mean"):
+        assert protected not in html, protected
+    assert "0.1281" in html and "0.0545" in html  # the required diagnostics stay
+    assert "std_max=0.025" in md  # the locked triple is released
+    assert c.withheld_text() in md and any(c.withheld_text() in f.caption for f in frags)
+    for what, _why in c.WITHHELD_F_DETAIL:
+        assert what in c.withheld_text()
+    private = _synthetic_analysis("dev", None, prows)
+    assert not c.withholds_f_detail(private["training_corpus"])
+    assert "validation mean" in c.render(private) and c.withheld_text() not in c.render(private)
+
+
 def test_an_invalid_ablation_voids_its_contrast():
     """amendments.md row C and ruling D: a failed forbidden-change check voids the contrast of
     that ablation (and an actual-load leak in the full record every contrast), besides failing

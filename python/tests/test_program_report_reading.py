@@ -116,6 +116,89 @@ def test_f_publishes_its_sealed_values_only_after_the_lock_and_a_logged_unsealin
     assert "4322" not in html and "do not verify" in cap
 
 
+def test_f_states_the_pending_lock_with_verified_fields_only(tmp_path):
+    """The adviser's statement while the joint model lock is incomplete: the audit status, the
+    registered quotas, the commitment verified against the sealed files, C's own learner lock
+    (status and digest, fitted on this freeze), the three language-model contenders pending
+    because no rental is authorized and none withdrawn, no unsealing, and nothing protected.
+    A field that does not verify is said not to; a complete lock ends the statement."""
+    from oal.program import c_lock, f_seal
+
+    d = tmp_path / "f" / "eval"
+    freeze = _f_run(d)
+    freeze["tier_quotas"] = {"train": 3584, "dev": 768, "test": 768, "holdout": 512}
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    s = rp.FStudy("")
+    commit = freeze["sealed"]["commitment"]
+    (text, *rest) = s.not_scored(d)
+    assert rest == []
+    for want in (
+        "F production audit complete: the production corpus is frozen.",
+        (
+            "The frozen quotas are 3,584 training, 768 development, 768 ordinary test and 512 "
+            "hardware holdout decisions."
+        ),
+        f"The commitment is {commit}, verified against the sealed files.",
+        "Outcome-dependent checks are shown as pass or fail only.",
+        "The C ranker has no learner lock yet and is separate from the joint F model lock.",
+        "Qwen3.5 0.8B, 2B and 4B remain pending because no GPU rental has been authorized.",
+        "None has been withdrawn.",
+        "The joint lock is incomplete and no unsealing has occurred.",
+        (
+            "Gate values, label statistics, four baselines, test and hardware results, ranker "
+            "offline score and offline calibration remain sealed. Rental is no-go."
+        ),
+        (
+            "C's native result concerns separate judgment parents and the prespecified "
+            "five-point margin only."
+        ),
+    ):
+        assert want in text, want
+    assert "4321" not in text and "777" not in text  # nothing sealed is shown
+    # C's own learner lock, fitted on this freeze: its status and digest.
+    c_dir = tmp_path / "c" / "eval"
+    c_dir.mkdir(parents=True)
+    doc = c_lock.build(
+        profile="production",
+        source={
+            "freeze_sha256": rp.sha256_file(d / "freeze.json"),
+            "sealed_commitment": commit,
+        },
+        training={},
+        rules={},
+        build={},
+        learner={},
+        preprocessing={"fixture": FIXTURE},
+        models={"full_2101": {"fixture": FIXTURE}},
+        thresholds={"full": {"std_max": 0.05, "margin_min": 0.0, "trouble_max": 1.0}},
+        tables={},
+        selection_rule=FIXTURE,
+        check8={"status": "pass"},
+    )
+    (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc))
+    text = s.not_scored(d)[0]
+    assert (
+        f"The C ranker is locked by its own learner lock (sha256 {doc['lock_sha256']}, fitted "
+        "on this freeze's corpus) and is separate from the joint F model lock." in text
+    )
+    (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc | {"thresholds": {}}))
+    assert "has a learner lock that does not verify" in s.not_scored(d)[0]
+    # A quota or commitment that does not verify is never stated as verified.
+    sealed = d / f_seal.SEALED_FILE
+    good = sealed.read_bytes()
+    sealed.write_bytes(good.replace(b"4321", b"4322"))
+    text = s.not_scored(d)[0]
+    assert f"The released commitment {commit} does not verify" in text and "4322" not in text
+    sealed.write_bytes(good)
+    (d / "freeze.json").write_text(json.dumps(freeze | {"tier_quotas": {"train": 1792}}))
+    assert "The released quotas are not the registered" in s.not_scored(d)[0]
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    # A complete lock bound to this freeze: the pending statement is gone.
+    (c_dir / c_lock.LOCK_FILE).unlink()
+    f_seal.write_lock(d, _contenders())
+    assert not any("remain pending" in n for n in s.not_scored(d))
+
+
 def test_f_reads_the_dry_run_and_keeps_the_scope_apart_from_the_decision(tmp_path):
     d = tmp_path / "f" / "eval"
     _f_run(d)
