@@ -24,18 +24,20 @@ pub mod outcome;
 pub mod placement;
 
 pub use layout::{feature_names, shapes, Batch};
+pub use oal_scenario::Loaded;
 pub use outcome::EpisodeOutcome;
 
 use oal_contract::{AssetId, Choice, DecisionKey, DecisionRequest, LocalRecord, Policy};
 use oal_core::{
     Boundary, Capture, DecisionProfile, Engine, Outcome, RecordKind, Snapshot, Subject,
 };
-use oal_scenario::{Loaded, Manifest};
+use oal_scenario::Manifest;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 
 /// The choice that abstains: the engine applies the manifest fallback and logs it.
 pub const ABSTAIN: i16 = -1;
@@ -99,14 +101,14 @@ pub fn rule_policies() -> &'static [&'static str] {
 
 /// Read-only facts every episode shares.
 struct Shared {
-    loaded: Loaded,
+    loaded: Arc<Loaded>,
     controlled: Controlled,
     roles: BTreeMap<AssetId, String>,
 }
 
 impl Shared {
     /// Checks that every listed role exists and every rule policy the manifest names is known.
-    fn new(loaded: Loaded, controlled: Controlled) -> Result<Shared, BatchError> {
+    fn new(loaded: Arc<Loaded>, controlled: Controlled) -> Result<Shared, BatchError> {
         let roles: BTreeMap<AssetId, String> = loaded
             .scenario
             .nodes
@@ -179,17 +181,21 @@ impl Slot {
     /// the controlled ones. Returns true when controlled requests remain.
     fn answer_rules(&mut self, sh: &Shared) -> Result<bool, String> {
         let e = self.engine.as_mut().expect("engine present");
-        let mut out: Vec<(DecisionKey, Choice)> = Vec::new();
-        for r in e.pending() {
-            if !sh.is_controlled(r.key.node) {
-                let p = self
-                    .rules
-                    .entry(r.key.node)
-                    .or_insert_with(|| sh.rule_for(r.key.node));
-                out.push((r.key, p.decide(&r.record)));
+        if !matches!(sh.controlled, Controlled::All) {
+            let mut out: Vec<(DecisionKey, Choice)> = Vec::new();
+            for r in e.pending() {
+                if !sh.is_controlled(r.key.node) {
+                    let p = self
+                        .rules
+                        .entry(r.key.node)
+                        .or_insert_with(|| sh.rule_for(r.key.node));
+                    out.push((r.key, p.decide(&r.record)));
+                }
+            }
+            if !out.is_empty() {
+                e.submit(&out).map_err(|x| x.to_string())?;
             }
         }
-        e.submit(&out).map_err(|x| x.to_string())?;
         let pending = e.pending();
         let mut rows: Vec<usize> = (0..pending.len()).collect();
         rows.sort_by_key(|&i| (pending[i].key.node, pending[i].key.seq));
@@ -229,8 +235,9 @@ impl Slot {
         let profile = e.scenario().decision.clone();
         let mark = e.ledger().len();
         let pending = e.pending();
-        let mut watch = Vec::with_capacity(self.rows.len());
-        let mut responses = Vec::with_capacity(self.rows.len());
+        let n_rows = self.rows.len();
+        let mut watch = Vec::with_capacity(n_rows);
+        let mut responses = Vec::with_capacity(n_rows);
         for (&i, &c) in self.rows.iter().zip(choices) {
             let r = &pending[i];
             let choice = if c < 0 {
@@ -238,35 +245,69 @@ impl Slot {
             } else {
                 Choice::pick(c as u8)
             };
-            let menu: Vec<_> = r.record.candidates.iter().map(|c| c.action).collect();
             let prov = provisional(&r.record, choice, &profile);
-            watch.push((r.key.node, r.key.seq, prov, menu));
+            let mut menu = [oal_contract::Action::Defer; oal_contract::record::MAX_CANDIDATES];
+            let menu_len = r.record.candidates.len().min(menu.len());
+            for (dst, cand) in menu[..menu_len].iter_mut().zip(&r.record.candidates) {
+                *dst = cand.action;
+            }
+            watch.push((r.key.node, r.key.seq, prov, menu, menu_len));
             responses.push((r.key, choice));
         }
         e.submit(&responses).map_err(|x| x.to_string())?;
         self.advance(sh)?;
         let e = self.engine.as_ref().expect("engine present");
-        let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
-        for r in e.ledger().records().slice(mark..) {
-            if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
-                (r.kind, r.subject, r.actor)
-            {
-                seen.insert((actor, seq), r.outcome);
+        let terminal = e.is_terminal();
+        self.applied.clear();
+        self.applied.resize(n_rows, ABSTAIN);
+        if n_rows <= 4 {
+            let mut found = [false; 4];
+            for r in e.ledger().records().slice(mark..) {
+                if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
+                    (r.kind, r.subject, r.actor)
+                {
+                    for (idx, (node, wseq, _, menu, menu_len)) in watch.iter().enumerate() {
+                        if *node == actor && *wseq == seq {
+                            found[idx] = true;
+                            self.applied[idx] = match r.outcome {
+                                Outcome::Applied(a) | Outcome::Fallback(a, _) => menu[..*menu_len]
+                                    .iter()
+                                    .position(|m| *m == a)
+                                    .map_or(ABSTAIN, |i| i as i16),
+                                _ => ABSTAIN,
+                            };
+                        }
+                    }
+                }
+            }
+            if !terminal {
+                for (idx, (_, _, prov, _, _)) in watch.iter().enumerate() {
+                    if !found[idx] {
+                        self.applied[idx] = *prov;
+                    }
+                }
+            }
+        } else {
+            let mut seen: BTreeMap<(AssetId, u32), Outcome> = BTreeMap::new();
+            for r in e.ledger().records().slice(mark..) {
+                if let (RecordKind::DecisionApplied, Subject::Decision { seq, .. }, Some(actor)) =
+                    (r.kind, r.subject, r.actor)
+                {
+                    seen.insert((actor, seq), r.outcome);
+                }
+            }
+            for (idx, (node, seq, prov, menu, menu_len)) in watch.into_iter().enumerate() {
+                self.applied[idx] = match seen.get(&(node, seq)) {
+                    Some(Outcome::Applied(a) | Outcome::Fallback(a, _)) => menu[..menu_len]
+                        .iter()
+                        .position(|m| m == a)
+                        .map_or(ABSTAIN, |i| i as i16),
+                    Some(_) => ABSTAIN,
+                    None if terminal => ABSTAIN,
+                    None => prov,
+                };
             }
         }
-        let terminal = e.is_terminal();
-        self.applied = watch
-            .into_iter()
-            .map(|(node, seq, prov, menu)| match seen.get(&(node, seq)) {
-                Some(Outcome::Applied(a) | Outcome::Fallback(a, _)) => menu
-                    .iter()
-                    .position(|m| m == a)
-                    .map_or(ABSTAIN, |i| i as i16),
-                Some(_) => ABSTAIN,
-                None if terminal => ABSTAIN,
-                None => prov,
-            })
-            .collect();
         Ok(())
     }
 
@@ -337,6 +378,16 @@ impl BatchEnv {
         controlled: Controlled,
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
+        Self::new_arc(Arc::new(loaded), num_episodes, controlled, workers)
+    }
+
+    /// Like [`BatchEnv::new`], sharing a pre-resolved [`Arc<Loaded>`] without copying.
+    pub fn new_arc(
+        loaded: Arc<Loaded>,
+        num_episodes: usize,
+        controlled: Controlled,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
         Self::check_count(num_episodes)?;
         let shared = vec![Shared::new(loaded, controlled)?];
         Self::with_shared(shared, num_episodes, workers)
@@ -350,6 +401,19 @@ impl BatchEnv {
         controlled: Controlled,
         workers: usize,
     ) -> Result<BatchEnv, BatchError> {
+        Self::new_mixed_arc(
+            loaded.into_iter().map(Arc::new).collect(),
+            controlled,
+            workers,
+        )
+    }
+
+    /// Like [`BatchEnv::new_mixed`], taking pre-wrapped [`Arc<Loaded>`] manifests without copying.
+    pub fn new_mixed_arc(
+        loaded: Vec<Arc<Loaded>>,
+        controlled: Controlled,
+        workers: usize,
+    ) -> Result<BatchEnv, BatchError> {
         let n = loaded.len();
         Self::check_count(n)?;
         let shared = loaded
@@ -357,6 +421,39 @@ impl BatchEnv {
             .map(|l| Shared::new(l, controlled.clone()))
             .collect::<Result<Vec<_>, _>>()?;
         Self::with_shared(shared, n, workers)
+    }
+
+    /// Replaces every slot's manifest in place (reusing this environment's rayon pool) and starts
+    /// every slot from `seeds`. If any manifest or argument is invalid, nothing changes.
+    pub fn reset_mixed(
+        &mut self,
+        loaded: Vec<Arc<Loaded>>,
+        seeds: &[u64],
+    ) -> Result<Batch, BatchError> {
+        if loaded.len() != self.slots.len() {
+            return Err(BatchError::Invalid(format!(
+                "reset_mixed needs {} manifests, got {}",
+                self.slots.len(),
+                loaded.len()
+            )));
+        }
+        if seeds.len() != self.slots.len() {
+            return Err(BatchError::Invalid(format!(
+                "reset_mixed needs {} seeds, got {}",
+                self.slots.len(),
+                seeds.len()
+            )));
+        }
+        let controlled = self.shared[0].controlled.clone();
+        let new_shared = loaded
+            .into_iter()
+            .map(|l| Shared::new(l, controlled.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.shared = new_shared;
+        self.last_applied.clear();
+        self.restored = None;
+        let indices: Vec<usize> = (0..seeds.len()).collect();
+        self.start(&indices, seeds)
     }
 
     fn check_count(num_episodes: usize) -> Result<(), BatchError> {
@@ -407,7 +504,7 @@ impl BatchEnv {
 
     /// The resolved manifest of one slot.
     pub fn loaded_of(&self, episode: usize) -> Option<&Loaded> {
-        (episode < self.slots.len()).then(|| &shared_of(&self.shared, episode).loaded)
+        (episode < self.slots.len()).then(|| shared_of(&self.shared, episode).loaded.as_ref())
     }
 
     /// Per slot: no engine yet, ended, or failed.
@@ -528,19 +625,31 @@ impl BatchEnv {
     pub fn observe(&mut self) -> Batch {
         self.stale = false;
         let counts: Vec<usize> = self.slots.iter().map(|s| s.rows.len()).collect();
-        let mut batch = Batch::zeroed(counts.iter().sum());
+        let total: usize = counts.iter().sum();
+        if total == 0 {
+            return Batch::default();
+        }
+        let mut batch = Batch::zeroed(total);
         let outs = batch.split_by(&counts);
-        self.pool.install(|| {
-            self.slots
-                .par_iter_mut()
-                .zip(outs.into_par_iter())
-                .enumerate()
-                .for_each(|(i, (slot, mut out))| {
-                    for (j, r) in slot.requests().enumerate() {
-                        out.fill(j, i, r);
-                    }
-                });
-        });
+        if total <= 16 || self.pool.current_num_threads() <= 1 {
+            for (i, (slot, mut out)) in self.slots.iter().zip(outs).enumerate() {
+                for (j, r) in slot.requests().enumerate() {
+                    out.fill(j, i, r);
+                }
+            }
+        } else {
+            self.pool.install(|| {
+                self.slots
+                    .par_iter_mut()
+                    .zip(outs.into_par_iter())
+                    .enumerate()
+                    .for_each(|(i, (slot, mut out))| {
+                        for (j, r) in slot.requests().enumerate() {
+                            out.fill(j, i, r);
+                        }
+                    });
+            });
+        }
         batch
     }
 
@@ -620,6 +729,14 @@ impl BatchEnv {
 
     /// Scores of episodes that ended since the last call, by slot.
     pub fn outcomes(&mut self) -> Vec<EpisodeOutcome> {
+        let ready = self.slots.iter().any(|slot| {
+            !slot.reported
+                && slot.failed.is_none()
+                && slot.engine.as_ref().is_some_and(Engine::is_terminal)
+        });
+        if !ready {
+            return Vec::new();
+        }
         self.pool.install(|| {
             self.slots
                 .par_iter_mut()
@@ -718,6 +835,158 @@ impl BatchEnv {
             return Err(BatchError::Episodes(vec![(episode, m)]));
         }
         Ok(())
+    }
+
+    /// Steps every unfinished slot to terminal using a rule policy (`name`, or each slot's
+    /// manifest policy when `None`) without filling intermediate observation tensors. Returns
+    /// the exact number of controlled decision rows submitted across all slots.
+    pub fn run_to_end_with_rule(&mut self, name: Option<&str>) -> Result<u64, BatchError> {
+        if self.stale {
+            return Err(BatchError::State(
+                "the batch changed after restore(); call observe() before step()".into(),
+            ));
+        }
+        if let Some(n) = name {
+            if oal_policy::by_name(n).is_none() {
+                return Err(BatchError::Invalid(format!(
+                    "unknown rule policy `{n}`; known: {:?}",
+                    oal_policy::NAMES
+                )));
+            }
+        }
+        let sh = &self.shared;
+        let results: Vec<(usize, Result<u64, String>)> = self.pool.install(|| {
+            self.slots
+                .par_iter_mut()
+                .enumerate()
+                .map(|(i, slot)| {
+                    slot.applied.clear();
+                    if slot.rows.is_empty() {
+                        return (i, Ok(0));
+                    }
+                    let sh_i = shared_of(sh, i);
+                    let mut count = 0u64;
+                    let r = guarded(|| {
+                        while !slot.rows.is_empty() {
+                            let e = slot.engine.as_mut().expect("engine present");
+                            let pending = e.pending();
+                            let mut responses = Vec::with_capacity(slot.rows.len());
+                            for &row_idx in &slot.rows {
+                                let req = &pending[row_idx];
+                                // A fresh instance per request, as `rule_choices` makes: the
+                                // incident rules remember queried jobs inside an instance, and
+                                // one kept across requests or nodes would decide differently.
+                                let mut p = match name {
+                                    Some(n) => oal_policy::by_name(n).expect("checked"),
+                                    None => sh_i.rule_for(req.key.node),
+                                };
+                                let c = p.decide(&req.record).candidate;
+                                let choice = c.map_or_else(Choice::abstain, Choice::pick);
+                                responses.push((req.key, choice));
+                            }
+                            count += responses.len() as u64;
+                            e.submit(&responses).map_err(|x| x.to_string())?;
+                            slot.advance(sh_i)?;
+                        }
+                        Ok(())
+                    });
+                    match r {
+                        Ok(()) => (i, Ok(count)),
+                        Err(m) => {
+                            slot.fail(m.clone(), 0);
+                            (i, Err(m))
+                        }
+                    }
+                })
+                .collect()
+        });
+        self.last_applied.clear();
+        let mut total = 0u64;
+        let mut errors = Vec::new();
+        for (i, res) in results {
+            match res {
+                Ok(n) => total += n,
+                Err(m) => errors.push((i, m)),
+            }
+        }
+        if errors.is_empty() {
+            Ok(total)
+        } else {
+            Err(BatchError::Episodes(errors))
+        }
+    }
+
+    /// Restores and reseeds multiple slots from a table of unique snapshots in one call,
+    /// deserializing each snapshot once and cloning/advancing slots in parallel.
+    pub fn restore_many(
+        &mut self,
+        blobs: &[Vec<u8>],
+        plan: &[(usize, usize, u64)],
+    ) -> Result<(), BatchError> {
+        for &(episode, blob_idx, _) in plan {
+            self.check_slot(episode)?;
+            if blob_idx >= blobs.len() {
+                return Err(BatchError::Invalid(format!(
+                    "blob index {blob_idx} is out of range 0..{}",
+                    blobs.len()
+                )));
+            }
+        }
+        let mut engines: Vec<Engine> = Vec::with_capacity(blobs.len());
+        for blob in blobs {
+            let e = match &self.restored {
+                Some((bytes, cached)) if bytes.as_slice() == blob.as_slice() => cached.clone(),
+                _ => {
+                    let snap = Snapshot(blob.clone());
+                    Engine::restore(&snap).map_err(|x| BatchError::Invalid(x.to_string()))?
+                }
+            };
+            engines.push(e);
+        }
+        if let (Some(last_blob), Some(last_eng)) = (blobs.last(), engines.last()) {
+            self.restored = Some((last_blob.clone(), last_eng.clone()));
+        }
+        self.stale = true;
+        let mut salts: Vec<Option<u64>> = vec![None; self.slots.len()];
+        for &(episode, blob_idx, salt) in plan {
+            let mut e = engines[blob_idx].clone();
+            e.set_episode(episode as u32);
+            let reported = e.is_terminal();
+            self.slots[episode] = Slot {
+                engine: Some(e),
+                reported,
+                ..Slot::default()
+            };
+            salts[episode] = Some(salt);
+        }
+        let sh = &self.shared;
+        let errors: Vec<(usize, String)> = self.pool.install(|| {
+            self.slots
+                .par_iter_mut()
+                .zip(salts.into_par_iter())
+                .enumerate()
+                .filter_map(|(episode, (slot, salt))| {
+                    let salt = salt?;
+                    let sh_i = shared_of(sh, episode);
+                    let r = guarded(|| {
+                        slot.advance(sh_i)?;
+                        if let Some(eng) = slot.engine.as_mut() {
+                            eng.reseed_future(salt);
+                        }
+                        Ok(())
+                    });
+                    r.err().map(|m| {
+                        slot.fail(m.clone(), 0);
+                        (episode, m)
+                    })
+                })
+                .collect()
+        });
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(BatchError::Episodes(errors))
+        }
     }
 
     /// Re-keys the exogenous random draws one slot makes from now on ([`Engine::reseed_future`]).

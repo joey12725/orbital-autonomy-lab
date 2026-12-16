@@ -42,8 +42,9 @@ Where a page and the code disagree, the code and its tests are right.
 | [preregistration.md](preregistration.md) | Protocol | **OAL-CPU-01**: six CPU-only experiments, A to F, with their seeds, gates, analyses, decision rules and stop rules, written before any scored run. Sections 1 to 11 are not edited. Section 12 is the deviation log. |
 | [amendments.md](amendments.md) | Protocol | Rulings and amendments of 14 December 2026, made after a review of the first integrated build and before any held-out run: ten rulings, eight amendments, deviation entries 1 to 57, the run plan and drop order, and the conditions under which a verdict is not available. |
 | [amendments-experiment-f.md](amendments-experiment-f.md) | Protocol | The same day's rulings on Experiment F: the amended teacher `fork-v1/2`, sampling, scoring, deviation entries 58 to 75 and the go/no-go gates for a GPU rental. |
+| [amendments-before-freeze.md](amendments-before-freeze.md) | Protocol | Rulings A to J of 15 December 2026, deviation entries 76 to 104 and the checklist that must pass before the program is frozen. It withdraws the affirmative claim of Experiment C, restores every experiment to its full allocation and fixes one exploratory screen that could justify GPU time. Rulings A and D are implemented for Experiment C (`experiments/program/README.md`); not every ruling is implemented yet. |
 
-Section 12 of the protocol, the deviation log, points to the two amendment pages. They hold the entries.
+Section 12 of the protocol, the deviation log, points to the three amendment pages. They hold the entries.
 
 ## Exploratory
 
@@ -59,7 +60,8 @@ Section 12 of the protocol, the deviation log, points to the two amendment pages
 | "section N", "§N" | [preregistration.md](preregistration.md) |
 | "G0" to "G6" | The integration gates, [preregistration.md, section 1.2](preregistration.md#12-integration-gates) |
 | "ruling N", "amendment N", "the decision record", "run plan", "drop order" | [amendments.md](amendments.md) |
-| "deviation entry N", "entry N" | [amendments.md](amendments.md) for 1 to 57, [amendments-experiment-f.md](amendments-experiment-f.md) for 58 to 75 |
+| "deviation entry N", "entry N" | [amendments.md](amendments.md) for 1 to 57, [amendments-experiment-f.md](amendments-experiment-f.md) for 58 to 75, [amendments-before-freeze.md](amendments-before-freeze.md) for 76 to 104 |
+| "ruling A" to "ruling J", "the freeze checklist" | [amendments-before-freeze.md](amendments-before-freeze.md) |
 | "the F rulings", "the Experiment F ruling", a ruling number next to `fork-v1/2`, W1 to W12 | [amendments-experiment-f.md](amendments-experiment-f.md) |
 | "R\*", "R\*age" | The frozen strongest rule and its age-tuned counterpart. R\* is `experiments/program/frozen/rstar.json`, written by Experiment A; R\*age is `experiments/program/frozen/rstar_age.json`, written by Experiment C |
 

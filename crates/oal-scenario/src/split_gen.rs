@@ -21,8 +21,16 @@
 //! The scenario is named `family/regime/seed`, so the parent seed and family travel with every
 //! manifest and engine run built from it.
 
+use crate::energy::{EclipseBlock, EnergyBlock, InitialCharge, KindConstants};
 use crate::families::{exogenous_digests, manifest_from_text, Draws, ExoDigests, Family, Rejected};
-use crate::{Loaded, Manifest};
+use crate::{Digests, Loaded, Manifest, PolicySpec};
+use oal_contract::{AssetId, Dur, Fallback, Mode, Time, PPM, REFERENCE_JOB_WORK};
+use oal_core::{
+    Capture, Constraint, ContactWindow, DecisionProfile, Digest, DirSpec, EpochAdvert, FaultEffect,
+    FaultSpec, ForecastSpec, Hardware, Injection, InjectionEffect, JobId, JobSpec, Limits,
+    LinkSpec, MsgIdent, NodeKind, NodeSpec, Private, ProtocolParams, Scenario, Scoring,
+    ScriptedContacts, ServiceRate, Treatments,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -217,7 +225,49 @@ pub struct RoleMap {
     pub assets: BTreeMap<String, u32>,
 }
 
-/// One generated episode.
+/// One generated episode built directly without rendering or parsing TOML text.
+///
+/// Its resolved scenario, exogenous digests and per-policy manifest digests match
+/// [`Episode`] byte-for-byte. Use [`Family::episode`] / [`Family::episode_with`] only when
+/// the manifest text itself is required (`oal episode`, `SplitFamilies::manifest_text`).
+#[derive(Clone, Debug)]
+pub struct DirectEpisode {
+    pub family: String,
+    pub regime: String,
+    pub seed: u64,
+    pub loaded: Loaded,
+    pub exo: ExoDigests,
+    pub roles: RoleMap,
+    /// `cut`, `uncut`, `bypass` or `impossible`.
+    pub cut: String,
+    pub outage_s: i64,
+    pub jobs: usize,
+    /// Every parameter value the generator read.
+    pub draws: serde_json::Value,
+    pub success_floor_ppm: u32,
+    delay_ms: i64,
+}
+
+impl DirectEpisode {
+    /// The manifest digests under `policy`, matching `Episode::manifest_for(policy).digests()`.
+    ///
+    /// Reuses the scenario, population, fidelity and capture digests computed when the episode
+    /// was built and re-hashes only the 5-field policy block and the 4-digest physics hash.
+    pub fn digests_for(&self, policy: &str) -> Digests {
+        let d = &self.loaded.digests;
+        let pol = policy_digest(policy, self.delay_ms);
+        Digests {
+            scenario: d.scenario,
+            population: d.population,
+            fidelity: d.fidelity,
+            policy: pol,
+            capture: d.capture,
+            physics: physics_digest(d.scenario, d.population, d.fidelity, pol),
+        }
+    }
+}
+
+/// One generated episode, including its parsed TOML manifest.
 #[derive(Clone, Debug)]
 pub struct Episode {
     pub family: String,
@@ -249,7 +299,7 @@ impl Episode {
     }
 }
 
-fn fleet(name: &str) -> Result<&'static fleet_sample::Fleet, String> {
+pub(crate) fn fleet(name: &str) -> Result<&'static fleet_sample::Fleet, String> {
     static F: OnceLock<std::sync::Mutex<BTreeMap<String, &'static fleet_sample::Fleet>>> =
         OnceLock::new();
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -282,6 +332,17 @@ fn secs_ms(ms: i64) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// The seconds `secs_ms(ms)` parses back to as a TOML float, without the text: `ms` is exact
+/// in an `f64` up to 2^53, and one division then rounds the same as parsing the decimal.
+/// Beyond that `ms as f64` would round twice, so the decimal is parsed.
+fn secs_of_ms(ms: i64) -> f64 {
+    if ms.unsigned_abs() <= 1 << 53 {
+        ms as f64 / 1000.0
+    } else {
+        secs_ms(ms).parse().unwrap_or(f64::NAN)
+    }
+}
+
 /// `a / b` rounded up, for `a >= 0` and `b > 0`.
 fn ceil_div_i128(a: i128, b: i128) -> i128 {
     (a + b - 1) / b
@@ -299,9 +360,96 @@ struct LinkOut {
     windows: Vec<(i64, i64)>,
 }
 
-/// Builds one episode. Returns `Rejected` with a reason when the drawn parameters cannot make
-/// a valid trial.
-pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rejected> {
+struct JobOut {
+    holder: String,
+    id: u64,
+    release: i64,
+    deadline: i64,
+    input: i64,
+    result: i64,
+}
+
+enum FaultOut {
+    Throttle {
+        at_s: i64,
+        node: String,
+        throttle_ppm: i64,
+    },
+    LinkEnable {
+        at_s: i64,
+        node: String,
+        link_peer: String,
+        link_enabled: bool,
+    },
+}
+
+enum InjOut {
+    AdvertDelay {
+        sender: String,
+        to: String,
+        nth: u32,
+        delay_s: i64,
+    },
+    ReceiptDrop {
+        sender: String,
+        to: String,
+        job: u64,
+        probability_ppm: i64,
+    },
+    ReplyDelay {
+        sender: String,
+        to: String,
+        job: u64,
+        attempt_issuer: String,
+        attempt_ordinal: u16,
+        delay_s: i64,
+        probability_ppm: i64,
+    },
+}
+
+struct EnergyOut {
+    initial_fraction: f64,
+    cooling_factor: f64,
+    initial_k: f64,
+    eclipses: Vec<(&'static str, i64)>,
+}
+
+struct DrawnEpisode {
+    family: String,
+    regime: String,
+    seed: u64,
+    horizon: i64,
+    power: String,
+    thermal: String,
+    radio_mw: i64,
+    hot_limit: i32,
+    energy: Option<EnergyOut>,
+    links: Vec<LinkOut>,
+    jobs: Vec<JobOut>,
+    forecasts: Vec<(String, i64, i64, i64)>,
+    epoch_adverts: Vec<(String, String)>,
+    stale_age: i64,
+    faults: Vec<FaultOut>,
+    injections: Vec<InjOut>,
+    cut_end: i64,
+    fleet_name: String,
+    far: Vec<(&'static str, u32)>,
+    service_ms: i64,
+    assets: BTreeMap<String, u32>,
+    svc: BTreeMap<String, i64>,
+    relay_storage: u64,
+    delay_ms: i64,
+    roles: RoleMap,
+    cut: String,
+    outage_s: i64,
+    n_jobs: usize,
+    draws: Draws,
+    success_floor_ppm: u32,
+}
+
+/// Draws every parameter and builds the shared intermediate specification for both the direct
+/// path and the TOML text path.
+fn draw_episode(fam: &Family, regime: &str, mut d: Draws) -> Result<DrawnEpisode, Rejected> {
     let reject = |reason: String| Rejected { reason };
     let seed = d.seed();
 
@@ -737,14 +885,6 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     }
 
     // ----- jobs --------------------------------------------------------------------------
-    struct JobOut {
-        holder: String,
-        id: u64,
-        release: i64,
-        deadline: i64,
-        input: i64,
-        result: i64,
-    }
     let mut jobs: Vec<JobOut> = job_holder
         .iter()
         .enumerate()
@@ -829,7 +969,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     }
 
     // ----- private faults and injections -------------------------------------------------
-    let mut faults = String::new();
+    let mut faults: Vec<FaultOut> = Vec::new();
     let derated = if d.flag("derate") {
         let r = d.str("derate_role");
         let at_s = d.int("derate_at_s");
@@ -839,11 +979,11 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             ppm_of(outage_s, d.int("derate_at_ppm"))
         };
         let ppm = d.int("derate_ppm").clamp(0, 1_000_000);
-        writeln!(
-            faults,
-            "[[scenario.private.faults]]\nat_s = {at}\nnode = \"{r}\"\nthrottle_ppm = {ppm}\n"
-        )
-        .expect("write");
+        faults.push(FaultOut::Throttle {
+            at_s: at,
+            node: r.clone(),
+            throttle_ppm: ppm,
+        });
         Some(r)
     } else {
         None
@@ -851,14 +991,15 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     if let Some((x, y)) = &interrupted {
         let (down, up) = (outage_s / 3, 2 * outage_s / 3);
         for (at, on) in [(down, false), (up, true)] {
-            writeln!(
-                faults,
-                "[[scenario.private.faults]]\nat_s = {at}\nnode = \"{x}\"\nlink_peer = \"{y}\"\nlink_enabled = {on}\n"
-            )
-            .expect("write");
+            faults.push(FaultOut::LinkEnable {
+                at_s: at,
+                node: x.clone(),
+                link_peer: y.clone(),
+                link_enabled: on,
+            });
         }
     }
-    let mut inj = String::new();
+    let mut injections: Vec<InjOut> = Vec::new();
     let neighbours = |r: &str| -> Vec<String> {
         links
             .iter()
@@ -896,12 +1037,14 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             if up_at_epoch(s, &nb) {
                 epoch_adverts.push((s.clone(), nb.clone()));
             }
+            injections.reserve(ADVERT_INJECTIONS as usize);
             for nth in 0..ADVERT_INJECTIONS {
-                writeln!(
-                    inj,
-                    "[[scenario.private.injections]]\nsender = \"{s}\"\nto = \"{nb}\"\nkind = \"advert\"\nnth = {nth}\neffect = \"delay\"\ndelay_s = {stale_age}\n"
-                )
-                .expect("write");
+                injections.push(InjOut::AdvertDelay {
+                    sender: s.clone(),
+                    to: nb.clone(),
+                    nth,
+                    delay_s: stale_age,
+                });
             }
         }
     }
@@ -916,23 +1059,24 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
                 // whatever attempt ordinal the policy's choices gave it, and a result-custody
                 // receipt (which a run-local policy also sends) never matches.
                 if loss > 0 {
-                    writeln!(
-                        inj,
-                        "[[scenario.private.injections]]\nsender = \"{w}\"\nto = \"{h}\"\nkind = \"receipt\"\njob = {id}\ncustody = \"input\"\neffect = \"drop\"\nprobability_ppm = {loss}\n",
-                        h = j.holder,
-                        id = j.id
-                    )
-                    .expect("write");
+                    injections.push(InjOut::ReceiptDrop {
+                        sender: w.clone(),
+                        to: j.holder.clone(),
+                        job: j.id,
+                        probability_ppm: loss,
+                    });
                 }
                 for ordinal in 1..=2 {
                     if status_delay > 0 && status_ppm > 0 {
-                        writeln!(
-                            inj,
-                            "[[scenario.private.injections]]\nsender = \"{w}\"\nto = \"{h}\"\nkind = \"reply\"\njob = {id}\nattempt_issuer = \"{h}\"\nattempt_ordinal = {ordinal}\neffect = \"delay\"\ndelay_s = {status_delay}\nprobability_ppm = {status_ppm}\n",
-                            h = j.holder,
-                            id = j.id
-                        )
-                        .expect("write");
+                        injections.push(InjOut::ReplyDelay {
+                            sender: w.clone(),
+                            to: j.holder.clone(),
+                            job: j.id,
+                            attempt_issuer: j.holder.clone(),
+                            attempt_ordinal: ordinal,
+                            delay_s: status_delay,
+                            probability_ppm: status_ppm,
+                        });
                     }
                 }
             }
@@ -948,7 +1092,7 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
     // missing hot limit from the kind table, which would otherwise differ between regimes.)
     let hot_limit = 330_000;
     let energy = match d.str("energy").as_str() {
-        "none" => String::new(),
+        "none" => None,
         "eclipse_cut" => {
             let margin = d.int("soc_margin_ppm").max(0) as f64 / 1e6;
             let drain = NOMINAL_DRAW_KW * outage_s as f64 / 3600.0 / NOMINAL_BATTERY_KWH;
@@ -958,140 +1102,33 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
             if cooling <= 0 {
                 return Err(reject("cooling_ppm must be positive".into()));
             }
-            let mut text = format!(
-                "[scenario.energy]\ninitial_fraction = {soc:.6}\ncooling_factor = {:.6}\n\n[scenario.energy.kinds.compute]\nhot_k = {HOT_K:.1}\ninitial_k = {:.3}\n",
-                cooling as f64 / 1e6,
-                HOT_K - headroom
-            );
+            // Match the TOML text path's fixed-decimal formatting so both paths resolve to the
+            // exact same IEEE-754 floats and block digests.
+            let initial_fraction: f64 = format!("{soc:.6}").parse().expect("f64");
+            let cooling_factor: f64 = format!("{:.6}", cooling as f64 / 1e6).parse().expect("f64");
+            let initial_k: f64 = format!("{:.3}", HOT_K - headroom).parse().expect("f64");
+            let mut eclipses = Vec::new();
             for (k, r) in ISLAND.iter().enumerate() {
                 let end_ms = ppm_of(
                     outage_ms,
                     d.int_at("eclipse_end_ppm", k as u64).clamp(0, 1_000_000),
                 );
                 if end_ms > 0 {
-                    writeln!(
-                        text,
-                        "\n[[scenario.energy.eclipses]]\nnodes = [\"{r}\"]\nfrom_s = 0.0\nto_s = {}\n",
-                        secs_ms(end_ms)
-                    )
-                    .expect("write");
+                    eclipses.push((*r, end_ms));
                 }
             }
-            text
+            Some(EnergyOut {
+                initial_fraction,
+                cooling_factor,
+                initial_k,
+                eclipses,
+            })
         }
         x => return Err(reject(format!("energy `{x}` is not none or eclipse_cut"))),
     };
 
-    // ----- manifest text -----------------------------------------------------------------
-    let mut t = String::new();
-    let w = &mut t;
-    writeln!(
-        w,
-        "[scenario]\nversion = 1\nname = \"{}/{}/{}\"\nhorizon_s = {horizon}\n",
-        fam.name, regime, seed
-    )
-    .expect("write");
-    writeln!(
-        w,
-        "[scenario.treatments]\npower = \"{power}\"\nthermal = \"{thermal}\"\n"
-    )
-    .expect("write");
-    w.push_str(&energy);
-    writeln!(
-        w,
-        "[scenario.protocol]\ncontrol_bytes = 64\nadvert_ttl_s = 600\nadvert_refresh_s = 300\nreceipt_timeout_s = 60\nquery_timeout_s = 60\nlease = 2\nresume = true\nretry_margin_s = 60\n"
-    )
-    .expect("write");
-    for l in &links {
-        let wins: Vec<String> = l
-            .windows
-            .iter()
-            .map(|(s, e)| format!("[{s}, {e}]"))
-            .collect();
-        writeln!(
-            w,
-            "[[scenario.links]]\na = \"{}\"\nb = \"{}\"\nrate = {}\nrate_ba = {}\ncontrol_airtime_s = 0\nwindows = [{}]\n",
-            l.a,
-            l.b,
-            l.rate,
-            l.rate_ba,
-            wins.join(", ")
-        )
-        .expect("write");
-    }
-    for j in &jobs {
-        writeln!(
-            w,
-            "[[scenario.jobs]]\nholder = \"{}\"\nfirst_id = {}\nrelease_s = {}\ndeadline_s = {}\ninput_bytes = {}\nresult_bytes = {}\n",
-            j.holder, j.id, j.release, j.deadline, j.input, j.result
-        )
-        .expect("write");
-    }
-    for (node, o, c, rate) in &forecasts {
-        writeln!(
-            w,
-            "[[scenario.forecasts]]\nnode = \"{node}\"\nstation = \"G\"\nopens_s = {o}\ncloses_s = {c}\nrate = {rate}\n"
-        )
-        .expect("write");
-    }
-    for (from, to) in &epoch_adverts {
-        writeln!(
-            w,
-            "[[scenario.epoch_adverts]]\nsender = \"{from}\"\nto = \"{to}\"\nsampled_s = -{stale_age}\n"
-        )
-        .expect("write");
-    }
-    writeln!(w, "[scenario.private]\n{faults}{inj}").expect("write");
-    writeln!(
-        w,
-        "[scenario.scoring]\ncut_s = [0, {cut_end}]\nisland = [\"D\", \"E\", \"F\"]\n"
-    )
-    .expect("write");
-    writeln!(
-        w,
-        "[population]\nversion = 1\nfleet = \"../experiments/fleet/{fleet_name}.toml\"\n"
-    )
-    .expect("write");
-    for (r, a) in &far {
-        writeln!(
-            w,
-            "[[population.roles]]\nrole = \"{r}\"\nasset = {a}\nkind = \"compute\"\nseconds_per_job = {}\nbuffer_slots = 1\nhot_limit_mk = {hot_limit}\n",
-            secs_ms(service_ms)
-        )
-        .expect("write");
-    }
-    for r in ISLAND {
-        writeln!(
-            w,
-            "[[population.roles]]\nrole = \"{r}\"\nasset = {}\nkind = \"compute\"\nseconds_per_job = {}\nbuffer_slots = 1\nradio_mw = {radio_mw}\nhot_limit_mk = {hot_limit}\n",
-            assets[r],
-            secs_ms(svc[r])
-        )
-        .expect("write");
-    }
-    writeln!(
-        w,
-        "[[population.roles]]\nrole = \"R\"\nasset = {RELAY_ASSET}\nkind = \"relay\"\nstorage_bytes = {relay_storage}\n\n[[population.roles]]\nrole = \"G\"\nasset = {GROUND_ASSET}\nkind = \"ground\"\nterminals = 8\n"
-    )
-    .expect("write");
     let delay_ms = d.int("decision_delay_ms").max(0);
-    let delay = if delay_ms == 0 {
-        "0".to_string()
-    } else {
-        secs_ms(delay_ms)
-    };
-    writeln!(
-        w,
-        "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"greedy_pull\"\nfallback = \"defer\"\ndelay_s = {delay}\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n"
-    )
-    .expect("write");
-
-    let manifest = manifest_from_text(&t).map_err(|e| reject(format!("manifest: {e}")))?;
-    let loaded = manifest
-        .resolve()
-        .map_err(|e| reject(format!("resolve: {e}")))?;
-    let exo = exogenous_digests(&loaded.scenario);
-    let mut holders: Vec<String> = job_holder.clone();
+    let mut holders: Vec<String> = job_holder;
     holders.sort();
     holders.dedup();
     let roles = RoleMap {
@@ -1106,21 +1143,1228 @@ pub fn generate(fam: &Family, regime: &str, mut d: Draws) -> Result<Episode, Rej
         broken: broken_names,
         interrupted: interrupted.map(|(x, y)| format!("{x}>{y}")),
         combined,
-        assets,
+        assets: assets.clone(),
     };
-    Ok(Episode {
+    Ok(DrawnEpisode {
         family: fam.name.clone(),
         regime: regime.to_string(),
         seed,
-        manifest,
-        loaded,
-        exo,
+        horizon,
+        power,
+        thermal,
+        radio_mw,
+        hot_limit,
+        energy,
+        links,
+        jobs,
+        forecasts,
+        epoch_adverts,
+        stale_age,
+        faults,
+        injections,
+        cut_end,
+        fleet_name,
+        far,
+        service_ms,
+        assets,
+        svc,
+        relay_storage,
+        delay_ms,
         roles,
         cut,
         outage_s,
-        jobs: n as usize,
-        draws: d.to_json(),
+        n_jobs: n as usize,
+        draws: d,
         success_floor_ppm: fam.success_floor_ppm,
+    })
+}
+
+/// Stack-buffered writer feeding `serde_json::to_writer` straight into `blake3::Hasher`
+/// without allocating a JSON byte vector.
+struct HashWriter {
+    h: blake3::Hasher,
+    buf: [u8; 2048],
+    len: usize,
+}
+
+impl HashWriter {
+    fn new() -> Self {
+        Self {
+            h: blake3::Hasher::new(),
+            buf: [0u8; 2048],
+            len: 0,
+        }
+    }
+
+    fn finish(mut self) -> Digest {
+        if self.len > 0 {
+            self.h.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Digest(*self.h.finalize().as_bytes())
+    }
+}
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, mut src: &[u8]) -> std::io::Result<usize> {
+        let total = src.len();
+        while !src.is_empty() {
+            if self.len == 0 && src.len() >= self.buf.len() {
+                self.h.update(src);
+                break;
+            }
+            let take = src.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + take].copy_from_slice(&src[..take]);
+            self.len += take;
+            src = &src[take..];
+            if self.len == self.buf.len() {
+                self.h.update(&self.buf);
+                self.len = 0;
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.len > 0 {
+            self.h.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn json_digest<T: Serialize>(v: &T) -> Digest {
+    let mut w = HashWriter::new();
+    serde_json::to_writer(&mut w, v).expect("episode block serializes to JSON");
+    w.finish()
+}
+
+pub(crate) fn physics_digest(s: Digest, p: Digest, f: Digest, o: Digest) -> Digest {
+    let mut h = blake3::Hasher::new();
+    for x in [s, p, f, o] {
+        h.update(&x.0);
+    }
+    Digest(*h.finalize().as_bytes())
+}
+
+// Every JSON digest struct below declares its fields in strict ASCII alphabetical order, matching
+// `toml::Table` (`BTreeMap`) serialization so `json_digest` produces the exact same BLAKE3 digest
+// as `Manifest::digests()` without building or parsing TOML.
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum DelayJson {
+    Zero(i64),
+    Secs(f64),
+}
+
+#[derive(Serialize)]
+struct PolicyJson<'a> {
+    cost_mw: i64,
+    default: &'a str,
+    delay_s: DelayJson,
+    fallback: &'static str,
+    version: i64,
+}
+
+fn policy_digest(default: &str, delay_ms: i64) -> Digest {
+    let delay_s = if delay_ms == 0 {
+        DelayJson::Zero(0)
+    } else {
+        DelayJson::Secs(secs_of_ms(delay_ms))
+    };
+    json_digest(&PolicyJson {
+        cost_mw: 0,
+        default,
+        delay_s,
+        fallback: "defer",
+        version: 1,
+    })
+}
+
+pub(crate) fn fidelity_digest() -> Digest {
+    static D: OnceLock<Digest> = OnceLock::new();
+    *D.get_or_init(|| {
+        #[derive(Serialize)]
+        struct FidelityJson {
+            contacts: &'static str,
+            cycle_check_after: i64,
+            round_ceiling: i64,
+            version: i64,
+        }
+        json_digest(&FidelityJson {
+            contacts: "scripted",
+            cycle_check_after: 64,
+            round_ceiling: 4096,
+            version: 1,
+        })
+    })
+}
+
+pub(crate) fn capture_digest() -> Digest {
+    static D: OnceLock<Digest> = OnceLock::new();
+    *D.get_or_init(|| {
+        #[derive(Serialize)]
+        struct CaptureJson {
+            level: &'static str,
+            version: i64,
+        }
+        json_digest(&CaptureJson {
+            level: "off",
+            version: 1,
+        })
+    })
+}
+
+pub(crate) fn service_of_ms(ms: i64) -> Result<ServiceRate, String> {
+    if ms <= 0 {
+        return Err("seconds_per_job must be positive".into());
+    }
+    let f = secs_of_ms(ms);
+    Ok(ServiceRate {
+        num: (f * 1e6).round() as u64,
+        den: 1_000_000,
+    })
+}
+
+fn constraint_of(s: &str) -> Result<Constraint, String> {
+    match s {
+        "unconstrained" => Ok(Constraint::Unconstrained),
+        "modelled" | "modeled" => Ok(Constraint::Modelled),
+        x => Err(format!("treatment `{x}` is not unconstrained or modelled")),
+    }
+}
+
+impl DrawnEpisode {
+    fn build_scenario(&self) -> Result<Scenario, String> {
+        // The text path writes the relay store as a TOML integer, which a larger value does
+        // not fit: refuse it here too (the caller then reports the text path's reason).
+        if i64::try_from(self.relay_storage).is_err() {
+            return Err(format!(
+                "relay storage {} bytes is out of range",
+                self.relay_storage
+            ));
+        }
+        let f = fleet(&self.fleet_name)?;
+        let name = format!("{}/{}/{}", self.family, self.regime, self.seed);
+        let mut sc = Scenario::new(&name, Time::secs(self.horizon));
+        let mut roles: BTreeMap<&str, AssetId> = BTreeMap::new();
+        let radio_mw = u32::try_from(self.radio_mw)
+            .map_err(|_| format!("population: radio_mw {} out of range", self.radio_mw))?;
+
+        let mut push_compute = |role_name: &'static str,
+                                asset_u32: u32,
+                                svc_ms: i64,
+                                node_radio_mw: u32|
+         -> Result<(), String> {
+            let asset = AssetId(asset_u32);
+            if roles.insert(role_name, asset).is_some() {
+                return Err(format!("role `{role_name}` is listed twice"));
+            }
+            let mut hardware = Hardware::default();
+            if !asset.is_external() {
+                let s = f
+                    .sample(asset_u32)
+                    .map_err(|e| format!("role `{role_name}`: {e}"))?;
+                if s.kind != "compute" {
+                    return Err(format!(
+                        "role `{role_name}` is compute but fleet asset {asset_u32} is {}",
+                        s.kind
+                    ));
+                }
+                hardware = crate::hardware_of(&s);
+            }
+            hardware.radio_mw = node_radio_mw;
+            hardware.hot_limit_mk = self.hot_limit;
+            sc.nodes.push(NodeSpec {
+                asset,
+                role: role_name.to_string(),
+                kind: NodeKind::Compute,
+                hardware,
+                workers: 1,
+                service: service_of_ms(svc_ms)?,
+                buffer_slots: 1,
+                storage_bytes: 100_000_000_000,
+                terminals: 4,
+                mode: Mode::Nominal,
+                config_gen: 1,
+            });
+            Ok(())
+        };
+
+        for &(r, a) in &self.far {
+            push_compute(r, a, self.service_ms, 0)?;
+        }
+        for r in ISLAND {
+            push_compute(r, self.assets[r], self.svc[r], radio_mw)?;
+        }
+        let relay_asset = AssetId(RELAY_ASSET);
+        roles.insert("R", relay_asset);
+        sc.nodes.push(NodeSpec {
+            asset: relay_asset,
+            role: "R".to_string(),
+            kind: NodeKind::Relay,
+            hardware: Hardware::default(),
+            workers: 0,
+            service: ServiceRate::secs_per_job(1),
+            buffer_slots: 0,
+            storage_bytes: self.relay_storage,
+            terminals: 4,
+            mode: Mode::Nominal,
+            config_gen: 1,
+        });
+        let ground_asset = AssetId(GROUND_ASSET);
+        roles.insert("G", ground_asset);
+        sc.nodes.push(NodeSpec {
+            asset: ground_asset,
+            role: "G".to_string(),
+            kind: NodeKind::Ground,
+            hardware: Hardware::default(),
+            workers: 0,
+            service: ServiceRate::secs_per_job(1),
+            buffer_slots: 0,
+            storage_bytes: 100_000_000_000,
+            terminals: 8,
+            mode: Mode::Nominal,
+            config_gen: 1,
+        });
+
+        let role = |r: &str| {
+            roles
+                .get(r)
+                .copied()
+                .ok_or_else(|| format!("unknown role `{r}`"))
+        };
+
+        let mut contacts = ScriptedContacts::default();
+        sc.links.reserve(self.links.len());
+        for l in &self.links {
+            let (a, b) = (role(&l.a)?, role(&l.b)?);
+            let ab = DirSpec {
+                rate: l.rate,
+                delay: Dur::ZERO,
+                control_airtime: Some(Dur::ZERO),
+            };
+            let ba = DirSpec {
+                rate: l.rate_ba,
+                ..ab
+            };
+            sc.links.push(LinkSpec {
+                a,
+                b,
+                ab,
+                ba,
+                acquisition: Dur::ZERO,
+            });
+            contacts.add(
+                a,
+                b,
+                l.windows
+                    .iter()
+                    .map(|&(s, e)| ContactWindow::new(Time::secs(s), Time::secs(e)))
+                    .collect(),
+            );
+        }
+        sc.contacts = contacts;
+
+        sc.jobs.reserve(self.jobs.len());
+        for j in &self.jobs {
+            sc.jobs.push(JobSpec {
+                id: JobId(j.id),
+                input_bytes: u64::try_from(j.input).map_err(|_| "negative input_bytes")?,
+                result_bytes: u64::try_from(j.result).map_err(|_| "negative result_bytes")?,
+                work: REFERENCE_JOB_WORK,
+                release: Time::secs(j.release),
+                deadline: Time::secs(j.deadline),
+                value: 1,
+                holder: role(&j.holder)?,
+                model_version: 1,
+            });
+        }
+
+        sc.forecasts.reserve(self.forecasts.len());
+        for (node, o, c, rate) in &self.forecasts {
+            sc.forecasts.push(ForecastSpec {
+                node: role(node)?,
+                station: ground_asset,
+                issued: Time::ZERO,
+                opens: Time::secs(*o),
+                closes: Time::secs(*c),
+                rate: u64::try_from(*rate).map_err(|_| "negative forecast rate")?,
+            });
+        }
+
+        sc.epoch_adverts.reserve(self.epoch_adverts.len());
+        for (from, to) in &self.epoch_adverts {
+            sc.epoch_adverts.push(EpochAdvert {
+                sender: role(from)?,
+                to: role(to)?,
+                sampled: Time::secs(-self.stale_age),
+            });
+        }
+
+        sc.protocol = ProtocolParams {
+            control_bytes: 64,
+            advert_ttl: Dur::secs(600),
+            advert_refresh: Dur::secs(300),
+            receipt_timeout: Dur::secs(60),
+            query_timeout: Dur::secs(60),
+            lease: 2,
+            resume: true,
+            retry_margin: Dur::secs(60),
+            history: ProtocolParams::default().history,
+        };
+        sc.treatments = Treatments {
+            power: constraint_of(&self.power)?,
+            thermal: constraint_of(&self.thermal)?,
+        };
+
+        let mut private = Private::default();
+        private.faults.reserve(self.faults.len());
+        for flt in &self.faults {
+            match flt {
+                FaultOut::Throttle {
+                    at_s,
+                    node,
+                    throttle_ppm,
+                } => private.faults.push(FaultSpec {
+                    at: Time::secs(*at_s),
+                    node: role(node)?,
+                    effect: FaultEffect::Throttle {
+                        ppm: *throttle_ppm as u32,
+                    },
+                }),
+                FaultOut::LinkEnable {
+                    at_s,
+                    node,
+                    link_peer,
+                    link_enabled,
+                } => private.faults.push(FaultSpec {
+                    at: Time::secs(*at_s),
+                    node: role(node)?,
+                    effect: FaultEffect::LinkEnable {
+                        peer: role(link_peer)?,
+                        enabled: *link_enabled,
+                    },
+                }),
+            }
+        }
+        private.injections.reserve(self.injections.len());
+        for inj in &self.injections {
+            match inj {
+                InjOut::AdvertDelay {
+                    sender,
+                    to,
+                    nth,
+                    delay_s,
+                } => private.injections.push(Injection {
+                    sender: role(sender)?,
+                    ident: MsgIdent {
+                        kind: oal_core::message::MsgKind::Advert,
+                        to: role(to)?,
+                        job: None,
+                        attempt: None,
+                        nth: *nth,
+                        custody: None,
+                    },
+                    effect: InjectionEffect::Delay(Dur::secs(*delay_s)),
+                    probability_ppm: PPM,
+                }),
+                InjOut::ReceiptDrop {
+                    sender,
+                    to,
+                    job,
+                    probability_ppm,
+                } => private.injections.push(Injection {
+                    sender: role(sender)?,
+                    ident: MsgIdent {
+                        kind: oal_core::message::MsgKind::Receipt,
+                        to: role(to)?,
+                        job: Some(JobId(*job)),
+                        attempt: None,
+                        nth: 0,
+                        custody: Some(oal_core::message::CustodyKind::Input),
+                    },
+                    effect: InjectionEffect::Drop,
+                    probability_ppm: *probability_ppm as u32,
+                }),
+                InjOut::ReplyDelay {
+                    sender,
+                    to,
+                    job,
+                    attempt_issuer,
+                    attempt_ordinal,
+                    delay_s,
+                    probability_ppm,
+                } => private.injections.push(Injection {
+                    sender: role(sender)?,
+                    ident: MsgIdent {
+                        kind: oal_core::message::MsgKind::Reply,
+                        to: role(to)?,
+                        job: Some(JobId(*job)),
+                        attempt: Some((role(attempt_issuer)?, *attempt_ordinal)),
+                        nth: 0,
+                        custody: None,
+                    },
+                    effect: InjectionEffect::Delay(Dur::secs(*delay_s)),
+                    probability_ppm: *probability_ppm as u32,
+                }),
+            }
+        }
+        sc.private = private;
+
+        sc.scoring = Scoring {
+            cut_start: Time::ZERO,
+            cut_end: Time::secs(self.cut_end),
+            island: vec![role("D")?, role("E")?, role("F")?],
+        };
+        sc.decision = DecisionProfile {
+            delay: if self.delay_ms == 0 {
+                Dur::ZERO
+            } else {
+                Dur((secs_of_ms(self.delay_ms) * 1e6).round() as i64)
+            },
+            timeout: None,
+            cost_mw: 0,
+            fallback: Fallback::Defer,
+        };
+
+        let energy_block = self.energy.as_ref().map(|e| {
+            let mut kinds = BTreeMap::new();
+            kinds.insert(
+                "compute".to_string(),
+                KindConstants {
+                    hot_k: HOT_K,
+                    initial_k: e.initial_k,
+                    ..KindConstants::default()
+                },
+            );
+            EnergyBlock {
+                battery_factor: 1.0,
+                cooling_factor: e.cooling_factor,
+                initial_charge: InitialCharge::FixedFraction,
+                initial_fraction: Some(e.initial_fraction),
+                kinds,
+                eclipses: e
+                    .eclipses
+                    .iter()
+                    .map(|&(r, end_ms)| EclipseBlock {
+                        nodes: vec![r.to_string()],
+                        from_s: 0.0,
+                        to_s: secs_of_ms(end_ms),
+                        sunlit: 0.0,
+                    })
+                    .collect(),
+                orbit: None,
+            }
+        });
+        crate::energy::bind(
+            &mut sc,
+            energy_block.as_ref(),
+            Some(f.eclipse().initial_soc),
+            &role,
+        )?;
+
+        let dl = Limits::default();
+        sc.limits = Limits {
+            round_ceiling: 4096,
+            cycle_check_after: 64,
+            stabilize_passes: dl.stabilize_passes,
+        };
+        sc.validate()?;
+        Ok(sc)
+    }
+
+    fn build_digests(&self) -> Digests {
+        // --- scenario block ---
+        #[derive(Serialize)]
+        struct ComputeKindJson {
+            hot_k: f64,
+            initial_k: f64,
+        }
+        #[derive(Serialize)]
+        struct EnergyKindsJson {
+            compute: ComputeKindJson,
+        }
+        #[derive(Serialize)]
+        struct EclipseJson {
+            from_s: f64,
+            nodes: [&'static str; 1],
+            to_s: f64,
+        }
+        #[derive(Serialize)]
+        struct EnergyJson {
+            cooling_factor: f64,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            eclipses: Vec<EclipseJson>,
+            initial_fraction: f64,
+            kinds: EnergyKindsJson,
+        }
+        #[derive(Serialize)]
+        struct EpochAdvertJson<'a> {
+            sampled_s: i64,
+            sender: &'a str,
+            to: &'a str,
+        }
+        #[derive(Serialize)]
+        struct ForecastJson<'a> {
+            closes_s: i64,
+            node: &'a str,
+            opens_s: i64,
+            rate: i64,
+            station: &'static str,
+        }
+        #[derive(Serialize)]
+        struct JobJson<'a> {
+            deadline_s: i64,
+            first_id: u64,
+            holder: &'a str,
+            input_bytes: i64,
+            release_s: i64,
+            result_bytes: i64,
+        }
+        #[derive(Serialize)]
+        struct LinkJson<'a> {
+            a: &'a str,
+            b: &'a str,
+            control_airtime_s: i64,
+            rate: u64,
+            rate_ba: u64,
+            windows: &'a [(i64, i64)],
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum FaultJson<'a> {
+            Throttle {
+                at_s: i64,
+                node: &'a str,
+                throttle_ppm: i64,
+            },
+            LinkEnable {
+                at_s: i64,
+                link_enabled: bool,
+                link_peer: &'a str,
+                node: &'a str,
+            },
+        }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum InjJson<'a> {
+            AdvertDelay {
+                delay_s: i64,
+                effect: &'static str,
+                kind: &'static str,
+                nth: u32,
+                sender: &'a str,
+                to: &'a str,
+            },
+            ReceiptDrop {
+                custody: &'static str,
+                effect: &'static str,
+                job: u64,
+                kind: &'static str,
+                probability_ppm: i64,
+                sender: &'a str,
+                to: &'a str,
+            },
+            ReplyDelay {
+                attempt_issuer: &'a str,
+                attempt_ordinal: u16,
+                delay_s: i64,
+                effect: &'static str,
+                job: u64,
+                kind: &'static str,
+                probability_ppm: i64,
+                sender: &'a str,
+                to: &'a str,
+            },
+        }
+        #[derive(Serialize)]
+        struct PrivateJson<'a> {
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            faults: Vec<FaultJson<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            injections: Vec<InjJson<'a>>,
+        }
+        #[derive(Serialize)]
+        struct ProtocolJson {
+            advert_refresh_s: i64,
+            advert_ttl_s: i64,
+            control_bytes: i64,
+            lease: i64,
+            query_timeout_s: i64,
+            receipt_timeout_s: i64,
+            resume: bool,
+            retry_margin_s: i64,
+        }
+        #[derive(Serialize)]
+        struct ScoringJson {
+            cut_s: [i64; 2],
+            island: [&'static str; 3],
+        }
+        #[derive(Serialize)]
+        struct TreatmentsJson<'a> {
+            power: &'a str,
+            thermal: &'a str,
+        }
+        #[derive(Serialize)]
+        struct ScenarioJson<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            energy: Option<EnergyJson>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            epoch_adverts: Vec<EpochAdvertJson<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            forecasts: Vec<ForecastJson<'a>>,
+            horizon_s: i64,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            jobs: Vec<JobJson<'a>>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            links: Vec<LinkJson<'a>>,
+            name: String,
+            private: PrivateJson<'a>,
+            protocol: ProtocolJson,
+            scoring: ScoringJson,
+            treatments: TreatmentsJson<'a>,
+            version: i64,
+        }
+
+        let scenario = json_digest(&ScenarioJson {
+            energy: self.energy.as_ref().map(|e| EnergyJson {
+                cooling_factor: e.cooling_factor,
+                eclipses: e
+                    .eclipses
+                    .iter()
+                    .map(|&(r, end_ms)| EclipseJson {
+                        from_s: 0.0,
+                        nodes: [r],
+                        to_s: secs_of_ms(end_ms),
+                    })
+                    .collect(),
+                initial_fraction: e.initial_fraction,
+                kinds: EnergyKindsJson {
+                    compute: ComputeKindJson {
+                        hot_k: HOT_K,
+                        initial_k: e.initial_k,
+                    },
+                },
+            }),
+            epoch_adverts: self
+                .epoch_adverts
+                .iter()
+                .map(|(from, to)| EpochAdvertJson {
+                    sampled_s: -self.stale_age,
+                    sender: from,
+                    to,
+                })
+                .collect(),
+            forecasts: self
+                .forecasts
+                .iter()
+                .map(|(node, o, c, rate)| ForecastJson {
+                    closes_s: *c,
+                    node,
+                    opens_s: *o,
+                    rate: *rate,
+                    station: "G",
+                })
+                .collect(),
+            horizon_s: self.horizon,
+            jobs: self
+                .jobs
+                .iter()
+                .map(|j| JobJson {
+                    deadline_s: j.deadline,
+                    first_id: j.id,
+                    holder: &j.holder,
+                    input_bytes: j.input,
+                    release_s: j.release,
+                    result_bytes: j.result,
+                })
+                .collect(),
+            links: self
+                .links
+                .iter()
+                .map(|l| LinkJson {
+                    a: &l.a,
+                    b: &l.b,
+                    control_airtime_s: 0,
+                    rate: l.rate,
+                    rate_ba: l.rate_ba,
+                    windows: &l.windows,
+                })
+                .collect(),
+            name: format!("{}/{}/{}", self.family, self.regime, self.seed),
+            private: PrivateJson {
+                faults: self
+                    .faults
+                    .iter()
+                    .map(|f| match f {
+                        FaultOut::Throttle {
+                            at_s,
+                            node,
+                            throttle_ppm,
+                        } => FaultJson::Throttle {
+                            at_s: *at_s,
+                            node,
+                            throttle_ppm: *throttle_ppm,
+                        },
+                        FaultOut::LinkEnable {
+                            at_s,
+                            node,
+                            link_peer,
+                            link_enabled,
+                        } => FaultJson::LinkEnable {
+                            at_s: *at_s,
+                            link_enabled: *link_enabled,
+                            link_peer,
+                            node,
+                        },
+                    })
+                    .collect(),
+                injections: self
+                    .injections
+                    .iter()
+                    .map(|i| match i {
+                        InjOut::AdvertDelay {
+                            sender,
+                            to,
+                            nth,
+                            delay_s,
+                        } => InjJson::AdvertDelay {
+                            delay_s: *delay_s,
+                            effect: "delay",
+                            kind: "advert",
+                            nth: *nth,
+                            sender,
+                            to,
+                        },
+                        InjOut::ReceiptDrop {
+                            sender,
+                            to,
+                            job,
+                            probability_ppm,
+                        } => InjJson::ReceiptDrop {
+                            custody: "input",
+                            effect: "drop",
+                            job: *job,
+                            kind: "receipt",
+                            probability_ppm: *probability_ppm,
+                            sender,
+                            to,
+                        },
+                        InjOut::ReplyDelay {
+                            sender,
+                            to,
+                            job,
+                            attempt_issuer,
+                            attempt_ordinal,
+                            delay_s,
+                            probability_ppm,
+                        } => InjJson::ReplyDelay {
+                            attempt_issuer,
+                            attempt_ordinal: *attempt_ordinal,
+                            delay_s: *delay_s,
+                            effect: "delay",
+                            job: *job,
+                            kind: "reply",
+                            probability_ppm: *probability_ppm,
+                            sender,
+                            to,
+                        },
+                    })
+                    .collect(),
+            },
+            protocol: ProtocolJson {
+                advert_refresh_s: 300,
+                advert_ttl_s: 600,
+                control_bytes: 64,
+                lease: 2,
+                query_timeout_s: 60,
+                receipt_timeout_s: 60,
+                resume: true,
+                retry_margin_s: 60,
+            },
+            scoring: ScoringJson {
+                cut_s: [0, self.cut_end],
+                island: ISLAND,
+            },
+            treatments: TreatmentsJson {
+                power: &self.power,
+                thermal: &self.thermal,
+            },
+            version: 1,
+        });
+
+        // --- population block ---
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum RoleJson {
+            Far {
+                asset: u32,
+                buffer_slots: i64,
+                hot_limit_mk: i32,
+                kind: &'static str,
+                role: &'static str,
+                seconds_per_job: f64,
+            },
+            Island {
+                asset: u32,
+                buffer_slots: i64,
+                hot_limit_mk: i32,
+                kind: &'static str,
+                radio_mw: i64,
+                role: &'static str,
+                seconds_per_job: f64,
+            },
+            Relay {
+                asset: u32,
+                kind: &'static str,
+                role: &'static str,
+                storage_bytes: u64,
+            },
+            Ground {
+                asset: u32,
+                kind: &'static str,
+                role: &'static str,
+                terminals: i64,
+            },
+        }
+        #[derive(Serialize)]
+        struct PopulationJson {
+            fleet: String,
+            roles: Vec<RoleJson>,
+            version: i64,
+        }
+
+        let mut pop_roles = Vec::with_capacity(8);
+        let far_spj = secs_of_ms(self.service_ms);
+        for &(r, a) in &self.far {
+            pop_roles.push(RoleJson::Far {
+                asset: a,
+                buffer_slots: 1,
+                hot_limit_mk: self.hot_limit,
+                kind: "compute",
+                role: r,
+                seconds_per_job: far_spj,
+            });
+        }
+        for r in ISLAND {
+            pop_roles.push(RoleJson::Island {
+                asset: self.assets[r],
+                buffer_slots: 1,
+                hot_limit_mk: self.hot_limit,
+                kind: "compute",
+                radio_mw: self.radio_mw,
+                role: r,
+                seconds_per_job: secs_of_ms(self.svc[r]),
+            });
+        }
+        pop_roles.push(RoleJson::Relay {
+            asset: RELAY_ASSET,
+            kind: "relay",
+            role: "R",
+            storage_bytes: self.relay_storage,
+        });
+        pop_roles.push(RoleJson::Ground {
+            asset: GROUND_ASSET,
+            kind: "ground",
+            role: "G",
+            terminals: 8,
+        });
+        let population = json_digest(&PopulationJson {
+            fleet: format!("../experiments/fleet/{}.toml", self.fleet_name),
+            roles: pop_roles,
+            version: 1,
+        });
+
+        let fidelity = fidelity_digest();
+        let policy = policy_digest("greedy_pull", self.delay_ms);
+        let capture = capture_digest();
+        let physics = physics_digest(scenario, population, fidelity, policy);
+        Digests {
+            scenario,
+            population,
+            fidelity,
+            policy,
+            capture,
+            physics,
+        }
+    }
+
+    fn to_toml_text(&self) -> String {
+        let mut t = String::new();
+        let w = &mut t;
+        writeln!(
+            w,
+            "[scenario]\nversion = 1\nname = \"{}/{}/{}\"\nhorizon_s = {}\n",
+            self.family, self.regime, self.seed, self.horizon
+        )
+        .expect("write");
+        writeln!(
+            w,
+            "[scenario.treatments]\npower = \"{}\"\nthermal = \"{}\"\n",
+            self.power, self.thermal
+        )
+        .expect("write");
+        if let Some(e) = &self.energy {
+            writeln!(
+                w,
+                "[scenario.energy]\ninitial_fraction = {:.6}\ncooling_factor = {:.6}\n\n[scenario.energy.kinds.compute]\nhot_k = {HOT_K:.1}\ninitial_k = {:.3}",
+                e.initial_fraction, e.cooling_factor, e.initial_k
+            )
+            .expect("write");
+            for &(r, end_ms) in &e.eclipses {
+                writeln!(
+                    w,
+                    "\n[[scenario.energy.eclipses]]\nnodes = [\"{r}\"]\nfrom_s = 0.0\nto_s = {}\n",
+                    secs_ms(end_ms)
+                )
+                .expect("write");
+            }
+        }
+        writeln!(
+            w,
+            "[scenario.protocol]\ncontrol_bytes = 64\nadvert_ttl_s = 600\nadvert_refresh_s = 300\nreceipt_timeout_s = 60\nquery_timeout_s = 60\nlease = 2\nresume = true\nretry_margin_s = 60\n"
+        )
+        .expect("write");
+        for l in &self.links {
+            let wins: Vec<String> = l
+                .windows
+                .iter()
+                .map(|(s, e)| format!("[{s}, {e}]"))
+                .collect();
+            writeln!(
+                w,
+                "[[scenario.links]]\na = \"{}\"\nb = \"{}\"\nrate = {}\nrate_ba = {}\ncontrol_airtime_s = 0\nwindows = [{}]\n",
+                l.a,
+                l.b,
+                l.rate,
+                l.rate_ba,
+                wins.join(", ")
+            )
+            .expect("write");
+        }
+        for j in &self.jobs {
+            writeln!(
+                w,
+                "[[scenario.jobs]]\nholder = \"{}\"\nfirst_id = {}\nrelease_s = {}\ndeadline_s = {}\ninput_bytes = {}\nresult_bytes = {}\n",
+                j.holder, j.id, j.release, j.deadline, j.input, j.result
+            )
+            .expect("write");
+        }
+        for (node, o, c, rate) in &self.forecasts {
+            writeln!(
+                w,
+                "[[scenario.forecasts]]\nnode = \"{node}\"\nstation = \"G\"\nopens_s = {o}\ncloses_s = {c}\nrate = {rate}\n"
+            )
+            .expect("write");
+        }
+        for (from, to) in &self.epoch_adverts {
+            writeln!(
+                w,
+                "[[scenario.epoch_adverts]]\nsender = \"{from}\"\nto = \"{to}\"\nsampled_s = -{}\n",
+                self.stale_age
+            )
+            .expect("write");
+        }
+        writeln!(w, "[scenario.private]").expect("write");
+        for flt in &self.faults {
+            match flt {
+                FaultOut::Throttle {
+                    at_s,
+                    node,
+                    throttle_ppm,
+                } => writeln!(
+                    w,
+                    "[[scenario.private.faults]]\nat_s = {at_s}\nnode = \"{node}\"\nthrottle_ppm = {throttle_ppm}\n"
+                )
+                .expect("write"),
+                FaultOut::LinkEnable {
+                    at_s,
+                    node,
+                    link_peer,
+                    link_enabled,
+                } => writeln!(
+                    w,
+                    "[[scenario.private.faults]]\nat_s = {at_s}\nnode = \"{node}\"\nlink_peer = \"{link_peer}\"\nlink_enabled = {link_enabled}\n"
+                )
+                .expect("write"),
+            }
+        }
+        for inj in &self.injections {
+            match inj {
+                InjOut::AdvertDelay {
+                    sender,
+                    to,
+                    nth,
+                    delay_s,
+                } => writeln!(
+                    w,
+                    "[[scenario.private.injections]]\nsender = \"{sender}\"\nto = \"{to}\"\nkind = \"advert\"\nnth = {nth}\neffect = \"delay\"\ndelay_s = {delay_s}\n"
+                )
+                .expect("write"),
+                InjOut::ReceiptDrop {
+                    sender,
+                    to,
+                    job,
+                    probability_ppm,
+                } => writeln!(
+                    w,
+                    "[[scenario.private.injections]]\nsender = \"{sender}\"\nto = \"{to}\"\nkind = \"receipt\"\njob = {job}\ncustody = \"input\"\neffect = \"drop\"\nprobability_ppm = {probability_ppm}\n"
+                )
+                .expect("write"),
+                InjOut::ReplyDelay {
+                    sender,
+                    to,
+                    job,
+                    attempt_issuer,
+                    attempt_ordinal,
+                    delay_s,
+                    probability_ppm,
+                } => writeln!(
+                    w,
+                    "[[scenario.private.injections]]\nsender = \"{sender}\"\nto = \"{to}\"\nkind = \"reply\"\njob = {job}\nattempt_issuer = \"{attempt_issuer}\"\nattempt_ordinal = {attempt_ordinal}\neffect = \"delay\"\ndelay_s = {delay_s}\nprobability_ppm = {probability_ppm}\n"
+                )
+                .expect("write"),
+            }
+        }
+        writeln!(
+            w,
+            "\n[scenario.scoring]\ncut_s = [0, {}]\nisland = [\"D\", \"E\", \"F\"]\n",
+            self.cut_end
+        )
+        .expect("write");
+        writeln!(
+            w,
+            "[population]\nversion = 1\nfleet = \"../experiments/fleet/{}.toml\"\n",
+            self.fleet_name
+        )
+        .expect("write");
+        for &(r, a) in &self.far {
+            writeln!(
+                w,
+                "[[population.roles]]\nrole = \"{r}\"\nasset = {a}\nkind = \"compute\"\nseconds_per_job = {}\nbuffer_slots = 1\nhot_limit_mk = {}\n",
+                secs_ms(self.service_ms),
+                self.hot_limit
+            )
+            .expect("write");
+        }
+        for r in ISLAND {
+            writeln!(
+                w,
+                "[[population.roles]]\nrole = \"{r}\"\nasset = {}\nkind = \"compute\"\nseconds_per_job = {}\nbuffer_slots = 1\nradio_mw = {}\nhot_limit_mk = {}\n",
+                self.assets[r],
+                secs_ms(self.svc[r]),
+                self.radio_mw,
+                self.hot_limit
+            )
+            .expect("write");
+        }
+        writeln!(
+            w,
+            "[[population.roles]]\nrole = \"R\"\nasset = {RELAY_ASSET}\nkind = \"relay\"\nstorage_bytes = {}\n\n[[population.roles]]\nrole = \"G\"\nasset = {GROUND_ASSET}\nkind = \"ground\"\nterminals = 8\n",
+            self.relay_storage
+        )
+        .expect("write");
+        let delay = if self.delay_ms == 0 {
+            "0".to_string()
+        } else {
+            secs_ms(self.delay_ms)
+        };
+        writeln!(
+            w,
+            "[fidelity]\nversion = 1\ncontacts = \"scripted\"\nround_ceiling = 4096\ncycle_check_after = 64\n\n[policy]\nversion = 1\ndefault = \"greedy_pull\"\nfallback = \"defer\"\ndelay_s = {delay}\ncost_mw = 0\n\n[capture]\nversion = 1\nlevel = \"off\"\n"
+        )
+        .expect("write");
+        t
+    }
+}
+
+/// Builds one episode directly without rendering or parsing TOML text. Returns `Rejected` with
+/// a reason when the drawn parameters cannot make a valid trial.
+pub fn generate_direct(fam: &Family, regime: &str, d: Draws) -> Result<DirectEpisode, Rejected> {
+    let drawn = draw_episode(fam, regime, d.clone())?;
+    let scenario = drawn
+        .build_scenario()
+        .map_err(|e| text_refusal(fam, regime, d, e))?;
+    let digests = drawn.build_digests();
+    let exo = exogenous_digests(&scenario);
+    let loaded = Loaded {
+        scenario,
+        policy: PolicySpec {
+            default: "greedy_pull".to_string(),
+            roles: BTreeMap::new(),
+        },
+        capture: Capture::Off,
+        digests,
+        params: BTreeMap::new(),
+        geometry: None,
+    };
+    let draws = drawn.draws.to_json();
+    Ok(DirectEpisode {
+        family: drawn.family,
+        regime: drawn.regime,
+        seed: drawn.seed,
+        loaded,
+        exo,
+        roles: drawn.roles,
+        cut: drawn.cut,
+        outage_s: drawn.outage_s,
+        jobs: drawn.n_jobs,
+        draws,
+        success_floor_ppm: drawn.success_floor_ppm,
+        delay_ms: drawn.delay_ms,
+    })
+}
+
+/// Builds only the validated [`Scenario`] directly, skipping manifest and exogenous digests
+/// (for uncut twins whose digests are never reported).
+pub fn generate_scenario(fam: &Family, regime: &str, d: Draws) -> Result<Scenario, Rejected> {
+    let drawn = draw_episode(fam, regime, d.clone())?;
+    drawn
+        .build_scenario()
+        .map_err(|e| text_refusal(fam, regime, d, e))
+}
+
+/// The rejection for drawn parameters the direct build refuses: the text path's own reason,
+/// so a refusal reads exactly as it did through the manifest loader (the sweep records it).
+/// Refusals are rare, so building the text then costs nothing that matters.
+fn text_refusal(fam: &Family, regime: &str, d: Draws, direct: String) -> Rejected {
+    match generate(fam, regime, d) {
+        Err(r) => r,
+        Ok(_) => Rejected {
+            reason: format!("resolve: {direct}"),
+        },
+    }
+}
+
+/// Builds one episode through the TOML text path, including its parsed [`Manifest`]. Used when
+/// the manifest text itself is an output (`oal episode`, `SplitFamilies::manifest_text`) and by
+/// tests that inspect the manifest tables.
+pub fn generate(fam: &Family, regime: &str, d: Draws) -> Result<Episode, Rejected> {
+    let reject = |reason: String| Rejected { reason };
+    let drawn = draw_episode(fam, regime, d)?;
+    let t = drawn.to_toml_text();
+    let manifest = manifest_from_text(&t).map_err(|e| reject(format!("manifest: {e}")))?;
+    let loaded = manifest
+        .resolve()
+        .map_err(|e| reject(format!("resolve: {e}")))?;
+    let exo = exogenous_digests(&loaded.scenario);
+    let draws = drawn.draws.to_json();
+    Ok(Episode {
+        family: drawn.family,
+        regime: drawn.regime,
+        seed: drawn.seed,
+        manifest,
+        loaded,
+        exo,
+        roles: drawn.roles,
+        cut: drawn.cut,
+        outage_s: drawn.outage_s,
+        jobs: drawn.n_jobs,
+        draws,
+        success_floor_ppm: drawn.success_floor_ppm,
     })
 }
 
@@ -1228,5 +2472,132 @@ mod tests {
         // A range outside the fleet is a rejection, not a panic.
         let bad = "hardware = \"fleet\"\nisland_asset_min = 900\nisland_asset_max = 1500\n";
         assert!(fam(bad).episode("r", 1_000_001).is_err());
+    }
+
+    /// Every parameter pushed to edge and invalid values: the direct and the text path agree
+    /// on acceptance, on the rejection reason (the sweep writes it into its rejected list) and
+    /// on the resolved scenario and digests. The development parents of the shipped families
+    /// never reach a rejection, so this is where the two paths' refusals are compared.
+    #[test]
+    fn direct_and_text_paths_agree_on_edge_parameters_and_refusals() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let strings = [
+            "",
+            "bogus",
+            "D",
+            "E",
+            "F",
+            "A",
+            "cut",
+            "uncut",
+            "impossible",
+            "relay",
+            "direct",
+            "fixed",
+            "fleet",
+            "fleet_stretched",
+            "modelled",
+            "unconstrained",
+            "eclipse_cut",
+            "holdout",
+            "on",
+            "quarter",
+            "start",
+            "spread",
+        ];
+        let ints = [
+            -1i64,
+            0,
+            1,
+            2,
+            3,
+            7,
+            999_999,
+            1_000_000,
+            1_000_000_000_000,
+            10_000_000_000_000,
+            i64::MAX,
+        ];
+        // Parameters that size a collection (jobs) take small counts only: the generator
+        // builds one entry per count, so a huge value would allocate without bound.
+        const SIZING: [&str; 5] = [
+            "jobs_min",
+            "jobs_max",
+            "far_jobs",
+            "stale_load_jobs",
+            "fresh_load_jobs",
+        ];
+        let counts = [-1i64, 0, 1, 2, 3, 7, 1_000];
+        let bases = [
+            "",
+            "hardware = \"fleet\"\npower = \"modelled\"\nthermal = \"modelled\"\nenergy = \"eclipse_cut\"\n",
+            "relay = \"relay\"\nrelay_staging = true\nderate = true\nstale_age_s = 30\n",
+        ];
+        let seeds = crate::families::seeds(Split::Dev, 2);
+        let (mut cases, mut rejected, mut panicked) = (0u32, 0u32, 0u32);
+        let mut reasons = std::collections::BTreeSet::new();
+        for base in bases {
+            let f = fam(base);
+            for (key, default) in PARAMS {
+                let mut values: Vec<Value> = Vec::new();
+                if *default == "true" || *default == "false" {
+                    values.extend([Value::Boolean(true), Value::Boolean(false)]);
+                } else if default.starts_with('"') {
+                    values.extend(strings.iter().map(|v| Value::String(v.to_string())));
+                } else if SIZING.contains(key) {
+                    values.extend(counts.iter().map(|v| Value::Integer(*v)));
+                    values.extend([Value::Float(0.5), Value::String("bogus".into())]);
+                } else {
+                    values.extend(ints.iter().map(|v| Value::Integer(*v)));
+                    values.extend([Value::Float(0.5), Value::String("bogus".into())]);
+                }
+                for v in values {
+                    for &seed in &seeds {
+                        let ov = [(*key, v.clone())];
+                        let d = catch_unwind(AssertUnwindSafe(|| {
+                            f.episode_direct_with("r", seed, &ov)
+                        }));
+                        let t = catch_unwind(AssertUnwindSafe(|| f.episode_with("r", seed, &ov)));
+                        let at = format!("[{}] {key} = {v} @ {seed}", base.trim());
+                        cases += 1;
+                        match (d, t) {
+                            (Err(_), Err(_)) => panicked += 1,
+                            (Ok(Ok(d)), Ok(Ok(t))) => {
+                                assert_eq!(d.loaded.scenario, t.loaded.scenario, "{at}");
+                                assert_eq!(d.loaded.digests, t.loaded.digests, "{at}");
+                                assert_eq!(d.exo, t.exo, "{at}");
+                                assert_eq!(d.roles, t.roles, "{at}");
+                                assert_eq!(d.draws, t.draws, "{at}");
+                                assert_eq!(
+                                    (d.cut, d.outage_s, d.jobs, d.success_floor_ppm),
+                                    (t.cut, t.outage_s, t.jobs, t.success_floor_ppm),
+                                    "{at}"
+                                );
+                            }
+                            (Ok(Err(d)), Ok(Err(t))) => {
+                                assert_eq!(d.reason, t.reason, "{at}");
+                                rejected += 1;
+                                reasons.insert(d.reason.split(':').next().unwrap().to_string());
+                            }
+                            (d, t) => {
+                                let say = |r: &std::thread::Result<Result<(), Rejected>>| match r {
+                                    Ok(Ok(())) => "accepted".to_string(),
+                                    Ok(Err(r)) => format!("rejected ({})", r.reason),
+                                    Err(_) => "panicked".to_string(),
+                                };
+                                let d = d.map(|r| r.map(|_| ()));
+                                let t = t.map(|r| r.map(|_| ()));
+                                panic!("{at}: direct {} but text {}", say(&d), say(&t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "{cases} cases, {rejected} rejected ({} reasons), {panicked} panicked in both",
+            reasons.len()
+        );
+        assert!(rejected > 100, "{rejected} rejections");
     }
 }

@@ -107,6 +107,15 @@ log "1/8 verify frozen manifest"
 # A real launch also re-reads Experiment F's freeze record of the dataset and refuses any corpus
 # that is not production, full tier and frozen with every rental condition true (freeze.py).
 python3 "$HERE/freeze.py" verify --manifest "$MANIFEST" "${FZ_FLAGS[@]}"
+# Ruling A: nothing that ships may hold a sealed split (test or held-out rows), rehearsal or not.
+# Checked here as well as in freeze.py, before anything is armed or launched.
+SHIP_DIR="$(jget "$MANIFEST" dataset.path)"
+[[ "$SHIP_DIR" = /* ]] || SHIP_DIR="$REPO/$SHIP_DIR"
+SEALED_FILE="$(find "$SHIP_DIR" -type f \( -name 'test*' -o -name 'holdout*' \) -print -quit)"
+if [[ -n "$SEALED_FILE" ]]; then
+  log "refusing: $SEALED_FILE is a sealed split; ship Experiment F's RUN/exports/qwen only"
+  exit 1
+fi
 cp "$MANIFEST" "$RUN_DIR/manifest.json"
 
 log "2/8 preflight checklist and budget plan"

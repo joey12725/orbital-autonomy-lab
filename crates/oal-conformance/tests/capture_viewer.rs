@@ -70,6 +70,17 @@ fn node() -> Option<String> {
     Some(node)
 }
 
+/// Reads the totals of node's TAP report. The default reporter differs between node versions, so
+/// the tests ask for TAP by name.
+fn nothing_failed_or_skipped(tap: &str) {
+    for total in ["# fail 0", "# skipped 0"] {
+        assert!(
+            tap.lines().any(|l| l == total),
+            "no line {total:?} in: {tap}"
+        );
+    }
+}
+
 #[test]
 fn viewer_data_layer_passes_under_node() {
     let Some(node) = node() else {
@@ -77,7 +88,11 @@ fn viewer_data_layer_passes_under_node() {
         return;
     };
     let out = Command::new(&node)
-        .args(["--test", "views/test/data-layer.test.mjs"])
+        .args([
+            "--test",
+            "--test-reporter=tap",
+            "views/test/data-layer.test.mjs",
+        ])
         .env("OAL_VIEW_FIXTURES", fixtures())
         .current_dir(root())
         .output()
@@ -88,14 +103,7 @@ fn viewer_data_layer_passes_under_node() {
         "{text}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        text.contains("# fail 0") || text.contains("fail 0"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("# skip") || text.contains("# skip 0"),
-        "a data-layer test was skipped: {text}"
-    );
+    nothing_failed_or_skipped(&text);
 }
 
 /// Perspective boundary in the real page: the
@@ -113,7 +121,11 @@ fn viewer_interface_keeps_the_perspective_boundary_in_chromium() {
         return;
     };
     let out = Command::new(&node)
-        .args(["--test", "views/test/ui.chromium.mjs"])
+        .args([
+            "--test",
+            "--test-reporter=tap",
+            "views/test/ui.chromium.mjs",
+        ])
         .env("OAL_VIEW_FIXTURES", fixtures())
         .env("CHROMIUM", &chromium)
         .env("OAL_VIEW_SCRATCH", fixtures().join("ui"))
@@ -126,8 +138,5 @@ fn viewer_interface_keeps_the_perspective_boundary_in_chromium() {
         "{text}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        text.contains("fail 0") && !text.contains("# skip 1"),
-        "{text}"
-    );
+    nothing_failed_or_skipped(&text);
 }

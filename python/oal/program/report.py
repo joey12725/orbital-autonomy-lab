@@ -306,13 +306,13 @@ DECISIONS: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "c": (
         (
-            "Useful judgment (section 4)",
+            "Exclusion of the five-point gain (section 4, ruling D)",
             (
-                "All of: contrast 1 (full ranker − R*age) meets the 5-point improvement rule; "
-                "contrasts 2 (full − no freshness) and 3 (full − no neighbour messages) have lower "
-                "bounds above zero; contrast 4 (stale misleading cells) and contrast 5 (difference "
-                "in advantage, stale misleading − fresh accurate) are positive with lower bounds "
-                "above zero; no hard violations. 99% simultaneous paired intervals per contrast."
+                "Exclude the registered gain only if the two-sided 99% paired upper endpoint of "
+                "weighted full ranker minus R*age is strictly below +5 points, with exact "
+                "coverage of every parent, cell, policy and training seed, both valid ablations "
+                'and an age-capable comparator; otherwise "five-point gain not excluded", even '
+                "on a large positive estimate. All five contrasts and diagnostics are published."
             ),
         ),
     ),
@@ -870,12 +870,20 @@ class EStudy(_Base):
                 st,
             )
         )
+        # Ruling F: a transient-state warning on the 24-cycle block; neither block is service
+        # evidence without a passed G5.
+        se = em.service_note(a)
+        warning = str(a.get("transient_warning") or em.TRANSIENT_WARNING)
         for key, contrasts, cap in (
-            ("unconditional", em.CONFIRMATORY, str(a.get("unconditional_label", ""))),
+            (
+                "unconditional",
+                em.CONFIRMATORY,
+                f"{a.get('unconditional_label', '')}. {warning[0].upper()}{warning[1:]}. {se}",
+            ),
             (
                 "sensitivity",
                 em.SENSITIVITY,
-                "Cold-start sensitivities, never averaged into the periodic outcome.",
+                f"Cold-start sensitivities, never averaged into the periodic outcome. {se}",
             ),
         ):
             rows = []
@@ -1058,10 +1066,11 @@ class EStudy(_Base):
 
 class CStudy(_Base):
     """Experiment C from ``run_c.sh`` output: ``analysis.json``, ``manifest.json`` and
-    ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. Every C run is a pilot
-    until the rankers are trained on the frozen, audited Experiment F corpus with a judgment
-    stratum (F ruling 6, deviation entries 54-55): the analysis records ``study_status``, and a
-    pilot is never complete."""
+    ``eval_rows.jsonl`` as :mod:`oal.program.c_judgment` writes them. A held-out run is scored
+    only when its rankers were trained on F's frozen production full corpus and locked before
+    evaluation (ruling A); its only verdicts are "five-point gain excluded" and "five-point gain
+    not excluded" (ruling D). The analysis records ``study_status``, and a pilot is never
+    complete."""
 
     letter = "c"
 
@@ -1144,8 +1153,9 @@ class CStudy(_Base):
                             for k, v in con.items()
                         ],
                     ),
-                    "Experiment C contrasts, weighted cells, 99% paired bootstrap intervals over "
-                    f"parents. Reading of contrast 1: {(a.get('evidence_rule') or {}).get('c1_reading', '')}.",
+                    "Experiment C contrasts, weighted cells, two-sided 99% paired bootstrap "
+                    "intervals over parents. Contrast 1: "
+                    f"{(a.get('exclusion_rule') or {}).get('c1_reading', '')}.",
                     ev,
                     st,
                 )
@@ -1164,15 +1174,26 @@ class CStudy(_Base):
         return [Claim(d, r, str(a.get("verdict", "")), "simulated", st.state)]
 
     def cost(self, run_dir: Path) -> dict | None:
-        """CPU seconds per policy-episode of the full run (the plan's unit, 1,024 x 8 x 15),
-        from the development run's measured episode and training costs."""
+        """C's cost as its own projection (:func:`oal.program.c_judgment.project_cost`) splits
+        it: CPU seconds per policy-episode of the held-out evaluation (the plan's unit, n x 8 x
+        15 for n parents), and the part no tier reduces: the demonstration and R*age episode
+        runs (``fixed_cpu_s``, parallel) and training plus the Python stages
+        (``fixed_serial_s``, which more threads do not shorten). The plan projects a tier as
+        ``fixed_cpu_s / threads + fixed_serial_s + units * seconds_per_unit / threads``,
+        :func:`~oal.program.c_judgment.projected_wall_s`. An analysis whose projection does not
+        split the two cannot size a tier: None."""
         p = (self._analysis(run_dir) or {}).get("projection") or {}
-        if not p.get("cpu_s_per_episode") or not p.get("episode_runs_full"):
+        need = ("cpu_s_per_episode", "episode_runs_fixed", "episode_runs_per_eval_parent")
+        if not all(p.get(k) for k in need):
             return None
-        cpu = float(p["cpu_s_per_episode"]) * float(p["episode_runs_full"])
-        cpu += float(p.get("training_s_full_serial") or 0.0)
+        cpu = float(p["cpu_s_per_episode"])
         return {
-            "seconds_per_unit": cpu / (1024 * 8 * 15),
+            "seconds_per_unit": float(p["episode_runs_per_eval_parent"]) * cpu / (8 * 15),
+            "fixed_cpu_s": float(p["episode_runs_fixed"]) * cpu,
+            "fixed_serial_s": float(p["fixed_serial_s"])
+            if p.get("fixed_serial_s") is not None
+            else float(p.get("training_s_full_serial") or 0.0)
+            + float(p.get("python_s_full") or 0.0),
             "unit": "episode",
             "threads": 6,
             "label": "measured (development), projected to the full run",
@@ -1246,6 +1267,10 @@ class DStudy(_Base):
         rep = self._report(run_dir)
         if not rep:
             return []
+        # Ruling H: the section 5 table and its caption only for a complete, valid pilot; an
+        # incomplete pilot or a harness check in the pilot directory shows neither.
+        if run_dir.name == "eval" and st != "complete":
+            return []
         ev = self._evidence(run_dir, rep)
         rows = rep.get("evaluation") or []
         keys = [
@@ -1281,6 +1306,8 @@ class DStudy(_Base):
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         rep = self._report(run_dir) or {}
+        if run_dir.name == "eval" and st != "complete":
+            return []  # ruling H: no section 5 figure or caption for an incomplete pilot
         ev = self._evidence(run_dir, rep)
         f = _svg_fragment(
             self._root(run_dir) / "report" / "training_curves.svg",
@@ -1314,10 +1341,11 @@ class DStudy(_Base):
 
 
 class FStudy(_Base):
-    """Experiment F from ``run_f.sh`` output: ``freeze.json`` as
-    :func:`oal.program.f_audit.audit_and_freeze` writes it (status, rental conditions and
-    corpus gates). The four-baseline table stays sealed (``sealed/baselines.json``) until
-    model lock: the report shows gate pass/fail and, for development, the gate values."""
+    """Experiment F from ``run_f.sh`` output: ``freeze.json`` (schema ``oal.f.freeze/3``) as
+    :func:`oal.program.f_audit.finalize` writes it. Ruling C: until the model lock the report
+    shows pass or fail and the fixed thresholds only, never a gate value, a row count or a
+    shortfall, on every profile; an older freeze schema counts as no freeze. Every value is in
+    the sealed document, opened only by a logged unsealing (``f_score --unseal``)."""
 
     letter = "f"
 
@@ -1328,31 +1356,25 @@ class FStudy(_Base):
         return f if f and f.get("schema") == f_audit.FREEZE_SCHEMA else None
 
     def status(self, run_dir: Path) -> Status:
-        rows = run_dir / "rows.jsonl"
-        if not rows.exists():
+        if not (run_dir / "rows.jsonl").exists():
             return Status("not_run", {}, "no rows")
-        n = scan_rows(rows)
         f = self._freeze(run_dir)
-        counts = {"rows": n}
+        # No row count: the accepted count by split is sealed until the model lock.
         if f is None:
-            return Status("incomplete", counts, "rows present but no freeze (f_corpus audit)")
-        # f_corpus writes the shortfall by "split/stratum" cell: {quota, accepted, missing}.
-        short = [
-            f"shortfall: {cell} {v.get('missing')} of {v.get('quota')} missing"
-            for cell, v in sorted((f.get("shortfall") or {}).items())
-            if isinstance(v, Mapping) and v.get("missing")
-        ]
-        q = tuple(short[:3])
+            return Status("incomplete", {}, "rows present but no oal.f.freeze/3 freeze")
+        cells = ((f.get("quotas_met") or {}).get("cells")) or {}
+        unmet = [f"quota not met: {cell}" for cell, ok in sorted(cells.items()) if not ok]
+        q = tuple(unmet[:3])
         if run_dir.name == "dev" or f.get("profile") != "production":
             return Status(
                 "development",
-                counts,
+                {},
                 f"development profile, tier {f.get('tier')}, freeze status {f.get('status')}",
                 q,
             )
         if f.get("status") == "frozen":
-            return Status("complete", counts, f"production corpus, tier {f.get('tier')}", q)
-        return Status("incomplete", counts, f"freeze status {f.get('status')}", q)
+            return Status("complete", {}, f"production corpus, tier {f.get('tier')}", q)
+        return Status("incomplete", {}, f"freeze status {f.get('status')}", q)
 
     def tables(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
@@ -1361,25 +1383,22 @@ class FStudy(_Base):
             return []
         rental = f.get("rental") or {}
         gates = ((rental.get("corpus_gates") or {}).get("checks")) or {}
-        dev = run_dir.name == "dev"
         rows = []
         for name, g in gates.items():
             need = g.get("required", g.get("min", g.get("max", "")))
-            rows.append(
-                [name, "pass" if g.get("pass") else "fail", g.get("value", "") if dev else "", need]
-            )
+            rows.append([name, "pass" if g.get("pass") else "fail", need])
         for name, ok in (rental.get("conditions") or {}).items():
-            rows.append([name, "pass" if ok else "fail", "", ""])
+            rows.append([name, "pass" if ok else "fail", ""])
         for u in rental.get("unverified") or []:
-            rows.append([u, "unverified", "", ""])
+            rows.append([u, "unverified", ""])
         cap = (
             f"Rental decision: {rental.get('decision', 'no-go')}. {rental.get('scope', '')} "
-            "The four-baseline table is sealed until model lock."
+            "Gate values, counts and the four-baseline table are sealed until the model lock."
         )
         return [
             Fragment(
                 "table",
-                _table(("gate or condition", "result", "value", "required"), rows),
+                _table(("gate or condition", "result", "required"), rows),
                 cap,
                 "measured",
                 st,
@@ -1407,15 +1426,14 @@ class FStudy(_Base):
         ]
 
     def cost(self, run_dir: Path) -> dict | None:
-        f = self._freeze(run_dir) or {}
-        c = f.get("cost_measured") or {}
-        n = scan_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else 0
-        if not c.get("seconds_total") or not n:
+        # Wall time of the whole build only: a per-decision cost would release the row count.
+        c = (self._freeze(run_dir) or {}).get("cost_measured") or {}
+        if not c.get("corpus_wall_s"):
             return None
         return {
-            "seconds_per_unit": float(c["seconds_total"]) / n,
-            "unit": "corpus decision",
-            "threads": int(c.get("workers") or 0),
+            "seconds_per_unit": float(c["corpus_wall_s"]),
+            "unit": "corpus build (wall time)",
+            "threads": 0,
             "label": "measured",
         }
 
@@ -1819,12 +1837,21 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                     ]
                 )
     a_cost = ((_json(runs / "a" / "dev" / "analysis" / "summary.json") or {}).get("cost")) or {}
-    if a_cost.get("wall_s"):
+    if a_cost.get("wall_s") or a_cost.get("worker_seconds"):
+        # Ruling I: scored rows and engine runs (executed twins and baselines) are distinct.
+        spent = (
+            f"{a_cost['wall_s']:.1f} s wall"
+            if a_cost.get("wall_s")
+            else f"{a_cost['worker_seconds']:.1f} worker-seconds"
+        )
         rows.append(
             [
                 "Experiment A sweep (dev)",
-                f"{a_cost['wall_s']:.1f} s wall for {a_cost.get('rows', 0):,} rows",
-                f"{a_cost.get('engine_runs', 0):,} engine runs",
+                f"{spent} for {a_cost.get('rows', 0):,} scored rows",
+                (
+                    f"{a_cost.get('engine_runs', 0):,} engine runs (executed twins and "
+                    "baselines included; not a row count)"
+                ),
             ]
         )
     b_t = (
@@ -1852,11 +1879,24 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         )
     t = ctx.get("timings") or {}
     for step in t.get("steps", []):
+        # Ruling G: actual threads, CPU, peak memory, failures and restarts of every launch.
+        extra = [
+            f"{step['cpu_s']:,.1f} s CPU" if step.get("cpu_s") is not None else None,
+            f"peak {step['peak_rss_mib_process']:,.0f} MiB"
+            if step.get("peak_rss_mib_process") is not None
+            else None,
+            f"{step['restarts']} restarts" if step.get("restarts") else None,
+            f"{len(step['failures'])} failures" if step.get("failures") else None,
+            step.get("status"),
+        ]
         rows.append(
             [
                 f"run_all step {step.get('name')}",
                 f"{step.get('wall_s', 0):,.1f} s wall",
-                f"exit {step.get('exit')}, {step.get('threads', '?')} threads",
+                "; ".join(
+                    [f"exit {step.get('exit')}, {step.get('threads', '?')} threads"]
+                    + [x for x in extra if x]
+                ),
             ]
         )
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
@@ -1879,8 +1919,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
                 e.upper(),
                 p.get("tier", ""),
                 p.get("threads", ""),
-                p.get("cap_minutes", ""),
-                p.get("projected_minutes", ""),
+                "not measured"
+                if p.get("projected_minutes") is None
+                else p.get("projected_minutes"),
                 p.get("reason", ""),
             ]
             for e, p in sorted((plan.get("experiments") or {}).items())
@@ -1888,15 +1929,20 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         parts.append(
             "<h3>Run plan</h3>"
             f"<p class=notes>{escape(str(plan.get('mode', '')))} plan written "
-            f"{escape(str(plan.get('created_utc', '')))}, budget "
-            f"{escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
-            f"{escape(str(plan.get('workers', '')))} threads. Tiers are frozen from measured "
-            "development throughput with 20% headroom before any held-out row.</p>"
+            f"{escape(str(plan.get('created_utc', '')))}, "
+            + (
+                "uncapped and sequential at full allocation (ruling G), "
+                if plan.get("uncapped")
+                else f"budget {escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
+            )
+            + f"{escape(str(plan.get('workers', '')))} threads. Written before any held-out "
+            "row; projections are from measured development throughput with 20% headroom. A "
+            "bounded contingency, if any, is recorded separately with its constraint.</p>"
             "<div class=table-wrap>"
             + _table(
-                ("exp", "tier", "threads", "cap (min)", "projected (min)", "reason"),
+                ("exp", "tier", "threads", "projected (min)", "reason"),
                 prow,
-                numeric={2, 3, 4},
+                numeric={2, 3},
             )
             + "</div>"
         )

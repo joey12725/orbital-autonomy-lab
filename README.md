@@ -1,5 +1,7 @@
 # Orbital Autonomy Lab
 
+[![check](https://github.com/joey12725/orbital-autonomy-lab/actions/workflows/check.yml/badge.svg?branch=main)](https://github.com/joey12725/orbital-autonomy-lab/actions/workflows/check.yml)
+
 > **Status: under active development. Snapshot of December 2026.**
 >
 > This is a working research repository made public, not a release.
@@ -45,7 +47,7 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 | Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Development runs only |
 | Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Development runs only. The corpus fails its own go/no-go gate today |
 | Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Built, not run. Harness checks only |
-| Experiment C, the stale-message judgment test | `experiments/program/run_c.sh`, `python/oal/program/c_judgment.py`, the `oal-judgment` binary | Development runs only. A held-out run could only be a pilot (see the limitations) |
+| Experiment C, the stale-message judgment test | `experiments/program/run_c.sh`, `python/oal/program/c_judgment.py`, `c_corpus.py`, `c_lock.py`, the `oal-judgment` binary | Development runs only. The held-out run waits for F's production corpus (see the limitations) |
 | Numerical candidate ranker | `python/oal/ranker` | Built, not run. Exercised by tests only |
 | Kit for fine-tuning a small language model on rented GPU time | [`jobs/lambda/`](jobs/README.md), `python/oal/qwen` | Built, not run. CPU dry run and a rehearsal against a local imitation of the provider only |
 | Client for hosted reference models | `python/oal/hosted` | Built, not run. No paid API has been called |
@@ -117,7 +119,7 @@ Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was
 |---|---|---|---|---|
 | **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds on the current build | `experiments/program/run_a.sh dev` | Simulated |
 | **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Development runs only | `experiments/program/run_b.sh dev` | Simulated |
-| **C** | Does a learned ranker place work better than a tuned age-aware rule when a peer's advertisement is stale and misleading? | Development runs only. The age-aware rule is frozen from development seeds on the current build. A held-out run would be a pilot | `experiments/program/run_c.sh dev` | Simulated, pilot |
+| **C** | Can a five-point gain of a learned ranker over a tuned age-aware rule be excluded when a peer's advertisement may be stale and misleading? | Development runs only. The age-aware rule is frozen from development seeds on the current build. The only held-out readings are "five-point gain excluded" and "not excluded" | `experiments/program/run_c.sh dev` | Simulated, development |
 | **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Harness checks only. The registered pilot has not been run | `experiments/program/run_d.sh dev` | Simulated, pilot |
 | **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Development runs only, on part of the development set. Periodic operation is not yet demonstrated | `experiments/program/run_e.sh dev --parents 1` | Simulated |
 | **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Development tiers only. Go/no-go verdict: no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
@@ -159,7 +161,7 @@ Three of the commands need a note:
 
 - **No held-out result exists.** No held-out seed has been run. Experiments A, B, C, E and F have been run on development seeds only, and Experiment D only as harness checks and cost calibrations. The only committed run products are the frozen rule files from A and C. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
 - **The frozen rule files are current.** `rstar.json` and `rstar_age.json` were refrozen on the current build and select the same rules as before (R\* = `edf_pull`, R\*age = `edf_pull_age[b=0.5]`). Any change to the engine or the binaries means repeating both development selections before a held-out run.
-- **Experiment C can only give a pilot.** Section 4 of the protocol trains C's rankers on Experiment F's frozen corpus. C trains on a private set of judgment decisions that each run builds, so every C output is labelled pilot. Its held-out run refuses to start without F's sealed production corpus, and no F corpus can be frozen while F's leakage check 8 (a freshness-redacted view) is not applicable. So C's held-out run cannot start today. F's corpus now has its judgment stratum, built from C's scenario family and age-aware rule.
+- **Experiment C waits for F's production corpus and can only exclude.** Its held-out run trains only on Experiment F's frozen production corpus, read through F's train and development exports, and locks its learners before any evaluation cell. No production F corpus exists yet, so C's held-out run cannot start today. Under ruling D a held-out run reads only "five-point gain excluded" or "five-point gain not excluded". Development runs rehearse that path on a development F corpus, or train on a private demonstration set and are labelled pilot.
 - **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
 - **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
 - **No model has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. Two standalone tools have used a local GPU: the optional CUDA path of the visibility probe, which is a geometry benchmark, and the replay film's renderer, which draws an illustration. Neither is part of the engine or the experiment program.
@@ -169,7 +171,6 @@ Three of the commands need a note:
 - **The viewer** has no orbital globe. Its rendering, contrast and small-screen layout are not checked automatically.
 - **Some pages are older than the code.** The design documents under `docs/` were written before the engine and say "will" about things that now exist. The [documentation index](docs/README.md) marks each one.
 - **Platform.** Only Linux x86-64 has been exercised. Hardware sampling uses the platform's floating-point functions; a conformance test pins the resolved hardware so a platform that differs fails loudly.
-- **No continuous integration yet.** The gate is run by hand.
 
 ## Contributing and reporting problems
 

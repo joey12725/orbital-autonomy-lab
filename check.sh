@@ -12,9 +12,9 @@
 # there: it is built as a wheel into the target directory, unpacked into pyext/ beside it and
 # put first on PYTHONPATH for the tests.
 #
-# One build per profile. Every cargo step runs with the same environment (PYO3_PYTHON is set
-# once, for the whole script), and clippy runs once over the whole workspace with oal-py
-# included. Two clippy runs, one without oal-py and one of oal-py alone, resolve dependency
+# One build per profile. Every cargo step runs with the same environment (PYO3_PYTHON and the
+# path-remapping CARGO_ENCODED_RUSTFLAGS and CFLAGS of experiments/program/common.sh are set once, for the
+# whole script), and clippy runs once over the whole workspace with oal-py included. Two clippy runs, one without oal-py and one of oal-py alone, resolve dependency
 # features differently (pyo3's macros need more of syn than serde's do), so the second run
 # re-checked serde and every oal crate. No crate has features of its own, so one run lints
 # exactly the same code. The release conformance run and the native module still build
@@ -39,7 +39,13 @@ if [[ ! -x $py ]]; then
 fi
 bin="$(dirname "$py")"  # maturin and ruff come from the same environment
 export PYO3_PYTHON="$py"
-target="$(realpath -m "${CARGO_TARGET_DIR:-$PWD/target}")"
+# Every cargo and maturin step builds the way the experiment runners do (program_cargo_env in
+# experiments/program/common.sh): the release binaries and the native module come out
+# byte-identical whatever this checkout's path, and every step shares the one set of flags.
+# shellcheck source=experiments/program/common.sh
+source experiments/program/common.sh
+program_cargo_env
+target="$(realpath -m "$CARGO_TARGET_DIR")"
 TMPDIR="${OAL_TEST_TMPDIR:-$target/tmp}"
 mkdir -p "$TMPDIR"
 export TMPDIR

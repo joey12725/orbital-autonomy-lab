@@ -100,7 +100,8 @@ def prepare_inputs(
         max_length=cfg["sequence"]["max_tokens"] - cfg["sequence"]["template_overhead_tokens"],
     )
     built.input_sha256 = dataset.file_sha256(raw)
-    dataset.write(built, work / "data")
+    # A rental bundle holds the fitting splits only (jobs/lambda/freeze.py refuses any other).
+    dataset.write(dataset.fitting_only(built), work / "data")
     return {"config": config_path, "data": work / "data", "base": base}
 
 

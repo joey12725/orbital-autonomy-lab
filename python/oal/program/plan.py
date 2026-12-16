@@ -1,41 +1,52 @@
-"""The run plan of protocol OAL-CPU-01 (decision record, "Run plan" and "Drop order").
+"""The run plan of protocol OAL-CPU-01 (ruling G of docs/amendments-before-freeze.md, with
+ruling E for a late mission launch).
 
-    python -m oal.program.plan make --mode eval --workers 20 --budget-minutes 120
+    python -m oal.program.plan make --mode eval [--workers 20]
     python -m oal.program.plan get --mode eval e tier
-    python -m oal.program.plan get --mode eval order
-    python -m oal.program.plan due --mode eval --elapsed-minutes 12 --busy 12 --workers 20 \
-        --pending "e c d"
+    python -m oal.program.plan contingency --mode eval --budget-minutes M --constraint TEXT
+    python -m oal.program.plan e-launch --mode eval
+    python -m oal.program.plan window --mode eval d
     python -m oal.program.plan archive --exp a --run-dir runs/program/a/eval
 
-``make`` writes ``<runs>/plan.json`` (``plan-dev.json`` for development) before the first
-scored row. For each experiment it records the tier, the thread count, the start offset, the
-wall cap, the projected wall time and the reason. Tiers follow the drop order and are frozen
-from **measured** development throughput (seconds per unit read from the development runs)
-with 20% headroom: the largest tier whose projected wall time fits its cap. Nothing held-out
-is read. An evaluation plan is written once; once held-out rows exist it is never re-planned.
+**The registered plan** (``make``) is uncapped and sequential: A, B, F, E, C, D in that order,
+each at its full allocation (A 1,024 x 216, B 640 x 192, F 3,584/768/768/512, E 64 x 12,
+C 1,024 parents, D three matched blocks of nine runs at 1,000,000 decisions), with no outer
+timeout and no implicit trainer deadline. It is written to ``<runs>/plan.json``
+(``plan-dev.json`` for development) before the first scored row and never re-planned once
+held-out rows exist. Threads: at most 20 in total for whatever runs, native and math pools
+included (each experiment runs alone; its worker processes get single-threaded math pools,
+except C's serial training and D's three trainers x two torch threads); E at most eight
+workers, admitted by ``oal-mission`` from its measured peak memory within what is available
+less the 5 GiB host reserve and any measured concurrent demand. Each study has its own entry
+gates; C additionally needs F's full production run (the F-to-C dependency). ``run_all.sh``
+retries an infrastructure failure at most twice with identical inputs, never a refusal or a
+blocked check, and records actual threads, peak memory, wall and CPU times, failures and
+restarts (``oal.program.launch``). The plan also freezes the measured development costs
+(``measured``), which only a contingency may read.
 
-The protocol's timeline, as offsets from the start of the run (minutes), caps and threads at a
-20-thread machine (scaled by ``workers / 20`` on a smaller one):
-
-    A   0-25  8 threads, protected (1,024 x 216)
-    B   0-25  4 threads, protected (640 x 192)
-    F   0-45  8 threads
-    E  10-55  up to 8 threads, bounded by memory
-    C  45-105 6 threads (training, then validation and evaluation)
-    D  45-105 6 threads (three trainers x 2)
-    report 105-120
-
-With ``--budget-minutes M`` the caps become min(author cap, M - 15 - start): the last 15
-minutes stay with manifests, intervals and the report. ``run_all.sh`` launches in the plan's
-``order`` (A, B, F, then E: amendment 8 runs F early), never before an experiment's start
-offset, and ends each window at start + cap; the offsets count from the run's first start,
-which is kept in ``start.json`` so that a resumed run keeps its original windows. With too few
-threads free an experiment waits, inside its fixed window. Without a budget every experiment is
-planned at its full tier and run in sequence, each with every thread (E with at most 8).
+**The contingency** (``contingency``) is the only path to a smaller tier. It needs a
+documented loss of resources independent of outcomes (``--constraint``) and fixes, once, the
+end of the remaining window (``--budget-minutes`` from when it is recorded; a resume never
+resets it). It reads only the plan's frozen development costs and which studies have started
+(``steps.jsonl``, run directories with rows), never a result, and applies the drop order to
+**unstarted** work until the sequential projection (20% headroom) fits: E to six E1 arms, then
+the two nominal E1 arms; D to matched blocks 3101-3102, then 3101; C to the first 512, then
+256 parents; F to half, then quarter quotas; otherwise the affected study is omitted (E, D, C,
+F in that order). A and B stay protected at full size: they may run to the end of the window
+and, if interrupted, archive complete consecutive 64-parent blocks. Reduced F blocks C's
+evaluation; reduced C is a pilot only. Each unstarted study gets a window in the plan's order;
+E's tier is fixed once, at its actual launch, by ruling E (``e-launch``): the window's
+original end minus the actual launch time, against the frozen warm and cold arm costs, the
+memory-admitted concurrency, the serial solo arm and the analysis, with 20% headroom,
+searching downward from the planned tier; the selection is locked in
+``e/<split>/tier-lock.json`` before the first arm and never reset on resume or shrunk after an
+arm. D's training cap is the window's remainder less three minutes for checkpointing and
+analysis, and D does not start training without a positive remainder (``window``).
 
 ``archive`` keeps an interrupted protected run (A or B) as complete consecutive 64-parent
 blocks from the first held-out parent (100000 for A, 210000 for B), plus the residual rows
-and the missing parents, in ``archive.json`` and ``rows.archived.jsonl``.
+and the missing parents, in ``archive.json`` and ``rows.archived.jsonl``. No verdict comes
+from an archived prefix.
 """
 
 from __future__ import annotations
@@ -43,7 +54,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
+import time
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -51,11 +64,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
-SCHEMA = "oal.program.plan/1"
+SCHEMA = "oal.program.plan/2"
+CONTINGENCY_SCHEMA = "oal.program.contingency/1"
+E_LOCK_SCHEMA = "oal.program.e.tier-lock/1"
 HEADROOM = 1.2
-REPORT_MINUTES = 15
 GIB = 1 << 30
 HOST_RESERVE_GIB = 5.0
+THREAD_CEILING = 20  # every thread of whatever runs, native and math pools included
+E_MAX_WORKERS = 8
+MAX_RETRIES = 2  # an infrastructure failure, identical inputs
+D_RESERVE_MINUTES = 3.0  # of D's remaining window, for checkpointing and the analysis
+# D: three trainers at once, two torch threads each (the protocol's thread budget for D);
+# each trainer also runs two native step workers and one evaluation worker.
+D_TORCH_THREADS = 6
+D_THREAD_TOTAL = 3 * (2 + 2 + 1)
 
 
 @dataclass(frozen=True)
@@ -68,9 +90,6 @@ class Tier:
 @dataclass(frozen=True)
 class Spec:
     letter: str
-    start: int
-    cap: int
-    threads: int
     unit: str
     tiers: tuple[Tier, ...]
     protected: bool = False
@@ -79,15 +98,14 @@ class Spec:
 E_ARMS_ALL = "all"
 E_ARMS_E1 = ",".join(f"E1-{c}-{s}" for c in ("nominal", "tight") for s in ("0.75", "1.00", "1.25"))
 E_ARMS_TWO = "E1-nominal-1.00,E1-nominal-1.25"
+# Arms per parent of each E tier, warm (E1) and cold (E2, E3).
+E_TIER_ARMS = {"64x12": (6, 6), "64x6-E1": (6, 0), "64x2-nominal": (2, 0)}
 
 SPECS: dict[str, Spec] = {
-    "a": Spec("a", 0, 25, 8, "scored row", (Tier("full", 1024 * 216, {}),), protected=True),
-    "b": Spec("b", 0, 25, 4, "episode", (Tier("full", 640 * 192, {}),), protected=True),
+    "a": Spec("a", "scored row", (Tier("full", 1024 * 216, {}),), protected=True),
+    "b": Spec("b", "episode", (Tier("full", 640 * 192, {}),), protected=True),
     "f": Spec(
         "f",
-        0,
-        45,
-        8,
         "corpus decision",
         (
             Tier("full", 3584 + 768 + 768 + 512, {"OAL_F_QUOTAS": "3584/768/768/512"}),
@@ -98,9 +116,6 @@ SPECS: dict[str, Spec] = {
     # E costs in E1-arm equivalents: cold-start arms are priced from the measured ratio.
     "e": Spec(
         "e",
-        10,
-        45,
-        8,
         "E1 arm",
         (
             Tier("64x12", 64 * 12, {"OAL_E_ARMS": E_ARMS_ALL}),
@@ -110,9 +125,6 @@ SPECS: dict[str, Spec] = {
     ),
     "c": Spec(
         "c",
-        45,
-        60,
-        6,
         "episode",
         tuple(
             Tier(f"{n}-parents", n * 8 * 15, {"OAL_C_PARENTS": str(n)}) for n in (1024, 512, 256)
@@ -120,9 +132,6 @@ SPECS: dict[str, Spec] = {
     ),
     "d": Spec(
         "d",
-        45,
-        60,
-        6,
         "trainer decision",
         (
             Tier("3-blocks", 3 * 3 * 1_000_000, {"OAL_D_SEEDS": "3101,3102,3103"}),
@@ -131,8 +140,23 @@ SPECS: dict[str, Spec] = {
         ),
     ),
 }
-# Launch priority: F before E (docs/amendments.md, amendment 8: "run F early"; F precedes C).
+# The registered order (ruling G): A, B, F, E, C, D.
 ORDER = ("a", "b", "f", "e", "c", "d")
+# Entry gates of each study (section 1.2), checked independently; C also needs F (below).
+GATES = {
+    "a": ("G0", "G1"),
+    "b": ("G0", "G2"),
+    "f": ("G0", "G4"),
+    "e": ("G0", "G5"),
+    "c": ("G0", "G3", "G4"),
+    "d": ("G0", "G3"),
+}
+DEPENDS = {"c": ("f",)}  # the F-to-C dependency: C's evaluation needs F's full production run
+# The drop order of a documented contingency (ruling G): each step lowers one unstarted
+# study by one tier; then, if the projection still does not fit, studies are omitted.
+DROP_STEPS = (("e", 1), ("e", 2), ("d", 1), ("d", 2), ("c", 1), ("c", 2), ("f", 1), ("f", 2))
+DROP_OMIT = ("e", "d", "c", "f")
+SKIPPED = ("omit", "not run")  # plan tiers that run_all.sh records as skipped
 
 
 def _json(path: Path) -> dict | None:
@@ -140,6 +164,11 @@ def _json(path: Path) -> dict | None:
         return json.loads(path.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+
+
+def _utc(epoch: float | None = None) -> str:
+    t = datetime.now(UTC) if epoch is None else datetime.fromtimestamp(epoch, UTC)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def measured_cost(runs: Path, letter: str) -> dict | None:
@@ -155,6 +184,11 @@ def measured_cost(runs: Path, letter: str) -> dict | None:
     c = study.cost(d) if hasattr(study, "cost") else None
     if c and c.get("seconds_per_unit"):
         out = {"cpu_s_per_unit": float(c["seconds_per_unit"]), "source": str(d)}
+        if letter == "c":
+            # The part of C no tier reduces (its own projection's split): the demonstration and
+            # R*age episode runs, and training plus Python, which runs serially.
+            out["fixed_cpu_s"] = float(c.get("fixed_cpu_s") or 0.0)
+            out["fixed_serial_s"] = float(c.get("fixed_serial_s") or 0.0)
         if letter == "e":
             # Cold-start arms not measured in development are priced as E1 arms (an upper
             # bound): an unmeasured cost is never taken as zero.
@@ -162,6 +196,17 @@ def measured_cost(runs: Path, letter: str) -> dict | None:
             out["cold_cpu_s"] = float(cold) if cold else float(c["seconds_per_unit"])
             out["cold_measured"] = bool(cold)
             out["peak_rss_mib_per_worker"] = c.get("peak_rss_mib_per_worker")
+            # Ruling E's serial parts: the heaviest arm, which oal-mission runs alone first to
+            # measure its peak, and the analysis. None when not measured.
+            a = (_json(d / "analysis.json") or {}).get("cost") or {}
+            arms = [
+                float(x["cpu_s_max"])
+                for x in (a.get("per_arm") or {}).values()
+                if x.get("cpu_s_max") is not None
+            ]
+            out["solo_arm_cpu_s"] = max(arms) if arms else None
+            wall = a.get("analysis_wall_s")
+            out["analysis_wall_s"] = float(wall) if wall is not None else None
         return out
     c = _json(d / "cost.json")
     if c and c.get("cpu_s_per_unit"):
@@ -196,13 +241,39 @@ def e_rss_per_worker(run_dir: Path) -> float | None:
 
 
 def tier_cpu_s(spec: Spec, tier: Tier, cost: Mapping) -> float:
+    """CPU seconds of a tier's units, the part that more threads shorten."""
     if spec.letter == "e":
-        e1 = cost["cpu_s_per_unit"]
-        cold = cost.get("cold_cpu_s", e1)
-        if tier.name == "64x12":
-            return 64 * (6 * e1 + 6 * cold)
-        return tier.units * e1
+        warm, cold = E_TIER_ARMS[tier.name]
+        return 64 * (warm * cost["cpu_s_per_unit"] + cold * cost.get("cold_cpu_s", 0.0))
+    if spec.letter == "c":
+        # C's demonstrations and R*age runs do not shrink with the tier.
+        return cost.get("fixed_cpu_s", 0.0) + tier.units * cost["cpu_s_per_unit"]
     return tier.units * cost["cpu_s_per_unit"]
+
+
+def tier_minutes(spec: Spec, tier: Tier, cost: Mapping, threads: int) -> float:
+    """Projected wall minutes of a tier with the 20% headroom: its CPU seconds over its threads,
+    plus what runs serially whatever the threads (C's training and Python stages, as C's own
+    projection counts them: c_judgment.projected_wall_s)."""
+    wall = tier_cpu_s(spec, tier, cost) / max(1, threads) + cost.get("fixed_serial_s", 0.0)
+    return wall * HEADROOM / 60
+
+
+def e_tier_minutes(tier: Tier, cost: Mapping, workers: int) -> float | None:
+    """Ruling E's projection of one E tier, wall minutes with 20% headroom: the frozen warm and
+    cold arm costs over the memory-admitted workers, plus the serial work (the heaviest arm,
+    run alone first) and the analysis. None when a serial part was not measured: an unmeasured
+    cost is never taken as zero."""
+    solo, analysis = cost.get("solo_arm_cpu_s"), cost.get("analysis_wall_s")
+    if solo is None or analysis is None or workers < 1:
+        return None
+    wall = tier_cpu_s(SPECS["e"], tier, cost) / workers + float(solo) + float(analysis)
+    return wall * HEADROOM / 60
+
+
+# A development run (and a test) may state the available memory instead of reading it; an
+# evaluation plan always reads /proc/meminfo (e_launch ignores this there).
+MEM_OVERRIDE = "OAL_MEM_AVAILABLE_GIB"
 
 
 def mem_available_gib() -> float | None:
@@ -215,171 +286,465 @@ def mem_available_gib() -> float | None:
     return None
 
 
+def e_workers_that_fit(rss_mib: float | None, mem_gib: float | None, non_e_gib: float) -> int:
+    """E workers that fit in memory: (available - 5 GiB host reserve - measured concurrent
+    demand) / measured peak per arm, never more than eight. Without a measured peak or a
+    reading of available memory, none: never an unbounded guess."""
+    if not rss_mib or mem_gib is None:
+        return 0
+    fit = math.floor((mem_gib - HOST_RESERVE_GIB - non_e_gib) / (float(rss_mib) / 1024))
+    return max(0, min(E_MAX_WORKERS, fit))
+
+
 def runner_present(letter: str, root: Path = REPO) -> bool:
     return (root / "experiments" / "program" / f"run_{letter}.sh").exists()
+
+
+def pools(letter: str, threads: int) -> dict[str, str]:
+    """Math and native thread pools of one study's processes, so that the study's threads in
+    total stay within its allocation: worker processes run single-threaded pools; C trains
+    serially with up to eight math threads; D sets its own (two torch threads per trainer)."""
+    single = {
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "RAYON_NUM_THREADS": "1",
+    }
+    if letter == "c":
+        m = str(min(threads, 8))
+        return {**single, "OMP_NUM_THREADS": m, "MKL_NUM_THREADS": m, "OPENBLAS_NUM_THREADS": m}
+    if letter == "d":
+        return {
+            **single,
+            "OMP_NUM_THREADS": "2",
+            "MKL_NUM_THREADS": "2",
+            "OPENBLAS_NUM_THREADS": "2",
+        }
+    return single
+
+
+def thread_total(letter: str, threads: int) -> int:
+    """The most threads the study runs at once, pools included."""
+    if letter == "d":
+        return D_THREAD_TOTAL
+    return threads
 
 
 def make_plan(
     runs: Path,
     mode: str,
     workers: int,
-    budget_minutes: float | None = None,
     *,
     mem_gib: float | None = None,
     non_e_gib: float = 0.0,
     root: Path = REPO,
 ) -> dict:
-    """The plan for every experiment. Pure apart from reading the development costs."""
-    scale = min(1.0, workers / 20)
+    """The registered plan (ruling G): every study at its full tier, in order, uncapped. Pure
+    apart from reading the development costs, which it freezes for a contingency."""
+    if not 1 <= workers <= THREAD_CEILING:
+        raise ValueError(f"--workers must be 1 to {THREAD_CEILING} (the thread ceiling)")
     mem = mem_available_gib() if mem_gib is None else mem_gib
     exps: dict[str, dict] = {}
     for letter in ORDER:
         spec = SPECS[letter]
-        if budget_minutes is None:  # one experiment at a time: each may use every thread
-            threads = min(workers, 8) if letter == "e" else workers
-        else:
-            threads = max(1, math.floor(spec.threads * scale + 0.5))
-        cap = float(spec.cap)
-        if budget_minutes is not None:
-            cap = min(cap, budget_minutes - REPORT_MINUTES - spec.start)
+        threads = {"e": min(workers, E_MAX_WORKERS), "d": D_TORCH_THREADS}.get(letter, workers)
         entry: dict = {
-            "start_minutes": spec.start if budget_minutes is not None else None,
-            "cap_minutes": round(cap, 1) if budget_minutes is not None else None,
             "threads": threads,
+            "thread_total": thread_total(letter, threads),
+            "pools": pools(letter, threads),
             "protected": spec.protected,
             "unit": spec.unit,
+            "gates": list(GATES[letter]),
+            "depends_on": list(DEPENDS.get(letter, ())),
         }
         if not runner_present(letter, root):
             entry.update(tier="not run", reason=f"runner absent (run_{letter}.sh)", env={})
             exps[letter] = entry
             continue
         cost = measured_cost(runs, letter)
+        t = spec.tiers[0]
+        entry.update(tier=t.name, env=dict(t.env), reason="registered full allocation, uncapped")
         if letter == "e":
             rss = (cost or {}).get("peak_rss_mib_per_worker")
-            if cost is not None and not rss and budget_minutes is not None:
-                # Beside other studies E is sized by memory (run plan): no measured peak, no
-                # concurrent E. Never an unbounded guess.
-                entry.update(
-                    tier="omit",
-                    reason="no measured peak RSS per E arm to bound concurrent E workers",
-                    env={},
-                )
-                exps[letter] = entry
-                continue
-            if rss and mem is not None:
-                fit = math.floor((mem - HOST_RESERVE_GIB - non_e_gib) / (float(rss) / 1024))
-                entry["memory"] = {
-                    "available_gib": round(mem, 2),
-                    "host_reserve_gib": HOST_RESERVE_GIB,
-                    "non_e_demand_gib": non_e_gib,
-                    "peak_rss_gib_per_arm": round(float(rss) / 1024, 2),
-                    "workers_that_fit": max(fit, 0),
-                }
-                threads = min(threads, max(fit, 0))
-                entry["threads"] = threads
-            if threads == 0:
-                entry.update(
-                    tier="omit",
-                    reason="no E worker fits in memory after the host reserve (measured peak RSS)",
-                    env={},
-                )
-                exps[letter] = entry
-                continue
-        if cost is None:
-            if spec.protected or budget_minutes is None:
-                t = spec.tiers[0]
-                entry.update(
-                    tier=t.name,
-                    env=dict(t.env),
-                    reason="no measured development cost; full tier"
-                    + (" (protected)" if spec.protected else ""),
-                    projected_minutes=None,
-                )
+            entry["memory"] = {
+                "available_gib_at_plan": None if mem is None else round(mem, 2),
+                "host_reserve_gib": HOST_RESERVE_GIB,
+                "non_e_demand_gib": non_e_gib,
+                "peak_rss_gib_per_arm": None if not rss else round(float(rss) / 1024, 3),
+                "admission": "oal-mission admits workers at run time from its measured peak, "
+                "within available memory less the host reserve, at most --workers",
+            }
+        if cost is not None:
+            entry["measured"] = dict(cost)
+            if letter == "e":
+                proj = e_tier_minutes(t, cost, threads)
             else:
-                entry.update(
-                    tier="omit", reason="no measured development cost to size a tier", env={}
-                )
-            exps[letter] = entry
-            continue
-        entry["measured"] = dict(cost)
-        chosen = None
-        for t in spec.tiers:
-            proj = tier_cpu_s(spec, t, cost) / threads * HEADROOM / 60
-            if budget_minutes is None or proj <= cap or spec.protected:
-                chosen = (t, proj)
-                break
-        smallest = tier_cpu_s(spec, spec.tiers[-1], cost) / threads * HEADROOM / 60
-        if chosen is None and letter == "d":
-            # docs/amendments.md, drop order 3: "keep ... 3101 only, else checkpoint and stop":
-            # D is not omitted; its smallest block runs to its cap, checkpoints and stops (an
-            # incomplete pilot).
-            chosen = (spec.tiers[-1], smallest)
-        if chosen is None:
-            entry.update(
-                tier="omit",
-                reason=f"smallest tier projects {smallest:.1f} min > cap {cap:.1f} min"
-                + (
-                    # docs/amendments.md, drop order 5: "Below quarter, harness only".
-                    "; below the quarter tier F is a harness check only" if letter == "f" else ""
-                ),
-                env={},
-            )
+                proj = tier_minutes(spec, t, cost, threads)
+            entry["projected_minutes"] = None if proj is None else round(proj, 2)
         else:
-            t, proj = chosen
-            over = budget_minutes is not None and proj > cap
-            entry.update(
-                tier=t.name,
-                env=dict(t.env),
-                projected_minutes=round(proj, 2),
-                reason=(
-                    "protected: runs to its cap, then archives complete 64-parent blocks"
-                    if over and spec.protected
-                    else "smallest block projects over its cap: checkpoints at the cap and "
-                    "stops, an incomplete pilot (drop order 3)"
-                    if over
-                    else "largest tier within its cap (measured throughput, 20% headroom)"
-                    if budget_minutes is not None
-                    else "full tier, no budget"
-                ),
-            )
+            entry["projected_minutes"] = None
         exps[letter] = entry
     return {
         "schema": SCHEMA,
+        "kind": "registered",
         "mode": mode,
         "workers": workers,
-        "budget_minutes": budget_minutes,
+        "thread_ceiling": THREAD_CEILING,
+        "e_max_workers": E_MAX_WORKERS,
+        "host_reserve_gib": HOST_RESERVE_GIB,
+        "uncapped": True,
+        "outer_timeout": None,
+        "trainer_deadline": None,
+        "retries": {
+            "max": MAX_RETRIES,
+            "of": "infrastructure failures only, with identical inputs; refusals (exit 2) and "
+            "blocked checks (exit 3) are never retried; policy failures stay in the rows",
+        },
         "headroom": HEADROOM,
         "order": list(ORDER),
-        "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_utc": _utc(),
         "experiments": exps,
-        "note": "tiers frozen from measured development throughput; no held-out value read",
+        "note": "uncapped sequential plan at full allocation (ruling G); the measured "
+        "development costs are frozen here for a documented contingency only; no held-out "
+        "value read",
     }
 
 
-SKIPPED = ("omit", "not run")  # plan tiers that run_all.sh records as skipped
+# ----------------------------------------------------------------------------- contingency
 
 
-def launchable(
-    plan: Mapping, elapsed_minutes: float, pending: Sequence[str], busy: int, workers: int
-) -> list[str]:
-    """The pending experiments ``run_all.sh`` starts now, ``elapsed_minutes`` after the run's
-    first start with ``busy`` threads in use: in the plan's order, each whose start offset has
-    passed and whose threads fit within ``workers`` (or the first when nothing runs). Never one
-    before its start offset; one that does not fit waits inside its fixed window. One that the
-    plan does not run (omitted, runner absent) is due at once: it is only recorded as skipped."""
-    out: list[str] = []
-    for x in (x for x in plan["order"] if x in pending):
-        e = plan["experiments"][x]
-        if e.get("tier") in SKIPPED:
-            out.append(x)
+def started(runs: Path, mode: str) -> list[str]:
+    """Studies that have started: a step record of any launch, or (evaluation) records in the
+    held-out run directory. A started study keeps its tier: the drop order only touches
+    unstarted work. A development run directory also holds the development costs, so in
+    development only the step records count."""
+    split = "eval" if mode == "eval" else "dev"
+    out = set()
+    steps = runs / f"steps{'' if mode == 'eval' else '-' + mode}.jsonl"
+    try:
+        for line in steps.read_text().splitlines():
+            try:
+                s = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            name = str(s.get("name", "")).split("@")[0]
+            if name in SPECS and s.get("status") not in ("skipped", "not run"):
+                out.add(name)
+    except OSError:
+        pass
+    for letter in ORDER if split == "eval" else ():
+        d = runs / letter / split
+        if d.is_dir() and any(p.stat().st_size > 0 for p in d.rglob("*.jsonl")):
+            out.add(letter)
+    return [x for x in ORDER if x in out]
+
+
+def make_contingency(
+    plan: Mapping,
+    *,
+    budget_minutes: float,
+    constraint: str,
+    started_: Sequence[str],
+    now: float | None = None,
+) -> dict:
+    """The drop order applied to unstarted work under a documented loss of resources (ruling
+    G), from the plan's frozen development costs only. Fixes the window's end once."""
+    if not constraint or not constraint.strip():
+        raise PlanError(
+            "a contingency needs a documented loss of resources independent of outcomes "
+            "(--constraint TEXT); without one the registered plan runs uncapped"
+        )
+    if budget_minutes <= 0:
+        raise PlanError("--budget-minutes must be positive")
+    now = time.time() if now is None else now
+    exps = plan["experiments"]
+    level: dict[str, int | str] = {}
+    notes: dict[str, str] = {}
+    for x in ORDER:
+        e = exps[x]
+        if x in started_ or e.get("tier") in SKIPPED:
             continue
-        if elapsed_minutes < float(e.get("start_minutes") or 0):
+        names = [t.name for t in SPECS[x].tiers]
+        level[x] = names.index(e["tier"]) if e["tier"] in names else 0
+
+    def projected(x: str) -> float | None:
+        lv = level[x]
+        if lv == "omit":
+            return 0.0
+        e = exps[x]
+        cost = e.get("measured")
+        if not cost:
+            return None
+        t = SPECS[x].tiers[int(lv)]
+        if x == "e":
+            return e_tier_minutes(t, cost, int(e["threads"]))
+        m = tier_minutes(SPECS[x], t, cost, int(e["threads"]))
+        return m + (D_RESERVE_MINUTES if x == "d" else 0.0)
+
+    def blocked_c() -> None:
+        f = level.get("f")
+        if "c" in level and level["c"] != "omit" and isinstance(f, int) and f > 0:
+            level["c"] = "omit"
+            notes["c"] = "reduced F blocks C's evaluation (ruling G)"
+
+    # An unmeasured cost cannot be sized: that study is omitted (never a guess), except a
+    # protected one, which then runs to the end of the window.
+    for x in list(level):
+        if projected(x) is None and not SPECS[x].protected:
+            level[x] = "omit"
+            notes[x] = "no frozen development cost to size it (an unmeasured cost is never zero)"
+    blocked_c()
+
+    def total() -> float:
+        return sum(projected(x) or 0.0 for x in level if not SPECS[x].protected) + sum(
+            projected(x) or budget_minutes for x in level if SPECS[x].protected
+        )
+
+    applied: list[str] = []
+    for x, lv in DROP_STEPS:
+        if total() <= budget_minutes:
+            break
+        if x in level and level[x] != "omit" and int(level[x]) < lv:
+            level[x] = lv
+            applied.append(f"{x.upper()} to {SPECS[x].tiers[lv].name}")
+            blocked_c()
+    for x in DROP_OMIT:
+        if total() <= budget_minutes:
+            break
+        if x in level and level[x] != "omit":
+            level[x] = "omit"
+            notes[x] = "omitted: its smallest tier does not fit the remaining window"
+            applied.append(f"omit {x.upper()}")
+            if x == "f" and "c" in level and level["c"] != "omit":
+                level["c"] = "omit"
+                notes["c"] = "F omitted: C's evaluation is blocked"
+    end = now + 60 * budget_minutes
+    cursor = now
+    out: dict[str, dict] = {}
+    for x in ORDER:
+        if x not in level:
             continue
-        t = int(e["threads"])
-        if busy + t <= workers or busy == 0:
-            out.append(x)
-            busy += t
-    return out
+        lv = level[x]
+        if lv == "omit":
+            out[x] = {"tier": "omit", "env": {}, "reason": notes.get(x, "omitted")}
+            continue
+        t = SPECS[x].tiers[int(lv)]
+        m = projected(x)
+        if SPECS[x].protected:
+            win_end = end  # protected: may run to the end of the window, then archive
+        else:
+            win_end = min(end, cursor + 60 * (m or 0.0))
+        cursor = min(end, cursor + 60 * (m if m is not None else budget_minutes))
+        out[x] = {
+            "tier": t.name,
+            "env": dict(t.env),
+            "projected_minutes": None if m is None else round(m, 2),
+            "window_end_epoch": round(win_end, 3),
+            "window_end_utc": _utc(win_end),
+            "reason": "protected at full size"
+            if SPECS[x].protected
+            else ("registered tier fits" if int(lv) == 0 else "reduced by the drop order"),
+        }
+    fits = total() <= budget_minutes
+    return {
+        "schema": CONTINGENCY_SCHEMA,
+        "mode": plan["mode"],
+        "constraint": constraint.strip(),
+        "recorded_utc": _utc(now),
+        "start_epoch": round(now, 3),
+        "budget_minutes": budget_minutes,
+        "end_epoch": round(end, 3),
+        "end_utc": _utc(end),
+        "costs": "the registered plan's frozen development costs (plan.json `measured`); no "
+        "result read",
+        "plan_created_utc": plan.get("created_utc"),
+        "started": list(started_),
+        "unchanged": [x for x in ORDER if x in started_],
+        "drop_steps_applied": applied,
+        "fits": fits,
+        "experiments": out,
+        "optional_work": "none scheduled by the plan, so nothing optional is dropped first",
+        "note": "unstarted work only; A and B protected; reduced C is a pilot; reduced F blocks "
+        "C; E's tier is fixed again at its actual launch (ruling E)",
+    }
+
+
+def contingency_path(runs: Path, mode: str) -> Path:
+    return runs / ("contingency.json" if mode == "eval" else f"contingency-{mode}.json")
+
+
+def write_contingency(runs: Path, rec: dict) -> tuple[Path, str]:
+    """Record the contingency once: a resume follows the recorded one (its window end is never
+    reset)."""
+    path = contingency_path(runs, rec["mode"])
+    if path.exists():
+        return path, "kept"
+    runs.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, indent=2) + "\n")
+    return path, "written"
+
+
+def effective(plan: Mapping, contingency: Mapping | None, letter: str) -> dict:
+    """The plan entry of ``letter`` with the contingency's tier and window, when one applies."""
+    e = dict(plan["experiments"][letter])
+    c = (contingency or {}).get("experiments", {}).get(letter)
+    if c:
+        e.update(c)
+        e["contingency"] = True
+    return e
+
+
+# ----------------------------------------------------------------------------- ruling E
+
+
+def e_lock_path(runs: Path, mode: str) -> Path:
+    return runs / "e" / ("eval" if mode == "eval" else "dev") / "tier-lock.json"
+
+
+def e_has_arms(runs: Path, mode: str) -> bool:
+    d = runs / "e" / ("eval" if mode == "eval" else "dev")
+    p = d / "rows.jsonl"
+    return p.exists() and p.stat().st_size > 0
+
+
+def e_launch(
+    runs: Path,
+    mode: str,
+    *,
+    now: float | None = None,
+    mem_gib: float | None = None,
+    non_e_gib: float = 0.0,
+) -> dict:
+    """E's tier, fixed once before its first arm and locked (ruling E). Without a contingency
+    the registered tier (lateness has no effect). In a contingency: the window's original end
+    minus the actual launch time, against the frozen costs, memory-admitted workers, serial
+    solo arm and analysis with 20% headroom, searching downward from the planned tier, then
+    omit. A lock is never recomputed; arms already run without a lock keep the planned tier."""
+    path = e_lock_path(runs, mode)
+    old = _json(path)
+    if old:
+        return old
+    plan = _json(plan_path(runs, mode))
+    if plan is None:
+        raise PlanError(f"no plan at {plan_path(runs, mode)}")
+    cont = _json(contingency_path(runs, mode))
+    e = effective(plan, cont, "e")
+    now = time.time() if now is None else now
+    rec: dict = {
+        "schema": E_LOCK_SCHEMA,
+        "mode": mode,
+        "locked_utc": _utc(now),
+        "launch_epoch": round(now, 3),
+        "planned_tier": e.get("tier"),
+    }
+    if e.get("tier") in SKIPPED:
+        rec.update(tier="omit", arms=None, reason=e.get("reason", "not planned"))
+    elif cont is None or "window_end_epoch" not in e:
+        rec.update(
+            tier=e["tier"],
+            arms=e["env"].get("OAL_E_ARMS"),
+            reason="registered uncapped plan: lateness has no effect",
+        )
+    elif e_has_arms(runs, mode):
+        rec.update(
+            tier=e["tier"],
+            arms=e["env"].get("OAL_E_ARMS"),
+            reason="arms already ran: the tier is never shrunk after an arm",
+        )
+    else:
+        cost = e.get("measured") or plan["experiments"]["e"].get("measured") or {}
+        source = "/proc/meminfo MemAvailable at launch"
+        if mem_gib is None and mode != "eval" and os.environ.get(MEM_OVERRIDE):
+            mem_gib, source = float(os.environ[MEM_OVERRIDE]), f"{MEM_OVERRIDE} (development)"
+        elif mem_gib is not None:
+            source = "given"
+        mem = mem_available_gib() if mem_gib is None else mem_gib
+        fit = e_workers_that_fit(cost.get("peak_rss_mib_per_worker"), mem, non_e_gib)
+        workers = min(int(plan["experiments"]["e"]["threads"]), fit)
+        remaining_min = (float(e["window_end_epoch"]) - now) / 60
+        names = [t.name for t in SPECS["e"].tiers]
+        start = names.index(e["tier"])
+        tried = []
+        chosen = None
+        for t in SPECS["e"].tiers[start:]:
+            proj = e_tier_minutes(t, cost, workers) if workers else None
+            tried.append({"tier": t.name, "projected_minutes": proj})
+            if proj is not None and proj <= remaining_min:
+                chosen = t
+                break
+        rec["calculation"] = {
+            "window_end_utc": e.get("window_end_utc"),
+            "remaining_minutes": round(remaining_min, 3),
+            "frozen_costs": {
+                k: cost.get(k)
+                for k in (
+                    "cpu_s_per_unit",
+                    "cold_cpu_s",
+                    "cold_measured",
+                    "solo_arm_cpu_s",
+                    "analysis_wall_s",
+                    "peak_rss_mib_per_worker",
+                )
+            },
+            "memory": {
+                "available_gib": None if mem is None else round(mem, 2),
+                "available_source": source,
+                "host_reserve_gib": HOST_RESERVE_GIB,
+                "non_e_demand_gib": non_e_gib,
+                "workers_that_fit": fit,
+            },
+            "workers": workers,
+            "headroom": HEADROOM,
+            "tiers_tried": tried,
+        }
+        if chosen is None:
+            rec.update(
+                tier="omit",
+                arms=None,
+                reason="no tier from the planned one down fits the remaining window",
+            )
+        else:
+            rec.update(
+                tier=chosen.name,
+                arms=chosen.env["OAL_E_ARMS"],
+                reason="largest tier from the planned one down that fits the remaining window",
+            )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(rec, indent=2) + "\n")
+    return rec
+
+
+def e_arms_refusal(lock: Path, arms: str) -> str | None:
+    """Why ``run_e.sh`` may not run ``arms`` (None when it may): an E tier lock exists and
+    names another tier, or omits E (ruling E: the tier fixed at launch is never changed)."""
+    if not lock.exists():
+        return None
+    try:
+        rec = json.loads(lock.read_text())
+    except ValueError:
+        return f"the E tier lock {lock} is not valid JSON"
+    locked = "omit" if rec.get("tier") == "omit" else (rec.get("arms") or E_ARMS_ALL)
+    if locked != arms:
+        return f"refusing --arms {arms}: the locked tier is {rec.get('tier')} ({locked}) in {lock}"
+    return None
+
+
+def window_left_minutes(
+    runs: Path, mode: str, letter: str, now: float | None = None
+) -> float | None:
+    """Minutes left in ``letter``'s contingency window, None without a contingency."""
+    plan = _json(plan_path(runs, mode))
+    cont = _json(contingency_path(runs, mode))
+    if plan is None or cont is None:
+        return None
+    e = effective(plan, cont, letter)
+    if "window_end_epoch" not in e:
+        return None
+    now = time.time() if now is None else now
+    return (float(e["window_end_epoch"]) - now) / 60
+
+
+# ----------------------------------------------------------------------------- files
 
 
 def plan_path(runs: Path, mode: str) -> Path:
@@ -460,81 +825,156 @@ def archive(run_dir: Path, letter: str, per_parent: int | None = None) -> dict:
             s for s in set(counts) | set(range(first, last)) if counts.get(s, 0) < need
         )[:200],
         "status": "archival prefix only: no formal decision (decision record, interruption rule)",
-        "created_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_utc": _utc(),
     }
     (run_dir / "archive.json").write_text(json.dumps(rec, indent=2) + "\n")
     return rec
 
 
+# ----------------------------------------------------------------------------- CLI
+
+
+def _print_plan(plan: Mapping, cont: Mapping | None, how: str, path: Path) -> None:
+    print(f"{how} {path}")
+    kind = "contingency" if cont else plan.get("kind", "registered")
+    print(f"  {kind} plan, {plan['workers']} threads, order {' '.join(plan['order']).upper()}")
+    if cont:
+        print(f"  constraint: {cont['constraint']}; window ends {cont['end_utc']}")
+    for letter in plan["order"]:
+        e = effective(plan, cont, letter)
+        win = f"  window to {e['window_end_utc']}" if e.get("window_end_utc") else ""
+        print(
+            f"  {letter.upper()}: {e['tier']:>14}  threads {e['threads']:>2}  "
+            f"projected {e.get('projected_minutes')} min{win}  ({e['reason']})"
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    m = sub.add_parser("make")
+    m = sub.add_parser("make", help="the registered plan")
     m.add_argument("--mode", choices=("dev", "eval"), required=True)
     m.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
-    m.add_argument("--workers", type=int, default=8)
-    m.add_argument("--budget-minutes", type=float, default=None)
+    m.add_argument("--workers", type=int, default=THREAD_CEILING)
     m.add_argument("--non-e-gib", type=float, default=0.0)
     m.add_argument("--replan", action="store_true", help="development plans only")
     m.add_argument("--dry-run", action="store_true", help="print the plan, write nothing")
+    c = sub.add_parser("contingency", help="the drop order under a documented constraint")
+    c.add_argument("--mode", choices=("dev", "eval"), required=True)
+    c.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
+    c.add_argument("--budget-minutes", type=float, required=True)
+    c.add_argument("--constraint", required=True)
+    c.add_argument("--dry-run", action="store_true")
     g = sub.add_parser("get")
     g.add_argument("--mode", choices=("dev", "eval"), required=True)
     g.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
     g.add_argument("key", nargs="+", metavar="KEY", help="LETTER FIELD, or a plan field")
-    d = sub.add_parser("due", help="the pending experiments to start now (run_all.sh)")
-    d.add_argument("--mode", choices=("dev", "eval"), required=True)
-    d.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
-    d.add_argument("--elapsed-minutes", type=float, required=True)
-    d.add_argument("--busy", type=int, required=True)
-    d.add_argument("--workers", type=int, required=True)
-    d.add_argument("--pending", default="", help="space-separated letters")
+    el = sub.add_parser("e-launch", help="E's tier at its launch, locked (ruling E)")
+    el.add_argument("--mode", choices=("dev", "eval"), required=True)
+    el.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
+    el.add_argument("--non-e-gib", type=float, default=0.0)
+    ca = sub.add_parser("check-e-arms", help="refuse arms other than E's locked tier")
+    ca.add_argument("--lock", type=Path, required=True)
+    ca.add_argument("--arms", required=True)
+    w = sub.add_parser("window", help="minutes left in a study's contingency window")
+    w.add_argument("--mode", choices=("dev", "eval"), required=True)
+    w.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
+    w.add_argument("letter", choices=ORDER)
     a = sub.add_parser("archive")
     a.add_argument("--exp", choices=tuple(ARCHIVE), required=True)
     a.add_argument("--run-dir", type=Path, required=True)
     a.add_argument("--per-parent", type=int, default=None)
     args = ap.parse_args(argv)
     if args.cmd == "make":
-        plan = make_plan(
-            args.runs, args.mode, args.workers, args.budget_minutes, non_e_gib=args.non_e_gib
-        )
+        try:
+            plan = make_plan(args.runs, args.mode, args.workers, non_e_gib=args.non_e_gib)
+        except ValueError as e:
+            print(f"plan refused: {e}", file=sys.stderr)
+            return 2
         if args.dry_run:
-            shown, how, path = plan, "would write", plan_path(args.runs, args.mode)
-        else:
-            try:
-                path, how = write_plan(args.runs, plan, replan=args.replan and args.mode == "dev")
-            except PlanError as e:
-                print(f"plan refused: {e}", file=sys.stderr)
-                return 3
-            shown = json.loads(path.read_text())
-        print(f"{how} {path}")
-        for letter in shown["order"]:
-            e = shown["experiments"][letter]
-            print(
-                f"  {letter.upper()}: {e['tier']:>14}  threads {e['threads']:>2}  "
-                f"start {e.get('start_minutes')}  cap {e.get('cap_minutes')}  "
-                f"projected {e.get('projected_minutes')}  "
-                f"({e['reason']})"
+            _print_plan(plan, None, "would write", plan_path(args.runs, args.mode))
+            return 0
+        try:
+            path, how = write_plan(args.runs, plan, replan=args.replan and args.mode == "dev")
+        except PlanError as e:
+            print(f"plan refused: {e}", file=sys.stderr)
+            return 3
+        _print_plan(json.loads(path.read_text()), None, how, path)
+        return 0
+    if args.cmd == "contingency":
+        plan = _json(plan_path(args.runs, args.mode))
+        if plan is None or plan.get("schema") != SCHEMA:
+            print("contingency refused: no registered plan of this schema", file=sys.stderr)
+            return 2
+        old = _json(contingency_path(args.runs, args.mode))
+        if old is not None:
+            if (
+                old.get("budget_minutes") != args.budget_minutes
+                or old.get("constraint") != args.constraint.strip()
+            ):
+                print(
+                    "   a contingency is already recorded: following it (its window end is "
+                    "never reset)",
+                    file=sys.stderr,
+                )
+            _print_plan(plan, old, "kept", contingency_path(args.runs, args.mode))
+            return 0
+        try:
+            rec = make_contingency(
+                plan,
+                budget_minutes=args.budget_minutes,
+                constraint=args.constraint,
+                started_=started(args.runs, args.mode),
             )
+        except PlanError as e:
+            print(f"contingency refused: {e}", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            _print_plan(plan, rec, "would write", contingency_path(args.runs, args.mode))
+            return 0
+        path, how = write_contingency(args.runs, rec)
+        _print_plan(plan, rec, how, path)
         return 0
     if args.cmd == "get":
         plan = _json(plan_path(args.runs, args.mode))
         if plan is None:
             return 2
-        if len(args.key) == 1:  # a field of the plan itself (order, budget_minutes, ...)
+        if len(args.key) == 1:  # a field of the plan itself (order, workers, ...)
             v = plan.get(args.key[0])
             print(" ".join(map(str, v)) if isinstance(v, list) else "" if v is None else v)
             return 0
         letter, fld = args.key[:2]
-        e = plan["experiments"][letter]
-        v = e.get("env", {}).get(fld) if fld.startswith("OAL_") else e.get(fld)
+        e = effective(plan, _json(contingency_path(args.runs, args.mode)), letter)
+        if fld.startswith("OAL_"):
+            v = e.get("env", {}).get(fld)
+        elif fld == "pools":
+            v = " ".join(f"{k}={val}" for k, val in sorted(e.get("pools", {}).items()))
+        else:
+            v = e.get(fld)
         print("" if v is None else v)
         return 0
-    if args.cmd == "due":
-        plan = _json(plan_path(args.runs, args.mode))
-        if plan is None:
+    if args.cmd == "e-launch":
+        try:
+            rec = e_launch(args.runs, args.mode, non_e_gib=args.non_e_gib)
+        except PlanError as e:
+            print(f"e-launch refused: {e}", file=sys.stderr)
             return 2
-        due = launchable(plan, args.elapsed_minutes, args.pending.split(), args.busy, args.workers)
-        print(" ".join(due))
+        print(rec["arms"] if rec.get("arms") else "omit")
+        print(
+            f"   E tier {rec['tier']} ({rec['reason']}), locked in "
+            f"{e_lock_path(args.runs, args.mode)}",
+            file=sys.stderr,
+        )
+        return 0
+    if args.cmd == "check-e-arms":
+        why = e_arms_refusal(args.lock, args.arms)
+        if why:
+            print(f"run_e.sh: {why}", file=sys.stderr)
+            return 2
+        return 0
+    if args.cmd == "window":
+        left = window_left_minutes(args.runs, args.mode, args.letter)
+        print("" if left is None else f"{left:.3f}")
         return 0
     rec = archive(args.run_dir, args.exp, args.per_parent)
     print(json.dumps({k: rec[k] for k in ("complete_blocks", "archived_rows", "residual_rows")}))

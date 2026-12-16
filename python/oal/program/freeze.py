@@ -5,7 +5,8 @@
 Writes ``<runs>/freeze.json`` (``freeze-dev.json`` for a development run) before any scored
 row. It records the git revision, the lock-file hashes, the native module and binary hashes,
 the observation schema digest, the seed registry hash, the frozen policy files, the protocol
-hash, the analysis code hash and the machine. The evaluation freeze refuses a dirty work tree
+hash, the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel pinned in
+``rust-toolchain.toml``) and the machine. The evaluation freeze refuses a dirty work tree
 (``OAL_ALLOW_DIRTY=1`` overrides and the record then says ``frozen: false``).
 
 Every run and resumed shard is bound to one fingerprint: the hash of everything above except
@@ -58,12 +59,25 @@ FROZEN_FILES = (
     "scenarios/mission-e.toml",
 )
 # The build identity of every runner, A to F: the SHA-256 of the bytes of each of these
-# binaries, all built by `cargo build --release -p oal-cli --bins` into one directory.
+# binaries, all built by `cargo build --release -p oal-cli --bins` into one directory, with the
+# path remapping of `program_cargo_env` (experiments/program/common.sh, also used by check.sh),
+# so the identity does not depend on where the checkout is. The native module is built the same
+# way (`program_native`).
 # `oal` writes the same digest into every sweep row (binary_sha256) and refuses to run unless
 # the record holds it (`oal sweep --freeze`; crates/oal-cli/src/provenance.rs); C's analysis,
 # F's corpus freeze and D's pilot build fields compare against it through `binary_sha256`.
 # One definition, here.
 BINARIES = ("oal", "oal-mission", "oal-judgment")
+# How those binaries and the native module are built: `program_cargo_env` exports this name as
+# OAL_BUILD_SCHEME (PROGRAM_BUILD_SCHEME in common.sh). An evaluation freeze refuses binaries
+# built any other way: their SHA-256 would depend on the checkout's path.
+BUILD_SCHEME = "release-remapped/1"
+
+
+# The pinned toolchain (rust-toolchain.toml at the repository root). The frozen binary pins
+# reproduce only with this compiler, so the record holds `rustc -vV` and an evaluation freeze
+# of built binaries refuses another rustc release.
+TOOLCHAIN_FILE = "rust-toolchain.toml"
 
 
 class FreezeError(RuntimeError):
@@ -168,6 +182,35 @@ def native_module() -> dict:
     return out
 
 
+def pinned_channel(root: Path = REPO) -> str | None:
+    """The ``channel`` of ``rust-toolchain.toml``, or None without one."""
+    import tomllib
+
+    try:
+        return str(tomllib.loads((root / TOOLCHAIN_FILE).read_text())["toolchain"]["channel"])
+    except (OSError, KeyError, TypeError, tomllib.TOMLDecodeError):
+        return None
+
+
+def rust_toolchain(root: Path = REPO) -> dict:
+    """``rustc -vV`` as run in ``root`` (where rustup honours rust-toolchain.toml), parsed into
+    its fields, with the pinned channel beside it. ``rustc`` is None when it cannot be run."""
+    out: dict = {"pinned_channel": pinned_channel(root), "rustc": None}
+    try:
+        text = subprocess.run(
+            ["rustc", "-vV"], cwd=root, capture_output=True, text=True, check=True, timeout=120
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    fields = {}
+    for line in text.splitlines()[1:]:
+        k, sep, v = line.partition(":")
+        if sep:
+            fields[k.strip()] = v.strip()
+    out["rustc"] = {"version": text.splitlines()[0].strip() if text else "", **fields}
+    return out
+
+
 def machine() -> dict:
     info = {
         "platform": platform.platform(),
@@ -219,14 +262,31 @@ def build_record(
     frozen: dict[str, str] = {}
     for rel in FROZEN_FILES:
         frozen.update(tree_hash(root, rel))
-    # The build identity (BINARIES, binary_sha256).
+    # The build identity (BINARIES, binary_sha256) and how it was built (BUILD_SCHEME).
     binaries = build_identity(oal_bin) if oal_bin is not None else {}
+    scheme = os.environ.get("OAL_BUILD_SCHEME") or None
+    if mode == "eval" and binaries and scheme != BUILD_SCHEME:
+        raise FreezeError(
+            f"the evaluation freeze needs binaries built by program_build (build scheme "
+            f"{BUILD_SCHEME}, path-independent), not {scheme!r}"
+        )
+    toolchain = rust_toolchain(root)
+    if mode == "eval" and binaries:
+        release = (toolchain.get("rustc") or {}).get("release")
+        if not toolchain["pinned_channel"] or release != toolchain["pinned_channel"]:
+            raise FreezeError(
+                f"the evaluation freeze needs the pinned Rust toolchain: {TOOLCHAIN_FILE} "
+                f"channel {toolchain['pinned_channel']!r}, rustc release {release!r} "
+                "(the frozen binary pins reproduce only with the pinned compiler)"
+            )
     inputs = {
         "git_revision": git(root, "rev-parse", "HEAD"),
+        "rust_toolchain": toolchain,
         "cargo_lock_sha256": _sha(root / "Cargo.lock"),
         "uv_lock_sha256": _sha(root / "python" / "uv.lock"),
         "native_module_sha256": native.get("sha256"),
         "binaries_sha256": binaries,
+        "build_scheme": scheme,
         "schema_digest": layout.get("schema_digest"),
         "layout_sha256": _sha(root / "crates/oal-contract/fixtures/layout.json"),
         "seed_registry_sha256": _sha(root / "experiments/program/seeds.toml"),

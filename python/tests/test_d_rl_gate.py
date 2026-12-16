@@ -208,6 +208,81 @@ def test_double_dqn_trains_on_the_applied_action(random_rollout):
     assert len(items["action"]) == int((tr.applied >= 0).sum())
 
 
+@needs_bin
+def test_bootstraps_from_the_rollout_chain_equal_the_next_observations(source):
+    """DDQN collects without the per-transition next observations and bootstraps from the
+    chain's own later rows; the replay items equal those built from the next observations."""
+    seeds = list(range(1000, 1016))
+    pol = RandomValidPolicy(7)
+    full = collect_episodes(MixtureEnv(len(seeds), source), lambda b: (pol.act(b), {}), seeds)
+    pol = RandomValidPolicy(7)
+    lean = collect_episodes(
+        MixtureEnv(len(seeds), source), lambda b: (pol.act(b), {}), seeds, include_next_obs=False
+    )
+    assert len(lean.transitions.next_valid) == 0
+    for n, gamma in ((1, 1.0), (5, 1.0), (3, 0.9)):
+        a = nstep_items(full.transitions, n=n, gamma=gamma)
+        b = nstep_items(lean.transitions, n=n, gamma=gamma)
+        assert a.keys() == b.keys()
+        for k in a:
+            assert a[k].dtype == b[k].dtype and np.array_equal(a[k], b[k]), (n, gamma, k)
+
+
+@needs_bin
+def test_a_reused_mixture_env_carries_nothing_from_the_previous_wave(source):
+    """MixtureEnv reuses one native BatchEnv across waves; a wave after an interrupted one
+    runs exactly as the same wave in a fresh environment (observations, applied actions,
+    outcomes)."""
+
+    def run(env, seeds, steps=None):
+        log = []
+        pol = RandomValidPolicy(11)
+        b = env.reset(seeds)
+        k = 0
+        while len(b) and (steps is None or k < steps):
+            log.append({f: np.array(getattr(b, f)) for f in ("keys", "self_job", "valid")})
+            b = env.step(pol.act(b))
+            log.append({"applied": np.array(env.last_applied)})
+            k += 1
+        return log, env.outcomes()
+
+    assert source.can_load_episodes
+    reused = MixtureEnv(8, source)
+    run(reused, list(range(1300, 1308)), steps=3)  # a wave left unfinished
+    run(reused, list(range(1310, 1318)))  # and a finished one
+    a_log, a_out = run(reused, list(range(1320, 1328)))
+    b_log, b_out = run(MixtureEnv(8, source), list(range(1320, 1328)))
+    assert len(a_log) == len(b_log)
+    for x, y in zip(a_log, b_log, strict=True):
+        assert x.keys() == y.keys() and all(np.array_equal(x[k], y[k]) for k in x)
+    assert a_out.keys() == b_out.keys() and a_out
+    assert all(repr(a_out[k]) == repr(b_out[k]) for k in a_out)
+
+
+def test_a_training_run_uses_one_manifest_worker(tmp_path, monkeypatch):
+    """Each trainer generates its parents with one background worker, the budget the
+    calibration report declares (`manifest_workers_per_trainer`)."""
+    import oal.rl.mixture as M
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_source(_bin, workers=1, cache_dir=None, **_kw):
+        seen.append((workers, cache_dir))
+        if len(seen) == 2:
+            raise Stop
+        return object()
+
+    monkeypatch.setattr(M, "ManifestSource", fake_source)
+    with pytest.raises(Stop):
+        P.train_run(
+            "ddqn", 3999, "calibrate", tmp_path, 20_000, P.evaluation_parents("calibrate", 4)
+        )
+    assert [w for w, _ in seen] == [1, 1]
+
+
 def test_ppo_credits_only_actions_applied_as_sampled():
     ret = np.array([1.0, 0.0, 1.0, 0.5], np.float32)
     v = np.array([0.2, 0.4, 0.1, 0.5], np.float32)

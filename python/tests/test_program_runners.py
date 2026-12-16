@@ -177,6 +177,10 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "for b in oal oal-mission oal-judgment; do "
         'printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
         "done\n"
+        # cargo reads CARGO_ENCODED_RUSTFLAGS (0x1f-separated) before RUSTFLAGS: one flag per
+        # field, never split on whitespace. Written here with the separators as spaces.
+        'printf "%s\\n%s\\n%s\\n%s\\n" "$(printf %s "$CARGO_ENCODED_RUSTFLAGS" | tr "\\037" " ")" '
+        '"$CFLAGS" "$OAL_BUILD_SCHEME" "${RUSTFLAGS-unset}" > "$CARGO_TARGET_DIR/cargo-env"\n'
     )
     cargo.chmod(0o755)
     # A stand-in maturin: `build ... -o DIR` writes a wheel holding an oal_engine module that
@@ -200,6 +204,9 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "HOME": str(tmp_path),  # no ~/.cargo/bin: the stand-in cargo is the one on PATH
         "PATH": f"{fake}:{os.environ['PATH']}",
         "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        # Flags a caller left behind are replaced, never combined with the build's own.
+        "RUSTFLAGS": "--cfg left_behind",
+        "CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fleft_behind",
     }
     env.pop("OAL_BIN", None)
     env.pop("PYTHONPATH", None)
@@ -262,3 +269,89 @@ def test_a_built_run_puts_this_trees_native_module_first(tmp_path):
     assert len(list((tmp_path / "target" / "program-pyext").iterdir())) == 1
     r = _build(tmp_path, "dev", other)
     assert r.returncode == 0 and r.stderr.strip().splitlines()[-1] == "PYTHONPATH=", r.stderr
+
+
+def test_the_binaries_are_built_the_one_path_independent_way(tmp_path):
+    """Program review F2: the build identity (the SHA-256 of oal, oal-mission, oal-judgment and
+    the native extension) must not depend on where the repository is checked out. The runners
+    build through program_cargo_env, which remaps the checkout, the target directory and the
+    cargo home; check.sh builds the same way, the freeze names the scheme, and CONTRIBUTING
+    says so. (Two clones at different paths built this way give byte-identical binaries and
+    extension; that is too slow for the gate and is checked by hand.)"""
+    from oal.program import freeze as fz
+
+    r = _build(tmp_path, "eval", None)
+    assert r.returncode == 0, r.stderr
+    rust, c, scheme, plain = (tmp_path / "target" / "cargo-env").read_text().splitlines()
+    # A RUSTFLAGS left in the environment would be ignored by cargo beside the encoded flags,
+    # and would mislead whoever reads it: it is unset.
+    assert plain == "unset"
+    root = PROGRAM.parent.parent.resolve()
+    target = (tmp_path / "target").resolve()
+    for flags, opt in ((rust, "--remap-path-prefix="), (c, "-ffile-prefix-map=")):
+        assert f"{opt}{root}=/oal" in flags.split(), flags
+        assert f"{opt}{target}=/target" in flags.split(), flags
+        # rustc and gcc take the last matching prefix: the target directory (often inside the
+        # checkout) must come after the checkout.
+        assert flags.split().index(f"{opt}{target}=/target") == len(flags.split()) - 1
+    assert scheme == fz.BUILD_SCHEME
+    common = (PROGRAM / "common.sh").read_text()
+    assert f"PROGRAM_BUILD_SCHEME={fz.BUILD_SCHEME}" in common
+    assert "export OAL_REPO=$PROGRAM_ROOT" in common
+    check = (REPO / "check.sh").read_text()
+    first_cargo = check.index("cargo fmt -- --check")
+    assert check.index("program_cargo_env") < first_cargo
+    assert "source experiments/program/common.sh" in check
+    assert "program_cargo_env" in (REPO / "CONTRIBUTING.md").read_text()
+
+
+def test_a_build_path_with_whitespace_is_refused_clearly(tmp_path):
+    """Review finding: the remapping flags held the checkout's path, and cargo split RUSTFLAGS
+    (and cc CFLAGS) on whitespace, so a build at a path with a space failed with an obscure
+    rustc error. The rustc flags now go as CARGO_ENCODED_RUSTFLAGS, and since CFLAGS has no
+    escaping a path with whitespace is refused before cargo runs, naming the path."""
+    spaced = tmp_path / "sp ace"
+    spaced.mkdir()
+    script = f'source "{PROGRAM / "common.sh"}"; program_cargo_env; echo reached'
+    for var in ("CARGO_TARGET_DIR", "CARGO_HOME"):
+        env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target"), var: str(spaced)}
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+        )
+        assert r.returncode == 2, (var, r.stdout, r.stderr)
+        assert "reached" not in r.stdout
+        assert "holds whitespace" in r.stderr and str(spaced) in r.stderr, r.stderr
+    # The checkout itself: a copy of common.sh under a path with a space.
+    prog = spaced / "experiments" / "program"
+    prog.mkdir(parents=True)
+    (prog / "common.sh").write_text((PROGRAM / "common.sh").read_text())
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target")}
+    r = subprocess.run(
+        ["bash", "-c", f'source "{prog / "common.sh"}"; program_cargo_env; echo reached'],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert r.returncode == 2 and "holds whitespace" in r.stderr, r.stderr
+    # Without whitespace the flags are encoded one per field, and RUSTFLAGS is unset.
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target"), "RUSTFLAGS": "-C x"}
+    r = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'source "{PROGRAM / "common.sh"}"; program_cargo_env; '
+                'printf "%s" "$CARGO_ENCODED_RUSTFLAGS"; echo; echo "${RUSTFLAGS-unset}"'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    encoded, plain = r.stdout.splitlines()
+    fields = encoded.split("\x1f")
+    assert all(f.startswith("--remap-path-prefix=") for f in fields), fields
+    assert plain == "unset"
