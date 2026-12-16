@@ -523,7 +523,8 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   and rule files, the profile, tier and parent cap). A rerun with the same binding skips
   generation; `run_f.sh` then redoes the audit, the verification and the dry run. A directory
   without a complete record (an interrupted generation) restarts from nothing and gives the same
-  bytes. Another binding, or a file that no longer matches its record, is refused for `eval`
+  bytes. The generation stops at the parent that fills the last quota, as a serial run would, so
+  rows, tensors, ledger and counts are the same for any `--workers`. Another binding, or a file that no longer matches its record, is refused for `eval`
   (exit 2: a production corpus is generated once) and starts over for `dev`, as the program
   freeze rebinds a development directory. A corpus with `model_lock.json` or
   `sealed/unsealed.jsonl` is never regenerated or re-audited (exit 2), and the sealed builder

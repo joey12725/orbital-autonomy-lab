@@ -30,7 +30,8 @@ Order of operations, fixed before any fork:
    tensors are captured, then every (candidate, salt) continuation is forked.
 
 Quotas are filled in parent index order. Speculative parents processed in parallel past a
-filled quota are discarded the same way a serial run would skip them, so the corpus does not
+filled quota are discarded the same way a serial run would skip them, and parents after the one
+that fills the last quota are not recorded, so neither the corpus nor its ledger and counts
 depend on `--jobs`. Every parent and every selected decision appears in `ledger.jsonl` with
 its status, including rejected, oversize and quota-full ones.
 """
@@ -1271,6 +1272,7 @@ def run(
         ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_init_worker) as pool,
     ):
         while pos < len(parents) and open_quota():
+            start = pos
             batch = parents[pos : pos + chunk]
             pos += len(batch)
             plan = []
@@ -1286,6 +1288,12 @@ def run(
                 i: pool.submit(process_parent, t) for i, (_, _, _, t) in enumerate(plan) if t
             }
             for i, (index, seed, a, task) in enumerate(plan):
+                # A serial run stops at the parent that fills the last open quota: the batch's
+                # later parents are neither considered nor recorded, so the ledger, the counts
+                # and parents_considered do not depend on --jobs (the batch size).
+                if not open_quota():
+                    pos = start + i
+                    break
                 key = (a.split, a.stratum)
                 base = {
                     "kind": "parent",

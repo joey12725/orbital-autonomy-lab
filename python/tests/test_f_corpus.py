@@ -1534,6 +1534,31 @@ def test_progress_is_elapsed_time_on_a_wall_clock_cadence(tmp_path):
         assert json.loads(line) == {"elapsed_s": round(i * 0.05, 3)}, line
 
 
+def test_the_ledger_and_counts_do_not_depend_on_the_workers(tmp_path):
+    """A generation that fills every quota stops at the parent that fills the last one, as a
+    serial run does: the parents after it in the last batch are not recorded. The rows, the
+    tensors, the ledger, parents_considered and the counts are then the same for any --jobs, so
+    a restarted or resumed generation reproduces them whatever its workers (before, the ledger
+    kept a tail of quota_full_parent entries as long as the batch, 4 x jobs)."""
+    _need_native()
+    cfg = F.load_config()
+    seen = {}
+    for jobs in (1, 3):
+        out = tmp_path / f"j{jobs}"
+        F.run(cfg, "development", out, jobs=jobs, log=lambda *a, **k: None, progress_s=0)
+        sealed = json.loads((out / F.RUN_SEALED).read_text())
+        assert all(json.loads((out / "run.json").read_text())["quotas_met"].values())
+        seen[jobs] = (
+            [(out / n).read_bytes() for n in ("rows.jsonl", "ledger.jsonl", "tensors.npz")],
+            sealed["parents_considered"],
+            sealed["stats"],
+        )
+    assert seen[1] == seen[3]
+    ledger = [json.loads(line) for line in (tmp_path / "j1" / "ledger.jsonl").open()]
+    last = max(e["index"] for e in ledger)
+    assert seen[1][1] == last - min(e["index"] for e in ledger) + 1
+
+
 def test_refusals_exit_2_and_checks_exit_3_never_a_bare_system_exit(tmp_path, capsys):
     """The program's exit codes: a refused input exits 2 with its reason, never as
     SystemExit(str) (exit 1, an infrastructure failure the launcher would retry)."""
