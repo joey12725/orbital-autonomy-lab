@@ -451,6 +451,198 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
         old.write_text(keep)
 
 
+def _c_learner_lock(crun: Path, fdir: Path, cfg: dict) -> dict:
+    """A development learner lock fitted on the corpus's training rows exactly as C fits (its
+    views from c_corpus.from_export, two tiny full-view models) and its threshold chosen on the
+    development rows by C's own selection; bound to the corpus's freeze."""
+    import numpy as np
+
+    from oal.program import c_corpus, c_lock, f_export
+    from oal.program import c_judgment as c
+    from oal.qwen.dataset import example_id
+    from oal.ranker.model import RankerConfig, save_ranker, train_ranker
+
+    rows = F.read_jsonl(fdir / "rows.jsonl")
+    with np.load(fdir / "tensors.npz") as z:
+        tens = {k: z[k] for k in z.files}
+    rules = {"rstar": cfg["_rules"]["rstar"], "rstar_age": cfg["_rules"]["rstar_age"]}
+    fit = {}
+    for split in ("train", "dev"):
+        idx = [i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == split]
+        sub = [rows[i] for i in idx]
+        ex = f_export.Export(
+            split,
+            sub,
+            {k: v[idx] for k, v in tens.items()},
+            None,
+            {"example_ids": [example_id(r) for r in sub]},
+            {},
+        )
+        fit[split] = c_corpus.from_export(ex, rules)
+    rcfg = RankerConfig(epochs=3, threads=1)
+    models, files = {}, {}
+    for s in (2101, 2102):
+        ens = train_ranker(fit["train"].dataset("full"), rcfg, s)[0]
+        path = crun / "models" / f"ranker_full_s{s}.pt"
+        save_ranker(path, ens, rcfg, {"treatment": "full", "seed": s})
+        models[s] = ens
+        files[f"ranker_full_s{s}"] = {
+            "path": f"models/{path.name}",
+            "sha256": c_lock.file_sha256(path),
+            "weights_sha256": c_lock.weights_sha256(ens),
+            "treatment": "full",
+            "seed": s,
+        }
+    table = c.threshold_table(models, fit["dev"], "full")
+    triple = min(table, key=lambda t: (t["violations"], -t["mean_share"]))
+    freeze = json.loads((fdir / "freeze.json").read_text())
+    lock = c_lock.build(
+        profile="dev",
+        source={
+            "source": c_corpus.F_CORPUS_SOURCE,
+            "freeze_sha256": c_lock.file_sha256(fdir / "freeze.json"),
+            "sealed_commitment": freeze["sealed"]["commitment"],
+        },
+        training={"train": {"decisions": len(fit["train"])}},
+        rules=rules,
+        build={},
+        learner={"seeds": [2101, 2102]},
+        preprocessing=c_corpus.preprocessing_record(int(models[2101].features)),
+        models=files,
+        thresholds={"full": {k: triple[k] for k in c.TRIPLE_KEYS}},
+        tables={"full": table},
+        selection_rule=c.SELECTION_RULE,
+        check8={"status": "pass"},
+    )
+    c_lock.write(crun, lock)
+    return {"lock": lock, "fit": fit, "models": models, "rules": rules, "triple": triple}
+
+
+def test_cs_answers_for_the_sealed_examples_are_its_own_choices_and_f_scores_them(
+    corpus, tmp_path, capsys
+):
+    """`c_judgment answers` refuses before F's model lock and anything not locked, opens F only
+    through the logged unsealing, writes one answer per sealed example and declared seed, built
+    by the projection, tensors and fallback C fits with and decided by C's own decision, and
+    `f_score score` scores the file with no missing prediction."""
+    import shutil
+
+    import numpy as np
+
+    from oal.env import DecisionBatch
+    from oal.program import c_judgment as c
+    from oal.program import c_lock, f_audit, f_score, f_seal
+    from oal.qwen.dataset import example_id
+    from oal.ranker.model import RankerPolicy
+
+    cfg, src, _ = corpus
+    if not (src / "freeze.json").exists():
+        f_audit.audit_and_freeze(src, cfg, jobs=2, sample=0.2)
+    d = tmp_path / "f"
+    shutil.copytree(src, d)
+    crun = tmp_path / "c"
+    crun.mkdir()
+    fit = _c_learner_lock(crun, d, cfg)
+    out = tmp_path / "answers.jsonl"
+    argv = ["answers", str(crun), str(d), "--out", str(out)]
+    # Before F's model lock: refused, nothing unsealed.
+    assert c.main(argv) == c.EXIT_REFUSED
+    assert not out.exists() and not (d / f_seal.UNSEAL_LOG).exists()
+    qwen = {
+        n: {"status": "withdrawn", "irrevocable": True, "reason": "rehearsal"}
+        for n in f_seal.planned_contenders(cfg)
+        if n != "c_ranker"
+    }
+    f_seal.write_lock(d, qwen, cfg=cfg, c_run=crun)
+    # A checkpoint that is not the locked one, or another C run, is refused before unsealing.
+    model = crun / "models" / "ranker_full_s2102.pt"
+    keep = model.read_bytes()
+    model.write_bytes(keep + b"\0")
+    assert c.main(argv) == c.EXIT_REFUSED
+    model.write_bytes(keep)
+    other = tmp_path / "c-other"
+    shutil.copytree(crun, other)
+    lk = json.loads((other / c_lock.LOCK_FILE).read_text())
+    (other / c_lock.LOCK_FILE).write_text(json.dumps(lk) + "\n")
+    assert c.main(["answers", str(other), str(d), "--out", str(out)]) == c.EXIT_REFUSED
+    assert "is not the learner lock F's model lock names" in capsys.readouterr().err
+    assert not out.exists() and not (d / f_seal.UNSEAL_LOG).exists()
+
+    capsys.readouterr()
+    assert c.main(argv) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["sha256"] == f_seal.file_sha256(out) and printed["seeds"] == [2101, 2102]
+    assert (out.stat().st_mode & 0o777) == 0o600
+    log = F.read_jsonl(d / f_seal.UNSEAL_LOG)
+    assert [(e["command"], e["model"]) for e in log] == [("answers", "c_ranker")]
+    answers = f_score.read_answers(out)
+    rows = F.read_jsonl(d / "rows.jsonl")
+    sealed = [
+        i
+        for i, r in enumerate(rows)
+        if r["fork"]["audit"]["split"] == "test"
+        or r["fork"]["audit"]["split"].startswith("holdout-")
+    ]
+    assert sealed and set(answers) == {example_id(rows[i]) for i in sealed}
+    assert all(set(v) == {2101, 2102} for v in answers.values())
+    # C's own decision, independently: the locked policy on F's stored full-view tensors with
+    # the rule F stored as the fallback, gives the same answer for every example and seed.
+    with np.load(d / "tensors.npz") as z:
+        tens = {k: z[k][sealed] for k in z.files}
+    triple = fit["triple"]
+    for seed, ens in fit["models"].items():
+        keys = np.zeros((len(sealed), 3), np.uint64)
+        keys[:, 0] = np.arange(len(sealed))
+        fb = np.asarray([rows[i]["fork"]["rule_action"] for i in sealed])
+        pol = RankerPolicy(
+            ens,
+            std_max=triple["std_max"],
+            margin_min=triple["margin_min"],
+            trouble_max=triple["trouble_max"],
+            fallback=c._Precomputed(fb),
+        )
+        ch = pol.act(DecisionBatch(keys=keys, **{k: tens[k] for k in c.OBS}))
+        for j, i in enumerate(sealed):
+            want = rows[i]["local"]["candidates"][int(ch[j])]["id"]
+            assert answers[example_id(rows[i])][seed] == want
+    # The same path on the development rows reproduces C's own threshold selection of the locked
+    # triple seed by seed (its mean share and fallback rate on those views).
+    dev = [i for i, r in enumerate(rows) if r["fork"]["audit"]["split"] == "dev"]
+    with np.load(d / "tensors.npz") as z:
+        dt = {k: z[k][dev] for k in z.files}
+    got = c.split_answers(
+        [rows[i] for i in dev],
+        dt,
+        "dev",
+        fit["rules"],
+        fit["models"],
+        tuple(triple[k] for k in c.TRIPLE_KEYS),
+    )
+
+    def four_fork_share(i, a):
+        cand = next(x for x in rows[i]["fork"]["candidates"] if x["id"] == a)
+        return np.float32(np.mean(cand["share"]))
+
+    for seed in (2101, 2102):
+        mine = [a["answer"] for a in got if a["seed"] == seed]
+        means = [four_fork_share(i, a) for i, a in zip(dev, mine, strict=True)]
+        share = float(np.mean(np.asarray(means, np.float32)))
+        assert share == triple["per_seed"][str(seed)]["mean_share"]
+    # F scores the file: every (test row, seed) answered, none missing or invalid.
+    scored = tmp_path / "score.json"
+    rc = f_score.main(
+        ["score", str(d), str(out), "--model", "c_ranker", "--unseal", "--out", str(scored)]
+    )
+    assert rc == 0
+    doc = json.loads(scored.read_text())
+    assert doc["declared_seeds"] == [2101, 2102]
+    assert not any("missing or invalid" in r for r in doc["reasons"])
+    # Written once: a second run gives the same bytes; a different file is never overwritten.
+    assert c.main(argv) == 0
+    out.write_text("{}\n")
+    assert c.main(argv) == c.EXIT_REFUSED
+
+
 def test_answers_are_scored_with_misses_invalid_and_a_deterministic_interval(corpus):
     """f_score scores an answers file later: the teacher's own targets, a missing answer and
     an out-of-menu answer, with the paired parent bootstrap reproducible from its seed."""

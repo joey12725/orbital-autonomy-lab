@@ -691,6 +691,24 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   incomplete or foreign lock, a lock that differs from the first unsealing's, and an unlocked
   model. It verifies the commitment and appends to `sealed/unsealed.jsonl` (with the
   configuration's SHA-256) before showing anything.
+- **C's answers** (`python -m oal.program.c_judgment answers C_RUN F_RUN --out FILE`). The
+  only producer of the `c_ranker` answers `f_score score --model c_ranker` scores. Before it
+  unseals anything it refuses (exit 2): a learner lock in `C_RUN` that is broken or is not the
+  file the model lock's `c_ranker_source` names; a `c_ranker` entry that differs from the one
+  recomputed from it; a learner lock fitted on another freeze; a checkpoint whose file or
+  weights hash differs from the locked one; full-view models whose seeds are not the declared
+  seed set; preprocessing (projection, encoding layout, feature code) or a native module other
+  than the locked ones; and `rows.jsonl` or `tensors.npz` other than the freeze record's. It
+  then unseals through `f_seal` (command `answers`, logged) and writes, once and owner-only,
+  one line `{"example_id", "answer", "seed"}` per offline test and holdout example and
+  declared seed. The answer is the full section-4 ranker's applied choice, fallback included,
+  under the locked full-view threshold triple. Its inputs come from `c_corpus.from_export`,
+  the function C fits and selects thresholds with: the projected record, the contract tensors
+  and the fallback (R*age on the judgment stratum, R* elsewhere, on the projected record). The
+  choice comes from `c_judgment.ranker_act_blocks`, C's own decision. Rows that are not C's
+  inputs block (exit 3). The test checks two things. The answers equal the locked policy
+  applied to F's stored tensors with F's stored rule as the fallback. On the development rows,
+  the same path reproduces C's selection-table share for the locked triple, seed by seed.
 - **Rental.** `jobs/lambda/freeze.py` reads `RUN/exports/qwen` and `RUN/freeze.json` (schema
   /3). It needs all ten checks, integrity, quotas and the commitment on top of the earlier
   conditions. It refuses any directory holding a test or holdout file, rehearsal or not, and so
@@ -973,7 +991,9 @@ Each step says what it must show before the next one starts.
 13. **Unsealing.** `py oal.program.f_score baselines ../runs/program/f/eval --unseal`, then
     `py oal.program.f_score score ../runs/program/f/eval ANSWERS --model NAME --unseal` for
     each locked contender, with the frozen configuration only (another `--config` is refused,
-    exit 2). Each unsealing is logged in `sealed/unsealed.jsonl` with the configuration's hash
-    before anything is shown.
+    exit 2). C's answers file is written first by `py oal.program.c_judgment answers
+    ../runs/program/c/eval ../runs/program/f/eval --out ../runs/program/f/eval/answers/c_ranker.jsonl`
+    (itself an unsealing) and scored with `--model c_ranker`. Each unsealing is logged in
+    `sealed/unsealed.jsonl` with the configuration's hash before anything is shown.
 14. **The report.** `py oal.program.report --runs ../runs/program --out
     ../runs/program/report.html` rebuilds the report with everything since step 10.
