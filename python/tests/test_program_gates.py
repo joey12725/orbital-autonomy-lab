@@ -5,6 +5,7 @@ is final. Fixtures are tiny synthetic test files and records; no gate suite runs
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +40,34 @@ def test_a_gate_whose_tests_skip_fails(tmp_path):
     assert "skipped" in g["steps"][0]["failed_because"]
     running = _gate(tmp_path, "def test_runs():\n    assert True\n")
     assert gt.run_gate("GX", gates=running)["status"] == "passed"
+
+
+def test_a_real_gate_whose_tests_skip_fails(tmp_path):
+    """Run from python/, a gate's -q and pyproject's addopts -q make -qq, which prints no
+    summary line: the skips used to count as 0 and G3 passed with every native test skipped.
+    Here G3's own commands run with an oal_engine that cannot import placed first on the
+    path (the original reproduction); every native test skips and the gate fails."""
+    shadow = tmp_path / "shadow" / "oal_engine"
+    shadow.mkdir(parents=True)
+    (shadow / "__init__.py").write_text("raise ImportError('a module that cannot import')\n")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        x for x in (str(shadow.parent), env.get("PYTHONPATH", "")) if x
+    )
+    g = gt.run_gate("G3", env=env)
+    assert g["status"] == "failed", g
+    step = g["steps"][0]
+    assert step["exit"] == 0 and step["skips"]["skipped"] > 0, step
+    assert "skipped" in step["failed_because"]
+
+
+def test_skips_are_counted_from_the_skip_lines_when_there_is_no_summary_line():
+    out = (
+        "SKIPPED [1] tests/test_env_mock.py:55: the mock is not under test\n"
+        "SKIPPED [18] tests/test_native_engine.py:19: oal_engine is not built\n"
+    )
+    s = gt.pytest_skips(out)
+    assert s["skipped"] == 19 and s["allowed"] == 1
 
 
 def test_the_documented_mock_skip_is_the_only_accepted_skip():
@@ -111,3 +140,65 @@ def test_a_crashed_gate_writes_no_verdict(tmp_path, monkeypatch):
     monkeypatch.setattr(gt, "GATES", {g: ("crash", [kill]) for g in gt.GATES})
     assert gt.main(["--mode", "eval", "--runs", str(runs)]) == 1
     assert not (runs / "gates.json").exists()
+
+
+CRATE = """[package]
+name = "gate-kill-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+"""
+
+KILL_TESTS = """
+#[test]
+fn killed_from_outside() {
+    let me = std::process::id().to_string();
+    std::process::Command::new("kill").args(["-9", &me]).status().unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn aborts() {
+    std::process::abort();
+}
+"""
+
+
+def test_a_test_binary_killed_from_outside_is_a_crash_not_a_final_failure(tmp_path, monkeypatch):
+    """cargo exits 101, not a negative code, when its test binary is killed by a signal: an
+    out-of-memory kill used to be recorded as a failed gate, written complete and final. A
+    test binary killed from outside (SIGKILL) is a crash: no verdict, exit 1, the gates run
+    again. A fault of the code itself (SIGABRT) still fails the gate."""
+    crate = tmp_path / "crate"
+    (crate / "tests").mkdir(parents=True)
+    (crate / "src").mkdir()
+    (crate / "Cargo.toml").write_text(CRATE)
+    (crate / "src" / "lib.rs").write_text("")
+    (crate / "tests" / "kill.rs").write_text(KILL_TESTS)
+    env = dict(os.environ)
+    env["PATH"] = f"{Path.home() / '.cargo' / 'bin'}:{env.get('PATH', '')}"
+    env["CARGO_TARGET_DIR"] = str(tmp_path / "target")
+    base = ["cargo", "test", "-q", "--manifest-path", str(crate / "Cargo.toml")]
+    killed = {"GX": ("fixture", [[*base, "--", "--exact", "killed_from_outside"]])}
+    aborts = {"GX": ("fixture", [[*base, "--", "--exact", "aborts"]])}
+    g = gt.run_gate("GX", env=env, gates=killed)
+    assert g["status"] == "crashed", g
+    assert g["steps"][0]["exit"] == 101
+    a = gt.run_gate("GX", env=env, gates=aborts)
+    assert a["status"] == "failed", a
+    # Through main: no verdict is written and the gates may run again.
+    runs = tmp_path / "runs"
+    _stub_freeze(monkeypatch, runs)
+    monkeypatch.setattr(gt, "GATES", {g_: killed["GX"] for g_ in gt.GATES})
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(tmp_path / "target"))
+    assert gt.main(["--mode", "eval", "--runs", str(runs)]) == 1
+    assert not (runs / "gates.json").exists()
+
+
+def test_pytest_failing_itself_is_a_crash_and_a_collection_error_a_failure(tmp_path):
+    broken = _gate(tmp_path, "def test_x(:\n    pass\n")
+    assert gt.run_gate("GX", gates=broken)["status"] == "failed"
+    missing = {"GX": ("fixture", [gt._pytest(str(tmp_path / "no_such_test_file.py"))])}
+    m = gt.run_gate("GX", gates=missing)
+    assert m["status"] == "crashed" and m["steps"][0]["exit"] == 4, m

@@ -15,8 +15,13 @@ from this tree, never one the interpreter happens to have): otherwise they refus
 A Python test that skips fails its gate, except the one documented skip (the mock
 environment's own test, :data:`ALLOWED_SKIPS`), so a gate never passes without running its
 tests. A completed evaluation record is final, pass or fail: a rerun for the same freeze is
-refused. Only a run that crashed before writing its verdict (a test command killed by a signal,
-an uncaught error) runs again; it writes nothing and exits 1.
+refused. Only a run that crashed before writing its verdict runs again; it writes nothing and
+exits 1. A crash is a test command killed by a signal; cargo reporting that rustc or a test
+binary was killed from outside (SIGKILL, as the out-of-memory killer does, SIGTERM, SIGINT or
+SIGHUP; :func:`cargo_killed`); pytest exiting 3 or 4 (internal or usage error) or 2 without a
+collection error (interrupted); or an uncaught error. Skips are counted from pytest's
+``SKIPPED [n]`` lines as well as its summary line, which ``-q`` twice (the gate's own and
+pyproject's addopts) suppresses.
 
 Exit status: 0 every gate run passed; 3 a gate failed (it blocks its studies, never retried);
 2 refused before running anything; anything else an infrastructure failure.
@@ -114,25 +119,55 @@ GATES: dict[str, tuple[str, list[list[str]]]] = {
 
 
 def pytest_skips(output: str) -> dict:
-    """Skipped tests in a pytest run's ``-rs`` summary: the total, the ones the gate accepts
-    (:data:`ALLOWED_SKIPS`) and each skip line."""
-    total = 0
+    """Skipped tests in a pytest run's ``-rs`` report: the total, the ones the gate accepts
+    (:data:`ALLOWED_SKIPS`) and each skip line. The total is the larger of the summary line's
+    count and the sum of the ``SKIPPED [n]`` lines: run from python/, a gate's ``-q`` and
+    pyproject's ``addopts = "-q"`` make ``-qq``, which prints no summary line at all, while the
+    ``-rs`` lines are always printed."""
+    summary = 0
     m = re.findall(r"(\d+) skipped", output.strip().splitlines()[-1] if output.strip() else "")
     if m:
-        total = int(m[-1])
+        summary = int(m[-1])
     lines = [x for x in output.splitlines() if x.startswith("SKIPPED [")]
-    allowed = 0
+    listed = allowed = 0
     for x in lines:
-        hit = re.match(r"SKIPPED \[(\d+)\] (\S+?):\d+", x)
+        hit = re.match(r"SKIPPED \[(\d+)\] (\S+?)(?::\d+)?:", x)
+        n = int(hit.group(1)) if hit else 1
+        listed += n
         if hit and any(hit.group(2).endswith(a) for a in ALLOWED_SKIPS):
-            allowed += int(hit.group(1))
-    return {"skipped": total, "allowed": allowed, "lines": lines[:20]}
+            allowed += n
+    return {"skipped": max(summary, listed), "allowed": allowed, "lines": lines[:20]}
+
+
+# Signals that end a process from outside (the out-of-memory killer, an operator, a launcher),
+# not a defect of the code under test: cargo's report of rustc or a test binary ended by one
+# of these is a crash, not a verdict. Faults of the code itself (SIGSEGV, SIGABRT, ...) fail.
+EXTERNAL_SIGNALS = {1, 2, 9, 15}
+
+
+def cargo_killed(output: str) -> int | None:
+    """The external signal that killed rustc or a test binary, from cargo's ``(signal: N, ...)``
+    report (cargo itself then exits 101), or None."""
+    for m in re.finditer(r"\(signal: (\d+)", output):
+        if int(m.group(1)) in EXTERNAL_SIGNALS:
+            return int(m.group(1))
+    return None
+
+
+def pytest_crashed(code: int, output: str) -> bool:
+    """pytest's own infrastructure exits: 3 internal error, 4 usage error, and 2 (interrupted)
+    unless the interruption was a collection error, which is a failure of the tests."""
+    if code in (3, 4):
+        return True
+    return code == 2 and not re.search(r"errors? during collection|ERROR collecting", output)
 
 
 def run_gate(name: str, env: dict | None = None, gates: dict | None = None) -> dict:
     """Run one gate's commands. ``status`` is ``passed`` only when every command exits 0 and no
     Python test skipped (other than :data:`ALLOWED_SKIPS`); ``crashed`` when a command was
-    killed by a signal (an infrastructure failure: no verdict)."""
+    killed by a signal, cargo reports rustc or a test binary killed from outside
+    (:func:`cargo_killed`) or pytest itself failed (:func:`pytest_crashed`): an infrastructure
+    failure, no verdict."""
     what, cmds = (gates or GATES)[name]
     steps = []
     status = "passed"
@@ -149,8 +184,11 @@ def run_gate(name: str, env: dict | None = None, gates: dict | None = None) -> d
             code, tail = r.returncode, out.strip().splitlines()[-3:]
             if is_pytest:
                 skips = pytest_skips(r.stdout)
+            killed = (cmd[0] == "cargo" and code != 0 and cargo_killed(out) is not None) or (
+                is_pytest and pytest_crashed(code, out)
+            )
         except OSError as e:
-            code, tail = 127, [str(e)]
+            code, tail, killed = 127, [str(e)], False
         step = {
             "command": " ".join(cmd),
             "exit": code,
@@ -160,7 +198,7 @@ def run_gate(name: str, env: dict | None = None, gates: dict | None = None) -> d
         if skips is not None:
             step["skips"] = skips
         steps.append(step)
-        if code < 0:
+        if code < 0 or killed:
             status = "crashed"
             break
         if code != 0:
@@ -278,8 +316,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"{g}: {out['gates'][g]['status']}", flush=True)
         if out["gates"][g]["status"] == "crashed":
             print(
-                f"gates: {g} crashed (a test command was killed by a signal): no verdict is "
-                "written; rerun the gates",
+                f"gates: {g} crashed (a test command, rustc or a test binary was killed "
+                "from outside, or pytest itself failed): no verdict is written; rerun the gates",
                 file=sys.stderr,
             )
             return 1
