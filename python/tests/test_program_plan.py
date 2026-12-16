@@ -1312,3 +1312,44 @@ def test_run_all_after_a_line_cut_short_by_a_crash_records_timings_and_the_repor
     r = _run_all(root, runs, "dev")
     assert r.returncode == 0, r.stderr[-3000:]
     assert json.loads((runs / "program/timings-dev.json").read_text())["per_study"] == t
+
+
+_CUT_END_ROW = '''
+
+_real_append_rows = append_rows
+
+
+def append_rows(path, rows, **dumps):
+    """The launcher of E is killed while it writes its end row, the first time only."""
+    r = rows[0]
+    marker = Path(path).parent / "cut-once"
+    if str(r.get("name")).startswith("e") and "attempts" in r and not marker.exists():
+        marker.write_text("")
+        line = json.dumps(r, **dumps)
+        with open(path, "ab") as fh:
+            fh.write(line[: line.index('"reason"')].encode())
+        os._exit(137)
+    return _real_append_rows(path, rows, **dumps)
+'''
+
+
+def test_run_all_goes_on_when_a_launcher_dies_while_writing_its_end_row(tmp_path):
+    """E's launcher is killed partway through its end row, after the status: run_all does
+    not take that cut line for E's result (or stop on it), goes on to C and D and writes the
+    timings and the report; the next run_all records E's launch as crashed and reruns it."""
+    launch_py = (REPO / "python/oal/program/launch.py").read_text() + _CUT_END_ROW
+    root = _tree(tmp_path, modules={"launch.py": launch_py})
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    steps = runs / "program/steps-dev.jsonl"
+    rows = _all_rows(steps)
+    assert [x["status"] for x in rows if x["name"].startswith("e")] == ["started"]
+    assert [x["status"] for x in rows if x["name"] in ("c", "d")] == ["started", "done"] * 2
+    assert (runs / "program/timings-dev.json").exists()
+    assert "started, and no end was ever recorded" in (runs / "program/report.html").read_text()
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "recorded as a crashed attempt" in r.stderr
+    e = [x for x in _all_rows(steps) if x["name"].startswith("e")]
+    assert [x["status"] for x in e] == ["started", "crashed", "started", "done"]

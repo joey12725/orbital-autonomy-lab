@@ -340,7 +340,12 @@ launch() {
         --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
         --freeze "$FREEZE_RECORD" "${report[@]}" ${until:+--until-epoch "$until"} \
         -- "${cmd[@]}" || code=$?
-    status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys; print(json.load(sys.stdin)["status"])')
+    # A launcher killed before or while writing its own end row has no result: it is a crash,
+    # which the next run_all records (reconcile), and the cut line is never read as a status.
+    status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys
+try: r = json.load(sys.stdin)
+except ValueError: r = {}
+print(r.get("status") if r.get("name") == sys.argv[1] else "crashed")' "$(step_name "$x")")
     if [[ $status == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
         echo "-- $x: capped at the window's end; complete 64-parent blocks archived" >&2
