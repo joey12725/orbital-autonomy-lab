@@ -58,6 +58,16 @@ program_cargo_env() {
             exit 2
         fi
     done
+    # A checkout inside the target directory or the cargo home would be remapped under /target
+    # or /cargo instead of /oal, so its binaries would differ from every other checkout's.
+    for from in "$target" "$home"; do
+        if [[ $root/ == "$from"/* || $PROGRAM_ROOT/ == "$from"/* ]]; then
+            echo "cannot build at '$root': the checkout lies inside '$from', so the build would" \
+                "not be the same as any other checkout's. Use a checkout outside the target" \
+                "directory (CARGO_TARGET_DIR) and the cargo home (CARGO_HOME)." >&2
+            exit 2
+        fi
+    done
     # rustc and gcc use the last prefix that matches, so the most specific comes last.
     local -a map=("$home=/cargo")
     [[ $PROGRAM_ROOT != "$root" ]] && map+=("$PROGRAM_ROOT=/oal")
