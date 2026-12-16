@@ -1117,6 +1117,120 @@ def test_f_a_locked_contender_without_a_logged_scoring_is_listed_as_not_scored(t
     assert "c_ranker is locked, not scored" in rp._not_run_section([sec], {})
 
 
+def _f_scored(d: Path, *, better: bool = False) -> tuple[str, Path]:
+    """A locked contender scored after the lock, as `f_score score` leaves it: a logged
+    unsealing and the bound score file (fixture values)."""
+    from test_program_report_reading import _contenders, _f_run
+
+    from oal.program import f_corpus, f_score, f_seal
+
+    _f_run(d)
+    cont = _contenders()
+    name = next(n for n, c in cont.items() if c["status"] == "locked")
+    f_seal.write_lock(d, cont)
+    sealed, _ = f_seal.unseal(
+        d, f_corpus.load_config(), command="score", model=name, detail={"answers_sha256": "a" * 64}
+    )
+    table = json.loads(json.dumps(sealed["baselines"]["table"]))
+    mine = {"rows": 9, "parents": 4, "strict": 0.375, "set": 0.625, "share_regret": 0.015625}
+    mine |= {"receipt_regret": 0.0, "rule_agree": 0.5, "unsafe": 0.0, "missing": 0.0}
+    table["test"]["decisive"][name] = mine
+    # A split the contender never answered has no contender row.
+    table["dev"] = {"all": {name: mine | {"missing": 9.0, "set": 0.0}}}
+    table["test"]["all"] = {name: mine, "rule": {"rows": 9, "share_regret": 0.03125}}
+    doc = {
+        "schema": f_score.SCORE_SCHEMA,
+        "model": name,
+        "table": table,
+        "seed_summaries_decisive_test": {"1": mine, "2": mine, "3": mine},
+        "decisive_test_advantage": {
+            "decisive_rows": 1234,
+            "parents": 56,
+            "point": 0.0125,
+            "lower": -0.0375,
+            "upper": 0.0625,
+            "draws": 50000,
+            "best_baseline_point": "rule",
+        },
+        "better_than_rule_on_decisive_offline_test_choices": better,
+        "reasons": [] if better else ["lower bound <= 0"],
+        "declared_seeds": [1, 2, 3],
+        "sealed_commitment": json.loads((d / "freeze.json").read_text())["sealed"]["commitment"],
+    }
+    path = f_score.write_bound_score(d, doc, *f_score.last_unsealing(d))
+    return name, path
+
+
+def test_f_shows_a_scored_contender_beside_the_baselines_with_seeds_rule_and_verdict(tmp_path):
+    d = tmp_path / "f" / "eval"
+    name, _ = _f_scored(d)
+    s = rp.FStudy("")
+    frags = s.tables(d)
+    html = " ".join(f.html for f in frags)
+    assert "scored (logged " in html and "beside the baselines below" in html
+    assert f"{name} (contender, seeds averaged)" in html and "62.5%" in html
+    assert "dev, all rows" not in html
+    (seeds,) = [f for f in frags if f.caption.startswith(f"Contender {name}, per training seed")]
+    assert seeds.html.count("62.5%") == 3
+    claim = next(c for c in s.claims(d) if c.decision.startswith(f"Contender {name}"))
+    assert claim.outcome == "not better than the rule on decisive offline test choices"
+    assert claim.rule == rp.F_CONTENDER_RULE and "lower bound strictly above zero" in claim.rule
+    assert claim.detail.startswith(
+        "decisive test set-accuracy advantage over the best baseline (rule): +1.2 points "
+        "[-3.8, +6.2] (95%), n = 1,234 decisive rows on 56 test parents, 50,000 draws"
+    )
+    assert "Not met: lower bound <= 0." in claim.detail
+    assert s.not_scored(d) == []
+
+
+def test_f_a_logged_scoring_without_a_matching_score_file_is_said_in_the_cell_and_not_run(
+    tmp_path,
+):
+    d = tmp_path / "f" / "eval"
+    name, path = _f_scored(d)
+    doc = json.loads(path.read_text())
+    doc["binding"]["lock_sha256"] = "0" * 64
+    path.write_text(json.dumps(doc))
+    s = rp.FStudy("")
+    html = " ".join(f.html for f in s.tables(d))
+    assert "scoring logged" in html and "does not match: another model lock" in html
+    assert "contender, seeds averaged" not in html
+    assert not [c for c in s.claims(d) if c.decision.startswith("Contender")]
+    (note,) = s.not_scored(d)
+    assert note.startswith(f"{name}: scoring logged ") and "score is not shown" in note
+    sec = rp.Section(
+        "f", "F", "", rp.Status("complete", {}, "ok"), "eval", None, [], [], [], "", notes=[note]
+    )
+    assert "score is not shown" in rp._not_run_section([sec], {})
+    path.unlink()
+    html = " ".join(f.html for f in s.tables(d))
+    assert f"no score file (scores/{name}.json)" in html
+    # Baseline rows that differ from the sealed ones are refused too.
+    name, path = _f_scored(tmp_path / "g" / "eval")
+    doc = json.loads(path.read_text())
+    doc["table"]["test"]["decisive"]["rule"]["set"] = 0.99
+    path.write_text(json.dumps(doc))
+    html = " ".join(f.html for f in s.tables(tmp_path / "g" / "eval"))
+    assert "its baseline rows differ from the sealed baselines" in html
+
+
+def test_f_shows_nothing_of_a_score_while_the_lock_is_pending(tmp_path):
+    from test_program_report_reading import _f_run
+
+    from oal.program import f_score
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    # A score file with no lock and no logged unsealing is never read.
+    p = f_score.score_path(d, "c_ranker")
+    p.parent.mkdir()
+    p.write_text(json.dumps({"schema": f_score.SCORE_SCHEMA, "model": "c_ranker"}))
+    s = rp.FStudy("")
+    text = " ".join(f.html + f.caption for f in s.tables(d))
+    assert "contender" not in text.lower() and "scor" not in text.replace("sealed", "")
+    assert not [c for c in s.claims(d) if c.decision.startswith("Contender")]
+
+
 # ---------------------------------------------------------------------------------- A figures
 
 

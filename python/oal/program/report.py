@@ -3680,6 +3680,131 @@ def f_scored(run_dir: Path, name: str) -> str | None:
     return None
 
 
+# The Experiment F rulings' decision rule for a contender (docs/amendments-experiment-f.md,
+# "Add to §7 before the CPU gate"), quoted in short with its interval.
+F_CONTENDER_RULE = (
+    "Only call a prespecified complete model configuration better than the rule on decisive "
+    "offline test choices if its decisive set-accuracy advantage over the best baseline is "
+    "positive with lower bound strictly above zero and its all-test mean share regret is no "
+    "greater than the rule's. Require zero hard violations and no missing or invalid primary "
+    "prediction. Interval: whole test parents resampled with replacement within strata, 50,000 "
+    "draws, PCG64 20261214, paired 2.5th and 97.5th percentiles (95%). This offline criterion "
+    "neither replaces the five-point service threshold nor demonstrates a freshness mechanism; "
+    "a failed comparison cannot establish equivalence."
+)
+
+
+def f_score_record(run_dir: Path, name: str, freeze: Mapping, sealed: Mapping) -> tuple:
+    """The bound score of contender ``name`` (``scores/<name>.json``, written by ``f_score
+    score``) as ``(doc, "")`` when it verifies: its binding names this freeze record, this model
+    lock and the sealed commitment, its own unsealing-log line exists with the same hashes, its
+    baseline rows equal the sealed baselines and its seeds are the lock's. ``(None, why)``
+    otherwise."""
+    from . import f_score, f_seal
+
+    try:
+        path = f_score.score_path(run_dir, name)
+    except ValueError as e:
+        return None, str(e)
+    rel = f"{f_score.SCORES_DIR}/{path.name}"
+    if not path.exists():
+        return None, f"no score file ({rel})"
+    doc = _json(path)
+    if not doc or doc.get("schema") != f_score.SCORE_SCHEMA or doc.get("model") != name:
+        return None, f"{rel} is not a score of {name} (schema {f_score.SCORE_SCHEMA})"
+    b = doc.get("binding") or {}
+    lock_path = run_dir / f_seal.LOCK_FILE
+    commit = (freeze.get("sealed") or {}).get("commitment")
+    bad = []
+    if b.get("freeze_sha256") != sha256_file(run_dir / "freeze.json"):
+        bad.append("another freeze record")
+    if not lock_path.exists() or b.get("lock_sha256") != sha256_file(lock_path):
+        bad.append("another model lock")
+    if b.get("commitment") != commit or doc.get("sealed_commitment") != commit:
+        bad.append("another sealed commitment")
+    log = run_dir / f_seal.UNSEAL_LOG
+    lines = log.read_bytes().splitlines() if log.exists() else []
+    entry = next(
+        (
+            json.loads(x)
+            for x in lines
+            if hashlib.sha256(x).hexdigest() == b.get("unsealing_entry_sha256")
+        ),
+        None,
+    )
+    keys = ("freeze_sha256", "lock_sha256", "config_sha256", "commitment", "answers_sha256")
+    if entry is None:
+        bad.append("no matching entry in the unsealing log")
+    elif (
+        entry.get("command") != "score"
+        or entry.get("model") != name
+        or any(entry.get(k) != b.get(k) for k in keys)
+        or entry.get("unsealed_utc") != b.get("unsealed_utc")
+    ):
+        bad.append("its unsealing-log entry records other hashes")
+    base = (sealed.get("baselines") or {}).get("table") or {}
+    for split, subs in base.items():
+        for sub, preds in subs.items():
+            for pred, v in preds.items():
+                got = ((doc.get("table") or {}).get(split) or {}).get(sub, {}).get(pred)
+                if json.loads(json.dumps(got)) != json.loads(json.dumps(v)):
+                    bad.append("its baseline rows differ from the sealed baselines")
+                    break
+            else:
+                continue
+            break
+        else:
+            continue
+        break
+    lock = _json(lock_path) or {}
+    seeds = ((lock.get("contenders") or {}).get(name) or {}).get("seeds")
+    if seeds is not None and list(doc.get("declared_seeds") or []) != list(seeds):
+        bad.append("its seeds are not the lock's")
+    if bad:
+        return None, f"{rel} does not match: " + "; ".join(bad)
+    return doc, ""
+
+
+def f_scores(run_dir: Path, freeze: Mapping, disc: FDisclosure) -> dict[str, tuple]:
+    """Every locked contender with a logged scoring, after a verified unsealing: name ->
+    ``(doc or None, why, logged time)``. Empty in every other disclosure state."""
+    if disc.state != F_UNSEALED:
+        return {}
+    out = {}
+    for name, c in sorted(((disc.lock or {}).get("contenders") or {}).items()):
+        when = f_scored(run_dir, name)
+        if c.get("status") == "locked" and when is not None:
+            doc, why = f_score_record(run_dir, name, freeze, disc.sealed or {})
+            # A verified score is dated by its own unsealing entry.
+            out[name] = (doc, why, (doc or {}).get("binding", {}).get("unsealed_utc") or when)
+    return out
+
+
+def f_contender_detail(doc: Mapping) -> str:
+    """A contender's decision in one line: the advantage with its interval and n, the regret
+    and violation conditions, and the reasons any condition failed."""
+    adv = doc.get("decisive_test_advantage") or {}
+    pt, lo, hi = adv.get("point"), adv.get("lower"), adv.get("upper")
+    if not all(isinstance(x, (int, float)) for x in (pt, lo, hi)):
+        head = "no decisive test rows: no interval"
+    else:
+        head = (
+            f"decisive test set-accuracy advantage over the best baseline "
+            f"({adv.get('best_baseline_point', '?')}): {100 * pt:+.1f} points "
+            f"[{100 * lo:+.1f}, {100 * hi:+.1f}] (95%), n = {adv.get('decisive_rows', '?'):,} "
+            f"decisive rows on {adv.get('parents', '?'):,} test parents, "
+            f"{adv.get('draws', '?'):,} draws"
+        )
+    test = ((doc.get("table") or {}).get("test") or {}).get("all") or {}
+    m, rule = test.get(doc.get("model")) or {}, test.get("rule") or {}
+    regret = (
+        f"all-test mean share regret {_num4(m.get('share_regret'))} against the rule's "
+        f"{_num4(rule.get('share_regret'))}; unsafe choices {_num4(m.get('unsafe'))}"
+    )
+    why = "; ".join(str(r) for r in doc.get("reasons") or [])
+    return f"{head}; {regret}." + (f" Not met: {why}." if why else "")
+
+
 def f_not_scored(run_dir: Path, lock: Mapping | None) -> list[str]:
     """One line per locked contender with no logged scoring."""
     out = []
@@ -3826,19 +3951,27 @@ class FStudy(_Base):
             )
         ]
         lock = disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
+        scored = f_scores(run_dir, f, disc)
         if lock:
             crow = []
             for name, c in sorted((lock.get("contenders") or {}).items()):
                 if c.get("status") == "locked":
                     seeds = ", ".join(str(s) for s in c.get("seeds") or [])
                     n_ck = len(c.get("checkpoints") or {})
-                    when = f_scored(run_dir, name)
+                    when = f_scored(run_dir, name) if disc.state == F_UNSEALED else None
+                    doc, why, when = scored.get(name, (None, "", when))
                     crow.append(
                         [
                             name,
                             "locked",
                             f"prediction seeds {seeds}; {n_ck} checkpoints hashed",
-                            "not scored" if when is None else f"scoring logged {when}",
+                            "not scored"
+                            if when is None
+                            else (
+                                f"scored (logged {when}): beside the baselines below"
+                                if doc
+                                else f"scoring logged {when}, but no score is shown: {why}"
+                            ),
                         ]
                     )
                 else:
@@ -3857,8 +3990,63 @@ class FStudy(_Base):
                 )
             )
         if disc.state == F_UNSEALED:
-            out.extend(self._baselines(disc.sealed or {}, st))
+            docs = {k: v[0] for k, v in scored.items() if v[0]}
+            out.extend(self._baselines(disc.sealed or {}, st, docs))
+            out.extend(self._seed_tables(docs, st))
             out.extend(self._label_quality(run_dir, disc.sealed or {}, st))
+        return out
+
+    @staticmethod
+    def _seed_tables(docs: Mapping[str, Mapping], st: str) -> list[Fragment]:
+        """Each scored contender's per-seed results on the decisive test rows (section 1.4's
+        seed summaries)."""
+        out = []
+        for name, doc in sorted(docs.items()):
+            rows = [
+                [
+                    seed,
+                    v.get("rows"),
+                    v.get("parents"),
+                    _pct(v.get("strict")),
+                    _pct(v.get("set")),
+                    _num4(v.get("share_regret")),
+                    _num4(v.get("receipt_regret")),
+                    _pct(v.get("rule_agree")),
+                    _num4(v.get("unsafe")),
+                    _num4(v.get("missing")),
+                    _num4(v.get("invalid")),
+                ]
+                for seed, v in (doc.get("seed_summaries_decisive_test") or {}).items()
+            ]
+            if not rows:
+                continue
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        (
+                            "training seed",
+                            "rows",
+                            "parents",
+                            "strict accuracy",
+                            "set accuracy",
+                            "share regret",
+                            "receipt regret",
+                            "rule agreement",
+                            "unsafe choices",
+                            "missing",
+                            "invalid",
+                        ),
+                        rows,
+                        numeric=set(range(1, 11)),
+                    ),
+                    f"Contender {name}, per training seed, on the decisive test rows (offline "
+                    "choice quality; the contender's row in the baseline table averages the "
+                    "seeds within each decision first).",
+                    "simulated",
+                    st,
+                )
+            )
         return out
 
     @staticmethod
@@ -3917,24 +4105,40 @@ class FStudy(_Base):
             return []
         disc = f_disclosure(run_dir, f)
         pending = f_pending_statement(run_dir, f)
-        return ([pending] if pending else []) + f_not_scored(
-            run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
+        unshown = [
+            f"{name}: scoring logged {when}, but its score is not shown: {why}."
+            for name, (doc, why, when) in f_scores(run_dir, f, disc).items()
+            if doc is None
+        ]
+        return (
+            ([pending] if pending else [])
+            + f_not_scored(run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None)
+            + unshown
         )
 
     @staticmethod
-    def _baselines(sealed: Mapping, st: str) -> list[Fragment]:
+    def _baselines(
+        sealed: Mapping, st: str, docs: Mapping[str, Mapping] | None = None
+    ) -> list[Fragment]:
         base = sealed.get("baselines") or {}
         table = base.get("table") or {}
         rows = []
         for split, subs in table.items():
             for sub, preds in subs.items():
-                for name, s in preds.items():
+                shown = [(F_BASELINE_NAMES.get(n, n), v) for n, v in preds.items()]
+                for cname, doc in sorted((docs or {}).items()):
+                    got = ((doc.get("table") or {}).get(split) or {}).get(sub, {}).get(cname)
+                    # No row where the contender gave no answer at all (C answers the test
+                    # and hardware examples only).
+                    if got and float(got.get("missing") or 0) < float(got.get("rows") or 0):
+                        shown.append((f"{cname} (contender, seeds averaged)", got))
+                for label, s in shown:
                     if not s.get("rows"):
                         continue
                     rows.append(
                         [
                             f"{split}, {sub.replace('_', '-')} rows",
-                            F_BASELINE_NAMES.get(name, name),
+                            label,
                             s.get("rows"),
                             s.get("parents"),
                             _pct(s.get("strict")),
@@ -3953,7 +4157,7 @@ class FStudy(_Base):
                 _table(
                     (
                         "split and rows",
-                        "baseline",
+                        "predictor",
                         "rows",
                         "parents",
                         "strict accuracy",
@@ -3967,7 +4171,13 @@ class FStudy(_Base):
                     numeric=set(range(2, 10)),
                 ),
                 "The four baselines, sealed before training and published after the model lock "
-                f"(training-majority type: {base.get('majority_type', '?')}). Accuracies are "
+                f"(training-majority type: {base.get('majority_type', '?')})"
+                + (
+                    ", with each scored contender's row beside them on the splits it answered"
+                    if docs
+                    else ""
+                )
+                + ". Accuracies are "
                 "shares of rows; regrets are the best surviving candidate's four-fork mean "
                 "minus the chosen action's (split-share units, 0 to 1). Decisive rows: the "
                 "outcome-optimal set is a proper subset of the menu; rule-out rows: the rule's "
@@ -3996,7 +4206,7 @@ class FStudy(_Base):
             why.append(f"{len(unverified)} unverified (each means no-go under G6)")
         scope = str(rental.get("scope", ""))
         d, r = DECISIONS["f"][0]
-        return [
+        out = [
             Claim(
                 d,
                 r,
@@ -4006,6 +4216,25 @@ class FStudy(_Base):
                 ", ".join(why) + "." + (f" Scope of any pass: {scope}." if scope else ""),
             )
         ]
+        # Each scored contender's offline comparison, under its own rule (Experiment F
+        # rulings), only from a verified score after a verified unsealing.
+        for name, (doc, _, _) in f_scores(run_dir, f, f_disclosure(run_dir, f)).items():
+            if not doc:
+                continue
+            better = doc.get("better_than_rule_on_decisive_offline_test_choices") is True
+            out.append(
+                Claim(
+                    f"Contender {name} against the rule on decisive offline test choices "
+                    "(Experiment F rulings)",
+                    F_CONTENDER_RULE,
+                    ("better" if better else "not better")
+                    + " than the rule on decisive offline test choices",
+                    "simulated",
+                    st.state,
+                    f_contender_detail(doc),
+                )
+            )
+        return out
 
     def _check_counts(self, run_dir: Path) -> dict | None:
         f = self._freeze(run_dir)
@@ -5960,7 +6189,7 @@ def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
                 f"{''.join(' · ' + escape(q) for q in s.status.qualifiers)}.</li>"
             )
         for n in s.notes:
-            if "withheld" in n or "not scored" in n:
+            if "withheld" in n or "not scored" in n or "score is not shown" in n:
                 items.append(f"<li>Experiment {s.letter.upper()}: {escape(n)}</li>")
     if not ctx.get("freeze"):
         items.append("<li>No freeze manifest (runs/program/freeze.json): no scored run.</li>")
