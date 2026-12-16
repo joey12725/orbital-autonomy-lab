@@ -36,6 +36,7 @@ import argparse
 import csv
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -731,8 +732,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rep = analyze(Path(args.root), args.out, args.resamples)
     except AnalysisRefused as e:
-        print(f"refused: {e}")
-        return 3
+        print(f"refused: {e}", file=sys.stderr)
+        return 2
     print(rep["text"], end="")
     return 0
 

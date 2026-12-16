@@ -898,7 +898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             path, how = write_plan(args.runs, plan, replan=args.replan and args.mode == "dev")
         except PlanError as e:
             print(f"plan refused: {e}", file=sys.stderr)
-            return 3
+            return 2
         _print_plan(json.loads(path.read_text()), None, how, path)
         return 0
     if args.cmd == "contingency":

@@ -11,7 +11,7 @@ hash, the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel 
 
 Every run and resumed shard is bound to one fingerprint: the hash of everything above except
 the machine and the times. A second call with the same fingerprint records a resume; a call
-with a different fingerprint is refused (exit 3), so a run is never silently resumed against a
+with a different fingerprint is refused (exit 2), so a run is never silently resumed against a
 different build, schema, seed registry, policy or protocol. The fingerprint does not cover the
 dirty state, so a resume from a dirty tree is recorded with its paths and sets the record (and
 the run's binding) to ``frozen: false``: the report gives no confirmatory verdict from it.
@@ -473,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             path, how = write_freeze(args.runs, rec)
     except FreezeError as e:
         print(f"freeze refused: {e}", file=sys.stderr)
-        return 3
+        return 2
     print(
         f"{how} {path}: commit {rec['git_revision'][:12]}, fingerprint {rec['fingerprint'][:16]}",
         file=sys.stderr if args.bind else sys.stdout,

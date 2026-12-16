@@ -193,6 +193,10 @@ class Verdict:
 # ----- reading -------------------------------------------------------------------------------
 
 
+class MissionInputError(ValueError):
+    """The analysis refuses its input: no rows, or a line that does not parse (exit 2)."""
+
+
 def read_jsonl(path: Path) -> list[dict]:
     """Every line of a JSON-lines file; a line that does not parse is an error, not skipped."""
     if not path.exists():
@@ -204,7 +208,7 @@ def read_jsonl(path: Path) -> list[dict]:
         try:
             out.append(json.loads(line))
         except json.JSONDecodeError as e:
-            raise SystemExit(f"{path} line {i} does not parse: {e}") from e
+            raise MissionInputError(f"{path} line {i} does not parse: {e}") from e
     return out
 
 
@@ -940,7 +944,7 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
 def _load(directory: Path) -> tuple[dict, list[dict]]:
     rows = read_jsonl(directory / "rows.jsonl")
     if not rows:
-        raise SystemExit(f"{directory}: no rows.jsonl")
+        raise MissionInputError(f"{directory}: no rows.jsonl")
     run_path = directory / "run.json"
     run = json.loads(run_path.read_text()) if run_path.exists() else {}
     return run, rows
@@ -1300,7 +1304,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(f"eligibility mask locked {m['locked_utc']}: {json.dumps(m['mask'])}")
         return 0
-    a = analyse(args.directory, dev=args.dev, resamples=args.resamples, seed=args.seed)
+    try:
+        a = analyse(args.directory, dev=args.dev, resamples=args.resamples, seed=args.seed)
+    except MissionInputError as e:
+        print(f"mission analysis refused: {e}", file=sys.stderr)
+        return 2
     print(summary(a))
     print(f"wrote {args.directory / 'analysis.json'} and {args.directory / 'report.html'}")
     return 0

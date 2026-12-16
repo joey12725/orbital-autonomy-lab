@@ -255,9 +255,14 @@ program_rstar() {
     [[ -f $PROGRAM_FROZEN ]] || { echo "$PROGRAM_FROZEN is missing: run run_a.sh dev first" >&2; exit 2; }
     "$PROGRAM_PY" - "$PROGRAM_FROZEN" <<'PY'
 import json, sys
-d = json.load(open(sys.argv[1]))
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError) as e:
+    d = {"error": str(e)}
 if d.get("schema") != "oal.program.a.rstar/1" or not isinstance(d.get("rstar"), str):
-    sys.exit(f"{sys.argv[1]}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
+    print(f"{sys.argv[1]}: expected schema oal.program.a.rstar/1 with an `rstar` spec",
+          file=sys.stderr)
+    sys.exit(2)
 print(d["rstar"])
 PY
 }

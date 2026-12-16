@@ -145,7 +145,7 @@ def test_refuses_mock_rows(tmp_path, row, capsys):
     with pytest.raises(rp.MockRowsError, match="rows.jsonl:2"):
         rp.build_report(tmp_path)
     out = tmp_path / "r.html"
-    assert rp.main(["--runs", str(tmp_path), "--out", str(out)]) == 3
+    assert rp.main(["--runs", str(tmp_path), "--out", str(out)]) == 2
     assert not out.exists()
     assert "report refused" in capsys.readouterr().err
 

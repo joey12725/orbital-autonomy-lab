@@ -2118,7 +2118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _, sections = build_report(args.runs, out, protocol=args.protocol)
     except MockRowsError as e:
         print(f"report refused: {e}", file=sys.stderr)
-        return 3
+        return 2
     for s in sections:
         print(f"{s.letter.upper()}: {STATE_TEXT[s.status.state]} — {s.status.reason}")
     print(f"wrote {out}")
