@@ -247,8 +247,8 @@ program_py -m oal.program.launch reconcile --steps "$STEPS"
 # development keeps a given OAL_BIN. The native module is always this tree's private build
 # (program_native), so the freeze record, the gates and every study load the same oal_engine.
 program_build
-[[ -n ${PROGRAM_NATIVE_SHA:-} ]] || program_native
-export OAL_BIN PROGRAM_NATIVE_SHA
+program_native # once: nothing when program_build has just built it
+export OAL_BIN PROGRAM_NATIVE_SHA PROGRAM_NATIVE_SOURCE
 "$HERE/freeze.sh" "$MODE" --workers "$WORKERS"
 FREEZE_RECORD=$RUNS/freeze$SUFFIX.json
 GATES_RECORD=$RUNS/gates$SUFFIX.json

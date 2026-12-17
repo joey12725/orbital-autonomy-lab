@@ -2070,6 +2070,70 @@ runs = Path(a[a.index("--runs") + 1])
 """
 
 
+def test_the_native_module_is_built_once_per_run_from_a_clean_commit(tmp_path):
+    """A rehearsal found `run_all.sh --prepare` building the native wheel twice (run_all, then
+    freeze.sh), and every evaluation runner built it again. A runner started by a run that
+    built it from the same clean commit uses that build; uncommitted build inputs, or another
+    commit, build it again."""
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    prog.mkdir(parents=True)
+    shutil.copy(PROGRAM / "common.sh", prog / "common.sh")
+    (root / "crates").mkdir()
+    (root / "crates" / "lib.rs").write_text("// v1\n")
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    builds = tmp_path / "maturin.log"
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        f"open({str(builds)!r}, 'a').write('built\\n')\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    for p in fake.iterdir():
+        p.chmod(0o755)
+    # A run (run_all.sh) builds, then a runner it starts (freeze.sh, a study) builds again.
+    child = (
+        f'. "{prog}/common.sh"; PROGRAM_SPLIT=eval; PROGRAM_PY="{sys.executable}"; '
+        'program_build; echo "$PROGRAM_NATIVE_SHA"'
+    )
+    script = f"{child} && bash -c '{child}'"
+    env = {
+        **{k: v for k, v in _HOST_ENV.items() if k not in ("PYTHONPATH", "OAL_BIN")},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+    }
+    for k in ("PROGRAM_NATIVE_SHA", "PROGRAM_NATIVE_SOURCE"):
+        env.pop(k, None)
+
+    def run() -> list[str]:
+        builds.unlink(missing_ok=True)
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert len(set(r.stdout.split())) == 1, r.stdout
+        return builds.read_text().splitlines()
+
+    assert run() == ["built"]
+    # Nothing is kept across runs: the next run builds its own once.
+    assert run() == ["built"]
+    (root / "crates" / "lib.rs").write_text("// v2, not committed\n")
+    assert run() == ["built", "built"]
+
+
 def test_run_c_refusing_a_lock_leaves_the_run_directory_as_it_was(tmp_path):
     """A rehearsal found: run_c.sh dev refused an old learner lock with "nothing in it was
     changed" after program_freeze had rebound the directory. The binding is put back."""

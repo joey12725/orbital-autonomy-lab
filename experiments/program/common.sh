@@ -224,13 +224,22 @@ program_tree_build() {
 # Called by program_build whenever it builds the binaries (always for eval). The unpacked module
 # goes to CARGO_TARGET_DIR/program-pyext/<sha256 prefix of the module's files>/, so concurrent
 # runners share it and never replace a module another runner has loaded. maturin is taken from
-# PATH or from beside the interpreter.
+# PATH or from beside the interpreter. It is built once per run: a runner started by a run that
+# built it from the same clean commit (run_all.sh, then freeze.sh and each study) finds it first
+# on PYTHONPATH and builds nothing (PROGRAM_NATIVE_SOURCE names that commit). Uncommitted build
+# inputs always build again.
 program_native() {
-    local maturin wheels tmp sha
+    local maturin wheels tmp sha src
+    program_cargo_env
+    src=$(program_native_source)
+    if [[ -n $src && ${PROGRAM_NATIVE_SOURCE:-} == "$src" && -n ${PROGRAM_NATIVE_SHA:-} &&
+        -d $CARGO_TARGET_DIR/program-pyext/$PROGRAM_NATIVE_SHA &&
+        ${PYTHONPATH:-}: == "$CARGO_TARGET_DIR/program-pyext/$PROGRAM_NATIVE_SHA:"* ]]; then
+        return 0
+    fi
     maturin=$(command -v maturin || true)
     [[ -n $maturin ]] || maturin=$(dirname "$PROGRAM_PY")/maturin
     [[ -x $maturin ]] || { echo "maturin not found (PATH or beside $PROGRAM_PY): cannot build oal_engine" >&2; exit 2; }
-    program_cargo_env
     wheels=$CARGO_TARGET_DIR/program-wheels.$$
     tmp=$CARGO_TARGET_DIR/program-pyext/tmp.$$
     rm -rf "$wheels" "$tmp"
@@ -255,7 +264,17 @@ PY
         mv -T "$tmp" "$CARGO_TARGET_DIR/program-pyext/$sha" 2>/dev/null || rm -rf "$tmp"
     fi
     export PYTHONPATH="$CARGO_TARGET_DIR/program-pyext/$sha${PYTHONPATH:+:$PYTHONPATH}"
-    export PROGRAM_NATIVE_SHA=$sha
+    export PROGRAM_NATIVE_SHA=$sha PROGRAM_NATIVE_SOURCE=$src
+}
+
+# program_native_source: the commit the native module is built from when its build inputs
+# (crates/, the cargo manifests and toolchain files) are clean; empty otherwise.
+program_native_source() {
+    local rev
+    rev=$(git -C "$PROGRAM_ROOT" rev-parse --verify -q HEAD 2>/dev/null) || return 0
+    [[ -z $(git -C "$PROGRAM_ROOT" status --porcelain -- crates Cargo.toml Cargo.lock \
+        rust-toolchain rust-toolchain.toml .cargo 2>/dev/null) ]] && echo "$rev"
+    return 0
 }
 
 # program_same_binary A B: succeeds when both files exist and have the same SHA-256.
