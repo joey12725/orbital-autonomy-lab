@@ -859,7 +859,7 @@ def test_run_all_rows_show_tree_memory_and_sampled_threads_against_the_ceiling(t
     html, _ = rp.build_report(tmp_path)
     eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
     # One row per launch with real columns; the thread note is stated once above the table.
-    assert "step gates 1.0 300 5 57* 0 measured" in eng
+    assert "step gates 1.0 300 5 none 57* 0 measured" in eng
     # What the ceiling counts is said once, as the footnote of the marked peaks (entry 123).
     assert eng.count("The registered ceiling (entry 123) counts configured threads") == 1
     assert "* The registered ceiling" in eng and "above the 20-thread ceiling" not in eng
@@ -1463,7 +1463,7 @@ def test_status_lines_are_one_sentence():
         "planned parents, 9 rows, 0 missing cells."
     )
     page = _text(rp.render_section(sec, 1))
-    assert rp.DEV_LINE in page and "development parents only" not in page
+    assert rp.dev_line(sec) in page and "development parents only" not in page
     assert "Complete. " not in page and "Development only, " not in page
 
 

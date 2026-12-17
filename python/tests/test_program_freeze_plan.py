@@ -38,8 +38,10 @@ def _repo(tmp_path: Path) -> Path:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(rel + "\n")
-    # The registry is the reviewed one: an evaluation freeze refuses any other.
-    (root / "experiments/program/seeds.toml").write_bytes((REPO / SEEDS).read_bytes())
+    # The registry is the reviewed one: an evaluation freeze refuses any other. The log is
+    # the real one: an evaluation freeze refuses one that does not disclose B's convention.
+    for rel in (SEEDS, "docs/amendments-before-freeze.md"):
+        (root / rel).write_bytes((REPO / rel).read_bytes())
     layout = root / "crates/oal-contract/fixtures/layout.json"
     layout.parent.mkdir(parents=True)
     layout.write_text(json.dumps({"schema": "oal.obs/2", "schema_digest": "oal.obs/2:feed"}))
@@ -191,7 +193,8 @@ def test_the_freeze_binds_the_registration_and_its_decision_records(tmp_path, na
     # An amendment edited after the freeze changes the fingerprint: the run is not resumed.
     runs = tmp_path / "runs"
     fz.write_freeze(runs, rec)
-    (root / "docs/amendments-before-freeze.md").write_text("an entry added after the freeze\n")
+    log = root / "docs/amendments-before-freeze.md"
+    log.write_text(log.read_text() + "an entry added after the freeze\n")
     _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "entry")
     with pytest.raises(fz.FreezeError, match="never resumed against a different build"):
         fz.write_freeze(runs, fz.build_record("eval", root=root))
@@ -480,3 +483,25 @@ def test_the_evaluation_freeze_refuses_frozen_pins_of_another_build(tmp_path, na
     # A development freeze never refuses on the pins: development is where they are refrozen.
     (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": "0" * 64}}))
     assert fz.build_record("dev", root=root, oal_bin=bindir / "oal", runs=runs)["mode"] == "dev"
+
+
+def test_the_evaluation_freeze_refuses_until_b_convention_is_disclosed(
+    tmp_path, native, monkeypatch
+):
+    """B's empty-prefix convention is disclosed before opening: the evaluation freeze refuses
+    while B_CONVENTION_ENTRY is not set, names no entry of the log, or names an entry about
+    something else. A development freeze does not need it."""
+    from oal.program import report as rp
+
+    root = _repo(tmp_path)
+    assert fz.build_record("eval", root=root)["frozen"]
+    for n, why in (
+        (None, "names no deviation-log entry"),
+        (99_999, "which is not in the log"),
+        (159, "which is not about it"),
+    ):
+        monkeypatch.setattr(rp, "B_CONVENTION_ENTRY", n)
+        with pytest.raises(fz.FreezeError, match="needs B's convention disclosed") as e:
+            fz.build_record("eval", root=root)
+        assert why in str(e.value)
+        fz.build_record("dev", root=root)  # does not raise

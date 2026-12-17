@@ -90,26 +90,40 @@ class CitationError(ValueError):
     """The page cites a deviation-log entry that the log on the page does not hold."""
 
 
+def b_convention_problem(entries: Sequence[Sequence[str]]) -> str | None:
+    """Why :data:`B_CONVENTION_ENTRY` does not cite the deviation-log entry that discloses B's
+    empty-prefix convention: it is not set, it names no entry of ``entries``
+    (:func:`deviation_entries`), or the entry it names is about something else. None when it
+    cites that entry. The evaluation freeze and the repository gate refuse on any reason, so
+    the disclosure exists before opening; the report refuses a page that states the convention
+    (:func:`check_citations`)."""
+    n = B_CONVENTION_ENTRY
+    if not isinstance(n, int) or isinstance(n, bool):
+        return "B_CONVENTION_ENTRY names no deviation-log entry for B's empty-prefix convention"
+    entry = next((e for e in entries if str(e[0]).strip() == str(n)), None)
+    if entry is None:
+        return f"B's empty-prefix convention cites deviation-log entry {n}, which is not in the log"
+    if not re.search(r"empty[- ]prefix", " ".join(entry[1:4]), re.IGNORECASE):
+        return f"B's empty-prefix convention cites deviation-log entry {n}, which is not about it"
+    return None
+
+
 def check_citations(html: str, entries: Sequence[Sequence[str]]) -> None:
     """Refuse a page that states B's empty-prefix convention (:func:`b_convention_text`) unless
     :data:`B_CONVENTION_ENTRY` is an entry of the log on the page and that entry is about the
-    empty-prefix convention. Raises :class:`CitationError` with the reason."""
+    empty-prefix convention (:func:`b_convention_problem`). Raises :class:`CitationError` with
+    the reason."""
     if B_CONVENTION_LEAD not in html:
         return
-    n = B_CONVENTION_ENTRY
-    if n is None:
+    why = b_convention_problem(entries)
+    if why:
         raise CitationError(
-            "B's empty-prefix convention is stated, but B_CONVENTION_ENTRY names no "
-            "deviation-log entry"
-        )
-    entry = next((e for e in entries if str(e[0]).strip() == str(n)), None)
-    if entry is None:
-        raise CitationError(
-            f"B's empty-prefix convention cites deviation-log entry {n}, which is not in the log"
-        )
-    if not re.search(r"empty[- ]prefix", " ".join(entry[1:4]), re.IGNORECASE):
-        raise CitationError(
-            f"B's empty-prefix convention cites deviation-log entry {n}, which is not about it"
+            why
+            if B_CONVENTION_ENTRY is not None
+            else (
+                "B's empty-prefix convention is stated, but B_CONVENTION_ENTRY names no "
+                "deviation-log entry"
+            )
         )
 
 
@@ -825,7 +839,7 @@ def _a_rstar_doc(run_dir: Path) -> tuple[dict, str] | None:
         doc = _json(path)
         if doc and doc.get("grid"):
             try:
-                where = str(path.relative_to(run_dir.parent.parent))
+                where = f"runs/program/{path.relative_to(run_dir.parent.parent)}"
             except ValueError:
                 where = str(path.relative_to(REPO)) if path.is_relative_to(REPO) else path.name
             return doc, where
@@ -964,7 +978,8 @@ class AStudy(_Base):
             "per-parent split share and bottom 5% the mean of the worst 5% of parents. "
             "Violations count hard violations over all 36 conditions; reserve crossings are "
             f"counted over the nine ample conditions only. R* is {rstar or 'not recorded'}. "
-            f"{len(rows)} rows in analysis/table_a1.csv include every condition."
+            f"{len(rows)} rows in runs/program/a/{run_dir.name}/analysis/table_a1.csv include "
+            "every condition."
         )
         out = [Fragment("table", html, cap, "simulated", st)]
         res = a_resource_table(agg, rows)
@@ -979,7 +994,7 @@ class AStudy(_Base):
                     "columns come from the coupled-resources family alone (its three ample "
                     "conditions), the only family with modelled battery and heat. Throttled time "
                     "is summed over the three island nodes. Reserve crossings are in Table A1. "
-                    "Every condition is in analysis/table_a1.csv.",
+                    f"Every condition is in runs/program/a/{run_dir.name}/analysis/table_a1.csv.",
                     "simulated",
                     st,
                 )
@@ -1064,7 +1079,8 @@ class AStudy(_Base):
                     + ". The aggregate that decides the hypothesis comes first, with its "
                     "Bonferroni-adjusted interval over 15 comparisons; then each ample family and "
                     "cut length with a descriptive marginal 95% interval. Vertical reference "
-                    "lines at -2, 0 and +5 points. From analysis/table_a1.csv.",
+                    "lines at -2, 0 and +5 points. From "
+                    f"runs/program/a/{run_dir.name}/analysis/table_a1.csv.",
                     "simulated",
                     st,
                 )
@@ -1350,11 +1366,12 @@ def _b_longer(a, b) -> bool:
     return a is not None and (b is None or a > b)
 
 
-# The number of the deviation-log entry that discloses the empty-prefix convention, set when the
-# log is merged. The page states the convention only where it decides a comparison, and then
-# cites this entry; the report refuses to build when the cited entry is not in the log on the
-# page (:func:`check_citations`).
-B_CONVENTION_ENTRY: int | None = None
+# The number of the deviation-log entry that discloses the empty-prefix convention
+# (docs/amendments-before-freeze.md). The page states the convention only where it decides a
+# comparison, and then cites this entry; the report refuses to build when the cited entry is not
+# in the log on the page (:func:`check_citations`), and the evaluation freeze and the repository
+# gate refuse when it is not set or names a missing or unrelated entry (:func:`b_convention_problem`).
+B_CONVENTION_ENTRY: int | None = 162
 B_CONVENTION_LEAD = "Convention (deviation-log entry"
 B_EMPTY_PREFIX_RULE = (
     "a policy with no demonstrated range ranks below any policy with one, including a range of "
@@ -1789,7 +1806,8 @@ class BStudy(_Base):
                 "successes at gap 0 (627 of 640 needed), the duplicate worker-minutes spent per "
                 "episode over every fixed-deadline gap, and the range under return-aligned "
                 "deadlines. Relays that gave identical counts share one row. "
-                f"{escape(str(s.get('label', '')))} Every cell is in report/table_b1.*.",
+                f"{escape(str(s.get('label', '')))} Every cell is in "
+                f"runs/program/b/{run_dir.name}/report/table_b1.*.",
                 "simulated",
                 st,
                 notes=tuple(b_design_notes(cells)),
@@ -2878,7 +2896,12 @@ class EStudy(_Base):
                     f"{what}: island minimum charge and island maximum temperature, nominal "
                     "cooling (first two panels) and tight cooling (last two)."
                     + ("" if close_up else at)
-                    + ("" if close_up else " Every parent's trajectory is in trajectories.jsonl."),
+                    + (
+                        ""
+                        if close_up
+                        else " Every parent's trajectory is in "
+                        f"runs/program/e/{run_dir.name}/trajectories.jsonl."
+                    ),
                     "simulated",
                     st,
                 )
@@ -3135,13 +3158,13 @@ def c_release_text(a: Mapping | None) -> str:
         return ""
     from . import c_judgment as cj
 
-    released = f"C's own report (c/eval/report.md) holds {cj.RELEASED_C_DETAIL}."
+    released = f"C's own report (runs/program/c/eval/report.md) holds {cj.RELEASED_C_DETAIL}."
     if not cj.withholds_f_detail(a.get("training_corpus")):
         return released
     kept = "; ".join(f"{what} ({why})" for what, why in cj.WITHHELD_F_DETAIL)
     return (
         f"{released} C's rankers were fitted on F's corpus, so these C details, in "
-        f"c/eval/analysis.json and C's other held-back files, are not released until F's joint "
+        f"runs/program/c/eval/analysis.json and C's other held-back files, are not released until F's joint "
         f"model lock and a logged unsealing (ruling C): {kept}."
     )
 
@@ -3215,7 +3238,7 @@ def c_diagnostic_table(a: Mapping) -> tuple[str, str] | None:
         "to R*age. For each trained model, the Brier score and the ten-bin expected calibration "
         "error of the receipt and trouble heads, and the error of the predicted split share. "
         f"Calibration data: {part}. The per-cell choices and the calibration tables are in "
-        "c/eval/analysis.json (see Held back from release)."
+        "runs/program/c/eval/analysis.json (see Held back from release)."
     )
     return html, cap
 
@@ -4477,12 +4500,17 @@ def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
     return f_audit.dryrun_condition(run_dir, dict(freeze))
 
 
+def _count_text(v: object) -> str:
+    """An integer count with its thousands separator, as everywhere on the page."""
+    return f"{v:,}" if isinstance(v, int) and not isinstance(v, bool) else str(v)
+
+
 def _gate_need(g: Mapping) -> str:
     if "min" in g:
-        return f"at least {g['min']}"
+        return f"at least {_count_text(g['min'])}"
     if "max" in g:
-        return f"at most {g['max']}"
-    return str(g.get("required", ""))
+        return f"at most {_count_text(g['max'])}"
+    return _count_text(g.get("required", ""))
 
 
 def _pct(v: object) -> str:
@@ -5887,9 +5915,23 @@ def collect(
     return out, ctx
 
 
+_CHART = re.compile(r'<svg class="(chart[^"]*)" viewBox="0 0 ([\d.]+) ')
+
+
+def natural_width(html: str) -> str:
+    """Each chart carries its drawn width (``--nat``, from its viewBox), so on screen it is
+    never drawn wider than that: its text stays the size it was drawn at, beside the body text
+    and the panels of other figures."""
+    return _CHART.sub(
+        lambda m: f'<svg class="{m[1]}" style="--nat:{m[2]}px" viewBox="0 0 {m[2]} ', html
+    )
+
+
 def _with_desc(f: Fragment) -> Fragment:
     """A figure's own description (what its marks and intervals are, the SVG ``<desc>``) is
-    part of its caption, where print and every reader see it, not only a tooltip."""
+    part of its caption, where print and every reader see it, not only a tooltip. Its charts
+    are drawn at their natural width on screen (:func:`natural_width`)."""
+    f = replace(f, html=natural_width(f.html))
     m = re.search(r"<desc>(.*?)</desc>", f.html, flags=re.DOTALL)
     desc = unescape(m.group(1)).strip() if m else ""
     if not desc or desc in f.caption:
@@ -5932,6 +5974,7 @@ EXTRA_CSS = """
 .claim{border-left:3px solid var(--axis);padding:4px 10px;margin:6px 0}
 .limits{border-top:1px solid var(--grid);margin-top:12px;padding-top:8px}
 figure .chart-box{overflow-x:auto}figure svg{max-width:100%;height:auto}
+@media screen{figure svg.chart[style]{max-width:min(100%,var(--nat))}}
 svg.chart text.fam{paint-order:stroke;stroke:var(--surface);stroke-width:4px;stroke-linejoin:round}
 nav ol{margin:4px 0;padding-left:20px}
 details summary{cursor:pointer;color:var(--ink2)}
@@ -6068,9 +6111,43 @@ def _counts_words(counts: Mapping[str, object]) -> str:
 # what a pilot development run adds.
 DEV_LINE = "A smaller development run on separate parents came first. It sized the plan and "
 DEV_LINE += "supports no verdict."
+# What a development run decided for the held-out run, where it decided something (frozen in
+# experiments/program/frozen/rstar.json, rstar_age.json and E's locked eligibility mask).
+DEV_DECIDED = {
+    "a": "A smaller development run on separate parents came first. It chose R* and the "
+    "resource-aware rule's penalties, and sized the plan; none of its results is a verdict.",
+    "c": "A smaller development run on separate parents came first. It chose R*age's age "
+    "penalty and sized the plan; none of its results is a verdict.",
+    "e": "A smaller development run on separate parents came first. It decided which periodic "
+    "comparisons were eligible (the locked mask) and sized the plan; none of its results is a "
+    "verdict.",
+}
+# E's run when its locked mask is all false (the section opens with the adviser's two sentences).
+DEV_DECIDED_E_NONE = (
+    "A smaller development run on separate parents came first. It decided that no periodic "
+    "comparison was eligible and sized the plan; none of its results is a verdict."
+)
+
+
+def dev_line(sec: Section) -> str:
+    """The development run in plain words: what it decided where it decided something (A's R*
+    and penalties, C's age penalty, E's eligibility), otherwise that it sized the plan."""
+    if sec.letter == "e" and sec.opening:
+        return DEV_DECIDED_E_NONE
+    return DEV_DECIDED.get(sec.letter, DEV_LINE)
+
+
 DEV_PILOT = {
     "c": " Its rankers were a pilot, trained on C's own demonstrations, not on F's frozen corpus."
 }
+
+
+# F's corpus is drawn from its own demonstration stream (section 1.3), not from any experiment's
+# held-out evaluation parents; most of it is C's training data.
+F_PARENTS = (
+    "on F's own demonstration parents, split into training, development, test and hardware "
+    "holdout; none is an evaluation parent of another experiment"
+)
 
 
 def _status_line(sec: Section) -> str:
@@ -6087,7 +6164,7 @@ def _status_line(sec: Section) -> str:
     shown = [q for q in st.qualifiers if q.lower() not in reason.lower()]
     quals = f" ({', '.join(shown)})" if shown else ""
     where = {
-        "eval": "on the held-out evaluation parents",
+        "eval": F_PARENTS if sec.letter == "f" else "on the held-out evaluation parents",
         "dev": "on development seeds",
         "none": "",
     }[sec.split]
@@ -6359,11 +6436,13 @@ def setup_b() -> str:
     gaps = t["gaps_min"]
     recovery = re.search(r"(\d+) min", bg.REASON_LABELS["recovery_unverified"]).group(1)
     return (
-        f"Each parent is a {t['return_min'] // 60}-hour episode that ends with a scheduled "
-        f"contact with ground at minute {t['return_min']}. A forced communication gap removes "
-        f"all contact in the minutes before it: {', '.join(map(str, gaps[:-1]))} or {gaps[-1]} "
-        f"minutes. From minute {t['incident_min']}, job 42's worker fails, the job is offered "
-        "to another node, and its receipt does not arrive. The true "
+        f"Each parent is an episode of {(t['return_min'] + t['follow_up_min']) // 60} hours. "
+        f"At minute {t['return_min']} the island has a scheduled return contact with ground, "
+        f"and a {t['follow_up_min']}-minute follow-up comes after it. A forced gap removes "
+        "every contact between the island and ground that would start in the minutes before "
+        f"the return: {', '.join(map(str, gaps[:-1]))} or {gaps[-1]} minutes. The nodes can "
+        f"still talk to each other. Job 42 starts on node E at minute {t['incident_min']}. E's "
+        "worker then stalls, E offers the job to node D, and no receipt comes back. The true "
         "cause, drawn per parent, is a lost receipt, a lost input or a lost input with a late "
         "status reply. The policy decides whether to wait, copy the job elsewhere or query "
         f"first. Job 42 is due at minute {t['return_min']} plus {t['contact_s']} seconds, the "
@@ -6372,8 +6451,9 @@ def setup_b() -> str:
         f"{w['jobs_per_release']} per release (light workload) or "
         f"{heavy['workload']['jobs_per_release']} (heavy). They are due "
         f"{w['fixed_deadline_min']} minutes after release (fixed deadlines) or by the end of the "
-        "return contact (return-aligned). The relay is reserved, or shared with "
-        f"{_pct_of(light['capacity']['competing_ppm'])} of its capacity taken by other traffic. "
+        "return contact (return-aligned). The relay to ground is reserved, or shared with "
+        f"{_pct_of(light['capacity']['competing_ppm'])} of every contact's capacity taken by "
+        "other traffic. "
         f"An episode succeeds only if all {len(bg.REASONS)} conditions hold: at least "
         f"{_pct_of(light['family']['success_floor_ppm'])} of the offered value arrives on time, "
         f"job 42 is on time, the failed worker's recovery is verified within {recovery} "
@@ -6429,11 +6509,61 @@ def setup_e() -> str:
         f"{dark}-minute eclipse, the cut. Their results return through one "
         f"{m['return_window_s'] // 60}-minute window after it. The score is the split share of "
         f"the jobs released on the island during the cut. E2 and E3 skip the warm-up and start "
-        "cold."
+        "cold, with nominal cooling only."
     )
 
 
-SETUPS = {"a": setup_a, "b": setup_b, "c": setup_c, "e": setup_e}
+def setup_d() -> str:
+    """Experiment D's set-up in plain words, every figure from the pilot's code and the seed
+    registry."""
+    from oal.rl import mixture as mx
+    from oal.rl import pilot as pl
+
+    from . import seeds as seedreg
+
+    reg = seedreg.load()
+    ns = next(e for e in reg["namespace"] if e["name"] == pl.EVAL_NAMESPACE)
+    stream = next(e for e in reg["stream"] if e["name"] == "rl_interactions")
+    cuts = [str(m) for m in mx.CUT_MINUTES]
+    families = {f for f, _ in mx.PRIMARY_CONDITIONS}
+    return (
+        f"Each training and evaluation parent is one of Experiment A's "
+        f"{len(mx.PRIMARY_CONDITIONS)} ample-return conditions ({len(families)} families "
+        f"crossed with cuts of {', '.join(cuts[:-1])} or {cuts[-1]} minutes), assigned by a draw "
+        "on the parent's seed alone, each with equal probability, so a parent has one "
+        "condition. The learner "
+        f"decides for the island's {len(mx.ISLAND)} nodes, with shared weights and each node's "
+        "own observation; every other node follows R*. A decision is one island node's choice "
+        "of where a job runs. The only reward is the split share at the end of the episode. "
+        f"Each of {len(pl.METHODS)} methods trains with {len(stream['trainer_seeds'])} trainer "
+        "seeds; a run stops at the first complete wave that reaches "
+        f"{pl.BUDGET:,} submitted decisions. Every run, and R*, is scored on the same "
+        f"{int(ns['stop']) - int(ns['start'])} evaluation parents."
+    )
+
+
+def setup_f() -> str:
+    """Experiment F's set-up in plain words, every figure from its configuration."""
+    from . import f_corpus as fc
+
+    cfg = fc.load_config()
+    full = cfg["tiers"]["full"]
+    prod = cfg["profiles"]["production"]
+    salts = len(cfg["salts"])
+    return (
+        "Each row of F's corpus is one decision of an island node with at least two valid "
+        "choices, in an episode run by R*. Every valid choice is replayed under the same "
+        f"{salts} simulated futures, with R* deciding everything else, and the label is the "
+        "choice with the best outcome, ties broken by fixed rules. Parents come from F's own demonstration stream "
+        f"(the first {int(prod['stop']) - int(prod['start']):,} indices), with at most "
+        f"{cfg['max_decisions_per_parent']} decisions from any parent. The corpus is split "
+        f"into training, development, test and hardware holdout ({full['train']:,}, "
+        f"{full['dev']:,}, {full['test']:,} and {full['holdout']:,} decisions). It is meant to "
+        "train Experiment C's numerical ranker and small language models, the Qwen contenders."
+    )
+
+
+SETUPS = {"a": setup_a, "b": setup_b, "c": setup_c, "d": setup_d, "e": setup_e, "f": setup_f}
 
 
 # Binding conditions added before evaluation by the rulings and deviation entries
@@ -6560,8 +6690,9 @@ GLOSSARY: tuple[tuple[str, str], ...] = (
     (
         "parent",
         (
-            "one randomly generated scenario, named by its seed. Every policy and condition runs on "
-            "the same parents, so comparisons are paired within a parent."
+            "one randomly generated scenario, named by its seed. In A, B, C and E every policy and "
+            "condition runs on the same parents, so comparisons are paired within a parent; D "
+            "gives each parent one condition, and F's parents are its own."
         ),
     ),
     (
@@ -6769,7 +6900,8 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
             "<p class=notes>"
             + (
                 escape(
-                    DEV_LINE + (DEV_PILOT.get(sec.letter, "") if "pilot" in dev.qualifiers else "")
+                    dev_line(sec)
+                    + (DEV_PILOT.get(sec.letter, "") if "pilot" in dev.qualifiers else "")
                 )
                 + "</p>"
                 if dev.state == "development"
@@ -7266,26 +7398,27 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             "CPU (s)",
             "peak memory (MiB)",
             "threads requested",
+            "configured sum",
             "peak threads",
             "exit",
             "label",
             "notes",
         )
         th = "".join(
-            f"<th scope=col{' class=num' if 1 <= i <= 5 else ''}>{h}</th>"
+            f"<th scope=col{' class=num' if 1 <= i <= 6 else ''}>{h}</th>"
             for i, h in enumerate(heads)
         )
         body = "".join(
             "<tr>"
             + "".join(
-                f"<td{' class=num' if 1 <= i <= 5 else ''}>{c if i == 7 else escape(str(c))}</td>"
+                f"<td{' class=num' if 1 <= i <= 6 else ''}>{c if i == 8 else escape(str(c))}</td>"
                 for i, c in enumerate(r)
             )
             + "</tr>"
             for r in launches
         )
         over = _thread_exceptions(ctx.get("plan") or {}, steps["eval"])
-        marked = any(str(r[5]).endswith("*") for r in launches)
+        marked = any(str(r[6]).endswith("*") for r in launches)
         parts.append(
             "<h3>run_all launches</h3><p class=notes>Every launch the step records hold, with "
             "its own measurements (ruling G). Peak memory is sampled over the whole process "
@@ -7642,6 +7775,11 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
         num(step.get("cpu_s")),
         num(max(mems), "{:,.0f}") if mems else "",
         num(step.get("threads"), "{:,}"),
+        # The sum of the study's configured pools that entry 123 counts; the entry gates run
+        # the software test suite and have none.
+        "none"
+        if str(step.get("name", "")).split("@")[0] == "gates"
+        else num(step.get("thread_total"), "{:,}") or "not recorded",
         f"{peak}*" if marked else (str(peak) if isinstance(peak, int) else "not sampled"),
         "crashed (no exit recorded)"
         if step.get("status") == "crashed"
@@ -7690,9 +7828,24 @@ def _plan_outcome(plan: Mapping, measured_min: Mapping[str, float]) -> str:
 THREAD_CEILING = 20  # ruling G: the total thread ceiling, native and math pools included
 
 
+# Which results the gate's determinism tests show to be independent of the number of workers
+# (each test runs one worker and several and compares the files written); C's judgment rows and
+# D's trainers have no such test.
+THREAD_DETERMINISM = (
+    "The repository gate's determinism tests show that A's and B's rows, E's rows and F's corpus "
+    "do not depend on the number of workers (oal sweep's one_and_many_workers_write_identical_"
+    "files, oal gaps' one_and_many_workers_write_identical_files_and_a_rerun_resumes, "
+    "oal-mission's rows_do_not_depend_on_the_worker_count_and_a_rerun_resumes and "
+    "test_f_corpus's test_the_ledger_and_counts_do_not_depend_on_the_workers); no such test "
+    "covers C's judgment rows or D's training."
+)
+
+
 def thread_note(ceiling: int, over: str) -> str:
-    """What the registered thread ceiling counts (entry 123) and what a sampled peak above it
-    means, given the configured-sum exceptions (:func:`_thread_exceptions`, "" for none)."""
+    """What the registered thread ceiling counts (entry 123), what a sampled peak counts (the
+    launch records' own explanation), and what a sampled peak above it means, given the
+    configured-sum exceptions (:func:`_thread_exceptions`, "" for none); then which results the
+    determinism tests show to be independent of the number of workers."""
     held = (
         f"The configured sums exceeded it: {over.removeprefix('exceeded by ')}."
         if over
@@ -7701,13 +7854,17 @@ def thread_note(ceiling: int, over: str) -> str:
     return (
         f"The registered ceiling (entry 123) counts configured threads: each study's pools, "
         f"worker processes and their native and math pools, idle or busy, sum to at most "
-        f"{ceiling}. {held} Peak threads are sampled separately over the whole process tree. "
+        f"{ceiling}; the configured sum column gives each launch's sum. {held} The entry gates "
+        "run the software test suite and have no configured sum. Peak threads are sampled "
+        "separately over the whole process tree, so they count every thread, the interpreters' "
+        "own and idle pool threads included. "
         + (
             f"A peak above {ceiling} (marked *) therefore includes threads outside the "
-            "configured pools."
+            "configured pools. "
             if not over
-            else f"A peak above {ceiling} is marked *."
+            else f"A peak above {ceiling} is marked *. "
         )
+        + THREAD_DETERMINISM
     )
 
 
@@ -8206,6 +8363,8 @@ class RegisteredOutput:
     how: str
     spec: str
     sealed: bool = False
+    # Further parts of the output shown elsewhere: (what, caption regex).
+    also: tuple[tuple[str, str], ...] = ()
 
 
 REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
@@ -8297,6 +8456,7 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
         "section 5",
         "caption",
         r"^Time and throughput of every training run",
+        also=(("peak memory", r"^Table D2\b"),),
     ),
     RegisteredOutput(
         "d",
@@ -8419,6 +8579,7 @@ class OutputState:
     state: str  # shown | file | not_run | sealed | missing
     where: str  # the anchor or file when shown, the reason otherwise
     label: str = ""  # the link text when shown: the table or figure number, or the section
+    also: tuple[tuple[str, str, str], ...] = ()  # (what, anchor, label) of further parts
 
 
 def resolve_outputs(
@@ -8450,7 +8611,15 @@ def resolve_outputs(
                 (num for num, _, f in numbered[o.letter] if re.search(o.spec, f.caption)), None
             )
             if hit:
-                out.append(OutputState(o, "shown", fragment_anchor(hit), hit))
+                also = tuple(
+                    (what, fragment_anchor(n), n)
+                    for what, rx in o.also
+                    for n in [
+                        next((n for n, _, f in numbered[o.letter] if re.search(rx, f.caption)), "")
+                    ]
+                    if n
+                )
+                out.append(OutputState(o, "shown", fragment_anchor(hit), hit, also))
                 continue
         elif o.how == "file" and sec.run_dir:
             files = sorted(Path(sec.run_dir).glob(o.spec))
@@ -8490,7 +8659,9 @@ OUTPUT_STATE_TEXT = {
 
 def _output_where(r: OutputState) -> str:
     if r.state == "shown":
-        return f"<a href='#{escape(r.where)}'>{escape(r.label or r.where)}</a>"
+        return f"<a href='#{escape(r.where)}'>{escape(r.label or r.where)}</a>" + "".join(
+            f"; {escape(what)} in <a href='#{escape(a)}'>{escape(n)}</a>" for what, a, n in r.also
+        )
     return escape(r.where)
 
 
@@ -8870,8 +9041,9 @@ def _release_section(sections: Sequence[Section]) -> str:
         "F's joint model lock is pending, so its values stay sealed. The raw files below, under "
         "runs/program, are not released until the lock, because each would reveal what it "
         "protects. Trained weights and console logs stay back in every state. Released now: "
-        "this report (report.html), C's own report (c/eval/report.md), E's own report "
-        "(e/eval/report.html) and the run records the protocol releases."
+        "this report (runs/program/report.html), C's own report "
+        "(runs/program/c/eval/report.md), E's own report (runs/program/e/eval/report.html) and "
+        "the run records the protocol releases."
         if pending
         else "F's values were unsealed under a verified model lock and are shown in this report. "
         "The raw files below, under runs/program, stay held back, each for the reason given."

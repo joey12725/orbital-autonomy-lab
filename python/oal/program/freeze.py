@@ -459,6 +459,14 @@ def build_record(
             "the evaluation freeze binds the registration and its decision records by SHA-256; "
             f"absent: {', '.join(absent_records)}"
         )
+    if mode == "eval":
+        # B's empty-prefix convention is disclosed in the deviation log before opening, and the
+        # report cites that entry by number (report.B_CONVENTION_ENTRY).
+        from oal.program import report
+
+        why = report.b_convention_problem(report.deviation_entries(root))
+        if why:
+            raise FreezeError(f"the evaluation freeze needs B's convention disclosed: {why}")
     inputs = {
         "git_revision": git(root, "rev-parse", "HEAD"),
         "rust_toolchain": toolchain,

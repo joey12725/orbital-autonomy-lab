@@ -339,7 +339,8 @@ def test_each_set_up_takes_its_figures_from_the_code():
     t, w = light["timeline"], light["workload"]
     b_want = {str(x) for x in t["gaps_min"]} | {
         str(t["return_min"]),
-        str(t["return_min"] // 60),
+        str((t["return_min"] + t["follow_up_min"]) // 60),
+        str(t["follow_up_min"]),
         str(t["incident_min"]),
         str(t["contact_s"]),
         "42",
@@ -390,7 +391,8 @@ def test_the_set_up_sits_after_the_question_and_before_the_decision():
     i = page.index("<h3>Set-up</h3>")
     assert page.index("<h3>Question</h3>") < i < page.index("Pre-registered decision rule")
     assert htmllib.escape(rp.setup_b()) in page
-    assert "<h3>Set-up</h3>" not in rp.render_section(_section(letter="d"), 4)
+    for letter in ("d", "f"):  # D and F have their own set-ups (third reading)
+        assert "<h3>Set-up</h3>" in rp.render_section(_section(letter=letter), 4)
 
 
 def test_a_families_carry_plain_names_on_the_page():
@@ -649,12 +651,12 @@ def test_a_marked_peak_is_explained_by_the_footnote_alone():
     row = rp._launch_row(
         step | {"peak_threads_sampled": 36, "threads_over_plan": over}, "eval", 20, {}
     )
-    assert row[5] == "36*" and "configured threads" not in row[-1]
+    assert row[6] == "36*" and "configured threads" not in row[-1]
     over = "sampled peak 15 exceeds the plan's 12 configured threads"
     row = rp._launch_row(
         step | {"peak_threads_sampled": 15, "threads_over_plan": over}, "eval", 20, {}
     )
-    assert row[5] == "15" and row[-1] == "peak above the plan's 12 configured threads"
+    assert row[6] == "15" and row[-1] == "peak above the plan's 12 configured threads"
 
 
 def test_a_status_line_says_its_state_and_qualifiers_once():
