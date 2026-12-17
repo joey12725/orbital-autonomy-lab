@@ -840,11 +840,16 @@ class AStudy(_Base):
         for name, cap in (
             ("fig_a1_vs_local.svg", "Figure A1: paired differences against local-only."),
             ("fig_a1_vs_static.svg", "Figure A1: paired differences against static placement."),
-            ("fig_a3_vs_local.svg", "Figure A3: distribution of paired outcomes, vs local."),
+            ("fig_a3", ""),
             ("fig_a3_uncut.svg", "Figure A3: the uncut comparison, shown separately."),
         ):
             if name.startswith("fig_a1") and forest:
                 out.append(forest.pop(0))
+                continue
+            if name == "fig_a3":
+                f = self._a3_figure(d, st)
+                if f:
+                    out.append(f)
                 continue
             if name == "fig_a3_uncut.svg" and uncut:
                 continue  # shown as numbers (Table A2), not as a crowded figure
@@ -893,6 +898,41 @@ class AStudy(_Base):
                 )
             )
         return out
+
+    def _a3_figure(self, d: Path, st: str) -> Fragment | None:
+        """Figure A3 as two panels with one legend of line samples: against static placement
+        first (the comparison that decides the hypothesis), then against local-only."""
+        from ..report.svg import line_swatch
+
+        panels = [
+            f
+            for name in ("fig_a3_vs_static.svg", "fig_a3_vs_local.svg")
+            if (f := _svg_fragment(d / name, "", "simulated", st))
+        ]
+        if not panels:
+            return None
+        both = "".join(f.html for f in panels)
+        names = [p.get("name", "") for p in (self._summary(d.parent) or {}).get("policies") or []]
+        items = [
+            f"<li>{line_swatch(i)}<span>{escape(n)}</span></li>"
+            for i, n in enumerate(names)
+            if n and f"<title>{escape(n)} " in both
+        ]
+        legend = f"<ul class=legend>{''.join(items)}</ul>" if items else ""
+        which = (
+            "against static placement (first; the comparison that decides the hypothesis) and "
+            "against local-only"
+            if len(panels) == 2
+            else "against "
+            + ("static placement" if (d / "fig_a3_vs_static.svg").exists() else "local-only")
+        )
+        return Fragment(
+            "figure",
+            legend + "<div class=panels>" + both + "</div>",
+            f"Figure A3: distribution of paired outcomes, {which}.",
+            "simulated",
+            st,
+        )
 
     def _legend(self, run_dir: Path, svg: str) -> str:
         """An HTML legend of the policies an A figure draws (marker and colour of its series,
@@ -1565,7 +1605,11 @@ class BStudy(_Base):
         for name, cap in (
             ("figure_b1.svg", "Figure B1: unassisted success by gap, fixed deadlines."),
             ("figure_b2.svg", "Figure B2: return-aligned deadlines, kept separate."),
-            ("figure_b3.svg", "Figure B3: failure components by gap."),
+            ("figure_b3.svg", "Figure B3: failure causes by gap, fixed deadlines."),
+            (
+                "figure_b3_return_aligned.svg",
+                "Figure B3: failure causes by gap, return-aligned deadlines.",
+            ),
         ):
             f = _svg_fragment(d / name, cap, "simulated", st)
             if f:
@@ -1875,14 +1919,15 @@ def e_funnel_figure(f: Mapping[str, Mapping[str, float]], arms: Sequence[str]) -
 
 
 def _factor_legend() -> str:
-    """The legend of em.trajectory_plot's lines: one series per battery factor, in order."""
-    from ..report.svg import legend_swatch
+    """The legend of em.trajectory_plot's lines: one series per battery factor, in order, each
+    shown as a sample of its line (colour and dash pattern)."""
+    from ..report.svg import line_swatch
     from . import e_mission as em
 
     return (
         "<ul class=legend>"
         + "".join(
-            f"<li>{legend_swatch(i)}<span>{round(f * 100)}% battery</span></li>"
+            f"<li>{line_swatch(i)}<span>{round(f * 100)}% battery</span></li>"
             for i, f in enumerate(em.FACTORS)
         )
         + "</ul>"
@@ -2521,29 +2566,50 @@ class EStudy(_Base):
             )
         seed = e_typical_parent(rows)
         traj = e_trajectories(run_dir / "trajectories.jsonl", seed) if seed is not None else []
-        panels = [
-            svg
-            for cooling in ("nominal", "tight")
-            for what in ("soc", "temp")
-            if (svg := em.trajectory_plot(traj, seed, cooling, what))
-        ]
-        if panels:
-            ends = [t["boundaries_s"][-1] for t in traj if t.get("boundaries_s")]
-            at = (
-                f" The last cycle boundary is at {max(ends) / 3600:.0f} h; the incident follows it."
-                if ends
-                else ""
+        layouts = {
+            str(r.get("arm")): r.get("layout")
+            for r in rows
+            if seed is not None and int(r.get("seed", -1)) == seed
+        }
+        ends = [t["boundaries_s"][-1] for t in traj if t.get("boundaries_s")]
+        at = (
+            f" The last cycle boundary is at {max(ends) / 3600:.0f} h; the incident follows it."
+            if ends
+            else ""
+        )
+        for close_up in (False, True):
+            panels = [
+                svg
+                for cooling in ("nominal", "tight")
+                for what in ("soc", "temp")
+                if (
+                    svg := em.trajectory_plot(
+                        traj,
+                        seed,
+                        cooling,
+                        what,
+                        layout=layouts.get(f"E1-{cooling}-1.00"),
+                        close_up=close_up,
+                    )
+                )
+            ]
+            if not panels:
+                continue
+            what = (
+                "close-up of the last warm-up cycle and the incident"
+                if close_up
+                else "over the 24 warm-up cycles and the incident"
             )
             out.append(
                 Fragment(
                     "figure",
                     _factor_legend() + "<div class=panels>" + "".join(panels) + "</div>",
                     f"Figure E4: battery and temperature trajectory of parent {seed} (the median "
-                    "parent of "
-                    "split share at 100% battery, nominal cooling), over the 24 warm-up cycles "
-                    "and the incident: island minimum charge and island maximum temperature, "
-                    "nominal cooling (top) and tight cooling (bottom)."
-                    f"{at} Every parent's trajectory is in trajectories.jsonl.",
+                    "parent of split share at 100% battery, nominal cooling), "
+                    f"{what}: island minimum charge and island maximum temperature, nominal "
+                    "cooling (first two panels) and tight cooling (last two)."
+                    + ("" if close_up else at)
+                    + ("" if close_up else " Every parent's trajectory is in trajectories.jsonl."),
                     "simulated",
                     st,
                 )
@@ -5314,10 +5380,23 @@ _FORBIDDEN = re.compile(
 )
 
 
+class FigureTextOverflow(ValueError):
+    """A figure draws text outside the box that clips it (an axis title cut short, a label at a
+    line end or a reference line drawn past the edge)."""
+
+
 def _check_fragment(f: Fragment) -> None:
-    """A fragment must be self-contained: no script, no external link or asset."""
+    """A fragment must be self-contained: no script, no external link or asset. Every text of
+    a figure, rotated axis titles and end labels included, must fit inside its own SVG box
+    (:func:`oal.report.svg.label_overflow`): a clipped title is how near-identical charts were
+    told apart, and the reader cannot see what is missing."""
+    from ..report.svg import label_overflow
+
     if _FORBIDDEN.search(f.html):
         raise ValueError(f"fragment {f.caption!r} references an external asset or script")
+    bad = label_overflow(f.html) if f.kind == "figure" else []
+    if bad:
+        raise FigureTextOverflow(f"figure {f.caption[:60]!r}: " + "; ".join(bad))
 
 
 # ----------------------------------------------------------------------------- render
@@ -5338,6 +5417,9 @@ td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
 background:var(--surface)}
 .panels{display:flex;flex-wrap:wrap;gap:8px 16px}.panels svg{flex:1 1 280px;max-width:420px}
 .line{fill:none}.line.s1{stroke:var(--s1)}.line.s2{stroke:var(--s2)}.line.s3{stroke:var(--s3)}
+.line.s4{stroke:var(--s4)}.line.s5{stroke:var(--s5)}.line.s6{stroke:var(--s6)}
+.line.s7{stroke:var(--s7)}.line.s8{stroke:var(--s8)}
+.print-only{display:none}
 .banner{border:2px solid var(--s8);border-radius:6px;padding:8px 12px;margin:8px 0 12px;overflow-wrap:anywhere}
 .banner p{margin:0 0 4px}.lede{font-size:1rem;margin:6px 0}
 blockquote.quote{border-left:3px solid var(--grid);margin:6px 0;padding:2px 12px;color:var(--ink2)}
@@ -5352,7 +5434,25 @@ tr.why td{color:var(--ink2);font-size:.9em;padding-top:0;white-space:normal}
 no-repeat local,linear-gradient(to left,var(--surface) 30%,transparent) right/24px 100% no-repeat
 local,linear-gradient(to right,var(--grid),transparent) left/10px 100% no-repeat scroll,
 linear-gradient(to left,var(--grid),transparent) right/10px 100% no-repeat scroll}
-@media (max-width:640px){figure .chart-box>svg{min-width:480px}figure .chart-box>svg.fit{min-width:0}td.prose{min-width:14em}}
+@media (max-width:640px){figure .chart-box>svg{min-width:480px}figure .chart-box>svg.fit{min-width:0}td.prose{min-width:14em}
+figure .chart-box>svg.wide{min-width:600px}
+#findings+.table-wrap{overflow:visible;background:none}
+#findings+.table-wrap table,#findings+.table-wrap tbody,#findings+.table-wrap tr,
+#findings+.table-wrap td{display:block;width:auto}
+#findings+.table-wrap thead{position:absolute;width:1px;height:1px;overflow:hidden;
+clip-path:inset(50%)}
+#findings+.table-wrap tr{border:1px solid var(--border);border-radius:6px;padding:6px 10px;
+margin:0 0 10px}
+#findings+.table-wrap td,#findings+.table-wrap td.prose{border:0;padding:2px 0;min-width:0;
+position:static;background:none}
+#findings+.table-wrap td:first-child{font-weight:600}
+#findings+.table-wrap td:first-child::before{content:"Experiment "}
+#findings+.table-wrap td:nth-child(n+2)::before{display:block;font-size:.75rem;color:var(--ink2);
+text-transform:uppercase;letter-spacing:.04em}
+#findings+.table-wrap td:nth-child(2)::before{content:"Question"}
+#findings+.table-wrap td:nth-child(3)::before{content:"Verdict"}
+#findings+.table-wrap td:nth-child(4)::before{content:"Headline"}
+#findings+.table-wrap td:nth-child(5)::before{content:"Main limit"}}
 @media print{:root{color-scheme:light;--surface:#fff;--page:#fff;--ink:#191919;--ink2:#555;
 --grid:#e7e7e7;--axis:#c2c2c2;--border:rgba(11,11,11,.10);--neutral:#8a8a8a;--s1:#257de0;
 --s2:#f47230;--s3:#00b894;--s4:#f2a600;--s5:#ee7fac;--s6:#008a17;--s7:#6a4ce2;--s8:#ec4647;
@@ -5360,7 +5460,9 @@ linear-gradient(to left,var(--grid),transparent) right/10px 100% no-repeat scrol
 html,body{font-size:11px}body{background:#fff}main{max-width:none;padding:0}
 section,header{border:0;padding:0;margin:0 0 12px}.table-wrap{overflow:visible}
 table{font-size:9px}th,td{padding:2px 4px}figure,tr{break-inside:avoid}
-.table-wrap td:first-child,.table-wrap th:first-child{position:static}}
+.table-wrap td:first-child,.table-wrap th:first-child{position:static}
+figure .chart-box{overflow:visible}.chart-box,.panels,figure svg{break-inside:avoid}
+.print-only{display:block}details.entries{display:none}}
 """
 
 
@@ -6792,19 +6894,26 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
             [n, _entry_experiments(sec), sec, change, effect, cls]
             for n, sec, change, effect, cls, _ in entries
         ]
-        parts.append(
-            f"<details class=entries><summary>All {len(entries)} deviation entries (number, "
-            "experiment, protocol section, change and reason, effect on claims, class), from "
-            "the decision records at the report's commit</summary><p class=notes>Class: A "
-            "amendment before evaluation, D disclosure, R reduced scope, F defect fixed before "
-            "evaluation; † needed verification on the final build. Every entry precedes every "
-            "held-out result.</p><div class=table-wrap>"
+        what = (
+            f"All {len(entries)} deviation entries (number, experiment, protocol section, change "
+            "and reason, effect on claims, class), from the decision records at the report's "
+            "commit"
+        )
+        log = (
+            "<p class=notes>Class: A amendment before evaluation, D disclosure, R reduced scope, "
+            "F defect fixed before evaluation; † needed verification on the final build. Every "
+            "entry precedes every held-out result.</p><div class=table-wrap>"
             + _table(
                 ("#", "exp", "section", "change and reason", "effect on claims", "class"),
                 [[inline_md_plain(c) for c in r] for r in body],
             )
-            + "</div></details>"
+            + "</div>"
         )
+        # Collapsed on screen. A printout or PDF carries the whole log open: the same table is
+        # printed in place of the closed block, by the stylesheet alone (no script, any
+        # browser), so an archived copy keeps every entry the text cites by number.
+        parts.append(f"<details class=entries><summary>{what}</summary>{log}</details>")
+        parts.append(f"<div class=print-only><h3>{what}</h3>{log}</div>")
     parts.append("</section>")
     return "".join(parts)
 

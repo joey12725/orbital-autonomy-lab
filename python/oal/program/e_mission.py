@@ -753,54 +753,90 @@ def storage_plot(shares: Mapping[int, Mapping[str, float]], cooling: str) -> str
     )
 
 
-def trajectory_plot(traj: Sequence[Mapping], seed: int, cooling: str, what: str) -> str:
+TRAJECTORY_WHAT = {
+    "soc": ("Minimum charge, %", "island minimum charge"),
+    "temp": ("Maximum temperature, K", "island maximum temperature"),
+}
+
+
+def trajectory_plot(
+    traj: Sequence[Mapping],
+    seed: int,
+    cooling: str,
+    what: str,
+    *,
+    layout: Mapping | None = None,
+    close_up: bool = False,
+) -> str:
+    """One panel of the battery and temperature trajectory of parent ``seed``: the island's
+    minimum charge (``what="soc"``) or maximum temperature (``"temp"``) per battery factor, one
+    line per factor in its colour and dash pattern (the page's legend names them; no labels at
+    the line ends, which overprinted each other). With the run ``layout`` (a row's
+    ``layout``), the cut is shaded and the start of the incident is a dashed vertical line.
+    ``close_up`` draws only the last warm-up cycle and the incident."""
     arms = [f"E1-{cooling}-{f:.2f}" for f in FACTORS]
     series = [t for t in traj if int(t["seed"]) == seed and t["arm"] in arms]
     if not series:
         return ""
     t_max = max(x["t_s"] for t in series for x in t["ticks"]) / 3600
-    if what == "soc":
-        lo, hi, label = 0.0, 100.0, "island minimum charge (% of capacity)"
-    else:
-        temps = [
-            max(tt for _, tt in x["island"]) / 1000
-            for t in series
+    t_min = 0.0
+    if close_up:
+        ends = [b for t in series for b in (t.get("boundaries_s") or [])[-2:-1]]
+        if not ends:
+            return ""
+        t_min = min(ends) / 3600
+
+    def value(x: Mapping) -> float:
+        if what == "soc":
+            return min(s for s, _ in x["island"]) / 1e4
+        return max(tt for _, tt in x["island"]) / 1000
+
+    lines = []
+    for t in sorted(series, key=lambda t: t["arm"]):
+        pts = [
+            (x["t_s"] / 3600, value(x))
             for x in t["ticks"]
-            if x["island"]
+            if x["island"] and x["t_s"] / 3600 >= t_min - 1e-9
         ]
-        lo, hi = math.floor(min(temps) / 10) * 10, math.ceil(max(temps) / 10) * 10
-        label = "island maximum temperature (K)"
+        lines.append((t["arm"], pts))
+    if what == "soc":
+        yt = [0.0, 25.0, 50.0, 75.0, 100.0]
+    else:
+        vals = [v for _, pts in lines for _, v in pts]
+        yt = nice_ticks(math.floor(min(vals) / 10) * 10, math.ceil(max(vals) / 10) * 10, 4)
+    xt = [v for v in nice_ticks(t_min, t_max, 4 if close_up else 6) if t_min <= v <= t_max]
+    y_title, name = TRAJECTORY_WHAT[what]
     ch = Chart(
-        x_domain=(0.0, t_max),
-        y_domain=(lo, hi),
+        x_domain=(t_min, t_max),
+        y_domain=(yt[0], yt[-1]),
         x_label="time (h)",
-        y_label=label,
-        width=640,
+        y_label=y_title,
+        width=420,
+        height=270,
+        margin=(32, 16, 46, 58),
     )
-    ch.axes(nice_ticks(0.0, t_max, 6), nice_ticks(lo, hi, 5))
-    for i, t in enumerate(sorted(series, key=lambda t: t["arm"])):
-        pts = []
-        for x in t["ticks"]:
-            if not x["island"]:
-                continue
-            y = (
-                min(s for s, _ in x["island"]) / 1e4
-                if what == "soc"
-                else max(tt for _, tt in x["island"]) / 1000
-            )
-            pts.append((x["t_s"] / 3600, y))
-        _polyline(ch, pts, i)
-        if pts:
-            ch.text(
-                ch.sx(pts[-1][0]) - 4,
-                ch.sy(pts[-1][1]) - 6,
-                t["arm"][-4:],
-                anchor="end",
-                cls="direct",
-            )
+    ch.heading(
+        f"{cooling.capitalize()} cooling: {name.removeprefix('island ')}"
+        + (", close-up" if close_up else "")
+    )
+    lay = layout or {}
+    if lay.get("cut_start_s") is not None and lay.get("cut_end_s") is not None:
+        ch.vband(
+            max(t_min, lay["cut_start_s"] / 3600),
+            min(t_max, lay["cut_end_s"] / 3600),
+            "the cut: the island has no route to ground",
+            cls="band cut",
+        )
+    ch.axes(xt, yt, x_fmt=lambda v: f"{v:g}")
+    if lay.get("incident_start_s") is not None and t_min <= lay["incident_start_s"] / 3600:
+        ch.vline(lay["incident_start_s"] / 3600)
+    for arm, pts in lines:
+        ch.polyline(pts, FACTORS.index(float(arm[-4:])), f"{arm} ({name})")
     return ch.render(
-        f"Battery and temperature trajectory, parent {seed}, E1 {cooling}",
-        "Warm-up and scored incident; one line per battery factor.",
+        f"Battery and temperature trajectory, parent {seed}, E1 {cooling}"
+        + (", last cycle and incident" if close_up else ""),
+        "One line per battery factor; shaded band: the cut; dashed vertical line: the start "
+        "of the incident.",
     )
 
 
