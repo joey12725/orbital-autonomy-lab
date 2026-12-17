@@ -7172,8 +7172,8 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
         parts.append(
             f"<h3>Question</h3><p class=muted>{escape(QUESTION_SHORT.get(sec.letter, ''))}</p>"
             f"<blockquote class=quote><p class=quote-src>Registered question and hypotheses, "
-            f"quoted from {where} of the protocol (written before any run; its instructions are "
-            f"to the experimenters):</p>{retitled}{q}</blockquote>"
+            f"quoted from {where} of the protocol (written before any registered evaluation; its "
+            f"instructions are to the experimenters):</p>{retitled}{q}</blockquote>"
         )
     if sec.letter == "c":
         parts.append(f"<p class=withdrawn><strong>{escape(WITHDRAWN_C)}</strong></p>")

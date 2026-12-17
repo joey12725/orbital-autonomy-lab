@@ -742,6 +742,10 @@ def test_each_section_lists_its_added_conditions_and_quotes_the_registration():
         )
         page = _text(rp.render_section(sec, 1))
         assert "Registered question and hypotheses, quoted from" in page
+        # The registration followed development runs (its preamble says so) and preceded the
+        # registered evaluation; tests had used registered seeds before it (entry 185).
+        assert "(written before any registered evaluation; its instructions" in page
+        assert "before any run" not in page
         for line in rp.CONDITIONS_ADDED[letter]:
             assert line in page
     a = _text(

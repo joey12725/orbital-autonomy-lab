@@ -14,7 +14,10 @@ ruling, entries 58 to 75).
 **Status: under development.** This page describes the commands as they are built on this
 commit, including the section 8 profile (`run_profile.sh`), the holdback list (`python -m
 oal.program.f_seal holdback`) and stopping and resuming `run_all.sh`. They change without
-notice. No held-out seed has been run, and nothing here reports a result.
+notice. No registered evaluation has begun, and nothing here reports a result. Two tests and
+some of C's early development pilots used registered seeds before the freeze; entry 185 of
+[`docs/amendments-before-freeze.md`](../../docs/amendments-before-freeze.md) records each use
+and what changed in consequence.
 
 ## The runners
 
@@ -299,8 +302,13 @@ out of the inference.
    - jobs released in three batches at 0, 1/3 and 2/3 of the cut, with keyed per-job
      assignment
 10. **Decision delay.** A simulated 10 ms for every policy, with no cost.
-11. **Resource-aware point (0, 0).** It keeps the rule's fixed exclusion of local work at or
-    below the reserve or hot limit.
+11. **Resource-aware point (0, 0).** It has no fixed exclusion (entry 22 removed it): with
+    both penalties at zero, local work at or below the reserve or at or above the hot limit is
+    not forbidden, and the point decides exactly as `earliest_delivery`. A positive penalty
+    still forbids local work past its own limit (`local_penalty` in
+    `crates/oal-policy/src/rules.rs`; tests
+    `zero_penalties_decide_as_earliest_delivery_even_at_either_limit` there and
+    `prereg_a::both_zero_penalties_reproduce_earliest_delivery_events_at_either_limit`).
 12. **Regime probabilities.** In the family files these are generator weights. The
     analysis applies its own 1/9 weights to the ample conditions.
 
@@ -835,7 +843,11 @@ three-method block per trainer seed. A restart check that is not equivalent bloc
 and the restart check carry the build (commit, native module, `oal` binary, families) and are
 reused only from the same build, recomputed otherwise. Each run checkpoints every 50 waves and
 resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
-decisions and refuses any other budget. The pilot is uncapped by default (ruling G: no
+decisions and refuses any other budget. A resumed run continues exactly as an uninterrupted
+one: the trainer's random draws come only from its seeded NumPy generator, which each
+checkpoint saves, and its networks are initialized from a private Torch stream; the global
+Torch generator is saved and restored but never drawn from, so its saved state, seeded afresh
+by each process, is the one checkpoint value a resume changes. The pilot is uncapped by default (ruling G: no
 trainer deadline); only a contingency passes a positive `--cap-min`, and no block starts past
 it. A retry with the same cap (the launcher's, after a crash) keeps the first launch's deadline
 from `plan.json` instead of counting the cap again. A run still training at such a cap is checkpointed,
