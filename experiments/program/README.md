@@ -91,7 +91,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
 | `run_c.sh` | `judgment_dev`, `judgment_eval`; fitting inputs from F's exports (eval, dev `--f-corpus`) or private `integration` demonstrations (dev pilot) | `rstar_age_rows.jsonl`, `demo_rows.jsonl` (dev pilot), `models/`, `check8_learner.json`, `learner_lock.json`, `fit_cost.json`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
-| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json` |
+| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json`, `c_admission.json`; under an evaluation freeze one line of `runs/program/f-decisions.jsonl` |
 
 ## Experiment A (rule policies during a split)
 
@@ -488,14 +488,18 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   a valid full corpus usable for C"). A failed dry run, or a defect of the Qwen bundle alone,
   ends F blocked (recorded as failed) and makes the rental no-go. `run_all.sh` then asks the
   corpus itself: `python -m oal.program.f_corpus c-admission RUN` (exit 0 admits C, 3 blocks
-  it; `--development` for a rehearsal) admits C when the released record passes every corpus
+  it; `--development` for a rehearsal) admits C when the released record, bound to its sealed
+  decision and, under an evaluation freeze, to the program's decision record, passes every corpus
   check C relies on (production, full tier, status frozen, the ten leakage checks, integrity,
   quotas, strata, a clean tree, the commitment and the build binding), every verification of
   the stored inputs against it passes except the Qwen files and bundle, and the verifying
-  reader opens both exports C reads; it prints the rental's state beside its verdict.
-  `run_all.sh` records that verdict and its JSON as a `c-admission` line of the steps file
-  (`admitted` or `not admitted`), so the record shows on what C was admitted. A
-  missing audit, a bad corpus or a defect in an export C reads blocks C.
+  reader opens both exports C reads. It writes its result whole to `RUN/c_admission.json`
+  (`oal.f.c_admission/1`: whether C is admitted, the failing properties by name, the rental's
+  state, the hash and commitment of the freeze record it read and the program's recorded
+  decision) and prints the same JSON. `run_all.sh` admits C only on exit 0 with that record, as
+  printed, saying so, and records it with its SHA-256 as a `c-admission` line of the steps file
+  (`admitted` or `not admitted`), so the record shows on what C was admitted. A missing audit,
+  a bad corpus, an edited record or a defect in an export C reads blocks C.
 - **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
   shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
   manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per
@@ -571,7 +575,8 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   writes `generation.json` (`oal.f.generation/1`): the outputs' SHA-256 and what they were
   generated under (the program freeze fingerprint the directory is bound to, the configuration
   and rule files, the profile, tier and parent cap). A rerun with the same binding skips
-  generation; `run_f.sh` then redoes the audit, the verification and the dry run. A directory
+  generation; `run_f.sh` then resumes the audit (a completed decision is kept, below), the
+  verification and the dry run unless its result is recorded. A directory
   without a complete record (an interrupted generation) restarts from nothing and gives the same
   bytes. The generation stops at the parent that fills the last quota, as a serial run would, so
   rows, tensors, ledger and counts are the same for any `--workers`. Another binding, or a file that no longer matches its record, is refused for `eval`
@@ -579,6 +584,18 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   freeze rebinds a development directory. A corpus with `model_lock.json` or
   `sealed/unsealed.jsonl` is never regenerated or re-audited (exit 2), and the sealed builder
   refuses rows not bound to its own configuration and program freeze.
+- **One decision per evaluation freeze.** Under an evaluation freeze the audit's decision
+  exists once one line of `runs/program/f-decisions.jsonl` (`oal.f.decision/1`, beside the
+  program freeze record, outside the corpus directory) holds its commitment, the SHA-256 of
+  `freeze.json` and its pass bits. The builder stages `freeze.json` as `.freeze.json.tmp`,
+  makes every held-back file owner-only, appends that line under a lock and only then renames
+  `freeze.json` into place; a kill between any two writes leaves no decision (the next audit
+  completes one; a line cut by the kill is kept apart and decides nothing) or exactly one,
+  which the next audit keeps. With the line present, `f_corpus run` and `f_corpus audit`
+  refuse (exit 2) a directory that does not hold that decision, whatever happened to it
+  (deleted, moved, generated anew, cut or edited): the recorded decision stands and F is
+  incomplete or failed under this freeze. Never move the corpus away to get past this
+  refusal. A development freeze keeps no line, so development runs stay repeatable.
 - **Progress** is one `{"elapsed_s": ...}` line per minute of wall time (`--progress-s`), from
   a clock thread: nothing per batch, no quota, parent or acceptance count.
 - **Exit codes** (every F command, the dry run `oal.qwen.dryrun` and `run_f.sh`): 0 done; 2
@@ -589,7 +606,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   its commitment) is never recomputed or replaced: the audit verifies it against its
   commitment and returns its result, the verification runs again and a recorded dry run is
   read back (`f_corpus dryrun-record RUN` without an output), never rerun; an audit
-  interrupted before its decision existed is completed. `f_audit`,
+  interrupted before its decision existed is completed. The refusal of a directory that does
+  not hold the recorded decision is exit 2 ("that decision stands"); `run_all.sh` records it
+  as refused, never as a verdict (the next run is refused alike), and C's admission, bound to
+  the recorded decision, blocks C. `f_audit`,
   `f_check8` and `f_export` have no command line and refuse `python -m` with exit 2.
 
 ### The sealed builder, schema `oal.f.freeze/3` (rulings A to C of the decisions before the freeze)
@@ -650,9 +670,20 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
 
   The same holds for the console, `run.json` (`run_sealed.json` is sealed), both assemblies
   (`report.json` counts the train and dev splits only), the report (`FStudy`: pass, fail and
-  thresholds; an older schema counts as no freeze) and the rental manifest. Raw rows, ledger,
-  tensors, assemblies, exports and sealed files are owner-only. `python -m oal.program.f_seal
-  verify RUN` checks the commitment.
+  thresholds; an older schema counts as no freeze) and the rental manifest. The sealed document
+  also holds a copy of the released record (`freeze.json` without its `sealed` reference):
+  every reader of the record (the resume path, `verify`, `c-admission`, the export reader C fits
+  through and the model lock) refuses a released field that differs from it, naming the
+  fields, never their values. F's held-back files are owner-only (mode 0600, directories
+  0700), made so before the decision is published, again when a relaunch keeps it and when the
+  dry run's result is recorded or read back: raw rows, ledger, tensors, `parents.json`,
+  `run_sealed.json`, assemblies, audit logs, every export (the Qwen bundle included), the dry
+  run's work (`dryrun/`, created owner-only), `dryrun.json`, the sealed files, the model lock
+  and answers. `python -m oal.program.f_seal holdback` prints the one list
+  (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
+  releasable or held back and why; with `--runs runs/program` it classifies every file of a
+  run and exits 3 for one the list does not name. `python -m oal.program.f_seal verify RUN`
+  checks the commitment.
 - **Exports** (`python/oal/program/f_export.py`, schema `oal.f.export/1`) are what Experiment C
   and the rental fit on. `RUN/exports/train/` and `RUN/exports/dev/` each hold:
   - `rows.jsonl`: the split's corpus rows in corpus order;
@@ -921,15 +952,18 @@ is not a stop: `setsid -f experiments/program/run_all.sh eval > run_all.log 2>&1
 then with `kill -TERM <pid of run_all.sh>`. (A shell ignores SIGINT in a job it starts in the
 background from a script, and `nohup` ignores SIGHUP; SIGTERM always reaches it.)
 
-**When the retries are spent** (decision 9 of the round-4 merge). A study whose three
+**When the retries are spent** (entry 153). A study whose three
 attempts under this freeze all failed is not run again for it: its `not run` line says so,
 `run_all.sh` goes on with the next study, and the report shows that study **incomplete**. A
 new commit after a held-out study has started never restarts the program (the evaluation
 freeze refuses another fingerprint while a held-out directory is bound to it). The entry
 gates are the exception before any held-out row exists: when their retries are spent (three
-crashes, never a verdict), a new commit is allowed, and with it a new freeze, gates and plan;
-it is disclosed as a deviation. A gates record with a verdict, pass or fail, is final for its
-freeze either way.
+crashes, never a verdict), a new commit is allowed, and with it a new freeze, gates and plan.
+The new evaluation freeze record discloses it: `earlier_evaluation_freezes` lists, outside the
+fingerprint, every earlier evaluation freeze of the same runs directory (its steps lines and
+the records set aside in `attic/`) with its revision, what its gates came to (`retries
+spent`, `verdict`, `incomplete` or `not run`), the studies it started (none here) and the kind
+of restart. A gates record with a verdict, pass or fail, is final for its freeze either way.
 
 **The run plan** (`oal.program.plan/3`, ruling G). One uncapped, sequential plan at full
 allocation: no outer timeout, no window, no trainer deadline. Ruling G's "20-thread total
@@ -1175,7 +1209,7 @@ failed or a gate blocks.
    and exit 0. NOT READY (exit 3) names each failing or missing item. A failed gate is final
    for this freeze: a fix is a new commit, and the sequence starts again at step 1. Gates
    whose retries were spent without a verdict (three crashes) allow a new commit too, which
-   is disclosed as a deviation ("When the retries are spent", above).
+   the new freeze record discloses ("When the retries are spent", above).
 10. **Run.** `experiments/program/run_all.sh eval`, detached from the terminal for a run of
     hours (`setsid -f ... > run_all.log 2>&1`): the same freeze (another fingerprint is
     refused), the final gates record and the kept plan, then A, B, F, E, C and D in order,
@@ -1221,3 +1255,7 @@ failed or a gate blocks.
 14. **The report.** `py oal.program.report --runs ../runs/program --out
     ../runs/program/report.html` rebuilds the report with everything since step 10 (on the
     default path, with steps 12 and 13 skipped: the joint lock pending and nothing unsealed).
+    Before anything leaves the machine, `py oal.program.f_seal holdback --runs
+    ../runs/program` classifies every file as releasable or held back (exit 3 names a file the
+    list does not cover): only releasable files are published, each first scrubbed of this
+    machine's absolute paths (C's `manifest.json` can hold one).
