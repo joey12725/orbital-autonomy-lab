@@ -10120,7 +10120,7 @@ def changes_after_run() -> tuple[str, ...]:
         (
             "Provenance and release: the original report's hash, this report's hash before path "
             "removal and the published hash are told apart; development runs and rehearsals set "
-            "aside before the freeze are held back from release."
+            "aside before the freeze are held back from release, all but their freeze bindings."
         ),
     )
 
