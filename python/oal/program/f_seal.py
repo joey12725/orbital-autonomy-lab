@@ -34,7 +34,9 @@ files that hold this machine's paths and whatever of this machine would remain a
 `python -m oal.program.f_seal release --runs RUNS/program --out NEW_DIR` copies the releasable
 files, those paths replaced by fixed placeholders, with a record of each altered file's original
 and published hashes, and refuses when a held-back file would be copied or anything of this
-machine remains (`scrubbed_copy`).
+machine remains (`scrubbed_copy`): the host name as a whole word anywhere (reword a file that
+names it) and the login name as a path component (`remaining`). The login name as a word
+outside a path is only a warning of holdback (`login_words`).
 
 **Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock RUN
 CONTENDERS.json --c-run C_RUN`): before any sealed value is shown, every planned contender has
@@ -756,7 +758,13 @@ def remaining(data: bytes, rel: str, markers: Markers) -> list[str]:
     the login name as a path component, the host name, a ``<home>/`` remainder (a private
     path under the home directory no other marker covers), a path written from the home
     directory (``~/``, ``$HOME/``), also JSON-escaped, URL-quoted, HTML-escaped and inside
-    compressed files. Each item names the path or word found."""
+    compressed files. Each item names the path or word found.
+
+    The host name counts as a whole word anywhere, in any case (not only in a path): a file
+    that names it, in prose too, is refused, and the only remedy is to reword the file. The
+    login name counts only as a path component (after ``/`` or ``\\``, or as ``~login/``): a
+    login that is also an ordinary word would otherwise refuse ordinary text. Elsewhere it is
+    not refused; ``holdback`` warns of it (:func:`login_words`)."""
     found: list[str] = []
     rxs = []
     if markers.homes:
@@ -806,6 +814,36 @@ def remaining(data: bytes, rel: str, markers: Markers) -> list[str]:
     return found
 
 
+def login_words(data: bytes, rel: str, markers: Markers) -> list[str]:
+    """Where a releasable text file names the login name as a whole word outside a path (any
+    case; a word in a token holding ``/`` or ``\\``, or starting with ``~``, is part of a path).
+    Release does not refuse these (:func:`remaining` refuses the login only as a path
+    component): ``holdback`` prints them as a warning, so a releaser can reword the file.
+    Compressed and non-UTF-8 files are not read. Each item names the file and the token."""
+    logins = [n for n in markers.logins if len(n) > 1]
+    if not logins or _compressed(data):
+        return []
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    alt = b"|".join(re.escape(n.encode()) for n in logins)
+    rx = re.compile(rb"(?<![A-Za-z0-9_-])(?:" + alt + rb")(?![A-Za-z0-9_-])", re.IGNORECASE)
+    found: list[str] = []
+    for view in _views(data):
+        for m in rx.finditer(view):
+            end = m.end()
+            while end < len(view) and view[end] not in _TOKEN_END:
+                end += 1
+            tok = _token_before(view, m.start()) + view[m.start() : end]
+            if b"/" in tok or b"\\" in tok or tok.startswith(b"~"):
+                continue
+            item = f"{rel}: the login name as a word: {tok.decode('utf-8', 'replace')}"
+            if item not in found:
+                found.append(item)
+    return found
+
+
 def _releasable(runs: Path) -> list[str]:
     rows, _ = release_listing(runs)
     return [rel for rel, status, _why in rows if status == RELEASE]
@@ -820,6 +858,15 @@ def release_plan(runs: Path) -> tuple[list[tuple[str, str, bytes | None, list[st
     """Every releasable file under ``runs``: (path, SHA-256 of its original bytes, its scrubbed
     bytes when the scrub altered it, else None, placeholders used), and every occurrence of this
     machine that remains after the scrub (``remaining``), each prefixed with its file."""
+    plan, left, _warn = _release_plan(runs)
+    return plan, left
+
+
+def _release_plan(
+    runs: Path,
+) -> tuple[list[tuple[str, str, bytes | None, list[str]]], list[str], list[str]]:
+    """:func:`release_plan`, and the login name as a word outside a path in what would be
+    published (:func:`login_words`)."""
     runs = Path(runs)
     rels = _releasable(runs)
     markers = machine_markers(
@@ -830,15 +877,16 @@ def release_plan(runs: Path) -> tuple[list[tuple[str, str, bytes | None, list[st
             if (runs / rel).stat().st_size <= _RECORD_MAX_BYTES
         ),
     )
-    plan, left = [], []
+    plan, left, warn = [], [], []
     for rel in rels:
         orig = (runs / rel).read_bytes()
         data, used = scrub(orig, rel, markers)
         sha = hashlib.sha256(orig).hexdigest()
         plan.append((rel, sha, data if data != orig else None, used))
         left += remaining(data, rel, markers)
+        warn += login_words(data, rel, markers)
         del orig, data
-    return plan, left
+    return plan, left, warn
 
 
 def releasable_with_paths(runs: Path) -> list[tuple[str, list[str]]]:
@@ -1352,14 +1400,18 @@ def _holdback_main(runs: Path | None) -> int:
     for rel in unlisted:
         print(f"not listed\t{rel}")
     # Releasable files that hold this machine's paths: publish the scrubbed copy (release).
-    # What would remain after the scrub (the home directory, the login name, the host name, a
-    # <home>/ remainder, a ~/ or $HOME/ path) is listed: release refuses while any remains.
-    plan, left = release_plan(runs) if not unlisted else ([], [])
+    # What would remain after the scrub (the home directory, the login name as a path
+    # component, the host name as a whole word anywhere, a <home>/ remainder, a ~/ or $HOME/
+    # path) is listed: release refuses while any remains. The login name as a word outside a
+    # path is a warning only (login_words): release does not refuse it.
+    plan, left, warn = _release_plan(runs) if not unlisted else ([], [], [])
     paths = [(rel, used) for rel, _sha, data, used in plan if data is not None]
     for rel, hit in paths:
         print(f"releasable, holds a path\t{rel}\t{','.join(hit)}")
     for item in left:
         print(f"remains after the scrub\t{item}")
+    for item in warn:
+        print(f"warning, names the login\t{item}")
     held = sum(1 for r in rows if r[1] == HOLD)
     print(
         json.dumps(
@@ -1369,6 +1421,7 @@ def _holdback_main(runs: Path | None) -> int:
                 "not_listed": unlisted,
                 "releasable_with_paths": len(paths),
                 "remaining_after_scrub": len(left),
+                "login_name_warnings": len(warn),
             }
         ),
         file=sys.stderr,
@@ -1382,7 +1435,15 @@ def _holdback_main(runs: Path | None) -> int:
     if left:
         print(
             f"{len(left)} occurrences of this machine would remain after the scrub (listed as "
-            "'remains after the scrub'): release refuses until they are gone",
+            "'remains after the scrub'): release refuses until they are gone. A file that "
+            "names the host name, in prose too, is refused: reword it",
+            file=sys.stderr,
+        )
+    if warn:
+        print(
+            f"warning: {len(warn)} places in releasable text files name the login name as a "
+            "word outside a path (listed as 'warning, names the login'): release does not "
+            "refuse them; reword them if the name should not be published",
             file=sys.stderr,
         )
     return 3 if unlisted else 0

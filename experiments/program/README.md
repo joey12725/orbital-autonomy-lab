@@ -1457,4 +1457,10 @@ failed or a gate blocks.
     login name as a path component, the host name, a `<home>/` remainder or a path written
     from the home directory (`~/`, `$HOME/`), in any of those forms or inside a compressed
     file, naming each file and path (holdback lists them as `remains after the scrub`): an
-    attestation or record naming such a path is rewritten before release.
+    attestation or record naming such a path is rewritten before release. The host name is
+    matched as a whole word anywhere, in any case, not only in a path: a file that names it,
+    in prose too, is refused, and the remedy is to reword that file. The login name is
+    refused only as a path component (after `/` or `\`, or as `~login/`), since a login can
+    also be an ordinary word; holdback prints a warning, not a refusal, for each releasable
+    text file that holds it as a whole word outside a path (`warning, names the login`), so
+    the releaser can reword it if the name should not be published.
