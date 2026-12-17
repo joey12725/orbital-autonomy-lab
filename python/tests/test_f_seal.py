@@ -421,11 +421,14 @@ def test_releasable_files_with_this_machines_paths_are_listed_and_published_scru
     home = tmp_path / "home" / "someone"
     home.mkdir(parents=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(home / "oal" / "target"))
     runs = tmp_path / "srv" / "runs" / "program"
     files = {
         "freeze.json": json.dumps({"oal_bin": f"{home}/oal/target/release/oal"}),
         "steps.jsonl": json.dumps({"out": f"{runs}/a/eval"}) + "\n",
-        "a/eval/traces/failure/manifest.toml": f'scenario = "{home}/oal/x.toml"\n',
+        "a/eval/traces/failure/manifest.toml": (
+            f'scenario = "{home}/oal/scenarios/families/x.toml"\n'
+        ),
         "report.html": "<p>no path</p>",
         "f/eval/rows.jsonl": json.dumps({"p": str(home)}) + "\n",  # held back
     }
@@ -440,12 +443,13 @@ def test_releasable_files_with_this_machines_paths_are_listed_and_published_scru
     new = tmp_path / "publish"
     assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
     got = {p.relative_to(new).as_posix() for p in new.rglob("*") if p.is_file()}
-    assert got == set(files) - {"f/eval/rows.jsonl"}
+    assert got == set(files) - {"f/eval/rows.jsonl"} | {f_seal.SCRUB_RECORD}
     for rel in got:
         text = (new / rel).read_text()
         assert str(home) not in text and str(runs.parent) not in text, rel
-    assert json.loads((new / "freeze.json").read_text())["oal_bin"] == (
-        "<home>/oal/target/release/oal"
+    assert json.loads((new / "freeze.json").read_text())["oal_bin"] == "<target>/release/oal"
+    assert (new / "a/eval/traces/failure/manifest.toml").read_text() == (
+        'scenario = "<checkout>/scenarios/families/x.toml"\n'
     )
     assert json.loads((new / "steps.jsonl").read_text())["out"] == "<runs-root>/program/a/eval"
     assert (new / "report.html").read_text() == files["report.html"]
@@ -461,3 +465,218 @@ def test_releasable_files_with_this_machines_paths_are_listed_and_published_scru
     (runs / "f/eval/stray.txt").write_text("")
     assert f_seal.main(["release", "--runs", str(runs), "--out", str(again)]) == 2
     assert not again.exists()
+
+
+def _machine(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict[str, str]]:
+    """A home directory with a checkout, an interpreter's environment and a cargo target outside
+    the runs root, a run whose records name them, and this machine's host name."""
+    import socket
+
+    home = tmp_path / "home" / "someone"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    monkeypatch.setattr(socket, "gethostname", lambda: "box-seventeen")
+    p = {
+        "checkout": f"{home}/projects/lab",
+        "venv": f"{home}/projects/lab/python/.venv",
+        "target": f"{home}/build/target",
+    }
+    runs = tmp_path / "srv" / "runs" / "program"
+    native = f"{p['target']}/program-pyext/92bb/oal_engine/oal_engine.abi3.so"
+    files = {
+        # The run's records name the freeze it ran under, the interpreter and the native module.
+        "freeze.json": json.dumps(
+            {
+                "native_module": {"path": native},
+                "frozen_files": {"scenarios/families/prereg-c-judgment.toml": "ab"},
+            }
+        ),
+        "gates.json": json.dumps(
+            {
+                "freeze": f"{home}/elsewhere/runs/program/freeze.json",
+                "python": f"{p['venv']}/bin/python",
+                "native_module_path": native,
+                "gates": {"G1": {"command": f"{p['venv']}/bin/python -m pytest"}},
+            }
+        ),
+        # A manifest names a scenario in the checkout, JSON-escaped.
+        "c/eval/manifest.json": '{"family_path": "'
+        + f"{p['checkout']}/scenarios/families/prereg-c-judgment.toml".replace("/", "\\/")
+        + '", "fleet": "'
+        + f"{p['checkout']}/experiments/fleet"
+        + '"}',
+        # A figure links a trace by URL, inside HTML.
+        "b/eval/report/figure_b1.svg": f'<svg><a href="file://{runs}/b/eval/t%20a.json">'
+        f"{p['target']}/release/oal</a></svg>",
+        "a/eval/rows.jsonl.run.json": json.dumps(
+            {"oal_engine": f"{p['target']}/program-pyext/92bb/oal_engine"}
+        ),
+        # A record written before the run directory was moved names its files there.
+        "b/eval/report/summary.json": json.dumps(
+            {"figures": [f"{home}/moved/program/b/eval/report/figure_b1.svg"]}
+        ),
+        "report.html": "<p>no path</p>",
+    }
+    for rel, text in files.items():
+        (runs / rel).parent.mkdir(parents=True, exist_ok=True)
+        (runs / rel).write_text(text)
+    return home, runs, p
+
+
+def test_release_replaces_the_checkout_interpreter_and_target_the_records_name(
+    tmp_path, monkeypatch
+):
+    """R13C-2: the copy kept every path below the home directory outside the runs root
+    ('<home>/.../src/experiments/fleet', the interpreter's environment, the cargo target).
+    The markers now come from this process and from the run's records (another shell may
+    release later), most specific first, in each form a file may hold them; nothing of the
+    home directory, the login name or the host name is left."""
+    home, runs, _p = _machine(tmp_path, monkeypatch)
+    new = tmp_path / "publish"
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
+    gates = json.loads((new / "gates.json").read_text())
+    assert gates["python"] == "<python-env>/bin/python"
+    assert gates["freeze"] == "<runs-root>/program/freeze.json"
+    assert gates["native_module_path"] == (
+        "<target>/program-pyext/92bb/oal_engine/oal_engine.abi3.so"
+    )
+    man = json.loads((new / "c/eval/manifest.json").read_text())
+    assert man == {
+        "family_path": "<checkout>/scenarios/families/prereg-c-judgment.toml",
+        "fleet": "<checkout>/experiments/fleet",
+    }
+    assert json.loads((new / "b/eval/report/summary.json").read_text()) == {
+        "figures": ["<runs-root>/program/b/eval/report/figure_b1.svg"]
+    }
+    svg = (new / "b/eval/report/figure_b1.svg").read_text()
+    assert svg == (
+        '<svg><a href="file://&lt;runs-root&gt;/program/b/eval/t%20a.json">'
+        "&lt;target&gt;/release/oal</a></svg>"
+    )
+    for f in new.rglob("*"):
+        if f.is_file():
+            data = f.read_bytes()
+            for bad in (str(home), "someone", "box-seventeen", "<home>/", "&lt;home&gt;/"):
+                assert bad.encode() not in data, (f, bad)
+
+
+@pytest.mark.parametrize(
+    "rel, data, found",
+    [
+        # A private remainder no marker covers.
+        ("a/eval/x.json", '{"log": "HOME/notes/run.log"}', "<home>/notes/run.log"),
+        # URL-quoted with its separators.
+        ("a/eval/x.json", '{"u": "file:%2F%2FHOME%2Fnotes"}', "<home>/notes"),
+        # HTML-escaped in markdown (not scrubbed as markup).
+        ("c/eval/report.md", "see &lt;home&gt;/notes", "<home>/notes"),
+        # The login name as a path component of another directory.
+        ("a/eval/x.json", '{"p": "/srv/someone/data"}', "/srv/someone/data"),
+        # The host name, whatever its case.
+        ("c/eval/report.md", '"host": "Box-Seventeen"', "Box-Seventeen"),
+        # Inside a compressed file: a zip member and a gzip stream.
+        ("placement/t.npz", b"zip", "<home>/x"),
+        ("a/eval/traces/t.json.gz", b"gzip", "<home>/x"),
+    ],
+)
+def test_release_refuses_while_anything_of_this_machine_remains(
+    tmp_path, monkeypatch, capsys, rel, data, found
+):
+    """Whatever the scrub leaves of the home directory (a '<home>/' remainder), the login name
+    as a path component or the host name, in plain text, JSON, URL or HTML form or inside a
+    compressed file, is listed by holdback, and release refuses, writing nothing, naming the
+    file and the path."""
+    import gzip
+    import io
+    import zipfile
+
+    home, runs, _p = _machine(tmp_path, monkeypatch)
+    if data == b"zip":
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("meta.npy", f"{home}/x".encode())
+        blob = buf.getvalue()
+    elif data == b"gzip":
+        blob = gzip.compress(f"{home}/x".encode())
+    else:
+        blob = data.replace("HOME", str(home)).encode()
+    (runs / rel).parent.mkdir(parents=True, exist_ok=True)
+    (runs / rel).write_bytes(blob)
+    assert f_seal.main(["holdback", "--runs", str(runs)]) == 0
+    listed = [x for x in capsys.readouterr().out.splitlines() if x.startswith("remains")]
+    assert listed and all(x.split("\t")[1].startswith(rel) for x in listed), listed
+    assert any(found in x or found.replace("<home>", str(home)) in x for x in listed), listed
+    new = tmp_path / "publish"
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 2
+    err = capsys.readouterr().err
+    assert "remain after the scrub" in err and rel in err, err
+    assert not new.exists()
+    (runs / rel).unlink()
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
+
+
+def test_release_records_each_altered_file_with_its_original_and_published_hash(
+    tmp_path, monkeypatch
+):
+    """R13C-3: the scrub changes hashed records (freeze, gates, F's record, C's manifest), so the
+    hashes the report states no longer match the published bytes. The copy carries
+    RELEASE_SCRUB.json: each altered file with the SHA-256 of its original bytes (what the
+    report and the records state) and of its published bytes, and the placeholders used."""
+    import hashlib
+
+    _home, runs, _p = _machine(tmp_path, monkeypatch)
+    new = tmp_path / "publish"
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
+    rec = json.loads((new / f_seal.SCRUB_RECORD).read_text())
+    assert rec["schema"] == f_seal.SCRUB_SCHEMA
+    by = {f["path"]: f for f in rec["files"]}
+    assert "report.html" not in by  # unchanged files are not listed
+    assert set(by) == {
+        "freeze.json",
+        "gates.json",
+        "c/eval/manifest.json",
+        "b/eval/report/figure_b1.svg",
+        "b/eval/report/summary.json",
+        "a/eval/rows.jsonl.run.json",
+    }
+    for rel, f in by.items():
+        assert f["original_sha256"] == hashlib.sha256((runs / rel).read_bytes()).hexdigest()
+        assert f["published_sha256"] == hashlib.sha256((new / rel).read_bytes()).hexdigest()
+        assert f["original_sha256"] != f["published_sha256"]
+    assert set(by["gates.json"]["placeholders"]) == {"<runs-root>", "<python-env>", "<target>"}
+    assert set(rec["placeholders"]) == {
+        "<runs-root>",
+        "<checkout>",
+        "<python-env>",
+        "<target>",
+    }
+    # A run directory holding a file of that name is refused: the copy writes its own.
+    (runs / f_seal.SCRUB_RECORD).write_text("{}")
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(tmp_path / "p2")]) == 2
+
+
+def test_no_writer_records_the_host_or_the_login_name():
+    """R13C-5: a writer recorded platform.node() in C's released report. No module under
+    python/oal and no program script asks for the host name or the login name; a record that
+    needs the machine keeps the CPU model and the thread count. Only the release scrub
+    (f_seal) reads them, to refuse a copy that still holds them."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    asks = re.compile(
+        r"platform\.node\(|platform\.uname\(|os\.uname\(|gethostname|getfqdn|getpass|getlogin"
+        r"|getpwuid|\$\{?(USER|LOGNAME|HOSTNAME)\b|\$\(hostname|`hostname`|\bwhoami\b"
+        r"|environ(\.get\(|\[)\s*[\"'](USER|LOGNAME|HOSTNAME)[\"']"
+    )
+    files = [
+        *(root / "python" / "oal").rglob("*.py"),
+        *(root / "experiments" / "program").rglob("*"),
+    ]
+    found = [
+        f"{f.relative_to(root)}:{n}"
+        for f in files
+        if f.is_file() and f.suffix in (".py", ".sh", "") and f.name != "f_seal.py"
+        for n, line in enumerate(f.read_text(errors="replace").splitlines(), 1)
+        if asks.search(line)
+    ]
+    assert found == []

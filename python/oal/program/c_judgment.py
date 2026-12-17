@@ -95,7 +95,6 @@ import argparse
 import hashlib
 import json
 import os
-import platform
 import re
 import secrets
 import subprocess
@@ -2462,7 +2461,8 @@ def render(a: Mapping) -> str:
         "## Measured cost",
         "",
         "```",
-        json.dumps(a["timings_measured"], indent=1),
+        # An analysis written before the host name was dropped still holds it: never rendered.
+        json.dumps({k: v for k, v in a["timings_measured"].items() if k != "host"}, indent=1),
         "```",
         "",
     ]
@@ -2597,10 +2597,11 @@ def run(args) -> dict:
     # Every measured stage records the invocation that measured it; a stage reused on resume
     # keeps its own (project_cost projects from one invocation's stages only).
     invocation = new_invocation()
+    # The machine as the CPU model and the thread count only: no host name (C's report is
+    # released).
     timings: dict[str, Any] = {
         "threads": threads,
-        "host": platform.node(),
-        "cpu": platform.processor() or platform.machine(),
+        "cpu_model": programfreeze.machine().get("cpu_model"),
         "invocation": invocation,
     }
     binary = Path(args.bin)
