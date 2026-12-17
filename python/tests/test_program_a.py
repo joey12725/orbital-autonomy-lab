@@ -276,6 +276,25 @@ def test_tuning_refuses_an_incomplete_matrix():
         a_rules.tune(rows, POLICIES, DEV)
 
 
+def test_tuning_one_parent_is_refused_because_sizing_needs_two(tmp_path, capsys):
+    """run_a.sh dev --parents 1 crashed in the sizing step (the standard deviation of one
+    parent's difference is NaN). The tune command now refuses plainly, exit 2."""
+    grid = a_rules.grid_specs(POLICIES)
+    effects = {p: 0.1 for p in a_rules.fixed_specs(POLICIES)}
+    effects.update({spec: 0.1 for _, _, spec in grid})
+    rows = synthetic_rows(DEV[:1], effects)
+    with pytest.raises(ValueError, match="needs at least two parents; this run has 1"):
+        a_rules.tune(rows, POLICIES, DEV[:1])
+    path = tmp_path / "rows.jsonl"
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    out = tmp_path / "rstar.json"
+    assert a_rules.main(["tune", "--rows", str(path), "--out", str(out)]) == 2
+    assert "a_rules tune: the development sizing needs at least two parents" in (
+        capsys.readouterr().err
+    )
+    assert not out.exists()
+
+
 def _diff(a, b, est, lo, hi):
     return a_rules.Diff(a, b, est, lo, hi, 0.99, 100, 1.0)
 

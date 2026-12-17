@@ -357,6 +357,10 @@
         "holdout"
       ]
     },
+    "index_start": {
+      "type": "integer",
+      "description": "The profile's first eligible index (production: 4096, entry 185). Optional: records written before it was recorded lack it."
+    },
     "index_cap": {
       "type": "integer"
     },

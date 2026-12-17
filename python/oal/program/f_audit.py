@@ -2281,6 +2281,8 @@ def finalize(
         "profile": info["profile"],
         "tier": info["tier"],
         "tier_quotas": info["tier_quotas"],
+        # Absent from a run.json written before it was recorded: the record then lacks it too.
+        **({"index_start": info["index_start"]} if "index_start" in info else {}),
         "index_cap": info["index_cap"],
         "status": status,
         "reasons": reasons,

@@ -98,7 +98,8 @@ Environment variables, the same for every runner:
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
 seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
 (print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
-`--parents` run of A never freezes.
+`--parents` run of A never freezes, and needs at least two parents: with one, its tuning
+refuses after the sweep (exit 2), since the development sizing needs the spread of two.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
@@ -498,7 +499,9 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   in the eligible source, joined by parent seed. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
-  `run.json` and `freeze.json`. Only `full` can pass the rental gates.
+  `run.json` and `freeze.json`, with the profile's first eligible index (`index_start`, 4,096
+  in production; absent from records written before it was added) and its index cap
+  (`index_cap`). Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
 - **The exact-resume dry run** (`oal.qwen.dryrun` on `RUN/exports/qwen`) runs after the freeze.
@@ -1075,7 +1078,9 @@ freeze refuses another fingerprint while a held-out directory is bound to it, an
 evaluation freeze is refused (exit 2) whenever the runs directory records a held-out study
 started, or a decision of F, under an earlier evaluation freeze (every `steps.jsonl` and
 `f-decisions.jsonl` anywhere under `runs/program`, `attic/` or any other place it was moved
-to included). A launch that ran no command (stopped before its first attempt, or `not run`)
+to included, also under another name that starts with `steps` and holds `.jsonl`, or starts
+with `f-decisions.jsonl`; development steps files, `steps-dev*`, and `.torn` side records are
+not read). A launch that ran no command (stopped before its first attempt, or `not run`)
 starts nothing, and neither does a launch whose attempts all ended refused (exit 2) while no
 freeze binding, row or decision of F for that study exists anywhere under `runs/program`,
 `attic/` included; every other launch makes its freeze final. The entry
@@ -1170,8 +1175,10 @@ drawn with a plain note under it and a line on stderr, and a table, figure, note
 section that cannot be drawn (an unexpected record, an empty or void cell, a missing
 interval) says in its place that it could not be drawn and which error was raised (the
 message itself goes to stderr only), while every other section is drawn; a section whose
-result could not be drawn shows no verdict. `--strict` (or `OAL_REPORT_STRICT=1`, as the test
-suite and `check.sh` build it) fails on all of these instead.
+result could not be drawn shows no verdict, and its state reads **not drawn** in its status
+line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict` (or
+`OAL_REPORT_STRICT=1`, as the test suite and `check.sh` build it) fails on all of these
+instead.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
@@ -1456,4 +1463,10 @@ failed or a gate blocks.
     login name as a path component, the host name, a `<home>/` remainder or a path written
     from the home directory (`~/`, `$HOME/`), in any of those forms or inside a compressed
     file, naming each file and path (holdback lists them as `remains after the scrub`): an
-    attestation or record naming such a path is rewritten before release.
+    attestation or record naming such a path is rewritten before release. The host name is
+    matched as a whole word anywhere, in any case, not only in a path: a file that names it,
+    in prose too, is refused, and the remedy is to reword that file. The login name is
+    refused only as a path component (after `/` or `\`, or as `~login/`), since a login can
+    also be an ordinary word; holdback prints a warning, not a refusal, for each releasable
+    text file that holds it as a whole word outside a path (`warning, names the login`), so
+    the releaser can reword it if the name should not be published.
