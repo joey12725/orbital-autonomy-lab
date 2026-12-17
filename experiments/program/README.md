@@ -1286,7 +1286,8 @@ failed or a gate blocks.
      disjointness and documented prior usage kept apart from any unverifiable claim about every
      possible past execution, and the archived mappings, scenarios, hardware, schemas,
      policies, capture, analysis and generation rules.
-   The same standard applies later to `after-ab`, `after-f` and `after-c`. Gaps outside the
+   The same standard applies later to `after-ab`, `after-f` and `after-c` (written after step
+   11: "The after-freeze checklist items"). Gaps outside the
    operator's own evidence need the responsible custodian's record; an unsupported slot stays
    missing. No rehearsal stand-ins, inherited passes, attestations over failed machine checks
    or blanket "all clear". The E mask, the freeze, the gates and the plan have direct checks
@@ -1333,6 +1334,31 @@ failed or a gate blocks.
     checkpoint, no answers file, no unsealing, no baseline display and no offline scoring. C's
     learner lock and checkpoints are kept, and C's own verdict is released from its own
     evaluation. A withdrawal is never made to complete this sequence.
+
+    **The after-freeze checklist items (after step 11, before step 14).** The checklist
+    checks directly what the run directory shows: A at 1,024 x 216 and B at 640 x 192, each
+    complete with its analysis as the report reads it; F's production record (full tier, the
+    quotas 3,584/768/768/512 met, bound to its sealed commitment); C's learner lock (intact,
+    every model with its hash, fitted on that F corpus). The rest is attested to step 7's
+    standard, in `runs/program/checklist/after-ab.json`, `after-f.json` and `after-c.json`,
+    of the frozen commit: `after-ab`, A's 15 adjusted comparisons, B's two-sided exact bands,
+    the 627/640 minimum and contiguous prefixes, the 50,000 whole-parent bootstrap draws,
+    adverse outcomes, missingness, traces, worker counts and timings (from
+    `a/eval/analysis/` and `b/eval/report/`); `after-f`, F's keyed mixtures, salts and
+    salt-zero identity, stochastic and applied-action evidence, labels, the 3,008-byte
+    screen and the loss limits, as F's released record states them (pass or fail only,
+    never a sealed value); `after-c`, the ten leakage passes, the 1% regeneration, the
+    double assembly, the split and companion hashes and intact seals (`py oal.program.f_seal
+    verify ../runs/program/f/eval`). Name as artifacts files that the run no longer changes
+    (the analyses, F's `freeze.json`, C's `learner_lock.json`), never `runs/program/freeze.json`,
+    which every runner's re-check rewrites (a `build` attestation that named it fails after
+    the run). Then `py oal.program.checklist --runs ../runs/program` prints, in the default
+    state (F's joint lock pending), every item before the freeze `[PASS   ]`, `after-ab`,
+    `after-f` and `after-c` `[PASS   ]` (each `[MISSING]` until its attestation is written,
+    with the direct checks passing), `after-g6` as `gates.json` records G6, and "freeze
+    checklist: all items before the freeze pass", exit 0: the items after the freeze are
+    reported and never decide the exit status. The model lock is not checked here; it waits
+    for steps 12 and 13.
 12. **Model lock (only when every planned contender is trained or irrevocably withdrawn;
     skipped otherwise).** After C's evaluation, write every contender planned in F's freeze record
     (`runs/program/f/eval/freeze.json` `model_lock.planned_contenders`, not the program's

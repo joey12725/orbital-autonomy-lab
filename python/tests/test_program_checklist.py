@@ -523,3 +523,97 @@ def test_the_attestation_template_names_every_slot(tmp_path, capsys):
     assert set(cl.ATTESTATION_FIELDS) | {"status", cl.AGENT_FIELD, *cl.OPTIONAL_FIELDS} == set(
         template
     )
+
+
+def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monkeypatch):
+    """A rehearsal found after-ab, after-f and after-c missing with "no check observes this"
+    although the run directory holds A's and B's rows, F's production record and C's lock.
+    Each is now checked directly; only the rest is attested."""
+    from oal.program import c_corpus, c_lock, f_seal, report
+
+    ctx = _ctx(tmp_path)
+    for i in ("after-ab", "after-f", "after-c"):
+        (item,) = cl.evaluate(ctx, [i])
+        assert item.status == cl.MISSING
+        assert item.checks[0].status == cl.MISSING and "no check observes" not in (
+            item.checks[0].detail
+        )
+    # A and B: the report's reading of the held-out run, at full size.
+    states = {}
+
+    class Study:
+        def __init__(self, letter):
+            self.letter = letter
+
+        def status(self, run_dir):
+            return states[self.letter]
+
+    monkeypatch.setattr(report, "study_for", lambda letter: Study(letter))
+    states["a"] = report.Status("complete", {"rows": 1_024 * 216}, "complete held-out matrix")
+    states["b"] = report.Status("incomplete", {"rows": 640 * 191}, "its retries are spent")
+    assert cl.held_out_complete(ctx, "a").status == cl.PASS
+    assert cl.held_out_complete(ctx, "b").status == cl.FAIL
+    states["b"] = report.Status("complete", {"rows": 640 * 191}, "complete")
+    assert cl.held_out_complete(ctx, "b").status == cl.FAIL  # not the full matrix
+    states["b"] = report.Status("not_run", {}, "no rows")
+    assert cl.held_out_complete(ctx, "b").status == cl.MISSING
+    # F: the released production record at full quotas, bound to its sealed commitment.
+    f = ctx.runs / "f" / "eval"
+    f.mkdir(parents=True)
+    quotas = {"train/A1": 3_584, "dev/A1": 768, "test/A1": 768, "holdout-hardware/hw": 512}
+    doc = {
+        "schema": "oal.f.freeze/3",
+        "profile": "production",
+        "tier": "full",
+        "quotas": quotas,
+        "quotas_met": {"all": True},
+    }
+    doc["sealed"] = f_seal.write_sealed(f, {f_seal.RELEASED_KEY: f_seal.released_view(doc)})
+    (f / "freeze.json").write_text(json.dumps(doc))
+    assert cl.f_production(ctx).status == cl.PASS
+    (f / "freeze.json").write_text(json.dumps(doc | {"quotas_met": {"all": False}}))
+    bad = cl.f_production(ctx)
+    assert bad.status == cl.FAIL and "quotas are not all met" in bad.detail
+    assert "differs from the decision sealed" in bad.detail  # an edited record is refused
+    (f / "freeze.json").write_text(json.dumps(doc))
+    # C: an intact learner lock, its models with their hashes, fitted on this F corpus.
+    c = ctx.runs / "c" / "eval"
+    (c / "models").mkdir(parents=True)
+    (c / "models" / "r.pt").write_bytes(b"w")
+    body = {
+        "schema": c_lock.LOCK_SCHEMA,
+        "preprocessing": {},
+        "thresholds": {},
+        "selection_tables": {},
+        "check8_learner": {"status": "pass"},
+        "models": {"r": {"path": "models/r.pt", "sha256": hashlib.sha256(b"w").hexdigest()}},
+        "source": {
+            "source": c_corpus.F_CORPUS_SOURCE,
+            "profile": "production",
+            "sealed_commitment": doc["sealed"]["commitment"],
+        },
+    }
+    for key, fld in (
+        ("preprocessing_sha256", "preprocessing"),
+        ("thresholds_sha256", "thresholds"),
+        ("selection_tables_sha256", "selection_tables"),
+    ):
+        body[key] = c_lock.sha(body[fld])
+    lock = body | {"lock_sha256": c_lock.sha(body)}
+    (c / c_lock.LOCK_FILE).write_text(json.dumps(lock))
+    assert cl.c_learner_lock(ctx).status == cl.PASS
+    (c / "models" / "r.pt").write_bytes(b"x")
+    assert "model r is missing or differs" in cl.c_learner_lock(ctx).detail
+    (c / "models" / "r.pt").write_bytes(b"w")
+    other = json.loads(json.dumps(body))
+    other["source"]["sealed_commitment"] = "0" * 64
+    (c / c_lock.LOCK_FILE).write_text(json.dumps(other | {"lock_sha256": c_lock.sha(other)}))
+    assert "another F corpus" in cl.c_learner_lock(ctx).detail
+    # The items: the direct checks pass, the rest stays attested (missing until written).
+    (c / c_lock.LOCK_FILE).write_text(json.dumps(lock))
+    states["b"] = report.Status("complete", {"rows": 640 * 192}, "complete")
+    for i in ("after-ab", "after-f", "after-c"):
+        (item,) = cl.evaluate(ctx, [i])
+        direct = [x for x in item.checks if x.source != "none" and "mask" not in x.what]
+        assert direct and all(x.status == cl.PASS for x in direct), (i, item.checks)
+        assert any(x.what.startswith("the rest:") for x in item.checks), i

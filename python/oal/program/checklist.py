@@ -441,6 +441,108 @@ def tests(ctx: Context, what: str, *nodes: str) -> Check:
     return Check(what, FAIL, tail, "observed")
 
 
+# ----- after the program: what the run directory shows -------------------------------------
+
+# The held-out matrices at full size (rows: parents x cells).
+HELD_OUT_ROWS = {"a": ("A 1,024 x 216", 1_024 * 216), "b": ("B 640 x 192", 640 * 192)}
+# F's registered production quotas by split (sections 4 and 7).
+F_SPLIT_QUOTAS = {"train": 3_584, "dev": 768, "test": 768, "holdout-hardware": 512}
+
+
+def held_out_complete(ctx: Context, letter: str) -> Check:
+    """A's or B's held-out run complete at full size with its analysis, as the report reads it
+    (``report.study_for(letter).status``: the confirmatory analysis of every row)."""
+    from oal.program import report
+
+    label, want = HELD_OUT_ROWS[letter]
+    run_dir = ctx.runs / letter / "eval"
+    what = f"{label} held-out rows complete with their analysis"
+    st = report.study_for(letter).status(run_dir)
+    rows = st.counts.get("rows")
+    got = f"{rows:,}" if isinstance(rows, int) else "no"
+    detail = f"{st.state}: {st.reason}; {got} rows of {want:,}"
+    if st.state == "not_run":
+        return Check(what, MISSING, detail, f"recorded: {run_dir}")
+    ok = st.state == "complete" and rows == want
+    return Check(what, PASS if ok else FAIL, detail, f"recorded: {run_dir}")
+
+
+def f_production(ctx: Context) -> Check:
+    """F's production corpus under the evaluation freeze: the released record of the full tier
+    with the registered quotas met (3,584/768/768/512), bound to its sealed commitment
+    (``f_seal.read_sealed``, which also compares every released field with the sealed copy)."""
+    from oal.program import f_seal
+
+    run_dir = ctx.runs / "f" / "eval"
+    what = "F's production counts under the evaluation freeze (3,584/768/768/512)"
+    doc = _json(run_dir / "freeze.json")
+    if doc is None:
+        return Check(what, MISSING, "no production corpus record", f"recorded: {run_dir}")
+    bad = []
+    for key, want in (("schema", "oal.f.freeze/3"), ("profile", "production"), ("tier", "full")):
+        if doc.get(key) != want:
+            bad.append(f"{key} {doc.get(key)!r}, not {want!r}")
+    sums: dict[str, int] = {}
+    for cell, n in (doc.get("quotas") or {}).items():
+        split = str(cell).split("/")[0]
+        sums[split] = sums.get(split, 0) + int(n)
+    if sums != F_SPLIT_QUOTAS:
+        bad.append(f"quotas {sums}, not {F_SPLIT_QUOTAS}")
+    if (doc.get("quotas_met") or {}).get("all") is not True:
+        bad.append("the quotas are not all met")
+    try:
+        f_seal.read_sealed(run_dir, doc)
+    except (f_seal.SealError, OSError) as e:
+        bad.append(f"the record does not verify against its commitment: {e}")
+    if bad:
+        return Check(what, FAIL, "; ".join(bad), f"recorded: {run_dir}/freeze.json")
+    return Check(
+        what,
+        PASS,
+        "production, tier full, quotas met, released record bound to its sealed commitment",
+        f"recorded: {run_dir}/freeze.json",
+    )
+
+
+def c_learner_lock(ctx: Context) -> Check:
+    """C's learner lock of the held-out run: intact (``c_lock.problems``), every locked model
+    file with its hash, fitted on F's production corpus of this run (the same sealed
+    commitment)."""
+    import hashlib
+
+    from oal.program import c_corpus, c_lock
+
+    run_dir = ctx.runs / "c" / "eval"
+    what = "C's learner lock, intact and fitted on F's production corpus"
+    path = run_dir / c_lock.LOCK_FILE
+    doc = _json(path)
+    if doc is None:
+        return Check(what, MISSING, "no learner lock", f"recorded: {path}")
+    bad = c_lock.problems(doc)
+    for name, m in (doc.get("models") or {}).items():
+        f = run_dir / str((m or {}).get("path"))
+        try:
+            ok = hashlib.sha256(f.read_bytes()).hexdigest() == (m or {}).get("sha256")
+        except OSError:
+            ok = False
+        if not ok:
+            bad.append(f"model {name} is missing or differs from the lock")
+    src = doc.get("source") or {}
+    fdoc = _json(ctx.runs / "f" / "eval" / "freeze.json") or {}
+    if src.get("source") != c_corpus.F_CORPUS_SOURCE or src.get("profile") != "production":
+        bad.append("not fitted on F's production corpus")
+    elif src.get("sealed_commitment") != (fdoc.get("sealed") or {}).get("commitment"):
+        bad.append("fitted on another F corpus than runs/program/f/eval")
+    if bad:
+        return Check(what, FAIL, "; ".join(bad), f"recorded: {path}")
+    return Check(
+        what,
+        PASS,
+        f"lock {str(doc.get('lock_sha256'))[:16]}, {len(doc.get('models') or {})} models",
+        f"recorded: {path}",
+    )
+
+
 # What an attestation must record (the provenance a checklist slot needs, whoever did the
 # work): field -> what it holds.
 ATTESTATION_FIELDS = {
@@ -832,19 +934,36 @@ ITEMS: tuple[Spec, ...] = (
         "after-ab",
         "after freeze",
         "A and B at full size with their analyses",
-        lambda c: [attested(c, "after-ab", "A 1,024 x 216 and B 640 x 192 complete")],
+        lambda c: [
+            held_out_complete(c, "a"),
+            held_out_complete(c, "b"),
+            attested(
+                c,
+                "after-ab",
+                "the rest: A's 15 adjusted comparisons, B's exact bands, 627/640 and contiguous "
+                "prefixes, bootstrap draws, adverse outcomes, missingness, traces, worker counts "
+                "and timings",
+            ),
+        ],
     ),
     (
         "after-f",
         "after freeze",
         "F generated under the evaluation freeze",
-        lambda c: [attested(c, "after-f", "F production counts, salts and screens")],
+        lambda c: [
+            f_production(c),
+            attested(c, "after-f", "the rest: F's salts, screens, mixtures and labels"),
+        ],
     ),
     (
         "after-c",
         "after freeze",
         "Leakage passes, F production, C lock, E and D evidence",
-        lambda c: [attested(c, "after-c", "ten leakage passes, seals, C lock"), mask(c)],
+        lambda c: [
+            c_learner_lock(c),
+            attested(c, "after-c", "the rest: ten leakage passes, regeneration, seals"),
+            mask(c),
+        ],
     ),
     (
         "after-g6",
