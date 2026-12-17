@@ -2188,3 +2188,110 @@ def test_run_c_refusing_a_lock_leaves_the_run_directory_as_it_was(tmp_path):
     assert "nothing in it was changed" in r.stderr
     assert sorted(p.name for p in out.iterdir()) == ["freeze-binding.json", "learner_lock.json"]
     assert (out / "freeze-binding.json").read_text() == old
+
+
+# The table of states: what one study's launch records for each attempt outcome and kill
+# point, and what the next run_all does with it. Driven through the real run_all.sh and
+# launcher, with A a stand-in whose n-th call behaves as the n-th character of its sequence:
+# 0 done, 3 blocked, 2 refused, 1 an infrastructure failure, h runs until it is stopped.
+# Columns: A's sequence, the kill point (None: the run ends by itself; "kill": the whole run
+# killed, as a power loss or an out-of-memory kill of its cgroup does; "int": the operator's
+# Ctrl-C), A's lines after the first run_all and after the next, each (status,
+# classification, retries spent), and A's calls in all.
+_DONE = ("done", "done")
+STATE_TABLE = {
+    "done": ("0", None, [_DONE + (0,)], [], 1),
+    "blocked": ("3", None, [("failed", "blocked", 0)], [], 1),
+    "refused-then-done": ("20", None, [("failed", "refused", 0)], [_DONE + (0,)], 2),
+    "failed-then-done": ("10", None, [_DONE + (1,)], [], 2),
+    "failed-three-times": (
+        "111",
+        None,
+        [("failed", "infrastructure failure", 3)],
+        [("not run", "refused", 3)],
+        3,
+    ),
+    "killed-in-first": ("h0", "kill", [], [("crashed", None, None), _DONE + (1,)], 2),
+    "killed-in-third": (
+        "11h",
+        "kill",
+        [],
+        [("crashed", None, None), ("not run", "refused", 3)],
+        3,
+    ),
+    "stopped-in-first": ("h0", "int", [("interrupted", "interrupted", 0)], [_DONE + (0,)], 2),
+    "stopped-in-second": ("1h0", "int", [("interrupted", "interrupted", 1)], [_DONE + (1,)], 3),
+}
+
+
+@pytest.mark.parametrize("case", list(STATE_TABLE))
+def test_the_table_of_states_of_a_launch_and_its_relaunch(tmp_path, case):
+    """Each row of the table above. Only done and blocked are final: a refused, interrupted
+    or crashed launch is launched again by the next run_all, and a launch whose three
+    attempts are spent is not, leaving a not-run line. A kill or a stop starts nothing else;
+    a launch that ended by itself goes on to B, F, E, C and D. Every other study runs once."""
+    seq, kill, first, then, calls = STATE_TABLE[case]
+    count, pidf, marker = tmp_path / "a-count", tmp_path / "a-pid", tmp_path / "a-running"
+    tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+    arms = "".join(
+        f"{i}) {f'touch {marker}; echo $$ > {pidf}; exec sleep {tag}' if c == 'h' else f'exit {c}'} ;;\n"
+        for i, c in enumerate(seq, 1)
+    )
+    body = {"a": f'echo x >> "{count}"; n=$(wc -l < "{count}")\ncase $n in\n{arms}esac\nexit 9'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates)
+    steps = prog / "steps.jsonl"
+
+    def a_lines() -> list[tuple]:
+        return [
+            (r["status"], r.get("classification"), r.get("retries_spent"))
+            for r in _all_rows(steps)
+            if r["name"] == "a" and r["status"] != "started"
+        ]
+
+    others = [f"run_{x}.sh" for x in "bfecd"]
+    if kill is None:
+        r = _run_all(root, runs, "eval")
+        assert r.returncode == 0, r.stderr[-3000:]
+    else:
+        p = _run_all_bg(root, runs, "eval")
+        try:
+            _wait_for(marker, p)
+            if kill == "kill":
+                os.killpg(p.pid, signal.SIGKILL)  # run_all and its launcher, at once
+                p.wait(timeout=60)
+                os.kill(int(pidf.read_text()), signal.SIGKILL)  # the study, in its own session
+            else:
+                os.killpg(p.pid, signal.SIGINT)
+                p.wait(timeout=120)
+        finally:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.wait()
+        t0 = time.time()
+        while _live_sleeps(tag) and time.time() - t0 < 30:
+            time.sleep(0.05)
+        assert _live_sleeps(tag) == []
+        assert p.returncode == (-signal.SIGKILL if kill == "kill" else 130)
+    assert a_lines() == first
+    assert [c for c in _calls_of(tmp_path) if c != "run_a.sh"] == ([] if kill else others)
+    r = _run_all(root, runs, "eval")
+    assert r.returncode == 0, r.stderr[-3000:]
+    lines = a_lines()
+    if kill == "kill":
+        # The crash's attempts: those its heartbeat recorded, then the one it killed.
+        crash = next(x for x in _all_rows(steps) if x["status"] == "crashed")
+        assert [a["classification"] for a in crash["attempts"]][-1] == "crashed"
+        assert len(crash["attempts"]) == seq.index("h") + 1
+        lines = [(s, None, None) if s == "crashed" else (s, c, n) for s, c, n in lines]
+    assert lines == first + then
+    assert _calls(count) == calls
+    assert sorted(c for c in _calls_of(tmp_path) if c != "run_a.sh") == sorted(others)
+    # A third run_all calls A no more: its last line is final or its attempts are spent.
+    r = _run_all(root, runs, "eval")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert _calls(count) == calls

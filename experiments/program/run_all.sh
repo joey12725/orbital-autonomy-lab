@@ -181,7 +181,8 @@ run_launcher() {
     # The end line of this launch among the lines it appended: its status (crashed when there is
     # none: the launcher was killed before or while writing it, and the next run_all records the
     # crash) and whether the operator stopped it. A line cut short is never read as a status.
-    read -r LAUNCH_STATUS stop_by < <(tail -n +"$((${before:-0} + 1))" "$STEPS" 2>/dev/null |
+    # Tab-separated: a status may hold a space ("not run").
+    IFS=$'\t' read -r LAUNCH_STATUS stop_by < <(tail -n +"$((${before:-0} + 1))" "$STEPS" 2>/dev/null |
         "$PROGRAM_PY" -c 'import json, sys
 name, code = sys.argv[1], int(sys.argv[2])
 end = {}
@@ -197,7 +198,7 @@ own = e if isinstance(e, int) and 0 <= e < 256 else 128 + abs(e) if isinstance(e
 sig = end.get("operator_signal")
 if not sig and code in (129, 130, 143) and code != own:
     sig = {129: "HUP", 130: "INT", 143: "TERM"}[code]
-print(end.get("status") or "crashed", str(sig or "-").removeprefix("SIG"))' "$name" "$LAUNCH_CODE")
+print(end.get("status") or "crashed", str(sig or "-").removeprefix("SIG"), sep="\t")' "$name" "$LAUNCH_CODE")
     if [[ $stop_by != - ]]; then
         STOP=$stop_by
         stopped
