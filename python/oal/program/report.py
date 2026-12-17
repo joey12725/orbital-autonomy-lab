@@ -6783,7 +6783,8 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
     parts.append(
         "<h3>Registration, decision records and the freeze</h3><div class=table-wrap>"
         + _table(("decision record", "SHA-256 in the freeze", "state"), rows)
-        + f"</div><p>{escape(decision_record_binding(freeze))}</p>"
+        + "</div>"
+        + f"<p>{escape(decision_record_binding(freeze))}</p>"
     )
     entries = deviation_entries()
     if entries:
