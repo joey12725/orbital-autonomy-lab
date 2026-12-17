@@ -984,7 +984,7 @@ def figure_a2(
         )
     return chart.render(
         f"Figure A2: {title[metric]} share by return regime ({mode}, simulated)",
-        f"{len(seeds)} parents; pooled by job value over the nine family-cut conditions of "
+        f"{len(seeds):,} parents; pooled by job value over the nine family-cut conditions of "
         "each return regime, so long cuts count more: not comparable with the equal-weight "
         "shares of Table A1. " + note,
     )
@@ -1035,7 +1035,7 @@ def figure_a3(
         )
     return chart.render(
         f"Figure A3: distribution of paired outcomes vs {short_name(baseline)} ({mode}, simulated)",
-        f"{len(next(iter(scores.values())))} parents. Quantiles of the per-parent paired "
+        f"{len(next(iter(scores.values()))):,} parents. Quantiles of the per-parent paired "
         "difference on the primary aggregate, one line per policy; the shaded band is the "
         "bottom 5% of parents.",
     )

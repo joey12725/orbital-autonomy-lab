@@ -1374,7 +1374,7 @@ def contrast_void(
             )
         n = len(parents_by_contrast.get(k) or [])
         if n != registered:
-            why.append(f"computed on {n} of {registered} registered parents")
+            why.append(f"computed on {n:,} of {registered:,} registered parents")
         out[k] = why
     return out
 
@@ -1883,7 +1883,9 @@ def decomposition_text(d: Mapping | None, unavailable: Sequence[str] = ()) -> st
         "locked training seeds; H = 100 (M − R) and U = 100 (M − L), cells weighted .225 "
         "(fresh accurate), .025 (fresh inaccurate) and .125 (stale), averaged over whole parents. "
     )
-    cov = f"{d.get('covered_parents', 0)} of {d.get('registered_parents', 0)} registered parents"
+    cov = (
+        f"{d.get('covered_parents', 0):,} of {d.get('registered_parents', 0):,} registered parents"
+    )
     st = d.get("study_status")
     tag = f" Every value here is {st}." if st and st != "scored" else ""
     reasons = list(d.get("reasons") or [])
@@ -1902,7 +1904,7 @@ def decomposition_text(d: Mapping | None, unavailable: Sequence[str] = ()) -> st
         head + f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points over {cov}; "
         f"H − U = {d['h_minus_u_points']:+.2f} reproduces the unrounded contrast 1 (absolute "
         f"difference {d['identity_abs_error']:.1e} points). Parent-level H reaches five points "
-        f"on {d['h_at_least_five_parents']} of {d['covered_parents']} parents "
+        f"on {d['h_at_least_five_parents']:,} of {d['covered_parents']:,} parents "
         f"({100 * d['h_at_least_five']:.1f}%). " + DECOMPOSITION_READING + tag
     )
 
@@ -2279,7 +2281,7 @@ def render(a: Mapping) -> str:
         "",
         (
             f"**Verdict: {a['verdict']}.** study_status: **{st}**. Split `{a['split']}`, "
-            f"{a['parents']} parents x 8 cells; every score below is {lab}, study_status {st}. "
+            f"{a['parents']:,} parents x 8 cells; every score below is {lab}, study_status {st}. "
             f"Rule comparator: `{a['rule_comparator']}` = `{a['rstar_age']['selected']}`."
         ),
         "",

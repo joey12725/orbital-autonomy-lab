@@ -720,3 +720,15 @@ def test_tables_and_figures_are_shown_in_number_order():
     page = rp.render_section(sec, 1)
     at = [page.index(f"<td>{n}</td>") for n in (1, 2, 3, 4)]
     assert at == sorted(at)
+
+
+def test_every_parent_count_is_written_with_a_thousands_separator(tmp_path):
+    """The opening's counts are written as the rest of the page writes them: '1,024'."""
+    c1 = {"estimate": 1.5, "lower": 1.2, "upper": 1.8, "n": 1024}
+    doc = {"schema": "oal.program.c/1", "contrasts": {"c1_full_minus_rule_weighted": c1}}
+    doc["parents"] = 1024
+    (tmp_path / "analysis.json").write_text(json.dumps(doc))
+    assert "n = 1,024 parents" in rp.CStudy("").headline(tmp_path)
+    table = rp.c_contrast_table(doc, "simulated", "complete")
+    assert "1,024 of 1,024" in table.html
+    assert rp._num(1024) == "1,024" and rp._num("?") == "?" and rp._num(True) == "True"

@@ -1068,7 +1068,7 @@ class AStudy(_Base):
         name, (est, lo, hi, n) = best
         return (
             f"Best rule {name} minus static placement: {est:+.2f} points [{lo:+.2f}, {hi:+.2f}] "
-            f"(Bonferroni-adjusted), n = {n} parents; at least +5 required."
+            f"(Bonferroni-adjusted), n = {_num(n)} parents; at least +5 required."
         )
 
     def cost(self, run_dir: Path) -> dict | None:
@@ -1140,7 +1140,7 @@ def a_reading(s: Mapping) -> str:
         name, (est, lo, hi, n) = best
         parts.append(
             f"The best rule, {name}, gains {est:+.2f} points [{lo:+.2f}, "
-            f"{hi:+.2f}] over static placement (Bonferroni-adjusted, n = {n}); at least 5 were "
+            f"{hi:+.2f}] over static placement (Bonferroni-adjusted, n = {_num(n)}); at least 5 were "
             "required."
         )
     elif q.get("primary_hypothesis_supported"):
@@ -2750,7 +2750,7 @@ def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
     cov = a.get("coverage") or {}
     seeds = ", ".join(str(x) for x in cov.get("training_seeds") or []) or "not recorded"
     counts = {
-        "exact_coverage": f"{cov.get('parents', '?')} parents × {cov.get('cells', '?')} cells × "
+        "exact_coverage": f"{_num(cov.get('parents', '?'))} parents × {cov.get('cells', '?')} cells × "
         f"{cov.get('counted_policies', '?')} policies, training seeds {seeds}; missing "
         f"{cov.get('missing', '?')}, unexpected {cov.get('unexpected', '?')}, duplicated "
         f"{cov.get('duplicated', '?')}",
@@ -2825,7 +2825,7 @@ def c_diagnostics(a: Mapping, ev: str, st: str) -> list[Fragment]:
             Fragment(
                 "table",
                 _table(("hindsight ceiling", "weighted mean split share"), hrow, {1}),
-                f"Hindsight ceilings over {head.get('parents', '?')} parents: each row picks the "
+                f"Hindsight ceilings over {_num(head.get('parents', '?'))} parents: each row picks the "
                 "best focal action per parent after seeing that parent's realised outcomes, with "
                 "less information row by row (c_judgment.headroom). " + c_headroom_reading(a),
                 ev,
@@ -2984,7 +2984,7 @@ def c_void_reasons(a: Mapping) -> dict[str, list[str]]:
         why = list(reasons.get(k) or (["void"] if flags.get(k) or v.get("void") else []))
         n = v.get("n")
         if n != parents and not any("registered parents" in w for w in why):
-            why.append(f"computed on {n} of {parents} registered parents")
+            why.append(f"computed on {_num(n)} of {_num(parents)} registered parents")
         out[m.group(1)] = why
     return out
 
@@ -3074,7 +3074,7 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
             _ci3(w.get(k)),
             _ci3(eq.get(k)),
             _ci3(un.get(k)),
-            f"{w[k].get('n', '')} of {parents}",
+            f"{_num(w[k].get('n', ''))} of {_num(parents)}",
             state(k),
         ]
         for k in sorted(w)
@@ -3252,7 +3252,7 @@ class CStudy(_Base):
                     ],
                 ),
                 "Experiment C: weighted (section 4 cell weights) and uniform-cell mean split "
-                f"share per counted policy, {a.get('parents')} parents x 8 cells "
+                f"share per counted policy, {_num(a.get('parents'))} parents x 8 cells "
                 f"({a.get('label')})."
                 + (
                     f" Plain R*, reported separately outside the 15 counted policies: weighted "
@@ -3303,14 +3303,14 @@ class CStudy(_Base):
         why = c_void_reasons(a).get("1")
         if why:
             return (
-                f"Full ranker minus R*age: void ({'; '.join(why)}; n = {c1.get('n', '?')}): "
+                f"Full ranker minus R*age: void ({'; '.join(why)}; n = {_num(c1.get('n', '?'))}): "
                 "not read (ruling D)."
             )
         reading = str((a.get("exclusion_rule") or {}).get("reading") or "")
         if reading.startswith("unavailable"):
             return f"Full ranker minus R*age: {reading}: not read (ruling D)."
         return (
-            f"Full ranker minus R*age: {_ci3(c1)} points (99%), n = {c1.get('n', '?')} parents; "
+            f"Full ranker minus R*age: {_ci3(c1)} points (99%), n = {_num(c1.get('n', '?'))} parents; "
             "excluded only if the upper end is below +5."
         )
 
@@ -3855,7 +3855,7 @@ class DStudy(_Base):
         return (
             f"{reached} of {len(runs)} training runs reached {budget:,} decisions. Final greedy "
             f"policies minus R*: {lo:+.2f} to {hi:+.2f} points across the {len(final)} runs, "
-            f"n = {n} parents each (pilot, descriptive, no ranking)."
+            f"n = {_num(n)} parents each (pilot, descriptive, no ranking)."
         )
 
     def cost(self, run_dir: Path) -> dict | None:
@@ -5576,6 +5576,11 @@ class Note(str):
         obj = super().__new__(cls, text)
         obj.evidence = evidence
         return obj
+
+
+def _num(v: object) -> str:
+    """A count as the page writes every count: '1,024'; anything else as it is."""
+    return f"{v:,}" if isinstance(v, int) and not isinstance(v, bool) else str(v)
 
 
 def _counts_words(counts: Mapping[str, object]) -> str:

@@ -610,6 +610,10 @@ def test_the_decomposition_of_contrast_1_is_recomputed_from_the_rows():
     assert "no change to any verdict" in d["label"]
     text = c.decomposition_text(d)
     assert f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points" in text
+    # Counts are written as the rest of the page writes them.
+    big = dict(d, covered_parents=1024, registered_parents=1024, h_at_least_five_parents=1000)
+    big_text = c.decomposition_text(big)
+    assert "1,024 of 1,024 registered parents" in big_text and "1,000 of 1,024" in big_text
     assert "small H" in text and "large H with a large U" in text
     assert "no inference that it was locally predictable" in text
     md = c.render(a)
