@@ -263,7 +263,7 @@ def test_thread_sums_claim_no_compliance_for_a_layout_entry_187_did_not_count():
 
 def test_the_exp_column_note_says_what_the_column_shows_and_the_glossary_names_later_entries():
     # Only sections 2 to 7 name an experiment; an entry naming none of them shows all.
-    assert rp._entry_experiments("§§1,7,8,11") == "F"
+    assert rp._entry_experiments("§§1,4,5,7,8,11") == "C, D, F"
     assert rp._entry_experiments("§§1,8") == "all"
     assert "an entry that names none of these shows all" in rp.EXP_COLUMN_NOTE
     assert "other sections count for all" not in rp.EXP_COLUMN_NOTE
