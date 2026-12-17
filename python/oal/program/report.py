@@ -642,6 +642,91 @@ def a2_shared_once(figs: Sequence[Fragment]) -> list[Fragment]:
     return out
 
 
+A_RESOURCE_COLUMNS = (
+    ("fallbacks", "fallbacks"),
+    ("control_bytes_mean", "control bytes per episode"),
+    ("duplicate_compute_s_mean", "duplicate compute (s per episode)"),
+    ("reserve_crossings", "reserve crossings"),
+    ("thermal_throttles", "thermal throttles"),
+    ("thermal_throttle_s_mean", "throttled (s per episode)"),
+)
+
+
+def a_resource_table(agg: Sequence[Mapping]) -> str:
+    """Table A1's registered resource columns for the primary aggregate rows, as
+    analysis/table_a1.csv records them; "" when the table has none of them."""
+    cols = [c for c in A_RESOURCE_COLUMNS if any(c[0] in r for r in agg)]
+    if not agg or not cols:
+        return ""
+    return _table(
+        ["policy", *(c[1] for c in cols)],
+        [[r.get("policy", ""), *(r.get(k, "") for k, _ in cols)] for r in agg],
+        numeric=set(range(1, len(cols) + 1)),
+    )
+
+
+def _a_rstar_doc(run_dir: Path) -> tuple[dict, str] | None:
+    """The frozen development choice with its tuning grid: the run's own, the development
+    run's, or the frozen file of the repository, with the path it was read from."""
+    for path in (
+        run_dir / "rstar.json",
+        run_dir.parent / "dev" / "rstar.json",
+        REPO / "experiments" / "program" / "frozen" / "rstar.json",
+    ):
+        doc = _json(path)
+        if doc and doc.get("grid"):
+            try:
+                where = str(path.relative_to(run_dir.parent.parent))
+            except ValueError:
+                where = str(path.relative_to(REPO)) if path.is_relative_to(REPO) else path.name
+            return doc, where
+    return None
+
+
+def a_tuning_grid(run_dir: Path) -> tuple[str, str] | None:
+    """Section 2's tuning grid, reported entire: every energy and thermal penalty multiplier of
+    the resource-aware rule with its development mean split share on the nine ample conditions,
+    hard violations and total penalty, the chosen setting marked."""
+    found = _a_rstar_doc(run_dir)
+    if not found:
+        return None
+    doc, where = found
+    chosen = doc.get("resource_aware_canonical") or doc.get("resource_aware")
+    rows = [
+        [
+            g.get("energy_multiplier", ""),
+            g.get("thermal_multiplier", ""),
+            _num4(g.get("mean_split_share")),
+            g.get("hard_violations", ""),
+            g.get("total_penalty", ""),
+            "chosen" if chosen in (g.get("canonical"), g.get("spec")) else "",
+        ]
+        for g in doc.get("grid") or []
+    ]
+    cap = (
+        "The entire tuning grid of the resource-aware rule (section 2, development parents, "
+        "simulated): each energy and thermal penalty multiplier, its mean split share over the "
+        "nine ample conditions, its hard violations and its total penalty. "
+        f"Selection rule: {doc.get('selection_rule', 'not recorded')}. R* is "
+        f"{doc.get('rstar_name', 'not recorded')}. From {where}."
+    )
+    return (
+        _table(
+            (
+                "energy multiplier",
+                "thermal multiplier",
+                "mean split share (development)",
+                "hard violations",
+                "total penalty",
+                "chosen",
+            ),
+            rows,
+            numeric={0, 1, 2, 3, 4},
+        ),
+        cap,
+    )
+
+
 class AStudy(_Base):
     """Experiment A from ``run_a.sh`` output: ``rows.jsonl`` and ``analysis/summary.json``
     (python/oal/program/a_rules.py)."""
@@ -713,6 +798,23 @@ class AStudy(_Base):
             f"{len(rows)} rows in analysis/table_a1.csv include every condition."
         )
         out = [Fragment("table", html, cap, "simulated", st)]
+        res = a_resource_table(agg)
+        if res:
+            out.append(
+                Fragment(
+                    "table",
+                    res,
+                    "Costs and resources on the primary aggregate, the rest of Table A1's "
+                    "registered columns (section 2): fallbacks, control bytes and duplicate "
+                    "compute per episode, reserve crossings, thermal throttles and throttled time "
+                    "per episode. Every condition is in analysis/table_a1.csv.",
+                    "simulated",
+                    st,
+                )
+            )
+        grid = a_tuning_grid(run_dir)
+        if grid:
+            out.append(Fragment("table", grid[0], grid[1], "simulated", st))
         u = (self._summary(run_dir) or {}).get("uncut_ratio")
         if u:
             out.append(
@@ -1913,6 +2015,88 @@ def e_resource_table(diag: Mapping[str, Mapping[str, float]]) -> tuple[str, list
     )
 
 
+def _e_arm_means(rows: Sequence[Mapping], path: tuple[str, ...]) -> dict[str, float]:
+    """Mean of one nested row value per arm, over the rows that record it."""
+    acc: dict[str, list[float]] = {}
+    for r in rows:
+        v: object = r
+        for k in path:
+            v = v.get(k) if isinstance(v, Mapping) else None
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            acc.setdefault(str(r.get("arm")), []).append(float(v))
+    return {a: sum(v) / len(v) for a, v in sorted(acc.items())}
+
+
+E_PENDING_REASON = (
+    "Entry 44: new arc compute releases are frozen during the cut and due at the return end, "
+    "so the primary split share excludes work released earlier; the broader score counts it."
+)
+
+
+def e_pending_table(rows: Sequence[Mapping]) -> str:
+    """Section 6 and entry 44: the primary split share beside the broader pending-work score,
+    per arm, means over parents in per cent (simulated). Empty when no row records both."""
+    primary = _e_arm_means(rows, ("score", "split_share"))
+    broader = _e_arm_means(rows, ("split_scorer", "split_share"))
+    arms = [a for a in primary if a in broader]
+    if not arms:
+        return ""
+    n = {a: sum(1 for r in rows if str(r.get("arm")) == a) for a in arms}
+    out = [
+        [
+            e_arm_label(a),
+            n[a],
+            f"{100 * primary[a]:.1f}",
+            f"{100 * broader[a]:.1f}",
+            f"{100 * (broader[a] - primary[a]):+.1f}",
+        ]
+        for a in arms
+    ]
+    return _table(
+        (
+            "arm",
+            "parents",
+            "split share, primary (%)",
+            "pending-work score, broader (%)",
+            "broader minus primary (points)",
+        ),
+        out,
+        numeric={1, 2, 3, 4},
+    )
+
+
+# Energy balance and displaced work per arm (section 6 diagnostics): joules shown in kWh.
+E_ENERGY_COLUMNS = (
+    (("mission", "fleet_energy_incident", "harvested_j"), "harvested, fleet, incident (kWh)", 1),
+    (("mission", "fleet_energy_incident", "curtailed_j"), "curtailed, fleet, incident (kWh)", 1),
+    (("mission", "fleet_energy_incident", "deficit_j"), "deficit, fleet, incident (kWh)", 1),
+    (("mission", "energy_residual_max"), "largest energy account residual (store units)", 0),
+    (("mission", "outside_jobs"), "jobs held outside the arc", 0),
+    (("mission", "outside_moved"), "of those, finished on another node", 0),
+    (("mission", "outside_unfinished"), "of those, unfinished", 0),
+    (("mission", "island_exported"), "island jobs finished outside the arc", 0),
+)
+
+
+def e_energy_table(rows: Sequence[Mapping]) -> str:
+    """Energy balance, curtailment and displaced work per arm, means over parents (simulated).
+    Empty when no row records any of them."""
+    cols = [(c, _e_arm_means(rows, c[0])) for c in E_ENERGY_COLUMNS]
+    cols = [(c, m) for c, m in cols if m]
+    arms = sorted({a for _, m in cols for a in m})
+    if not arms:
+        return ""
+    body = [
+        [e_arm_label(a)]
+        + [
+            "—" if (v := m.get(a)) is None else (f"{v / 3.6e6:,.2f}" if kwh else f"{v:,.1f}")
+            for (_, _, kwh), m in cols
+        ]
+        for a in arms
+    ]
+    return _table(["arm", *(c[1] for c, _ in cols)], body, numeric=set(range(1, len(cols) + 1)))
+
+
 class EStudy(_Base):
     """Experiment E from ``run_e.sh`` output: ``rows.jsonl``, ``run.json`` and
     ``analysis.json`` as :func:`oal.program.e_mission.analyse` writes them (amendment 7:
@@ -2205,6 +2389,34 @@ class EStudy(_Base):
                     "battery 125% changes the split share most against 100%, and the first "
                     "parent where it changes nothing. Exploratory, after 24 cycles; per-node "
                     "states are in analysis.json (examples).",
+                    "simulated",
+                    st,
+                )
+            )
+        rs = read_rows(run_dir / "rows.jsonl") if (run_dir / "rows.jsonl").exists() else []
+        if html := e_pending_table(rs):
+            out.append(
+                Fragment(
+                    "table",
+                    html,
+                    "Table E7: the primary split share beside the broader pending-work score, "
+                    "per arm, means over parents in per cent (section 6). "
+                    f"{E_PENDING_REASON} Exploratory, after 24 cycles; not a verdict.",
+                    "simulated",
+                    st,
+                )
+            )
+        if html := e_energy_table(rs):
+            out.append(
+                Fragment(
+                    "table",
+                    html,
+                    "Table E8: energy balance and displaced work per arm, means over parents "
+                    "(section 6 diagnostics). Harvested, curtailed and deficit energy are summed "
+                    "over the fleet during the incident. The residual is the largest gap in any "
+                    "satellite's energy account at the end (zero: the accounts close exactly). "
+                    "Jobs held outside the arc are those released during the incident before the "
+                    "cut ends. Exploratory, after 24 cycles.",
                     "simulated",
                     st,
                 )
@@ -3151,6 +3363,87 @@ def d_runs_table(rep: Mapping) -> str:
     )
 
 
+def d_timing_table(rep: Mapping) -> str:
+    """Section 5's time and throughput per training run."""
+    runs = rep.get("runs") or []
+    keys = ("elapsed_s", "decisions_per_s", "environment_s", "inference_s", "optimization_s")
+    if not any(r.get(k) is not None for r in runs for k in keys):
+        return ""
+
+    def num(v: object, fmt: str = "{:,.1f}") -> str:
+        return fmt.format(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
+
+    body = [
+        [
+            _d_policy(r),
+            num(r.get("elapsed_s")),
+            num(r.get("decisions_per_s"), "{:,.0f}"),
+            num(r.get("environment_s")),
+            num(r.get("inference_s")),
+            num(r.get("optimization_s")),
+            num(r.get("serialization_s")),
+        ]
+        for r in runs
+    ]
+    return _table(
+        (
+            "run",
+            "elapsed (s)",
+            "decisions per second",
+            "environment (s)",
+            "inference (s)",
+            "optimization (s)",
+            "serialization (s)",
+        ),
+        body,
+        numeric=set(range(1, 7)),
+    )
+
+
+def d_choice_table(rep: Mapping) -> str:
+    """Section 5's fallbacks, stale choices, invalid proposals and abstentions, in training
+    (per run, of its submitted decisions) and in the greedy evaluation (per policy)."""
+    rows = []
+    for r in rep.get("runs") or []:
+        n = r.get("decisions")
+        rows.append(
+            [
+                _d_policy(r),
+                "training",
+                _of(r.get("train_engine_fallbacks"), n),
+                _of(r.get("train_stale_choices"), n),
+                _of(r.get("train_invalid_proposals"), n),
+                _of(r.get("train_policy_abstain"), n),
+            ]
+        )
+    for r in rep.get("evaluation") or []:
+        n = r.get("decisions")
+        rows.append(
+            [
+                _d_policy(r),
+                f"evaluation, {r.get('checkpoint', '')}",
+                _of(r.get("fallbacks"), n),
+                _of(r.get("stale_choices"), n),
+                _of(r.get("invalid_proposals"), n),
+                _of(r.get("policy_abstain"), n),
+            ]
+        )
+    if not any(any(c for c in row[2:]) for row in rows):
+        return ""
+    return _table(
+        (
+            "run or policy",
+            "phase",
+            "fallbacks",
+            "stale choices",
+            "invalid proposals",
+            "abstentions",
+        ),
+        rows,
+        numeric={2, 3, 4, 5},
+    )
+
+
 def d_restart_note(rep: Mapping) -> str:
     rc = rep.get("restart_check") or {}
     if not rc:
@@ -3312,6 +3605,33 @@ class DStudy(_Base):
                     "budget, from completing the last wave), episodes, gradient updates, CPU time, peak memory of the trainer "
                     "process, restarts, and proposed actions the engine applied differently. The "
                     + d_restart_note(rep),
+                    ev,
+                    st,
+                )
+            )
+        timing = d_timing_table(rep)
+        if timing:
+            out.append(
+                Fragment(
+                    "table",
+                    timing,
+                    "Time and throughput of every training run (section 5): elapsed time, "
+                    "end-to-end submitted decisions per second, and the time spent in the "
+                    "environment, in inference, in optimization and in serialization, as "
+                    "report.json records them. Host timings, not a comparison of methods.",
+                    "measured",
+                    st,
+                )
+            )
+        choices = d_choice_table(rep)
+        if choices:
+            out.append(
+                Fragment(
+                    "table",
+                    choices,
+                    "Choice accounting (section 5): engine fallbacks, stale choices, invalid "
+                    "proposals and abstentions, in training (of submitted decisions) and in the "
+                    "greedy evaluation, per run and policy.",
                     ev,
                     st,
                 )
@@ -3701,6 +4021,48 @@ def f_label_quality(sealed: Mapping) -> list[list[str]]:
             ]
         )
     return out
+
+
+def f_byte_preference(sealed: Mapping) -> list[list[str]]:
+    """Per reported split, from the sealed corpus statistics (Experiment F rulings, labels):
+    the share of rows where the rule preference adds nominal bytes, and the mean excess over
+    the cheapest outcome-optimal choice across all rows."""
+    splits = (sealed.get("statistics") or {}).get("splits") or {}
+    out = []
+    for name in F_REPORTED_SPLITS:
+        s = splits.get(name)
+        if not s or not s.get("rows") or s.get("rule_adds_bytes_rate") is None:
+            continue
+        excess = s.get("mean_bytes_excess")
+        out.append(
+            [
+                name,
+                f"{int(s['rows']):,}",
+                _pct(s.get("rule_adds_bytes_rate")),
+                "" if excess is None else f"{float(excess):,.1f}",
+            ]
+        )
+    return out
+
+
+def f_regime_counts(sealed: Mapping) -> list[list[str]]:
+    """Realised counts per reported split and stratum, each regime with its rows (Experiment F
+    rulings, sampling: "Report realized counts"), from the sealed corpus statistics."""
+    splits = (sealed.get("statistics") or {}).get("splits") or {}
+    rows = []
+    for name in F_REPORTED_SPLITS:
+        s = splits.get(name) or {}
+        for stratum, by in sorted((s.get("regimes_by_stratum") or {}).items()):
+            rows.append(
+                [
+                    name,
+                    f"{int(s.get('parents') or 0):,}",
+                    stratum,
+                    ", ".join(f"{r} {int(n):,}" for r, n in sorted(by.items())),
+                    f"{sum(int(v) for v in by.values()):,}",
+                ]
+            )
+    return rows
 
 
 def f_salt_pairs(rows_path: Path) -> list[list[str]]:
@@ -4199,7 +4561,58 @@ class FStudy(_Base):
                     st,
                 )
             )
+        if pref := f_byte_preference(sealed):
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        (
+                            "split",
+                            "rows",
+                            "rule preference adds nominal bytes",
+                            "mean excess over the cheapest optimal choice (bytes)",
+                        ),
+                        pref,
+                        numeric={1, 2, 3},
+                    ),
+                    "Byte preference per split, from the sealed corpus statistics: the share of "
+                    "rows where the rule preference picks a label with more nominal bytes than "
+                    "the cheapest outcome-optimal choice, and the mean excess over all rows "
+                    "(Experiment F rulings, labels).",
+                    "simulated",
+                    st,
+                )
+            )
+        if counts := f_regime_counts(sealed):
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        ("split", "parents", "stratum", "regime and rows, as drawn", "rows"),
+                        counts,
+                        numeric={1, 4},
+                    ),
+                    "Realised regime counts: rows per split and stratum, and how many fell in "
+                    "each regime as drawn, from the sealed corpus statistics (Experiment F "
+                    "rulings, sampling: realised counts are reported, not the planned weights).",
+                    "simulated",
+                    st,
+                )
+            )
         return out
+
+    def sealed_reason(self, run_dir: Path) -> str:
+        """Why the protected outputs (baselines, corpus statistics, gate values) are not shown:
+        "" once an unsealing is logged under a complete model lock (ruling C)."""
+        f = self._freeze(run_dir)
+        if not f:
+            return ""
+        disc = f_disclosure(run_dir, f)
+        if disc.state == F_UNSEALED:
+            return ""
+        if disc.state == F_LOCKED:
+            return "sealed: the model lock is recorded but no unsealing is logged (ruling C)"
+        return "sealed until the model lock (ruling C)"
 
     def not_scored(self, run_dir: Path) -> list[str]:
         f = self._freeze(run_dir)
@@ -4568,6 +4981,12 @@ class Section:
     # The opening's verdict written by the study (at most VERDICT_MAX characters), "" to use
     # the primary decision's outcome.
     verdict: str = ""
+    # The run directory the section was read from ("" when none), for registered outputs that
+    # are files rather than tables or figures.
+    run_dir: str = ""
+    # Why the study's protected outputs are not shown (F before its logged unsealing), "" when
+    # nothing is sealed.
+    sealed: str = ""
 
 
 def _gate_ok(
@@ -4840,6 +5259,9 @@ def collect(
             headline = study.headline(run_dir) or ""
         if st.state == "complete" and hasattr(study, "short_verdict"):
             verdict = study.short_verdict(run_dir) or ""
+        sealed = ""
+        if split != "none" and hasattr(study, "sealed_reason"):
+            sealed = study.sealed_reason(run_dir) or ""
         sec = secs.get(letter)
         out.append(
             Section(
@@ -4859,6 +5281,8 @@ def collect(
                 number=sec.number if sec else 0,
                 opening=opening,
                 verdict=verdict,
+                run_dir=str(run_dir) if split != "none" else "",
+                sealed=sealed,
             )
         )
     ctx = {
@@ -4868,6 +5292,9 @@ def collect(
         "gates": gates or _json(runs / "gates-dev.json"),
         "timings": _json(runs / "timings.json") or _json(runs / "timings-dev.json"),
         "studies": {letter: (studies or {}).get(letter) for letter in LETTERS},
+        "profile": _json(runs / "profile" / "profile.json"),
+        "placement": _json(runs / "placement" / "analysis.json")
+        or _json(runs.parent / "placement-screen" / "analysis.json"),
     }
     return out, ctx
 
@@ -5460,6 +5887,27 @@ def _claims_html(claims: Sequence[Claim]) -> list[str]:
     return parts
 
 
+def numbered_fragments(sec: Section, protocol_text: str = "") -> list[tuple[str, str, Fragment]]:
+    """Every table, then every figure, of a section as ``(number, caption, fragment)`` in the
+    protocol's numbering (:func:`number_fragments`): what the page shows and what the registered
+    outputs link to."""
+    sec_text = protocol_sections(protocol_text).get(sec.letter) if protocol_text else None
+    mentions = " ".join(
+        [*(f.caption for f in (*sec.tables, *sec.figures)), *sec.notes, sec.question]
+        + ([_protocol_body(protocol_text, sec.letter)] if sec_text else [])
+    )
+    out = []
+    for kind, frags in (("table", sec.tables), ("figure", sec.figures)):
+        for (num, cap), f in zip(number_fragments(sec.letter, kind, frags, mentions), frags):
+            out.append((num, cap, f))
+    return out
+
+
+def fragment_anchor(num: str) -> str:
+    """The page anchor of a numbered table or figure: ``Table A1b`` is ``table-a1b``."""
+    return re.sub(r"[^a-z0-9]+", "-", num.lower()).strip("-")
+
+
 def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
     """One experiment, answer first: the status, the registered question, the result of every
     registered decision in its registered words (the primary hypothesis first), what the study
@@ -5530,25 +5978,18 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
                 "<p class=notes>These describe the run as it stands. They are not evidence "
                 "for any pre-registered decision.</p>"
             )
-    sec_text = protocol_sections(protocol_text).get(sec.letter) if protocol_text else None
-    mentions = " ".join(
-        [*(f.caption for f in (*sec.tables, *sec.figures)), *sec.notes, sec.question]
-        + ([_protocol_body(protocol_text, sec.letter)] if sec_text else [])
-    )
-    for (num, cap), f in zip(
-        number_fragments(sec.letter, "table", sec.tables, mentions), sec.tables
-    ):
-        evidence.append(
-            f"<figure><figcaption>{_ev(f.evidence)} <strong>{num}.</strong> "
-            f"{escape(cap)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
-        )
-    for (num, cap), f in zip(
-        number_fragments(sec.letter, "figure", sec.figures, mentions), sec.figures
-    ):
-        evidence.append(
-            f"<figure><div class=chart-box>{f.html}</div><figcaption>{_ev(f.evidence)} "
-            f"<strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
-        )
+    for num, cap, f in numbered_fragments(sec, protocol_text):
+        anchor = fragment_anchor(num)
+        if num.startswith("Table"):
+            evidence.append(
+                f"<figure id='{anchor}'><figcaption>{_ev(f.evidence)} <strong>{num}.</strong> "
+                f"{escape(cap)}</figcaption><div class=table-wrap>{f.html}</div></figure>"
+            )
+        else:
+            evidence.append(
+                f"<figure id='{anchor}'><div class=chart-box>{f.html}</div><figcaption>"
+                f"{_ev(f.evidence)} <strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
+            )
     parts += [*answer, _terms("".join(answer + evidence)), *evidence]
     parts.append("</section>")
     return "".join(parts)
@@ -6428,6 +6869,544 @@ def gate_rows(ctx: Mapping, protocol_text: str) -> list[list[str]]:
     return rows
 
 
+PROFILE_SCHEMA = "oal.program.profile/1"
+PLACEMENT_SCHEMA = "oal.explore.placement-screen/1"
+
+
+def _band_text(b: object, fmt: str = "{:,.1f}") -> str:
+    """A median with its range over repetitions: '12.3 (11.9 to 12.8)'."""
+    if not isinstance(b, Mapping) or b.get("median") is None:
+        return ""
+    med, lo, hi = b.get("median"), b.get("min"), b.get("max")
+    if lo is None or hi is None or lo == hi:
+        return fmt.format(med)
+    return f"{fmt.format(med)} ({fmt.format(lo)} to {fmt.format(hi)})"
+
+
+def profile_problem(doc: Mapping | None) -> str:
+    """Why an execution profile record cannot be shown, "" when it can."""
+    if not doc:
+        return "no profile record (runs/program/profile/profile.json)"
+    if doc.get("schema") != PROFILE_SCHEMA:
+        return f"profile.json has schema {doc.get('schema')!r}, not {PROFILE_SCHEMA}"
+    if not doc.get("summary"):
+        return "the profile record has no summary rows"
+    return ""
+
+
+def profile_html(doc: Mapping) -> str:
+    """Section 8's execution profile (measured): one row per workload and worker count, the
+    digest check and the advisory worker recommendation."""
+    rows = [
+        [
+            s.get("workload", ""),
+            s.get("workers", ""),
+            s.get("repetitions", ""),
+            _band_text(s.get("episodes_per_s")),
+            _band_text(s.get("decisions_per_s"), "{:,.0f}"),
+            _band_text(s.get("simulated_s_per_wall_s"), "{:,.0f}"),
+            _band_text(s.get("cpu_s_per_parent"), "{:,.2f}"),
+            _band_text(s.get("episode_wall_s_median"), "{:,.3f}"),
+            _band_text(s.get("episode_wall_s_p95"), "{:,.3f}"),
+            "" if s.get("peak_rss_mib_max") is None else f"{float(s['peak_rss_mib_max']):,.0f}",
+            ""
+            if s.get("speedup_vs_fewest_workers") is None
+            else f"{float(s['speedup_vs_fewest_workers']):.2f}",
+            {True: "yes", False: "no"}.get(s.get("stable"), ""),
+        ]
+        for s in doc.get("summary") or []
+    ]
+    table = _table(
+        (
+            "workload",
+            "workers",
+            "repetitions",
+            "episodes per s",
+            "decisions per s",
+            "simulated s per wall s",
+            "CPU s per parent",
+            "median episode wall (s)",
+            "p95 episode wall (s)",
+            "peak memory (MiB)",
+            "speed-up against the fewest workers",
+            "stable",
+        ),
+        rows,
+        numeric=set(range(1, 11)),
+    )
+    host = doc.get("host") or {}
+    dig = doc.get("digests") or {}
+    rec = doc.get("recommendation") or {}
+    settings = doc.get("settings") or {}
+    workers = ", ".join(str(w) for w in settings.get("workers") or []) or "not recorded"
+    lines = [
+        f"Status: {doc.get('status', 'not recorded')}. Worker counts {workers}; "
+        + (
+            "the registered settings of section 8."
+            if doc.get("registered_settings")
+            else "not the registered settings of section 8 (1, 6, 12 and 24 workers, three "
+            "warmed repetitions, the first 64 integration parents)."
+        ),
+        f"Host: {host.get('physical_cores', '?')} physical cores, "
+        f"{host.get('logical_cpus', '?')} logical CPUs; "
+        + (
+            "quiet (no other load above the limit before any run)."
+            if doc.get("quiet")
+            else f"not quiet: {doc.get('quiet_label') or 'other load was present'}."
+        ),
+        (
+            f"Event digests identical across worker counts, repetitions, capture and batching "
+            f"({len(dig.get('checks') or [])} checks)."
+            if dig.get("identical")
+            else f"Event digests differ: {len(dig.get('mismatches') or [])} mismatches; no "
+            "worker count is recommended."
+        ),
+        (
+            f"Advisory worker count: {rec['workers']}. {rec.get('rule', '')} It changes no frozen "
+            "or registered setting."
+            if rec.get("workers") is not None
+            else f"No worker count recommended: {rec.get('reason', 'not recorded')}."
+        ),
+    ]
+    return (
+        "<figure id=profile-table><figcaption>"
+        + _ev("measured")
+        + " Execution profile (section 8): medians over the warmed repetitions with their range "
+        "in brackets; integration parents, release build. Speed-up compares the median wall "
+        "time with the fewest workers measured.</figcaption><div class=table-wrap>"
+        + table
+        + "</div></figure>"
+        + "".join(f"<p class=notes>{escape(x)}</p>" for x in lines)
+    )
+
+
+def placement_problem(doc: Mapping | None) -> str:
+    """Why the placement screen's analysis cannot be shown, "" when it can."""
+    if not doc:
+        return "no placement-screen analysis (runs/program/placement/analysis.json)"
+    if doc.get("schema") != PLACEMENT_SCHEMA:
+        return f"analysis.json has schema {doc.get('schema')!r}, not {PLACEMENT_SCHEMA}"
+    if not doc.get("blocks"):
+        return "the placement-screen analysis has no salt blocks"
+    return ""
+
+
+def placement_html(doc: Mapping) -> str:
+    """Ruling J's development screen of deeper placement search (simulated, development
+    parents, exploratory): each salt block's gains over R* with paired 95% intervals."""
+
+    def gain(x: object) -> str:
+        if not isinstance(x, Mapping) or x.get("estimate") is None:
+            return ""
+        return f"{float(x['estimate']):+.2f} [{float(x['lower']):+.2f}, {float(x['upper']):+.2f}]"
+
+    rows = []
+    for blk, e in sorted((doc.get("blocks") or {}).items()):
+        n = (e.get("depth2_gain_pp") or {}).get("n", "")
+        rows.append(
+            [
+                f"block {blk} (salts {', '.join(str(x) for x in e.get('salts') or [])})",
+                n,
+                gain(e.get("depth1_gain_pp")),
+                gain(e.get("depth2_gain_pp")),
+                gain(e.get("depth_increment_pp")),
+                gain(e.get("cue_replay_gain_pp")),
+                "pass" if e.get("pass") else "fail",
+                "; ".join(str(f) for f in e.get("failures") or []),
+            ]
+        )
+    table = _table(
+        (
+            "salt block",
+            "parents",
+            "depth 1 minus R* (points)",
+            "depth 2 minus R* (points)",
+            "depth 2 minus depth 1 (points)",
+            "local cue replay minus R* (points)",
+            "screen",
+            "why it fails",
+        ),
+        rows,
+        numeric={1, 2, 3, 4, 5},
+    )
+    level = doc.get("rstar_mean_split_share")
+    lines = [
+        (
+            "Outside the registered analyses (ruling J, deviation entry 104): development "
+            "parents, exploratory. A pass would justify considering a separately registered "
+            "rental only; it is no claim for any learner."
+        ),
+        f"Screen result: {doc.get('verdict') or ('pass' if doc.get('pass') else 'fail')}",
+    ]
+    if level is not None:
+        lines.append(f"R*'s mean split share on these parents: {float(level):.4f} (simulated).")
+    return (
+        "<figure id=placement-table><figcaption>"
+        + _ev("simulated")
+        + " Placement screen (ruling J): gains over R* in points, estimate with its paired 95% "
+        "interval over parents [lower, upper]; the cue replay interval is approximate because "
+        "its training folds overlap.</figcaption><div class=table-wrap>"
+        + table
+        + "</div></figure>"
+        + "".join(f"<p class=notes>{escape(x)}</p>" for x in lines)
+    )
+
+
+def _record_section(anchor: str, title: str, intro: str, problem: str, html: str) -> str:
+    body = html if not problem else f"<p><strong>Not run:</strong> {escape(problem)}.</p>"
+    return (
+        f"<section id={anchor}><h2>{escape(title)}</h2><p class=muted>{escape(intro)}</p>"
+        f"{body}</section>"
+    )
+
+
+def _profile_section(ctx: Mapping) -> str:
+    doc = ctx.get("profile")
+    why = profile_problem(doc)
+    return _record_section(
+        "profile",
+        "Execution profile",
+        "Section 8's engineering record: identical workloads at several worker counts, timed "
+        "by the kernel (measured).",
+        why,
+        "" if why else profile_html(doc or {}),
+    )
+
+
+def _placement_section(ctx: Mapping) -> str:
+    doc = ctx.get("placement")
+    why = placement_problem(doc)
+    return _record_section(
+        "placement",
+        "Placement screen (exploratory)",
+        "Ruling J's one CPU screen of deeper placement search on development parents "
+        "(simulated, exploratory, outside the registered analyses).",
+        why,
+        "" if why else placement_html(doc or {}),
+    )
+
+
+# Every output the protocol (sections 1.2 to 8), the deviation log and the rulings register,
+# and where the report shows it: ``("caption", regex)`` matched against the raw captions of the
+# experiment's tables and figures; ``("file", glob)`` under the experiment's run directory;
+# ``("record", key)`` a program record (gates, profile, placement); ``("static", reason)`` an
+# output this program does not run. ``sealed`` marks F's outputs protected until the logged
+# unsealing (ruling C).
+@dataclass(frozen=True)
+class RegisteredOutput:
+    letter: str  # "a" to "f", or "" for a program-wide record
+    output: str
+    cited: str
+    how: str
+    spec: str
+    sealed: bool = False
+
+
+REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
+    RegisteredOutput("", "Entry gates G0 to G6", "section 1.2", "record", "gates"),
+    RegisteredOutput(
+        "a", "Table A1, policy and condition rows", "section 2", "caption", r"^Table A1\b"
+    ),
+    RegisteredOutput(
+        "a",
+        "Table A1's cost and resource columns",
+        "section 2",
+        "caption",
+        r"^Costs and resources on the primary aggregate",
+    ),
+    RegisteredOutput(
+        "a",
+        "The entire tuning grid",
+        "section 2, development and tuning",
+        "caption",
+        r"^The entire tuning grid",
+    ),
+    RegisteredOutput("a", "Figure A1, paired differences", "section 2", "caption", r"^Figure A1\b"),
+    RegisteredOutput(
+        "a",
+        "Figure A2, finished, staged and accepted shares",
+        "section 2",
+        "caption",
+        r"^Figure A2\b",
+    ),
+    RegisteredOutput(
+        "a", "Figure A3, paired outcomes and lower tail", "section 2", "caption", r"^Figure A3\b"
+    ),
+    RegisteredOutput(
+        "a", "The uncut comparison, separately", "section 2, Figure A3", "caption", r"^Table A2\b"
+    ),
+    RegisteredOutput(
+        "a", "One paired failure trace and one success trace", "section 2", "file", "traces/*"
+    ),
+    RegisteredOutput(
+        "b",
+        "Demonstrated range of each policy and regime",
+        "section 3",
+        "caption",
+        r"^Each policy and regime: the demonstrated range",
+    ),
+    RegisteredOutput("b", "Table B1, every cell", "section 3", "file", "report/table_b1.*"),
+    RegisteredOutput("b", "Figure B1, fixed deadlines", "section 3", "caption", r"^Figure B1\b"),
+    RegisteredOutput(
+        "b", "Figure B2, return-aligned deadlines", "section 3", "caption", r"^Figure B2\b"
+    ),
+    RegisteredOutput("b", "Figure B3, failure components", "section 3", "caption", r"^Figure B3\b"),
+    RegisteredOutput(
+        "c",
+        "Policy means, weighted and uniform",
+        "section 4",
+        "caption",
+        r"^Experiment C: weighted",
+    ),
+    RegisteredOutput(
+        "c", "Contrasts with their intervals", "section 4", "caption", r"^Experiment C contrasts"
+    ),
+    RegisteredOutput(
+        "c", "Validity and coverage conditions", "ruling D", "caption", r"^Validity and coverage"
+    ),
+    RegisteredOutput(
+        "c",
+        "Each training seed separately",
+        "section 1.4, item 6",
+        "caption",
+        r"^Per training seed",
+    ),
+    RegisteredOutput(
+        "c", "Hindsight ceilings, descriptive", "entry 114", "caption", r"^Hindsight ceilings"
+    ),
+    RegisteredOutput(
+        "c", "Focal-job diagnostics", "amendment 6", "caption", r"^Section 4 diagnostics"
+    ),
+    RegisteredOutput(
+        "d",
+        "Results per method and seed, mandatory caption",
+        "section 5",
+        "caption",
+        r"^Table D1\b",
+    ),
+    RegisteredOutput("d", "Training budget of every run", "ruling H", "caption", r"^Table D2\b"),
+    RegisteredOutput(
+        "d",
+        "Time, throughput and peak memory per run",
+        "section 5",
+        "caption",
+        r"^Time and throughput of every training run",
+    ),
+    RegisteredOutput(
+        "d",
+        "Fallbacks, stale choices and invalid proposals",
+        "section 5",
+        "caption",
+        r"^Choice accounting",
+    ),
+    RegisteredOutput(
+        "d",
+        "Across-seed standard deviation and range",
+        "section 5",
+        "caption",
+        r"^Across trainer seeds",
+    ),
+    RegisteredOutput(
+        "d",
+        "Training curves against submitted decisions",
+        "section 5",
+        "caption",
+        r"^Training .* against submitted decisions",
+    ),
+    RegisteredOutput("e", "Periodic-state contrasts", "amendment 7", "caption", r"^Table E1\b"),
+    RegisteredOutput("e", "Unconditional contrasts", "amendment 7", "caption", r"^Table E2\b"),
+    RegisteredOutput("e", "Cold-start sensitivities", "section 6", "caption", r"^Table E3\b"),
+    RegisteredOutput("e", "Convergence per arm", "section 6", "caption", r"^Table E4:"),
+    RegisteredOutput("e", "The full convergence matrix", "section 6", "caption", r"^Table E4b\b"),
+    RegisteredOutput(
+        "e",
+        "Time at reserve and time throttled, separately",
+        "section 6",
+        "caption",
+        r"^Table E5\b",
+    ),
+    RegisteredOutput("e", "Asset-level examples", "section 6", "caption", r"^Table E6\b"),
+    RegisteredOutput(
+        "e",
+        "Broader pending-work score beside the split share",
+        "entry 44",
+        "caption",
+        r"^Table E7\b",
+    ),
+    RegisteredOutput(
+        "e",
+        "Energy balance, curtailment and displaced work",
+        "section 6",
+        "caption",
+        r"^Table E8\b",
+    ),
+    RegisteredOutput(
+        "e", "Paired storage-factor plot", "section 6", "caption", r"paired storage-factor plot"
+    ),
+    RegisteredOutput(
+        "e",
+        "Bottleneck decomposition",
+        "section 6",
+        "caption",
+        r"where the frozen cohort's value is lost",
+    ),
+    RegisteredOutput(
+        "e",
+        "Battery and temperature trajectory",
+        "section 6",
+        "caption",
+        r"battery and temperature trajectory",
+    ),
+    RegisteredOutput(
+        "f", "Rental checks", "section 7, ruling C", "caption", r"^Rental checks of section 7"
+    ),
+    RegisteredOutput(
+        "f",
+        "The four baselines",
+        "Experiment F rulings",
+        "caption",
+        r"^The four baselines",
+        sealed=True,
+    ),
+    RegisteredOutput(
+        "f",
+        "Label quality per split",
+        "Experiment F rulings",
+        "caption",
+        r"^Label quality per split",
+        sealed=True,
+    ),
+    RegisteredOutput(
+        "f",
+        "Byte preference with mean excess",
+        "Experiment F rulings, labels",
+        "caption",
+        r"^Byte preference per split",
+        sealed=True,
+    ),
+    RegisteredOutput(
+        "f",
+        "Realised regime counts",
+        "Experiment F rulings, sampling",
+        "caption",
+        r"^Realised regime counts",
+        sealed=True,
+    ),
+    RegisteredOutput("", "Execution profile", "section 8", "record", "profile"),
+    RegisteredOutput("", "Placement screen", "ruling J", "record", "placement"),
+    RegisteredOutput(
+        "",
+        "Forecast-sensitivity exploration",
+        "amendment 3",
+        "static",
+        "this program does not run it",
+    ),
+    RegisteredOutput(
+        "", "Geometric engineering appendix", "section 8", "static", "this program does not run it"
+    ),
+)
+
+
+@dataclass(frozen=True)
+class OutputState:
+    output: RegisteredOutput
+    state: str  # shown | file | not_run | sealed | missing
+    where: str  # the anchor or file when shown, the reason otherwise
+    label: str = ""  # the link text when shown: the table or figure number, or the section
+
+
+def resolve_outputs(
+    sections: Sequence[Section], ctx: Mapping, protocol_text: str = ""
+) -> list[OutputState]:
+    """Where each registered output is: shown (its anchor), in a file, not run (why), sealed
+    (ruling C) or missing. Missing means the study is complete and its output is absent: a
+    defect of the report, never a reason."""
+    by = {s.letter: s for s in sections}
+    numbered = {s.letter: numbered_fragments(s, protocol_text) for s in sections}
+    out = []
+    for o in REGISTERED_OUTPUTS:
+        if o.how == "static":
+            out.append(OutputState(o, "not_run", o.spec))
+            continue
+        if o.how == "record":
+            if o.spec == "gates":
+                out.append(OutputState(o, "shown", "gates", "Entry gates"))
+                continue
+            why = (profile_problem if o.spec == "profile" else placement_problem)(ctx.get(o.spec))
+            out.append(OutputState(o, "not_run" if why else "shown", why or o.spec, o.output))
+            continue
+        sec = by.get(o.letter)
+        if sec is None:
+            out.append(OutputState(o, "not_run", "the study is not in this report"))
+            continue
+        if o.how == "caption":
+            hit = next(
+                (num for num, _, f in numbered[o.letter] if re.search(o.spec, f.caption)), None
+            )
+            if hit:
+                out.append(OutputState(o, "shown", fragment_anchor(hit), hit))
+                continue
+        elif o.how == "file" and sec.run_dir:
+            files = sorted(Path(sec.run_dir).glob(o.spec))
+            if files:
+                rel = files[0].parent.relative_to(Path(sec.run_dir).parent.parent)
+                name = o.spec.rsplit("/", 1)[-1]
+                out.append(OutputState(o, "file", f"runs/program/{rel}/{name}"))
+                continue
+        st = sec.status
+        if st.state == "not_run":
+            out.append(OutputState(o, "not_run", f"the study is not run ({st.reason})"))
+        elif o.sealed and sec.sealed:
+            out.append(OutputState(o, "sealed", sec.sealed))
+        elif st.state != "complete":
+            out.append(
+                OutputState(
+                    o, "not_run", f"the study is {STATE_TEXT[st.state].lower()} ({st.reason})"
+                )
+            )
+        else:
+            out.append(
+                OutputState(
+                    o, "missing", "the study is complete, but this output is not on the page"
+                )
+            )
+    return out
+
+
+OUTPUT_STATE_TEXT = {
+    "shown": "shown",
+    "file": "in a file",
+    "not_run": "not run",
+    "sealed": "sealed",
+    "missing": "missing",
+}
+
+
+def _output_where(r: OutputState) -> str:
+    if r.state == "shown":
+        return f"<a href='#{escape(r.where)}'>{escape(r.label or r.where)}</a>"
+    return escape(r.where)
+
+
+def _outputs_section(resolved: Sequence[OutputState]) -> str:
+    rows = "".join(
+        f"<tr><td>{escape(r.output.letter.upper() or 'program')}</td>"
+        f"<td class=prose>{escape(r.output.output)}</td><td>{escape(r.output.cited)}</td>"
+        f"<td>{'<strong>missing</strong>' if r.state == 'missing' else OUTPUT_STATE_TEXT[r.state]}"
+        f"</td><td class=prose>{_output_where(r)}</td></tr>"
+        for r in resolved
+    )
+    n = sum(r.state in ("shown", "file") for r in resolved)
+    return (
+        "<section id=outputs><h2>Registered outputs</h2><p class=muted>Every output the protocol, "
+        f"the deviation log and the rulings register, and where it is: {n} of {len(resolved)} "
+        "shown or in a file. Missing means the study is complete and the output is absent.</p>"
+        "<div class=table-wrap><table><thead><tr><th scope=col>exp</th><th scope=col>output</th>"
+        "<th scope=col>registered in</th><th scope=col>status</th><th scope=col>where, or why "
+        f"not</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+    )
+
+
 def _gates_section(ctx: Mapping, protocol_text: str) -> str:
     rows = gate_rows(ctx, protocol_text)
     return (
@@ -6441,7 +7420,12 @@ def _gates_section(ctx: Mapping, protocol_text: str) -> str:
     )
 
 
-def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
+def _not_run_section(
+    sections: Sequence[Section], ctx: Mapping, resolved: Sequence[OutputState] = ()
+) -> str:
+    """Every study not complete, every withheld or unscored result, the freeze and gate
+    problems, and every registered output not shown (from :func:`resolve_outputs`; an output of
+    a study that is not complete is covered by the study's own line)."""
     items = []
     for s in sections:
         if s.status.state != "complete":
@@ -6462,10 +7446,17 @@ def _not_run_section(sections: Sequence[Section], ctx: Mapping) -> str:
         st = (gates.get(g) or {}).get("status")
         if st != "passed":
             items.append(f"<li>Gate {g}: {escape(st or 'not recorded')}.</li>")
-    items.append(
-        "<li>Forecast-sensitivity exploration (amendment 3) and the geometric engineering "
-        "appendix: not run by this program.</li>"
-    )
+    for r in resolved:
+        if r.state in ("shown", "file") or (
+            r.state == "not_run" and r.where.startswith("the study is ")
+        ):
+            continue
+        who = f"Experiment {r.output.letter.upper()}: " if r.output.letter else ""
+        state = "MISSING" if r.state == "missing" else OUTPUT_STATE_TEXT[r.state]
+        items.append(
+            f"<li>{escape(who)}{escape(r.output.output)} ({escape(r.output.cited)}): "
+            f"{state}, {escape(r.where)}.</li>"
+        )
     return (
         "<section id=not-run><h2>Everything not run</h2><ul>" + "".join(items) + "</ul></section>"
     )
@@ -6623,17 +7614,24 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         + f"</ul><nav aria-label='Contents'><ol>{toc}"
         "<li><a href='#gates'>Entry gates</a></li>"
         "<li><a href='#engineering'>Engineering measurements</a></li>"
+        "<li><a href='#profile'>Execution profile</a></li>"
+        "<li><a href='#placement'>Placement screen</a></li>"
         "<li><a href='#deviations'>Deviation log</a></li>"
+        "<li><a href='#outputs'>Registered outputs</a></li>"
         "<li><a href='#not-run'>Everything not run</a></li>"
         "<li><a href='#provenance'>Provenance</a></li></ol></nav></header>"
     )
     body = header + "".join(
         render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
     )
+    resolved = resolve_outputs(sections, ctx, protocol_text)
     body += _gates_section(ctx, protocol_text)
     body += _engineering(sections, ctx, runs)
+    body += _profile_section(ctx)
+    body += _placement_section(ctx)
     body += _deviation_section(parse_deviation_log(protocol_text), freeze)
-    body += _not_run_section(sections, ctx)
+    body += _outputs_section(resolved)
+    body += _not_run_section(sections, ctx, resolved)
     body += (
         "<section id=provenance><h2>Provenance</h2><p class=muted>What this report was built "
         "from: the report's commit, the freeze record and the machine.</p><dl>"

@@ -248,7 +248,11 @@ def test_d_shows_its_descriptive_intervals_and_a_figure_with_its_own_caption(tmp
     full = tmp_path / "eval"
     d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
     s = rp.DStudy("")
-    t1, runs, t2 = s.tables(full)
+    frags = s.tables(full)
+    t1, runs, t2 = frags[0], frags[1], frags[-1]
+    # Section 5 reports fallbacks, stale choices and invalid proposals per run.
+    (choices,) = [f for f in frags if f.caption.startswith("Choice accounting")]
+    assert "training" in choices.html and "evaluation" in choices.html
     assert "restart check (method)" in runs.html and "gradient updates" in runs.html
     assert "minus R* (pp)" in t1.html and "final minus initial (pp)" in t1.html
     assert re.search(r"[+-]\d+\.\d\d \[[+-]\d+\.\d\d, [+-]\d+\.\d\d\]", t1.html)

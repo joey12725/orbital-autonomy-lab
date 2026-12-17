@@ -955,8 +955,20 @@ def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
     s = rp.EStudy("")
     caps = [f.caption for f in s.tables(ev)]
     # Table E4b is the full convergence matrix beside Table E4's counts; E6 is optional.
-    names = ["Table E1", "Table E2", "Table E3", "Table E4", "Table E4b", "Table E5", "Table E6"]
-    assert [c.split(":")[0] for c in caps] == names[: len(caps)] and len(caps) >= 6
+    # E7 (entry 44's broader score) and E8 (energy balance) appear when the rows record them.
+    names = [
+        "Table E1",
+        "Table E2",
+        "Table E3",
+        "Table E4",
+        "Table E4b",
+        "Table E5",
+        "Table E6",
+        "Table E7",
+        "Table E8",
+    ]
+    got = [c.split(":")[0] for c in caps]
+    assert got[:6] == names[:6] and got == [n for n in names if n in got]
     assert caps[1].startswith("Table E2: exploratory. No verdict.")
     assert "less of it is usable at larger factors" in caps[2]
     figs = s.figures(ev)
@@ -1434,3 +1446,279 @@ def test_a_uncut_comparison_is_a_table_from_the_analysis(a_eval_namespace, tmp_p
     assert not any("uncut comparison" in f.caption for f in figs)
     assert sum(f.caption.startswith("Figure A1") for f in figs) == 2
     assert 'class="chart fit"' in figs[0].html
+
+
+# ----------------------------------------------------------------------- registered outputs
+
+
+def _e_full(runs: Path) -> Path:
+    """E development and evaluation runs whose rows carry every section 6 output: the primary
+    and the broader pending-work score (entry 44), the cohort funnel and a trajectory for every
+    parent."""
+    from test_program_e_mission import DEV, EVAL, _parents, _run, _write
+
+    from oal.program import e_mission as em
+
+    def full(rows):
+        for r in rows:
+            s = r["score"]
+            s.update(cohort_value=10, split_value=s["value_on_time"], split_share=r["split_share"])
+            r["split_scorer"] = {"split_share": r["split_share"] * 0.9}
+            r["mission"].update(
+                fleet_energy_incident={"harvested_j": 7.2e6, "curtailed_j": 3.6e6, "deficit_j": 0},
+                outside_jobs=4,
+                outside_moved=1,
+                outside_unfinished=2,
+                island_exported=1,
+            )
+        return rows
+
+    def every_trajectory(d: Path, seeds) -> None:
+        one = [json.loads(x) for x in (d / "trajectories.jsonl").read_text().splitlines()]
+        (d / "trajectories.jsonl").write_text(
+            "".join(json.dumps(dict(t, seed=s)) + "\n" for s in seeds for t in one)
+        )
+
+    dev, ev = runs / "e" / "dev", runs / "e" / "eval"
+    _write(dev, full(_parents(DEV, {"E1-nominal-1.25": 0.05})), _run("dev", DEV))
+    _bind(runs, "e")
+    _write(ev, full(_parents(EVAL, {"E1-nominal-1.25": 0.05}, split="eval")), _run("eval", EVAL))
+    every_trajectory(ev, EVAL)
+    em.lock_mask(dev)
+    em.analyse(ev, dev=dev, resamples=500)
+    return ev
+
+
+def test_full_a_and_e_reports_show_every_registered_table_and_figure(a_eval_namespace, tmp_path):
+    """Every output the registry lists as a table or figure of a complete A or E study is on the
+    page, linked from the registered-outputs section by its anchor."""
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    _e_full(runs)
+    text = rp.PROTOCOL.read_text(encoding="utf-8")
+    sections, ctx = rp.collect(runs, text)
+    states = {s.letter: s.status.state for s in sections}
+    assert states["a"] == "complete" and states["e"] == "complete", states
+    resolved = rp.resolve_outputs(sections, ctx, text)
+    listed = [r for r in resolved if r.output.letter in "ae" and r.output.how == "caption"]
+    assert len(listed) >= 18
+    missing = [r.output.output for r in listed if r.state != "shown"]
+    assert not missing, missing
+    html = rp.render(sections, ctx, runs, text)
+    for r in listed:
+        assert f"id='{r.where}'" in html and f"<a href='#{r.where}'>" in html, r.where
+    assert "<a href='#table-e7'>Table E7</a>" in html
+
+
+def _complete_section(letter: str, captions, sealed: str = "") -> rp.Section:
+    frags = [rp.Fragment("table", "<table></table>", c, "simulated", "complete") for c in captions]
+    return rp.Section(
+        letter,
+        "T",
+        "Q",
+        rp.Status("complete", {}, "r"),
+        "eval",
+        None,
+        [],
+        frags,
+        [],
+        "",
+        sealed=sealed,
+    )
+
+
+def test_a_registered_output_absent_from_a_complete_study_is_missing_and_listed():
+    """A complete study without one of its registered tables yields "missing", in the outputs
+    section and under Everything not run; a study not run explains itself once, not per output."""
+    e = _complete_section("e", ["Table E1: x", "Table E2: x"])
+    resolved = rp.resolve_outputs([e], {})
+    by = {r.output.output: r for r in resolved}
+    assert by["Periodic-state contrasts"].state == "shown"
+    assert by["Periodic-state contrasts"].where == "table-e1"
+    gone = by["Broader pending-work score beside the split share"]
+    assert gone.state == "missing"
+    page = rp._outputs_section(resolved) + rp._not_run_section([e], {}, resolved)
+    assert "<strong>missing</strong>" in page
+    assert (
+        "Experiment E: Broader pending-work score beside the split share (entry 44): MISSING"
+        in (page)
+    )
+    # The profile and the placement screen are listed as not run, with the reason.
+    assert "Execution profile (section 8): not run, no profile record" in page
+    assert "Placement screen (ruling J): not run, no placement-screen analysis" in page
+    a = rp.Section("a", "T", "Q", rp.Status("not_run", {}, "no rows"), "none", None, [], [], [], "")
+    resolved = rp.resolve_outputs([a], {})
+    assert all(r.state == "not_run" for r in resolved if r.output.letter == "a")
+    assert "Table A1, policy and condition rows" not in rp._not_run_section([a], {}, resolved)
+
+
+def test_f_protected_outputs_are_sealed_until_the_unsealing_not_missing():
+    f = _complete_section(
+        "f", ["Rental checks of section 7 (ruling C)."], "sealed until the model lock (ruling C)"
+    )
+    by = {r.output.output: r for r in rp.resolve_outputs([f], {})}
+    assert by["Rental checks"].state == "shown"
+    for name in (
+        "The four baselines",
+        "Byte preference with mean excess",
+        "Realised regime counts",
+    ):
+        assert by[name].state == "sealed" and "ruling C" in by[name].where
+    opened = _complete_section("f", ["Rental checks of section 7 (ruling C)."])
+    by = {r.output.output: r for r in rp.resolve_outputs([opened], {})}
+    assert by["The four baselines"].state == "missing"
+
+
+def test_every_registered_caption_pattern_is_written_somewhere_in_the_program_code():
+    """A pattern no caption can match would leave an output missing for ever."""
+    src = "".join(
+        p.read_text(encoding="utf-8") for p in sorted(Path(rp.__file__).parent.glob("*.py"))
+    )
+    flat = re.sub(r'"\s*\n\s*(?:f)?"', "", src)  # implicit concatenation across lines
+    for o in rp.REGISTERED_OUTPUTS:
+        if o.how != "caption":
+            continue
+        for piece in re.sub(r"\\b|\^|:$", "", o.spec).split(".*"):
+            assert piece.strip() and piece.strip() in flat, (o.output, piece)
+
+
+def test_profile_and_placement_records_are_shown_with_their_labels():
+    band = {"median": 10.0, "min": 9.0, "max": 11.0}
+    prof = {
+        "schema": "oal.program.profile/1",
+        "status": "complete",
+        "registered_settings": True,
+        "quiet": False,
+        "quiet_label": "not quiet: other load above two cores",
+        "host": {"physical_cores": 12, "logical_cpus": 24},
+        "settings": {"workers": [1, 6, 12, 24]},
+        "summary": [
+            {
+                "workload": "a_sweep",
+                "workers": 12,
+                "repetitions": 3,
+                "episodes_per_s": band,
+                "decisions_per_s": band,
+                "simulated_s_per_wall_s": band,
+                "cpu_s_per_parent": band,
+                "episode_wall_s_median": band,
+                "episode_wall_s_p95": band,
+                "peak_rss_mib_max": 512.0,
+                "speedup_vs_fewest_workers": 7.5,
+                "stable": True,
+            }
+        ],
+        "digests": {"identical": True, "checks": [{}, {}], "mismatches": []},
+        "recommendation": {"workers": 12, "rule": "Smallest stable count near the fastest."},
+    }
+    page = rp._profile_section({"profile": prof})
+    assert "<section id=profile>" in page and "ev-measured" in page
+    assert "10.0 (9.0 to 11.0)" in page and "7.50" in page
+    assert "Advisory worker count: 12." in page and "not quiet" in page
+    assert "Not run" in rp._profile_section({}) and "Not run" in rp._profile_section(
+        {"profile": dict(prof, schema="other/1")}
+    )
+    gain = {"estimate": 1.5, "lower": -0.5, "upper": 3.5, "n": 30}
+    place = {
+        "schema": "oal.explore.placement-screen/1",
+        "rstar_mean_split_share": 0.5,
+        "blocks": {
+            "A": {
+                "salts": [1, 2],
+                "depth1_gain_pp": gain,
+                "depth2_gain_pp": gain,
+                "depth_increment_pp": gain,
+                "cue_replay_gain_pp": gain,
+                "pass": False,
+                "failures": ["block A: depth-2 gain below the bar"],
+            }
+        },
+        "pass": False,
+        "verdict": "fail: stop, no rental recommendation.",
+    }
+    page = rp._placement_section({"placement": place})
+    assert "<section id=placement>" in page and "ev-simulated" in page
+    assert "+1.50 [-0.50, +3.50]" in page and "development parents, exploratory" in page
+    assert "fail: stop, no rental recommendation." in page and "depth-2 gain below" in page
+    by = {r.output.output: r for r in rp.resolve_outputs([], {"profile": prof, "placement": place})}
+    assert by["Execution profile"].state == "shown" and by["Placement screen"].state == "shown"
+
+
+def test_e_pending_work_and_energy_tables_per_arm():
+    rows = [
+        {
+            "arm": "E1-nominal-1.00",
+            "score": {"split_share": 0.8},
+            "split_scorer": {"split_share": 0.6},
+            "mission": {
+                "fleet_energy_incident": {"harvested_j": 3.6e6, "curtailed_j": 7.2e6},
+                "energy_residual_max": 0,
+                "outside_jobs": 3,
+            },
+        }
+    ]
+    t = rp.e_pending_table(rows)
+    assert "80.0" in t and "60.0" in t and "-20.0" in t and "pending-work score, broader" in t
+    assert "Entry 44" in rp.E_PENDING_REASON
+    t = rp.e_energy_table(rows)
+    assert ">1.00<" in t and ">2.00<" in t and "harvested, fleet, incident (kWh)" in t
+    assert "jobs held outside the arc" in t and "deficit" not in t  # unrecorded: no column
+    assert rp.e_pending_table([{"arm": "x", "score": {"split_share": 1}}]) == ""
+
+
+def test_f_byte_preference_and_realised_counts_from_the_sealed_statistics():
+    sealed = {
+        "statistics": {
+            "splits": {
+                "test": {
+                    "rows": 200,
+                    "parents": 20,
+                    "rule_adds_bytes_rate": 0.25,
+                    "mean_bytes_excess": 3.5,
+                    "regimes_by_stratum": {"A1": {"c10_ample": 120, "c10_scarce": 80}},
+                }
+            }
+        }
+    }
+    assert rp.f_byte_preference(sealed) == [["test", "200", rp._pct(0.25), "3.5"]]
+    assert rp.f_regime_counts(sealed) == [
+        ["test", "20", "A1", "c10_ample 120, c10_scarce 80", "200"]
+    ]
+    assert rp.f_byte_preference({}) == [] and rp.f_regime_counts({}) == []
+
+
+def test_a_resources_and_the_entire_tuning_grid(tmp_path):
+    t = rp.a_resource_table([{"policy": "edf_pull", "fallbacks": 0, "control_bytes_mean": 12}])
+    assert "control bytes per episode" in t and "thermal throttles" not in t
+    assert rp.a_resource_table([{"policy": "x"}]) == ""
+    run = tmp_path / "a" / "eval"
+    run.mkdir(parents=True)
+    (run / "rstar.json").write_text(
+        json.dumps(
+            {
+                "grid": [
+                    {
+                        "energy_multiplier": 1,
+                        "thermal_multiplier": 2,
+                        "spec": "ra@1,2",
+                        "mean_split_share": 0.5,
+                        "hard_violations": 0,
+                        "total_penalty": 3,
+                    },
+                    {
+                        "energy_multiplier": 2,
+                        "thermal_multiplier": 2,
+                        "spec": "ra@2,2",
+                        "mean_split_share": 0.4,
+                        "hard_violations": 0,
+                        "total_penalty": 4,
+                    },
+                ],
+                "resource_aware": "ra@2,2",
+                "selection_rule": "highest mean",
+                "rstar_name": "edf_pull",
+            }
+        )
+    )
+    html, cap = rp.a_tuning_grid(run)
+    assert html.count("<tr>") == 3 and html.count(">chosen<") == 2 and "The entire tuning grid" in cap
