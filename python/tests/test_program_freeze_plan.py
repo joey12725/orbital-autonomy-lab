@@ -329,6 +329,17 @@ def test_held_out_work_under_another_name_still_counts_once(tmp_path):
     ]
 
 
+def test_each_copy_of_a_start_is_judged_on_its_own_end_rows(tmp_path):
+    """A copy whose end row shows the launch ran nothing does not hide another copy of the same
+    start that has no end row (a copy taken while the launch ran): that one is still listed."""
+    runs = tmp_path / "runs"
+    (runs / "attic").mkdir(parents=True)
+    start, end = _launch_lines("a", "fp-old", "L1", [STOPPED], "interrupted")
+    (runs / "attic" / "steps.jsonl").write_text(json.dumps(start) + "\n" + json.dumps(end) + "\n")
+    (runs / "steps.jsonl.1").write_text(json.dumps(start) + "\n")
+    assert fz.held_out_work(runs, "fp-new") == ["a started under freeze fp-old (steps.jsonl.1)"]
+
+
 def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
     """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
     evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under

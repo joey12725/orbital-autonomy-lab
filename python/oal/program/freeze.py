@@ -24,8 +24,9 @@ for example after the entry gates' retries were spent without a verdict, is disc
 run that replaced it. A new evaluation freeze is refused (exit 2) while the runs directory
 records a held-out study started, or a decision of F, under another evaluation freeze
 (``held_out_work``: every evaluation steps file and F decision record anywhere under the runs
-directory, ``attic/`` included, renamed copies too; a launch that ran no command, or whose attempts were all refused while no
-binding, row or decision of that study exists anywhere there, started nothing).
+directory, ``attic/`` and renamed copies included; a launch that ran no command, or whose
+attempts were all refused while no binding, row or decision of that study exists anywhere
+there, started nothing).
 
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
 through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
@@ -713,7 +714,6 @@ def held_out_work(runs: Path, fingerprint: str) -> list[str]:
             key = json.dumps(r, sort_keys=True)
             if key in seen:
                 continue
-            seen.add(key)
             end = ends.get(r.get("launch_id")) if r.get("launch_id") else None
             if end is not None:
                 ran = _ran(end)
@@ -725,6 +725,8 @@ def held_out_work(runs: Path, fingerprint: str) -> list[str]:
                 )
                 if refused and not study_traces(runs, name.split("@")[0]):
                     continue
+            # Marked seen only when listed: each copy is judged on its own end rows.
+            seen.add(key)
             out.append(f"{name} started under freeze {str(fp)[:16]} ({steps.relative_to(runs)})")
     for log in _evaluation_records(runs, f_audit.DECISIONS + "*"):
         try:
