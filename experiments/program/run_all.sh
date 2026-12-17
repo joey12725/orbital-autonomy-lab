@@ -352,20 +352,41 @@ dep_ok() {
         [[ $(pget "$dep" tier) == full ]] || return 1
         [[ $(final_of "$dep" 2>/dev/null) == done ]] && continue
         [[ $dep == f ]] || return 1
-        # The basis of C's admission (or refusal) is recorded for the report and the timings.
+        # The basis of C's admission (or refusal) is F's own record, f/<mode>/c_admission.json,
+        # which the command writes whole and prints: C is admitted only on exit 0 with that
+        # record, as printed, saying so. Its content and hash go into the steps file.
         code=0
         adm=$(program_py -m oal.program.f_corpus c-admission "$RUNS/f/$MODE" 2>&1 >/dev/null) ||
             code=$?
         echo "$adm" >&2
-        record c-admission "$code" "$([[ $code == 0 ]] && echo admitted || echo "not admitted")" \
-            "C's dependency on F read from F's production corpus (f_corpus c-admission): F did not end done under this freeze" \
-            "$(printf '%s' "$adm" | "$PROGRAM_PY" -c 'import json, sys
+        local ok detail
+        { read -r ok && read -r detail; } < <(printf '%s' "$adm" | "$PROGRAM_PY" -c 'import hashlib, json, sys
+path, code = sys.argv[1], int(sys.argv[2])
 lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
 try:
-    doc = json.loads(lines[-1])
+    printed = json.loads(lines[-1])
 except (IndexError, ValueError):
-    doc = {"output": lines[-20:]}
-print(json.dumps({"admission": doc}))')"
+    printed = None
+try:
+    raw = open(path, "rb").read()
+    doc = json.loads(raw)
+except (OSError, ValueError):
+    raw, doc = b"", None
+out = {"admission_record": path}
+if code in (0, 3) and isinstance(doc, dict) and doc == printed \
+        and doc.get("schema") == "oal.f.c_admission/1":
+    out |= {"admission": doc, "admission_record_sha256": hashlib.sha256(raw).hexdigest()}
+    ok = code == 0 and doc.get("c_admitted") is True
+else:
+    out |= {"admission": None, "output": lines[-20:],
+            "admission_problem": "this check wrote no c_admission.json matching its output"}
+    ok = False
+print(int(ok))
+print(json.dumps(out))' "$RUNS/f/$MODE/c_admission.json" "$code")
+        [[ $code == 0 && $ok != 1 ]] && code=3
+        record c-admission "$code" "$([[ $code == 0 ]] && echo admitted || echo "not admitted")" \
+            "C's dependency on F read from F's production corpus (f_corpus c-admission, f/$MODE/c_admission.json): F did not end done under this freeze" \
+            "$detail"
         [[ $code == 0 ]] || return 1
     done
     return 0

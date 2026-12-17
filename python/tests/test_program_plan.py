@@ -5,6 +5,7 @@ at its launch). Every cost, row and time here is a synthetic test fixture; no en
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -1681,14 +1682,23 @@ def test_run_all_never_starts_a_fourth_attempt_after_a_killed_third(tmp_path):
 
 def _admission_python(tmp_path: Path) -> Path:
     """An interpreter that answers F's C admission (`f_corpus c-admission DIR`) with the exit
-    in $ADMISSION_EXIT, logging the call, and runs everything else with this interpreter. The
-    admission's own checks are tested on a real corpus in test_f_corpus.py."""
+    in $ADMISSION_EXIT, logging the call, writing DIR/c_admission.json (its `c_admitted` true
+    on exit 0) and printing it on stderr as the real command does, unless $ADMISSION_RECORD is
+    `none`; it runs everything else with this interpreter. The admission's own checks are
+    tested on a real corpus in test_f_corpus.py."""
     log = tmp_path / "admission.log"
     py = tmp_path / "python-admission"
     py.write_text(
         "#!/bin/sh\n"
         'if [ "$1 $2 $3" = "-m oal.program.f_corpus c-admission" ]; then\n'
-        f'    echo "$4" >> "{log}"; exit "$ADMISSION_EXIT"\n'
+        f'    echo "$4" >> "{log}"\n'
+        '    if [ "${ADMISSION_RECORD:-}" != none ]; then\n'
+        '        ok=false; [ "$ADMISSION_EXIT" = 0 ] && ok=true\n'
+        '        mkdir -p "$4"\n'
+        '        doc="{\\"schema\\": \\"oal.f.c_admission/1\\", \\"c_admitted\\": $ok}"\n'
+        '        printf \'%s\\n\' "$doc" > "$4/c_admission.json"; printf \'%s\\n\' "$doc" >&2\n'
+        "    fi\n"
+        '    exit "$ADMISSION_EXIT"\n'
         "fi\n"
         f'exec "{sys.executable}" "$@"\n'
     )
@@ -1696,12 +1706,16 @@ def _admission_python(tmp_path: Path) -> Path:
     return py
 
 
-@pytest.mark.parametrize(("admission", "c_runs"), [(0, True), (3, False)])
-def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, c_runs):
+@pytest.mark.parametrize(
+    ("admission", "record", "c_runs"), [(0, "", True), (3, "", False), (0, "none", False)]
+)
+def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, record, c_runs):
     """F ends blocked (exit 3). When only a check of the language-model rental failed (the
     exact-resume dry run) the full production corpus still admits C, so C runs while F stays
     blocked, recorded as failed. When the corpus does not admit C (a bad corpus, a defect in an
-    export C reads, a missing audit) C is not run. F done admits C without asking."""
+    export C reads, a missing audit) C is not run. The admission is read from F's record
+    (f/eval/c_admission.json), recorded with its hash on the c-admission line: an exit 0 that
+    wrote no record admits nothing. F done admits C without asking."""
     root = _tree(tmp_path, body={"f": "exit 3"})
     runs = tmp_path / "out"
     prog = runs / "program"
@@ -1709,7 +1723,7 @@ def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, c_
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
     _gates_record(prog, gates)
     py = _admission_python(tmp_path)
-    env = {"OAL_PYTHON": str(py), "ADMISSION_EXIT": str(admission)}
+    env = {"OAL_PYTHON": str(py), "ADMISSION_EXIT": str(admission), "ADMISSION_RECORD": record}
     r = _run_all(root, runs, "eval", env=env)
     assert r.returncode == 0, r.stderr[-3000:]
     by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
@@ -1717,6 +1731,15 @@ def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, c_
     assert (tmp_path / "admission.log").read_text().splitlines() == [str(prog / "f/eval")]
     calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
     assert ("run_c.sh" in calls) is c_runs
+    adm = by["c-admission"]
+    assert adm["status"] == ("admitted" if c_runs else "not admitted")
+    assert adm["exit"] == (0 if c_runs else 3)
+    if record == "none":
+        assert adm["admission"] is None and "no c_admission.json" in adm["admission_problem"]
+    else:
+        path = prog / "f/eval/c_admission.json"
+        assert adm["admission"] == json.loads(path.read_text())
+        assert adm["admission_record_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     if c_runs:
         assert by["c"]["status"] == "done"
     else:
