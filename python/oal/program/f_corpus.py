@@ -15,8 +15,9 @@ menu index. Configuration: experiments/program/f_corpus.toml.
 
 Order of operations, fixed before any fork:
 
-1. Parents come from the profile's source in index order (production: `demo_seeds(0:100000)`;
-   development: the integration namespace).
+1. Parents come from the profile's source in index order (production: `demo_seeds(4096:100000)`,
+   the registered stream without the prefix entry 185 excludes; development: the integration
+   namespace).
 2. Each parent's stratum, family, regime and split are keyed functions of the parent alone
    (`assign`). The split is the dataset tooling's SHA-256 rule (`oal.qwen.dataset.split_of`);
    a held-out family takes the whole parent. A parent is never moved to meet a quota. A1-A3
@@ -86,6 +87,10 @@ OBS = ("self_job", "peers", "history", "candidates", "valid")
 # Anything else is an infrastructure failure, which the launcher may retry.
 EXIT_REFUSED = 2
 EXIT_BLOCKED = 3
+# The first demonstration index a production corpus uses. Not the registered stream's 0: earlier
+# C development pilots generated judgment outcomes for indices 0-4,095, so that whole prefix is
+# excluded from every split (deviation entry 185); the registry itself is unchanged.
+PRODUCTION_START = 4096
 
 
 class Refused(ValueError):
@@ -137,6 +142,10 @@ def load_config(path: Path | str = CONFIG) -> dict:
                 raise ValueError(f"profile tier {t} is not defined")
         if prof["default_tier"] not in prof["tiers"]:
             raise ValueError("a profile's default tier must be one of its tiers")
+    for name, prof in cfg["profiles"].items():
+        why = stream_range_problem(prof)
+        if why:
+            raise ValueError(f"{path}: profile {name}: {why}")
     if "full" not in cfg["tiers"]:
         raise ValueError("the full tier fixes the stratum weights and must exist")
     cfg["_path"] = str(Path(path).resolve())
@@ -383,8 +392,43 @@ def assign(cfg: dict, parent: str, _cache: dict | None = None) -> Assignment:
     )
 
 
+def stream_range_problem(prof: dict, reg: dict | None = None) -> str | None:
+    """Why a profile drawn from a keyed stream of the seed registry is not that stream from
+    :data:`PRODUCTION_START` (the prefix entry 185 excludes) to its registered stop, or None.
+    Any other start, a stop before or past the registered index cap and an unregistered stream
+    are refused. A profile drawn from an integer namespace is not checked here."""
+    if "stream" not in prof:
+        return None
+    from oal.program import seeds as registry
+
+    reg = registry.load() if reg is None else reg
+    e = next((s for s in reg.get("stream", []) if s["name"] == prof["stream"]), None)
+    if e is None or e.get("function") != "demo_seeds":
+        return f"stream {prof['stream']!r} is not a registered demonstration stream"
+    lo, hi = int(e["start"]), int(e["stop"])
+    start, stop = int(prof["start"]), int(prof["stop"])
+    if start != PRODUCTION_START or not lo <= start < hi:
+        return (
+            f"it starts at index {start}, not {PRODUCTION_START}: of the registered stream "
+            f"{prof['stream']} ({lo}-{hi - 1}) only indices from {PRODUCTION_START} are eligible "
+            "(entry 185)"
+        )
+    if stop != hi:
+        return f"it stops at index {stop}, not at the registered index cap {hi}"
+    return None
+
+
+def outside_source(cfg: dict, profile: str, parents) -> list[str]:
+    """The parents (seeds, as strings) that are not among the profile's source parents, joined
+    by parent seed, never by position: a row or descendant of an excluded or unregistered
+    parent is named whatever index it claims."""
+    eligible = {str(seed) for _, seed in source_parents(cfg, profile)}
+    return sorted({str(p) for p in parents} - eligible, key=lambda p: (len(p), p))
+
+
 def source_parents(cfg: dict, profile: str) -> list[tuple[int, int]]:
-    """(index, parent seed) of the profile's source, in index order."""
+    """(index, parent seed) of the profile's source, in index order: production starts at
+    :data:`PRODUCTION_START`, so a position in this list is not an index."""
     from oal.env import demo_seeds
 
     src = cfg["profiles"][profile]

@@ -1,6 +1,7 @@
 """Experiment F: the fork-v1/2 label, the keyed sampler and its tiers, the regime mix, the
 judgment and hardware strata, a small native corpus run, double assembly, the leakage checks,
-the sealed baselines, the rental gates and the freeze. Development seeds only."""
+the sealed baselines, the rental gates and the freeze. Development seeds only: production
+parents appear as ids and their keyed assignment, never generated."""
 
 from __future__ import annotations
 
@@ -1164,6 +1165,191 @@ def test_the_ledger_replay_checks_the_order_in_which_quotas_closed(corpus, monke
     monkeypatch.setattr(F, "quotas", lambda c, t: dict.fromkeys(real(c, t), 0))
     got = f_audit.ledger_replay(out, cfg, info, ledger, rows)["problems"]
     assert any("after every open quota closed" in p for p in got)
+
+
+# ----------------------------------------------------------------------------
+# The production source: indices 4,096 to 99,999 (entry 185), on fabricated ledgers that carry
+# ids and their keyed assignment only (no production parent is generated)
+# ----------------------------------------------------------------------------
+
+
+def test_production_starts_at_4096_and_any_other_start_or_stop_is_refused(tmp_path, capsys):
+    """The production profile is the registered demonstration stream from index 4,096, the
+    prefix entry 185 excludes, to the registered cap; the configuration with any other start,
+    or another stop, is refused before anything runs. The development profile keeps its own
+    range."""
+    from oal.env import demo_seeds
+
+    cfg = F.load_config()
+    prod, dev = cfg["profiles"]["production"], cfg["profiles"]["development"]
+    assert (prod["stream"], prod["start"], prod["stop"]) == ("demonstrations", 4096, 100000)
+    assert F.PRODUCTION_START == 4096 and F.stream_range_problem(prod) is None
+    assert (dev["namespace"], dev["start"], dev["stop"]) == ("integration", 1000, 2000)
+    src = F.source_parents(cfg, "production")
+    assert src[0] == (4096, int(demo_seeds([4096])[0]))
+    assert src[-1] == (99999, int(demo_seeds([99999])[0]))
+    assert len(src) == 95904
+    assert F.source_parents(cfg, "development") == [(i, i) for i in range(1000, 2000)]
+    for i, (start, stop, why) in enumerate(
+        [
+            (0, 100000, "starts at index 0, not 4096"),
+            (4095, 100000, "starts at index 4095"),
+            (4097, 100000, "starts at index 4097"),
+            (4096, 100001, "not at the registered index cap 100000"),
+            (4096, 99999, "not at the registered index cap 100000"),
+        ]
+    ):
+        path = _config_variant(
+            tmp_path,
+            f"range{i}.toml",
+            "start = 4096\nstop = 100000\n",
+            f"start = {start}\nstop = {stop}\n",
+        )
+        with pytest.raises(ValueError, match=why):
+            F.load_config(path)
+        out = tmp_path / f"run{i}"
+        rc = F.main(["run", "--profile", "production", "--config", str(path), "--out", str(out)])
+        assert rc == 2 and why in capsys.readouterr().err
+        assert not out.exists()
+
+
+def _production_ledger(cfg: dict, d: Path, n: int) -> tuple[Path, dict, list[dict]]:
+    """A run directory and a ledger of the first `n` production source parents, as the
+    generator records a parent the binaries reject (or a stratum that is unavailable): ids and
+    their keyed assignment only, so the replay needs no engine and no parent is generated."""
+    d.mkdir(parents=True)
+    (d / F.GENERATION).write_text(json.dumps({"binding": {"max_parents": n}}))
+    (d / F.RUN_SEALED).write_text(json.dumps({"parents_considered": n}))
+    ledger = []
+    for index, seed in F.source_parents(cfg, "production")[:n]:
+        a = F.assign(cfg, str(seed))
+        e = {"kind": "parent", "index": index, "parent": str(seed), "split": a.split}
+        e["stratum"] = a.stratum
+        if a.available:
+            e |= {"family": a.family, "regime": a.regime, "status": "generator_rejected"}
+        else:
+            e["status"] = "stratum_unavailable"
+        ledger.append(e)
+    strata = {s["name"]: {"available": s["_available"]} for s in cfg["strata"]}
+    return d, {"profile": "production", "tier": "full", "strata": strata}, ledger
+
+
+def _entry(cfg: dict, index: int, seed: int | None = None) -> dict:
+    from oal.env import demo_seeds
+
+    seed = int(demo_seeds([index])[0]) if seed is None else seed
+    a = F.assign(cfg, str(seed))
+    return {
+        "kind": "parent",
+        "index": index,
+        "parent": str(seed),
+        "split": a.split,
+        "stratum": a.stratum,
+        "family": a.family,
+        "regime": a.regime,
+        "status": "generator_rejected" if a.available else "stratum_unavailable",
+    }
+
+
+def test_the_ledger_replay_refuses_prefix_renumbered_skipped_and_out_of_range_parents(tmp_path):
+    """The audit replays the ledger against the production source by absolute index: the first
+    entry is index 4,096, and an entry below it (a parent of the excluded prefix), past the
+    last index 99,999, renumbered (its index names another parent) or after a skipped eligible
+    parent is refused, as is a decision whose row claims another parent index."""
+    import copy
+
+    from oal.program import f_audit
+
+    cfg = F.load_config()
+    run, info, ledger = _production_ledger(cfg, tmp_path / "run", 8)
+    assert ledger[0]["index"] == 4096
+    assert f_audit.ledger_replay(run, cfg, info, ledger, [])["problems"] == []
+
+    def problems(edit) -> list[str]:
+        led = copy.deepcopy(ledger)
+        edit(led)
+        return f_audit.ledger_replay(run, cfg, info, led, [])["problems"]
+
+    def has(got: list[str], words: str) -> bool:
+        return any(words in p for p in got)
+
+    from oal.env import demo_seeds
+
+    old = int(demo_seeds([4095])[0])  # the last parent of the excluded prefix
+    assert problems(lambda led: led.__setitem__(0, _entry(cfg, 4096))) == []  # the control
+    # A parent of the excluded prefix, at its own index (or index 0's), or renumbered into the
+    # first eligible index.
+    assert has(problems(lambda led: led.__setitem__(0, _entry(cfg, 4095))), "lies below")
+    assert has(problems(lambda led: led.__setitem__(0, _entry(cfg, 0))), "lies below")
+    assert has(problems(lambda led: led.__setitem__(0, _entry(cfg, 4096, seed=old))), "renumbered")
+    # Renumbered: the parent seed kept, its index moved.
+    assert has(problems(lambda led: led[0].update(index=4097)), "renumbered")
+    # A skipped eligible parent.
+    assert has(problems(lambda led: led.pop(1)), "skipped or repeated")
+    # Past the stream's last index.
+    assert has(problems(lambda led: led.append(_entry(cfg, 100000))), "lies beyond")
+    # A decision whose row carries another parent index (a descendant renumbered).
+    led = copy.deepcopy(ledger)
+    j = next(i for i, e in enumerate(led) if e["status"] == "generator_rejected")
+    led[j]["status"] = "processed"
+    dec = {"kind": "decision", "index": led[j]["index"], "parent": led[j]["parent"]}
+    dec |= {"example_id": "x", "status": "oversize", "audit": {"parent_index": led[j]["index"]}}
+    led.insert(j + 1, dec)
+    assert f_audit.ledger_replay(run, cfg, info, led, [])["problems"] == []
+    led[j + 1]["audit"]["parent_index"] = 4095
+    got = f_audit.ledger_replay(run, cfg, info, led, [])["problems"]
+    assert has(got, "its row's parent index is not its parent's")
+
+
+def test_the_last_production_index_is_replayed_and_nothing_past_it(tmp_path):
+    """A ledger that considers every eligible parent ends at index 99,999 and is accepted; one
+    more entry past the cap is refused, with no extension past it."""
+    from oal.program import f_audit
+
+    cfg = F.load_config()
+    n = len(F.source_parents(cfg, "production"))
+    run, info, ledger = _production_ledger(cfg, tmp_path / "run", n)
+    assert (ledger[0]["index"], ledger[-1]["index"]) == (4096, 99999)
+    assert f_audit.ledger_replay(run, cfg, info, ledger, [])["problems"] == []
+    got = f_audit.ledger_replay(run, cfg, info, [*ledger, _entry(cfg, 100000)], [])["problems"]
+    assert any("lies beyond the source's last index 99999" in p for p in got)
+
+
+def test_no_descendant_of_an_excluded_parent_enters_joined_by_parent_seed(tmp_path, monkeypatch):
+    """Check 1 joins every parent of the ledger and of every row (and so every descendant) to
+    the profile's eligible source by its seed (`f_corpus.outside_source`, which C's loader
+    uses too): a parent of the excluded prefix is in the registered stream, so only this join
+    refuses it, whatever index or position it claims."""
+    from oal.env import demo_seeds
+    from oal.program import f_audit
+    from oal.program import seeds as seedreg
+
+    cfg = F.load_config()
+    old, first, last, past = (int(s) for s in demo_seeds([4095, 4096, 99999, 100000]))
+    got = F.outside_source(cfg, "production", [str(first), last, old, 1500, past])
+    assert got == sorted([str(old), "1500", str(past)], key=lambda p: (len(p), p))
+    assert F.outside_source(cfg, "development", ["1000", "1999", str(first)]) == [str(first)]
+
+    real = seedreg.load()
+
+    def registry():  # the registered demonstration stream only (the RL stream left out for speed)
+        reg = json.loads(json.dumps(real))
+        reg["stream"] = [s for s in reg["stream"] if s["name"] == "demonstrations"]
+        return reg
+
+    monkeypatch.setattr(seedreg, "load", registry)
+    run, _, ledger = _production_ledger(cfg, tmp_path / "run", 3)
+    (run / "run.json").write_text(json.dumps({"profile": "production", "source": "demonstrations"}))
+
+    def check1(led: list[dict], rows: list[dict]) -> dict:
+        (c,) = [c for c in f_audit.leakage_checks(run, cfg, rows, led) if c["id"] == 1]
+        return c
+
+    assert check1(ledger, [])["status"] == "pass"
+    # The excluded parent's entry claims the first eligible index: refused by its seed.
+    c = check1([_entry(cfg, 4096, seed=old), *ledger[1:]], [])
+    assert c["status"] == "fail" and c["detail"]["parents_outside_profile_source"] == [str(old)]
+    assert c["detail"]["all_parents_in_source_namespace"] is True  # the registry alone passes it
 
 
 def test_rows_and_the_ledger_do_not_depend_on_the_checkout_path(corpus, tmp_path, monkeypatch):

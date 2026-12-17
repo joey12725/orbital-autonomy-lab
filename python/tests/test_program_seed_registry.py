@@ -41,6 +41,9 @@ NAMESPACES = {
 }
 # Section 1.3: the shared demonstration dataset, demo_seeds(0:100000).
 DEMONSTRATIONS = range(100_000)
+# F's production parents: the same stream without indices 0-4,095, which earlier C development
+# pilots generated (deviation entry 185); the registry above is unchanged.
+F_PRODUCTION = range(4_096, 100_000)
 # Section 5: trainer seeds 3101, 3102 and 3103, 16 episodes per wave and 1,000,000 submitted
 # decisions per run, at least one decision per episode: at most 62,500 waves.
 TRAINER_SEEDS = (3101, 3102, 3103)
@@ -103,10 +106,11 @@ def test_the_generation_streams_are_disjoint_from_every_held_out_namespace():
 
 
 def test_fs_sources_and_hardware_precedence_follow_the_registry():
-    """F's production parents are the demonstration stream and its development parents the
-    integration namespace, both outside every held-out namespace. A parent whose stratum is the
-    hardware holdout takes the holdout split first, whatever the split hash says, so every
-    descendant of that parent (forks, continuations, variants) inherits the holdout."""
+    """F's production parents are the demonstration stream from index 4,096 to its registered
+    cap, in index order, and its development parents the integration namespace, both outside
+    every held-out namespace. A parent whose stratum is the hardware holdout takes the holdout
+    split first, whatever the split hash says, so every descendant of that parent (forks,
+    continuations, variants) inherits the holdout."""
     from oal.program import f_corpus as F
     from oal.qwen.dataset import split_of
 
@@ -115,13 +119,19 @@ def test_fs_sources_and_hardware_precedence_follow_the_registry():
     dev = cfg["profiles"]["development"]
     assert (prod["stream"], prod["start"], prod["stop"]) == (
         "demonstrations",
-        DEMONSTRATIONS.start,
+        F_PRODUCTION.start,
         DEMONSTRATIONS.stop,
     )
     a, b, held = NAMESPACES["integration"]
     assert (dev["namespace"], dev["start"], dev["stop"], held) == ("integration", a, b, False)
-    parents = F.source_parents(cfg, "production")[:3000]
-    assert [p for _, p in parents] == [int(s) for s in demo_seeds(range(3000))]
+    source = F.source_parents(cfg, "production")
+    # The first and last absolute indices, each with its own seed: a position is not an index.
+    assert len(source) == len(F_PRODUCTION) == 95_904
+    assert source[0] == (4_096, int(demo_seeds([4_096])[0]))
+    assert source[-1] == (99_999, int(demo_seeds([99_999])[0]))
+    assert not {p for _, p in source} & {int(s) for s in demo_seeds(range(4_096))}
+    parents = source[:3000]
+    assert [p for _, p in parents] == [int(s) for s in demo_seeds(range(4_096, 7_096))]
     holdout = F.holdout_stratum(cfg)
     assert holdout is not None
     cache: dict = {}

@@ -127,12 +127,16 @@ def leakage_checks(
     # parent first, the split hash only otherwise), never the split hash alone.
     acache: dict = {}
     rehash = [p for p, s in parent_split.items() if s != {F.assign(cfg, p, acache).split}]
+    # Every parent, of the ledger and of every row and so of every descendant, joined by seed
+    # to the profile's eligible source (production excludes the prefix entry 185 names).
+    ineligible = F.outside_source(cfg, info["profile"], parent_split)
     checks.append(
         _check(
             1,
             "zero parent overlap across splits and other experiments' namespaces",
-            not crossing and not overlaps and in_source and not rehash,
+            not crossing and not overlaps and in_source and not rehash and not ineligible,
             {
+                "parents_outside_profile_source": ineligible[:10],
                 "parents": len(parent_split),
                 "parents_in_several_splits": crossing[:10],
                 "overlap_with_namespaces": overlaps,
@@ -1271,9 +1275,12 @@ def ledger_replay(
     problems: list[str] = []
     rec = F._read_record(Path(run_dir) / F.GENERATION) or {}
     cap = (rec.get("binding") or {}).get("max_parents")
-    population = F.source_parents(cfg, info["profile"])
-    if cap is not None:
-        population = population[: int(cap)]
+    source = F.source_parents(cfg, info["profile"])
+    # The source's absolute indices: production starts at f_corpus.PRODUCTION_START, so a
+    # position in `population` is not an index.
+    first, last = source[0][0], source[-1][0]
+    seed_at = dict(source)
+    population = source[: int(cap)] if cap is not None else source
     sealed = _read_json(Path(run_dir) / F.RUN_SEALED)
     left = dict(F.quotas(cfg, info["tier"]))
     available = {s["name"] for s in cfg["strata"] if s["_available"]}
@@ -1296,11 +1303,33 @@ def ledger_replay(
         if e.get("kind") == "parent":
             i = len(order)
             p = str(e.get("parent"))
-            if i >= len(population) or (e.get("index"), p) != (
-                population[i][0],
-                str(population[i][1]),
-            ):
-                problems.append(f"parent entry {i} ({p}) is not source parent {i}")
+            idx = e.get("index")
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                problems.append(f"parent entry {i} ({p}) has no integer index")
+            elif idx < first:
+                problems.append(
+                    f"parent entry {i} ({p}): index {idx} lies below the source's first "
+                    f"index {first}"
+                )
+            elif idx > last:
+                problems.append(
+                    f"parent entry {i} ({p}): index {idx} lies beyond the source's last "
+                    f"index {last}"
+                )
+            elif str(seed_at[idx]) != p:
+                problems.append(
+                    f"parent entry {i} ({p}) is renumbered: index {idx} is parent {seed_at[idx]}"
+                )
+            elif i >= len(population):
+                problems.append(
+                    f"parent entry {i} ({p}, index {idx}) lies past the generation's "
+                    f"{len(population)} source parents"
+                )
+            elif idx != population[i][0]:
+                problems.append(
+                    f"parent entry {i} ({p}, index {idx}) is not source parent {i} (index "
+                    f"{population[i][0]}): an eligible parent is skipped or repeated"
+                )
             if not open_quota():
                 problems.append(f"parent {p} considered after every open quota closed")
             if p in entries:
@@ -1338,6 +1367,10 @@ def ledger_replay(
         ):
             problems.append(f"decision {e.get('example_id')} follows no processed parent entry")
             continue
+        if (e.get("audit") or {}).get("parent_index") != current.get("index"):
+            problems.append(
+                f"decision {e.get('example_id')}: its row's parent index is not its parent's"
+            )
         entries[str(current["parent"])].append(e)
         key = (current["split"], current["stratum"])
         status = e.get("status")

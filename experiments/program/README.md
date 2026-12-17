@@ -101,7 +101,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
 | `run_c.sh` | `judgment_dev`, `judgment_eval`; fitting inputs from F's exports (eval, dev `--f-corpus`) or private `integration` demonstrations (dev pilot) | `rstar_age_rows.jsonl`, `demo_rows.jsonl` (dev pilot), `models/`, `check8_learner.json`, `learner_lock.json`, `fit_cost.json`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
-| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json`, `c_admission.json`; under an evaluation freeze one line of `runs/program/f-decisions.jsonl` |
+| `run_f.sh` | `integration` (dev), `demonstrations` indices 4,096 to 99,999 (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json`, `c_admission.json`; under an evaluation freeze one line of `runs/program/f-decisions.jsonl` |
 
 ## Experiment A (rule policies during a split)
 
@@ -480,7 +480,12 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `development`. The freeze records the build (`binaries_sha256` of `oal`, `oal-mission` and
   `oal-judgment`) and the program freeze record it was bound to; a production corpus is frozen
   only under an evaluation program freeze that holds this build. `eval` uses the `demonstrations` namespace and the production profile, from a
-  clean tree only. The production corpus is generated once.
+  clean tree only: indices 4,096 to 99,999 of the stream, in index order. Earlier C development
+  pilots generated judgment outcomes for indices 0 to 4,095, so that whole prefix is excluded
+  from every split (entry 185); a configuration with any other start, or another stop than the
+  registered index cap, is refused, and the audit refuses a ledger entry below the start, past
+  the last index, renumbered or after a skipped eligible parent, and any parent (or row) not
+  in the eligible source, joined by parent seed. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.

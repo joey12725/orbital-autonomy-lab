@@ -19,7 +19,8 @@
 #
 # dev:  development profile, parents from the integration namespace (1000-1999); tier smoke
 #       (128/32/32/16) unless --tier pilot|quarter|half|full; --parents N caps the parents.
-# eval: the production corpus, parents from stream `demonstrations` (index cap 100,000), tier
+# eval: the production corpus, parents from stream `demonstrations`, indices 4,096 to 99,999 in
+#       order (index cap 100,000; entry 185 excludes the prefix earlier C pilots generated), tier
 #       full (3,584/768/768/512) unless --tier half|quarter; needs a clean work tree
 #       (OAL_ALLOW_DIRTY=1 records it as not frozen). Neither split touches a held-out
 #       evaluation namespace; F's own test split and hardware holdout are part of the corpus.
