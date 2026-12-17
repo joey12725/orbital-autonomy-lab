@@ -344,6 +344,8 @@ def test_resource_evidence_marks_d_inference_measured_and_energy_unavailable(tmp
     assert all(x.startswith(("unavailable: ", "not applicable: ")) for x in others)
     assert all(r[2] == rp.RESOURCE_ENERGY for r in rows)
     assert rp.resource_evidence_rows(tmp_path / "none")[3][1].startswith("unavailable: ")
+    note = rp.resource_evidence_html(tmp_path)
+    assert "computed after the run" in note and "a post-run diagnostic" in note
 
 
 def test_c_says_what_r_star_age_is_and_how_contrast_1_shrinks_at_equal_job_values():

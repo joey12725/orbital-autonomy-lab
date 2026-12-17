@@ -4101,8 +4101,10 @@ def resource_evidence_html(runs: Path) -> str:
         "<h3>Resource evidence (section 1.4)</h3><p class=notes>Section 1.4 asks for actual "
         "CPU inference timing, reported apart from the decision-quality comparisons, and for "
         "energy measurements that are missing to be marked unavailable. Each item is marked "
-        "measured or unavailable. Episode throughput (Cost per unit, Table D3) is not "
-        "inference timing.</p><div class=table-wrap>"
+        "measured or unavailable. D's times per decision are computed after the run from the "
+        "inference seconds and submitted decisions each training run's report.json records "
+        "(Tables D2 and D3), a post-run diagnostic. The throughput under Cost per unit and the "
+        "rate in Table D3 are not inference timing.</p><div class=table-wrap>"
         + _table(("study", "CPU inference time per decision", "energy"), rows)
         + "</div>"
     )
