@@ -1480,11 +1480,13 @@ B_DESIGN_PRECISION = (
 # Table B2's note at gap 0: why each policy fails there, from the design (entry 188).
 B_GAP0_DESIGN = (
     "Post-run note: at gap 0 these failures follow from the registered design, not from a "
-    "defect of the run. Trust succeeds only when the receipt, not the input, was lost (about "
-    "one third of parents by design). Ordinary querying fails when the status reply is late "
-    "(about one third). Deadline-aware querying fails when the reply is late and the return "
-    "forecast is ten minutes late (about one ninth), because it retries one minute before the "
-    "forecast's last feasible start. None of the three can reach 627 of 640 under this design"
+    "defect of the run. By design, trust is expected to succeed only when the receipt, not the "
+    "input, was lost (about one third of parents). Ordinary querying is expected to fail when "
+    "the status reply is late (about one third). Deadline-aware querying is expected to fail "
+    "when the reply is late and the return forecast is ten minutes late (about one ninth), "
+    "because it retries one minute before the forecast's last feasible start. These are design "
+    "expectations, not ceilings: variation in service times let some affected episodes "
+    "succeed. None of the three could be expected to reach 627 of 640 under this design"
 )
 
 
