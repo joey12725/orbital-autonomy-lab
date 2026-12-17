@@ -34,7 +34,9 @@ starts, so a kill before the first attempt or between two leaves a heartbeat say
 was running: the crash is then recorded with no crashed attempt. When the launch
 ends it appends one JSON line to ``--steps``, measured on this machine: every attempt's exit,
 classification, wall time, CPU time (user + system of the command and every descendant it
-waited for, from ``wait4``), peak resident memory of the largest single process (``wait4``)
+waited for, from ``wait4``; for an attempt the operator's stop ended, whose killed processes
+no ancestor reaped, the larger of that and the sampled tree's, a lower bound marked
+``cpu_s_complete: false``), peak resident memory of the largest single process (``wait4``)
 and of the whole process tree (sampled every half second), and the peak number of threads
 and processes of the tree (sampled). ``restarts`` counts the retries of this launch; a resumed
 ``run_all.sh`` adds a launch, so the timings count restarts across launches too.
@@ -429,6 +431,7 @@ def attempt(
             signal_tree(p.pid, signal.Signals[running["signal"]])
     peak_rss = 0.0
     peak_threads = peak_procs = 0
+    cpu_seen: float | None = None  # the largest sampled CPU time of the tree
     load_max = _load()
     last_beat = time.time()
     # Until the command has ended. It is not reaped yet (WNOWAIT): its pid, the session id,
@@ -440,19 +443,21 @@ def attempt(
             r["killed"] = True
             signal_tree(p.pid, signal.SIGKILL)
         due = beat is not None and now - last_beat >= HEARTBEAT_S
-        rss, th, pr, cpu = tree_sample_cpu(p.pid) if due else (*tree_sample(p.pid), None)
+        rss, th, pr, cpu = tree_sample_cpu(p.pid)
         peak_rss, peak_threads, peak_procs = (
             max(peak_rss, rss),
             max(peak_threads, th),
             max(peak_procs, pr),
         )
+        if pr:
+            cpu_seen = _max(cpu_seen, cpu)
         load_max = _max(load_max, _load())
         if due and beat is not None:
             last_beat = now
             beat(
                 {
                     **ident,
-                    "cpu_s_sampled_lower_bound": None if cpu is None else round(cpu, 3),
+                    "cpu_s_sampled_lower_bound": None if cpu_seen is None else round(cpu_seen, 3),
                     "peak_rss_mib_tree_sampled": round(peak_rss, 1),
                     "peak_threads_sampled": peak_threads,
                 }
@@ -482,12 +487,19 @@ def attempt(
             out["operator_signals"] = sigs
         if killed:
             out["killed_after_s"] = kill_after
+    cpu_s = round(ru.ru_utime + ru.ru_stime, 3)
+    if cls == "interrupted":
+        # The stop ended processes that no ancestor reaped, so wait4 misses their CPU time:
+        # the larger of it and the sampled tree's, a lower bound either way.
+        cpu_s = round(max(cpu_s, cpu_seen or 0.0), 3)
+        out["cpu_s_sampled_lower_bound"] = None if cpu_seen is None else round(cpu_seen, 3)
+        out["cpu_s_complete"] = False
     return {
         **out,
         "exit": code,
         "classification": cls,
         "wall_s": round(wall, 3),
-        "cpu_s": round(ru.ru_utime + ru.ru_stime, 3),
+        "cpu_s": cpu_s,
         "peak_rss_mib_process": round(ru.ru_maxrss / 1024, 1),
         "peak_rss_mib_tree_sampled": round(peak_rss, 1),
         "peak_threads_sampled": peak_threads,
@@ -1019,6 +1031,8 @@ def _launch_locked(
         "tier": tier,
         "classification": last["classification"],
         "cpu_s": round(sum(x["cpu_s"] for x in attempts), 3),
+        # False when an attempt's CPU time is a lower bound (an operator's stop).
+        "cpu_s_complete": all(x.get("cpu_s_complete") is not False for x in attempts),
         "peak_rss_mib_process": max((x["peak_rss_mib_process"] for x in ran), default=None),
         "peak_rss_mib_tree_sampled": max(
             (x["peak_rss_mib_tree_sampled"] for x in ran), default=None

@@ -548,6 +548,8 @@ for s in steps:
         p["crashed_launches"] += 1
         p["cpu_s"] += float(s.get("cpu_s_recorded_attempts") or 0)
         p["cpu_s_complete"] = False
+    if s.get("cpu_s_complete") is False:  # an operator's stop: a lower bound
+        p["cpu_s_complete"] = False
     if s.get("wall_s") is None:
         p["wall_s_complete"] = False
     for k in ("peak_rss_mib_tree_sampled", "peak_threads_sampled"):

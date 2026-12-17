@@ -2627,3 +2627,31 @@ def test_the_table_of_states_of_a_launch_and_its_relaunch(tmp_path, case):
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
     assert _calls(count) == calls
+
+
+def test_a_stopped_attempts_cpu_time_is_a_marked_lower_bound(tmp_path):
+    """The operator's stop kills processes no ancestor reaps, so wait4 misses their CPU time:
+    here a busy loop of a forked shell, while its parent waits. The attempt records the larger
+    of wait4's and the sampled tree's CPU time, marked incomplete, and so do its end line and
+    the report's cost of it."""
+    steps = tmp_path / "steps.jsonl"
+    marker = tmp_path / "running"
+    cmd = ["sh", "-c", f'(while :; do :; done) & touch "{marker}"; wait']
+    p = subprocess.Popen(
+        [sys.executable, "-m", "oal.program.launch", "--steps", str(steps), "--name", "f",
+         "--threads", "1", "--tier", "full", "--freeze", str(_frozen(tmp_path)),
+         "--kill-after", "5", "--", *cmd],
+        cwd=REPO / "python", stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    _wait_for(marker, p)
+    time.sleep(2.5)
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=120)
+    end = _all_rows(steps)[-1]
+    (a,) = end["attempts"]
+    assert a["classification"] == "interrupted" and a["cpu_s_complete"] is False
+    assert a["cpu_s_sampled_lower_bound"] >= 1.0 and a["cpu_s"] >= a["cpu_s_sampled_lower_bound"]
+    assert end["cpu_s_complete"] is False and end["cpu_s"] == a["cpu_s"]
+    # A launch that ended by itself keeps wait4's measure, complete.
+    row = ln.launch(["true"], steps=tmp_path / "two.jsonl", name="f", threads=1, tier="full")
+    assert row["cpu_s_complete"] is True and "cpu_s_complete" not in row["attempts"][0]

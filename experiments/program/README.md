@@ -1001,7 +1001,9 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    step done under another freeze, an earlier commit's, counts for nothing here; `--fresh`
    reruns them); every runner resumes its own work. `timings[-dev].json` (`oal.program.timings/2`) sums them per
    study, with `crashed_launches` and `cpu_s_complete: false` when a crashed launch's CPU time
-   is missing from the sum.
+   is missing from the sum or a stopped launch's is a lower bound (an attempt the operator's
+   stop ended records the larger of `wait4`'s CPU time and the sampled process tree's, with
+   `cpu_s_complete: false`: processes the stop killed are reaped by no ancestor).
 5. The report.
 
 **One run at a time.** `run_all.sh` holds `runs/program/program.lock` (`flock`) from before
