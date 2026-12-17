@@ -84,6 +84,33 @@ GATES = {
 }
 
 
+class CitationError(ValueError):
+    """The page cites a deviation-log entry that the log on the page does not hold."""
+
+
+def check_citations(html: str, entries: Sequence[Sequence[str]]) -> None:
+    """Refuse a page that states B's empty-prefix convention (:func:`b_convention_text`) unless
+    :data:`B_CONVENTION_ENTRY` is an entry of the log on the page and that entry is about the
+    empty-prefix convention. Raises :class:`CitationError` with the reason."""
+    if B_CONVENTION_LEAD not in html:
+        return
+    n = B_CONVENTION_ENTRY
+    if n is None:
+        raise CitationError(
+            "B's empty-prefix convention is stated, but B_CONVENTION_ENTRY names no "
+            "deviation-log entry"
+        )
+    entry = next((e for e in entries if str(e[0]).strip() == str(n)), None)
+    if entry is None:
+        raise CitationError(
+            f"B's empty-prefix convention cites deviation-log entry {n}, which is not in the log"
+        )
+    if not re.search(r"empty[- ]prefix", " ".join(entry[1:4]), re.IGNORECASE):
+        raise CitationError(
+            f"B's empty-prefix convention cites deviation-log entry {n}, which is not about it"
+        )
+
+
 class MockRowsError(ValueError):
     """A run directory holds mock-environment rows. Mock numbers are harness checks and
     never enter the report."""
@@ -1261,25 +1288,34 @@ def a_reading(s: Mapping) -> str:
 
 def _b_longer(a, b) -> bool:
     """A demonstrated range ``a`` is longer than ``b`` (None: no demonstrated range). The
-    convention disclosed before opening (:data:`B_CONVENTION_ENTRY`, :data:`B_EMPTY_PREFIX`):
+    convention disclosed before opening (:data:`B_CONVENTION_ENTRY`, :func:`b_convention_text`):
     an empty demonstrated prefix ranks below any nonempty one, including zero alone."""
     return a is not None and (b is None or a > b)
 
 
-# The deviation-log entry that discloses the empty-prefix convention, cited by the one sentence
-# that states it (B_EMPTY_PREFIX). The entry is numbered when the log is merged.
-B_CONVENTION_ENTRY = "the entry on the empty-prefix convention"
-B_EMPTY_PREFIX = (
-    f"Convention ({B_CONVENTION_ENTRY}, disclosed before opening): a policy with no "
-    "demonstrated range ranks below any policy with one, including a range of 0 minutes only. "
-    "Such a comparison is coverage of zero, or of a range, versus no demonstrated range: it "
-    "supplies no positive blackout duration and no numerical difference from an undefined "
-    "endpoint. Every result this convention decides is marked where it is stated."
+# The number of the deviation-log entry that discloses the empty-prefix convention, set when the
+# log is merged. The page states the convention only where it decides a comparison, and then
+# cites this entry; the report refuses to build when the cited entry is not in the log on the
+# page (:func:`check_citations`).
+B_CONVENTION_ENTRY: int | None = None
+B_CONVENTION_LEAD = "Convention (deviation-log entry"
+B_EMPTY_PREFIX_RULE = (
+    "a policy with no demonstrated range ranks below any policy with one, including a range of "
+    "0 minutes only. Such a comparison is coverage of zero, or of a range, versus no "
+    "demonstrated range: it supplies no positive blackout duration and no numerical difference "
+    "from an undefined endpoint. Every result this convention decides is marked where it is "
+    "stated."
 )
 
 
+def b_convention_text() -> str:
+    """The convention's one sentence, citing :data:`B_CONVENTION_ENTRY` by number."""
+    n = "not numbered" if B_CONVENTION_ENTRY is None else str(B_CONVENTION_ENTRY)
+    return f"{B_CONVENTION_LEAD} {n}, disclosed before opening): {B_EMPTY_PREFIX_RULE}"
+
+
 def b_convention_note(qd: object, comp: object) -> str:
-    """How a comparison the empty-prefix convention decides is marked (:data:`B_EMPTY_PREFIX`):
+    """How a comparison the empty-prefix convention decides is marked (:func:`b_convention_text`):
     deadline-aware querying has a range (``qd``) and the comparator none. "" for any other
     comparison."""
     if qd is None or comp is not None:
@@ -1296,36 +1332,57 @@ def _b_range(v: object) -> str:
     return "0 minutes only" if float(v) == 0 else f"0 to {float(v):g} minutes"
 
 
-def b_regime_comparisons(g: Mapping[tuple[str, str, str], object], regimes) -> str:
-    """The fixed-deadline regimes the rule uses and, in each, deadline-aware querying's range
-    against trust's and ordinary querying's (both comparisons, the edge of
-    :data:`B_EMPTY_PREFIX` named where it decides one) and immediate retry's range beside
-    them."""
-    out = []
+def b_convention_decides(g: Mapping[tuple[str, str, str], object], regimes) -> bool:
+    """True when the empty-prefix convention decides one of the shown comparisons."""
+    return any(
+        b_convention_note(g.get(("query_deadline", w, r)), g.get((c, w, r)))
+        for w, r in regimes
+        for c in ("trust", "query_first")
+    )
+
+
+def b_regime_table(g: Mapping[tuple[str, str, str], object], regimes) -> str:
+    """B's primary comparisons as a small table: per fixed-deadline regime, each policy's
+    demonstrated range and whether deadline-aware querying is longer than each comparator, a
+    comparison the empty-prefix convention decides carrying its mark."""
+    rows = []
     for w, r in regimes:
         qd = g.get(("query_deadline", w, r))
-        parts = []
-        for comp, label in (("trust", "trust"), ("query_first", "ordinary querying")):
-            c = g.get((comp, w, r))
-            note = b_convention_note(qd, c)
-            edge = f", {note}" if note else ""
-            parts.append(
-                f"{'longer' if _b_longer(qd, c) else 'not longer'} than {label} "
-                f"({_b_range(c)}{edge})"
+        row = [f"{w}/{r}", _b_range(qd)]
+        row += [_b_range(g.get((c, w, r))) for c in ("trust", "query_first", "retry_immediately")]
+        for c in ("trust", "query_first"):
+            note = b_convention_note(qd, g.get((c, w, r)))
+            row.append(
+                ("yes" if _b_longer(qd, g.get((c, w, r))) else "no") + f" ({note})" * bool(note)
             )
-        out.append(
-            f"{w}/{r}: deadline-aware querying {_b_range(qd)}, "
-            + " and ".join(parts)
-            + f"; immediate retry {_b_range(g.get(('retry_immediately', w, r)))}"
-        )
-    return (
-        f"The rule uses the {len(regimes)} fixed-deadline regimes (workload/relay) "
-        + ", ".join(f"{w}/{r}" for w, r in regimes)
-        + ". "
-        + "; ".join(out)
-        + ". "
-        + B_EMPTY_PREFIX
+        rows.append(row)
+    return _table(
+        (
+            "regime (workload/relay)",
+            "deadline-aware querying",
+            "trust",
+            "ordinary querying",
+            "immediate retry",
+            "longer than trust",
+            "longer than ordinary querying",
+        ),
+        rows,
     )
+
+
+def _b_retry_fact(g: Mapping[tuple[str, str, str], object], regimes) -> str:
+    """Where immediate retry has a range, and whether it is the only policy that has one."""
+    has = {
+        p: [f"{w}/{r}" for w, r in regimes if g.get((p, w, r)) is not None]
+        for p in ("query_deadline", "trust", "query_first", "retry_immediately")
+    }
+    retry = has.pop("retry_immediately")
+    where = f"in {len(retry)} of {len(regimes)} regimes" + (
+        f" ({', '.join(retry)})" if retry else ""
+    )
+    if retry and not any(has.values()):
+        return f"Only immediate retry has a demonstrated range, {where}."
+    return f"Immediate retry has a demonstrated range {where}."
 
 
 def b_primary_regimes(g: Mapping[tuple[str, str, str], object], regimes) -> list[str]:
@@ -1363,34 +1420,45 @@ def b_primary_outcome(g: Mapping[tuple[str, str, str], object], regimes) -> str:
 
 
 def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
-    """B's primary hypothesis against each comparator separately, with the reason when no range
-    exists to compare. The verdict (:func:`b_primary_regimes`) requires deadline-aware querying
-    to be longer than both comparators in one regime; both comparisons are shown."""
-    longer = _b_longer
+    """B's primary hypothesis against each comparator separately, in a few sentences: the
+    regimes, the reason when no range exists to compare, immediate retry's ranges, and the
+    empty-prefix convention only when it decides a comparison. The per-regime ranges are
+    :func:`b_regime_table`. The verdict (:func:`b_primary_regimes`) requires deadline-aware
+    querying to be longer than both comparators in one regime."""
 
     def where(comp: str) -> str:
         hit = [
             f"{w}/{r}"
             for w, r in regimes
-            if longer(g.get(("query_deadline", w, r)), g.get((comp, w, r)))
+            if _b_longer(g.get(("query_deadline", w, r)), g.get((comp, w, r)))
         ]
         return ", ".join(hit) if hit else "in no regime"
 
+    used = (
+        f"The rule uses the {len(regimes)} fixed-deadline regimes (workload/relay) "
+        + ", ".join(f"{w}/{r}" for w, r in regimes)
+        + "."
+    )
     qd = [g.get(("query_deadline", w, r)) for w, r in regimes]
     comps = [g.get((c, w, r)) for c in ("trust", "query_first") for w, r in regimes]
     if regimes and all(v is None for v in qd + comps):
-        return (
+        head = (
             "Not observed: deadline-aware querying, trust and ordinary querying all fail the 95% "
             f"target at gap 0 in all {len(regimes)} fixed-deadline regimes, so none has a range "
-            "to compare. " + b_regime_comparisons(g, regimes)
+            "to compare."
         )
-    return (
-        f"Deadline-aware querying is longer than trust in: {where('trust')}; longer than ordinary "
-        f"querying in: {where('query_first')}. The verdict requires both in one regime: "
-        '"or" in the registered rule is read as longer than each comparator, the reading that '
-        "can only withhold the claim. Differing endpoints alone do not establish superiority. "
-        + b_regime_comparisons(g, regimes)
-    )
+    else:
+        head = (
+            f"Deadline-aware querying is longer than trust in: {where('trust')}. It is longer "
+            f"than ordinary querying in: {where('query_first')}. The verdict requires both in "
+            'one regime: the registered "or" is read as longer than each comparator, the '
+            "reading that can only withhold the claim. Differing endpoints alone do not "
+            "establish superiority."
+        )
+    parts = [head, _b_retry_fact(g, regimes), used]
+    if b_convention_decides(g, regimes):
+        parts.append(b_convention_text())
+    return " ".join(parts)
 
 
 _B_POLICY_ORDER = {"query_deadline": 0, "trust": 1, "query_first": 2, "retry_immediately": 3}
@@ -1751,6 +1819,7 @@ class BStudy(_Base):
                 "simulated",
                 st.state,
                 b_primary_reading(g, regimes),
+                table_html=b_regime_table(g, regimes),
             )
         )
         return out
@@ -6273,7 +6342,9 @@ def _claims_html(claims: Sequence[Claim]) -> list[str]:
                     f"<div class=claim><p><strong>{escape(c.decision)}</strong> "
                     f"{_ev(c.evidence)}</p><p class=notes>{escape(c.rule)}</p>"
                     f"<p>Result: <strong>{escape(c.outcome)}</strong>"
-                    f"{' — ' + escape(c.detail) if c.detail else ''}</p></div>"
+                    f"{' — ' + escape(c.detail) if c.detail else ''}</p>"
+                    + (f"<div class=table-wrap>{c.table_html}</div>" if c.table_html else "")
+                    + "</div>"
                 )
             continue
         head = cs[0].decision.split(":")[0]
@@ -8190,6 +8261,7 @@ def build_report(
     text = protocol.read_text(encoding="utf-8")
     sections, ctx = collect(runs, text, studies)
     html = render(sections, ctx, runs, text)
+    check_citations(html, deviation_entries())
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
@@ -8205,7 +8277,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = args.out or args.runs / "report.html"
     try:
         _, sections = build_report(args.runs, out, protocol=args.protocol)
-    except MockRowsError as e:
+    except (MockRowsError, CitationError) as e:
         print(f"report refused: {e}", file=sys.stderr)
         return 2
     for s in sections:

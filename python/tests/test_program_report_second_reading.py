@@ -228,3 +228,71 @@ def test_a3_says_total_or_per_episode_and_takes_the_thermal_columns_from_their_f
     assert cells == ["p", "2", "17,486", "0.0", "30", "30.0"]
     assert "reserve crossings" not in t
     assert "coupled resources" in head[-1] and "node-s" in head[-1]
+
+
+# ------------------------------------------------------------------- B's convention, cited
+
+
+FIXTURE_LOG = [
+    ("140", "3", "An unrelated change.", "None.", "D", "docs/x.md"),
+    ("141", "3", "B's empty-prefix convention, disclosed before opening.", "None.", "D", "x"),
+]
+
+
+def test_b_convention_cites_its_log_entry_by_number_or_the_page_is_refused(
+    monkeypatch, tmp_path, capsys
+):
+    """The convention's sentence cites B_CONVENTION_ENTRY by number. A page that states it is
+    built only when that entry is in the log on the page and is about the convention; otherwise
+    the builder exits 2 with the reason and writes nothing."""
+    monkeypatch.setattr(rp, "deviation_entries", lambda root=rp.REPO: FIXTURE_LOG)
+    monkeypatch.setattr(rp, "collect", lambda runs, text, studies=None: ([], {}))
+    monkeypatch.setattr(rp, "render", lambda s, c, r, t: f"<p>{rp.b_convention_text()}</p>")
+    out = tmp_path / "report.html"
+    args = ["--runs", str(tmp_path), "--out", str(out)]
+    for entry, why in (
+        (None, "names no deviation-log entry"),
+        (142, "cites deviation-log entry 142, which is not in the log"),
+        (140, "cites deviation-log entry 140, which is not about it"),
+    ):
+        monkeypatch.setattr(rp, "B_CONVENTION_ENTRY", entry)
+        assert rp.main(args) == 2
+        assert why in capsys.readouterr().err
+        assert not out.exists()
+    monkeypatch.setattr(rp, "B_CONVENTION_ENTRY", 141)
+    assert "Convention (deviation-log entry 141, disclosed before opening)" in (
+        rp.b_convention_text()
+    )
+    assert rp.main(args) == 0 and out.exists()
+    # A page that does not state the convention needs no entry.
+    monkeypatch.setattr(rp, "B_CONVENTION_ENTRY", None)
+    rp.check_citations("<p>no convention here</p>", FIXTURE_LOG)
+
+
+def test_b_primary_result_is_short_with_its_regimes_in_a_table():
+    """The result keeps the comparison sentence and immediate retry's fact; the four regimes are
+    a table shown with the result; the convention appears only where it decides a comparison."""
+    regimes = sorted({(w, r) for w in ("light", "heavy") for r in ("reserved", "shared")})
+    g = {
+        (p, w, r): None
+        for p in ("query_deadline", "trust", "query_first", "retry_immediately")
+        for w, r in regimes
+    }
+    g |= {("retry_immediately", "heavy", "shared"): 30.0}
+    text = rp.b_primary_reading(g, regimes)
+    assert "Only immediate retry has a demonstrated range, in 1 of 4 regimes (heavy/shared)." in (
+        text
+    )
+    assert rp.B_CONVENTION_LEAD not in text and len(text) < 600
+    claim = rp.Claim(
+        "Primary",
+        "rule",
+        "not observed",
+        "simulated",
+        "complete",
+        text,
+        table_html=rp.b_regime_table(g, regimes),
+    )
+    page = "".join(rp._claims_html([claim]))
+    assert page.count("<tr>") == 1 + len(regimes)
+    assert page.index("Result:") < page.index("<table>") < page.index("</div></div>")

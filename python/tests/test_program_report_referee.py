@@ -400,18 +400,26 @@ def test_b_states_its_four_regimes_the_empty_prefix_convention_and_immediate_ret
         "The rule uses the 4 fixed-deadline regimes (workload/relay) heavy/reserved, "
         "heavy/shared, light/reserved, light/shared." in text
     )
-    assert (
-        "light/reserved: deadline-aware querying 0 minutes only, longer than trust (no "
-        "demonstrated range, coverage of zero versus no demonstrated range) and longer than "
-        "ordinary querying (no demonstrated range, coverage of zero versus no demonstrated "
-        "range); immediate retry 0 to 10 minutes" in text
-    )
-    assert (
-        "heavy/shared: deadline-aware querying 0 to 30 minutes, longer than trust (0 to 10 "
-        "minutes) and not longer than ordinary querying (0 to 60 minutes); immediate retry no "
-        "demonstrated range" in text
-    )
-    assert rp.B_EMPTY_PREFIX in text
+    # Both comparisons and immediate retry in each regime, as a table beside the result.
+    table = rp.b_regime_table(g, regimes)
+    zero = "yes (coverage of zero versus no demonstrated range)"
+    assert _body_rows(table)["light/reserved"] == [
+        "0 minutes only",
+        "no demonstrated range",
+        "no demonstrated range",
+        "0 to 10 minutes",
+        zero,
+        zero,
+    ]
+    assert _body_rows(table)["heavy/shared"] == [
+        "0 to 30 minutes",
+        "0 to 10 minutes",
+        "0 to 60 minutes",
+        "no demonstrated range",
+        "yes",
+        "no",
+    ]
+    assert rp.b_convention_text() in text
     assert "ranks below any policy with one, including a range of 0 minutes only" in text
     assert "no positive blackout duration" in text
     assert "Differing endpoints alone do not establish superiority" in text
@@ -426,13 +434,24 @@ def test_b_states_its_four_regimes_the_empty_prefix_convention_and_immediate_ret
     assert "heavy/shared" in rp.b_primary_outcome(g, regimes)
     none = {k: None for k in g}
     assert rp.b_primary_outcome(none, regimes) == "not observed"
-    assert "immediate retry no demonstrated range" in rp.b_primary_reading(none, regimes)
+    assert "Immediate retry has a demonstrated range in 0 of 4 regimes." in rp.b_primary_reading(
+        none, regimes
+    )
+
+
+def _body_rows(table: str) -> dict[str, list[str]]:
+    """A table's body rows by their first cell."""
+    out = {}
+    for tr in re.findall(r"<tr>(.*?)</tr>", table.split("<tbody>", 1)[1]):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", tr)
+        out[cells[0]] = cells[1:]
+    return out
 
 
 def test_b_marks_every_result_the_empty_prefix_convention_decides():
-    """The convention is cited by one constant naming the deviation-log entry (numbered when the
-    log is merged), and a range against no demonstrated range is marked wherever it decides a
-    result, not only coverage of zero."""
+    """A range against no demonstrated range is marked wherever it decides a result, not only
+    coverage of zero, and the convention is stated only where it decides one (its citation is
+    tested in test_program_report_second_reading)."""
     regimes = [("heavy", "shared"), ("light", "reserved")]
     g = {
         (p, w, r): None
@@ -442,13 +461,14 @@ def test_b_marks_every_result_the_empty_prefix_convention_decides():
     g |= {("query_deadline", "heavy", "shared"): 10.0, ("query_first", "heavy", "shared"): 5.0}
     mark = "against no demonstrated range: no numerical difference"
     assert rp.b_primary_outcome(g, regimes) == f"longer demonstrated range in heavy/shared ({mark})"
-    text = rp.b_primary_reading(g, regimes)
-    assert f"longer than trust (no demonstrated range, {mark})" in text
-    assert "longer than ordinary querying (0 to 5 minutes)" in text  # a real range: no mark
+    row = _body_rows(rp.b_regime_table(g, regimes))["heavy/shared"]
+    assert row[1:3] == ["no demonstrated range", "0 to 5 minutes"]
+    assert row[4:] == [f"yes ({mark})", "yes"]  # a real range: no mark
+    assert rp.b_convention_text() in rp.b_primary_reading(g, regimes)
     g[("trust", "heavy", "shared")] = 2.0
     assert rp.b_primary_outcome(g, regimes) == "longer demonstrated range in heavy/shared"
-    assert re.search(r"entry \d", rp.B_EMPTY_PREFIX) is None
-    assert rp.B_CONVENTION_ENTRY in rp.B_EMPTY_PREFIX
+    # Decided by no comparison: the convention is not stated.
+    assert rp.B_CONVENTION_LEAD not in rp.b_primary_reading(g, regimes)
 
 
 def test_b_design_notes_name_identical_relays_and_a_floor_set_by_the_deadline():
