@@ -31,7 +31,11 @@
 //!
 //! **Resume and provenance.** Each finished arm is appended to `DIR/rows.jsonl` (one JSON object
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
-//! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Every row
+//! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Each line is
+//! written with one write. A resume removes a final line cut short by an interrupted write from
+//! each of the three files and from the invocation and batch logs (as the sweep does; a cut log
+//! line is first kept in `<log>.torn` with the time and its offset), and keeps one trajectory and one timing line per
+//! finished row, so an arm interrupted before its row is run again without a duplicate. Every row
 //! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
 //! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
 //! configuration digest, generator revision, the placement rule with the digest of its frozen
@@ -39,10 +43,15 @@
 //! same selection skips finished arms after checking every one of them: a row whose fingerprint
 //! differs, whose scenario digest no longer matches a regenerated world, that lies outside the
 //! selection or repeats another, or a directory whose `run.json` records another selection, is
-//! refused. `DIR/run.json` holds the fingerprint and selection, `DIR/invocations.jsonl` one line
-//! per invocation (workers, memory budget, admitted concurrency), `DIR/batches.jsonl` the
-//! measured cost of each invocation. Rows depend only on the inputs, never on the worker count
-//! or the order arms finish.
+//! refused. `DIR/run.json` holds the fingerprint and selection, `DIR/invocations.jsonl` a
+//! `start` line when an invocation begins (its id, process, time, the arms it will run and those
+//! already done) and an `end` line with the same id when it finishes (workers, memory budget,
+//! admitted concurrency), so an invocation that was killed shows as a start without an end;
+//! `DIR/batches.jsonl` the measured cost of each finished invocation. Rows depend only on the
+//! inputs, never on the worker count or the order arms finish: once an invocation's arms are
+//! done, `rows.jsonl`, `trajectories.jsonl` and `timing.jsonl` are rewritten (each through a
+//! temporary file and a rename, every line unchanged) in canonical (seed, arm) order, so an
+//! interrupted and resumed run and an uninterrupted one leave the same row and trajectory bytes.
 //!
 //! Held-out evaluation seeds run only with `--scored`, which also demands exactly the
 //! evaluation namespace, a clean tree (untracked files included), the committed configuration
@@ -66,10 +75,10 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Version of the row layout below. Bump it whenever a key is added, removed or changes meaning.
-const ROW_SCHEMA: &str = "oal.program.e.row/2";
+const ROW_SCHEMA: &str = "oal.program.e.row/3";
 /// Every top-level key of a row, sorted. The schema digest covers this list, and a row whose
 /// keys differ is refused before it is written.
 const ROW_KEYS: [&str; 31] = [
@@ -91,7 +100,7 @@ const ROW_KEYS: [&str; 31] = [
     "illumination_digest",
     "island_at_cut",
     "island_at_cut_end",
-    "island_initial_usable_kwh",
+    "island_initial_usable_wh",
     "layout",
     "mission",
     "placement",
@@ -491,7 +500,8 @@ fn run_one(
         (Some(a), Some(b)) => Some(b - a),
         _ => None,
     };
-    // Starting usable energy above reserve for the island (E3 disclosure).
+    // Starting usable energy above reserve of each island node, in watt-hours (E3 disclosure):
+    // microjoules / 3.6e9. Row schema 3 names it so; schema 2 called the same value "kwh".
     let usable: Vec<f64> = ep
         .layout
         .island
@@ -551,7 +561,7 @@ fn run_one(
         },
         "island_at_cut": run.island_at_cut,
         "island_at_cut_end": run.island_at_cut_end,
-        "island_initial_usable_kwh": usable,
+        "island_initial_usable_wh": usable,
         "digest": run.digest,
         "events": run.events,
         "records": run.records,
@@ -596,13 +606,187 @@ fn run_one(
 
 // ----- files ---------------------------------------------------------------------------------
 
+/// Appends one JSON line with a single `write_all` of the whole serialized line (newline
+/// included), never a series of small writes, so an interrupted append leaves at most one
+/// final line cut short, which [`drop_partial_tail`] removes on resume.
 fn append(path: &Path, v: &Value) -> Result<(), String> {
+    let mut line = serde_json::to_string(v).map_err(|e| e.to_string())?;
+    line.push('\n');
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(f, "{v}").map_err(|e| e.to_string())
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Removes a final line cut short by an interrupted write (text after the last newline), as
+/// the sweep does (`crates/oal-cli/src/sweep.rs`, `existing`). Returns whether it removed one.
+/// With `keep` (the invocation and batch logs) the cut text is first appended, with the time
+/// and its byte offset, to the side record `<path>.torn`, which is never cut, so the fragment
+/// stays for audit; a fragment already kept at that offset is not kept twice.
+fn drop_partial_tail(path: &Path, keep: bool) -> Result<bool, String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(false);
+    };
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(false);
+    }
+    let keep_at = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if keep {
+        keep_torn(path, keep_at, &bytes[keep_at..])?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.set_len(keep_at as u64)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!(
+        "{}: removed a final line cut short by an interrupted write ({} bytes{})",
+        path.display(),
+        bytes.len() - keep_at,
+        if keep {
+            ", kept in its .torn record"
+        } else {
+            ""
+        }
+    );
+    Ok(true)
+}
+
+/// Appends the cut `fragment` of `path` (from byte `offset`) to `<path>.torn` as one JSON line
+/// (`oal.program.torn/1`: file, offset, the text or, when it is not UTF-8, its bytes in hex,
+/// the length and the time), flushed to disk. A side line itself cut short stays on a line of
+/// its own.
+fn keep_torn(path: &Path, offset: usize, fragment: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let side = path.with_file_name(format!("{name}.torn"));
+    let mut entry = json!({"schema": "oal.program.torn/1", "file": name, "offset": offset});
+    match std::str::from_utf8(fragment) {
+        Ok(t) => entry["fragment"] = json!(t),
+        Err(_) => {
+            let hex: String = fragment.iter().map(|b| format!("{b:02x}")).collect();
+            entry["fragment_hex"] = json!(hex);
+        }
+    }
+    let old = std::fs::read(&side).unwrap_or_default();
+    let already = String::from_utf8_lossy(&old).lines().any(|l| {
+        serde_json::from_str::<Value>(l).is_ok_and(|v| {
+            entry
+                .as_object()
+                .is_some_and(|m| m.iter().all(|(k, x)| v.get(k) == Some(x)))
+        })
+    });
+    if already {
+        return Ok(());
+    }
+    entry["bytes"] = json!(fragment.len());
+    entry["cut_utc"] = json!(provenance::utc_now());
+    let mut line = if old.is_empty() || old.ends_with(b"\n") {
+        String::new()
+    } else {
+        "\n".to_string()
+    };
+    line.push_str(&serde_json::to_string(&entry).map_err(|e| e.to_string())?);
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&side)
+        .map_err(|e| format!("{}: {e}", side.display()))?;
+    f.write_all(line.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", side.display()))
+}
+
+/// Rewrites `path` (rows, trajectories or timing) with its lines in canonical (seed, arm) order,
+/// every line unchanged, through a temporary file and a rename, so the file's bytes and hash do
+/// not depend on the order arms finished, the worker count or an interruption. A line that is
+/// not a record with a seed and an arm is refused. Returns whether the file changed.
+fn canonical_order(path: &Path) -> Result<bool, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(false);
+    };
+    let mut lines: Vec<((u64, String), &str)> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let at = format!("{} line {}", path.display(), i + 1);
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| format!("{at} is not a record ({e})"))?;
+        let key = (
+            v["seed"].as_u64().ok_or(format!("{at}: no seed"))?,
+            v["arm"]
+                .as_str()
+                .ok_or(format!("{at}: no arm"))?
+                .to_string(),
+        );
+        lines.push((key, line));
+    }
+    lines.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::with_capacity(text.len());
+    for (_, line) in &lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if out == text {
+        return Ok(false);
+    }
+    let tmp = path.with_extension("jsonl.canonical.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn unix_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Keeps in `path` (trajectories or timing) exactly one line per finished arm of `done`, the
+/// first: lines of an arm whose row was never written (the run stopped between the two) are
+/// removed, so the rerun of that arm writes them once. A line that is not JSON with a seed and
+/// an arm is refused, as for rows.
+fn keep_finished(path: &Path, done: &BTreeSet<(u64, String)>) -> Result<usize, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(0);
+    };
+    let mut seen = BTreeSet::new();
+    let mut kept = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for (i, line) in text.lines().enumerate() {
+        let at = format!("{} line {}", path.display(), i + 1);
+        let v: Value = serde_json::from_str(line).map_err(|e| {
+            format!("{at} is not a record ({e}): remove it or use a fresh directory")
+        })?;
+        let key = (
+            v["seed"].as_u64().ok_or(format!("{at}: no seed"))?,
+            v["arm"]
+                .as_str()
+                .ok_or(format!("{at}: no arm"))?
+                .to_string(),
+        );
+        if done.contains(&key) && seen.insert(key) {
+            kept.push_str(line);
+            kept.push('\n');
+        } else {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, kept).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "{}: removed {dropped} line(s) of arms without a finished row or repeated",
+            path.display()
+        );
+    }
+    Ok(dropped)
 }
 
 /// The finished arms of `rows.jsonl`, each checked against the current run: every line a row,
@@ -742,7 +926,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let diff = differing(&old["fingerprint"], &fp);
         if !diff.is_empty() {
             return Err(format!(
-                "{} records a different run (fingerprint differs in {}): use a fresh directory",
+                "{} records a different run (fingerprint differs in {}): use a fresh directory \
+                 (move it aside, for example `mv {0} {0}.$(date -u +%Y%m%dT%H%M%SZ)`, and rerun \
+                 run_e.sh dev on this commit's clean tree, which locks a new mask)",
                 o.out.display(),
                 diff.join(", ")
             ));
@@ -760,12 +946,27 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .flat_map(|s| o.arms.iter().map(move |a| (*s, a.label())))
         .collect();
     let rows = o.out.join("rows.jsonl");
+    // An interrupted append leaves at most a final line cut short in each file; the arm it
+    // belonged to has no finished row and runs again. The invocation and batch logs lose the
+    // cut line, kept beside them in `<log>.torn`, so this invocation's lines are never glued
+    // onto it.
+    for (name, keep) in [
+        ("rows.jsonl", false),
+        ("trajectories.jsonl", false),
+        ("timing.jsonl", false),
+        ("invocations.jsonl", true),
+        ("batches.jsonl", true),
+    ] {
+        drop_partial_tail(&o.out.join(name), keep)?;
+    }
     let done = finished(&rows, &fp, &cfg, &parents, &selected)?;
-    std::fs::write(
+    for name in ["trajectories.jsonl", "timing.jsonl"] {
+        keep_finished(&o.out.join(name), &done)?;
+    }
+    provenance::write_atomic(
         &run_json,
-        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+        &serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )?;
 
     // Heaviest arms first, parents in order within each arm.
     let mut order: Vec<Arm> = o.arms.clone();
@@ -775,6 +976,24 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .flat_map(|a| o.seeds.iter().map(move |s| (*s, *a)))
         .filter(|(s, a)| !done.contains(&(*s, a.label())))
         .collect();
+    // The start of this invocation, before any arm: a killed invocation leaves a start
+    // without an end.
+    let started = unix_s();
+    let invocation = format!("{}-{:.3}", std::process::id(), started);
+    append(
+        &o.out.join("invocations.jsonl"),
+        &json!({
+            "event": "start",
+            "invocation": invocation,
+            "pid": std::process::id(),
+            "started_unix_s": started,
+            "fingerprint": fp,
+            "selection": selection,
+            "arms_to_run": tasks.len(),
+            "arms_done": done.len(),
+            "workers_requested": o.workers,
+        }),
+    )?;
     eprintln!(
         "{} arms to run ({} already done), placement `{}` from {}, warm-up {} periods, up to {} \
          workers, memory budget {budget_mib:.0} MiB",
@@ -877,9 +1096,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         "peak_rss_mib": peak_rss_mib(),
         "host_threads": std::thread::available_parallelism().map_or(0, |n| n.get()),
     });
+    // Canonical (seed, arm) order, the rows last: their file is the run's record.
+    for name in ["trajectories.jsonl", "timing.jsonl", "rows.jsonl"] {
+        canonical_order(&o.out.join(name))?;
+    }
     append(
         &o.out.join("invocations.jsonl"),
         &json!({
+            "event": "end",
+            "invocation": invocation,
+            "pid": std::process::id(),
+            "started_unix_s": started,
+            "ended_unix_s": unix_s(),
             "fingerprint": fp,
             "selection": selection,
             "summary": summary,

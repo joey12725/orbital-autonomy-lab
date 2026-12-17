@@ -30,7 +30,8 @@ Order of operations, fixed before any fork:
    tensors are captured, then every (candidate, salt) continuation is forked.
 
 Quotas are filled in parent index order. Speculative parents processed in parallel past a
-filled quota are discarded the same way a serial run would skip them, so the corpus does not
+filled quota are discarded the same way a serial run would skip them, and parents after the one
+that fills the last quota are not recorded, so neither the corpus nor its ledger and counts
 depend on `--jobs`. Every parent and every selected decision appears in `ledger.jsonl` with
 its status, including rejected, oversize and quota-full ones.
 """
@@ -44,8 +45,11 @@ import hashlib
 import json
 import math
 import os
+import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import tomllib
 from collections import Counter
@@ -71,7 +75,35 @@ REGIME_SCHEME = "oal.f.regime/2"
 JUDGMENT_GENERATOR = "judgment"
 JUDGMENT_BINARY = "oal-judgment"
 SPLITS = ("train", "dev", "test")
+# The run's protected counts (quota fill, rejections by status, oversize and loss rates, stop
+# values, parents considered, cost counts): owner-only, folded into the sealed document by the
+# audit. run.json holds the non-outcome provenance and pass or fail only (ruling C).
+RUN_SEALED = "run_sealed.json"
 OBS = ("self_job", "peers", "history", "candidates", "valid")
+# Exit codes, one convention for every runner and module of the program (the launcher's
+# `oal.program.launch.classify`): 0 done; 2 refused before doing anything (wrong input, stale
+# pin, missing lock); 3 a registered check failed or a gate blocks (a result, never retried).
+# Anything else is an infrastructure failure, which the launcher may retry.
+EXIT_REFUSED = 2
+EXIT_BLOCKED = 3
+
+
+class Refused(ValueError):
+    """A refusal before anything is done: the command line reports it and exits 2 (never as
+    SystemExit(str), which exits 1 and would read as an infrastructure failure)."""
+
+
+def library_only_main(module: str, argv: list[str] | None = None) -> int:
+    """`python -m oal.program.<module>` for an F module that has no command line of its own:
+    refused (exit 2), naming the commands that exist, so nothing reads as a check that passed."""
+    print(
+        f"{module} has no command line: use `python -m oal.program.f_corpus audit RUN` (the "
+        "sealed builder), `python -m oal.program.f_corpus verify RUN` (recompute every hash and "
+        "print the rental decision), `python -m oal.program.f_seal` or "
+        f"`python -m oal.program.f_score`; nothing was checked (arguments: {argv or []})",
+        file=sys.stderr,
+    )
+    return EXIT_REFUSED
 
 
 # ----------------------------------------------------------------------------
@@ -127,10 +159,10 @@ def load_rules(cfg: dict) -> dict:
     and `rstar_age` (None while its file is missing)."""
     path = _program_path(cfg["rstar_file"])
     if not path.is_file():
-        raise SystemExit(f"{path} is missing: run experiments/program/run_a.sh dev first")
+        raise Refused(f"{path} is missing: run experiments/program/run_a.sh dev first")
     doc = json.loads(path.read_text())
     if doc.get("schema") != "oal.program.a.rstar/1" or not isinstance(doc.get("rstar"), str):
-        raise SystemExit(f"{path}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
+        raise Refused(f"{path}: expected schema oal.program.a.rstar/1 with an `rstar` spec")
     rules = {"rstar": doc["rstar"], "rstar_age": None}
     files = {"rstar": str(path)}
     age = _program_path(cfg["rstar_age_file"])
@@ -138,7 +170,7 @@ def load_rules(cfg: dict) -> dict:
         d = json.loads(age.read_text())
         key = cfg["rstar_age_key"]
         if not isinstance(d.get(key), str):
-            raise SystemExit(f"{age}: expected an `{key}` rule spec")
+            raise Refused(f"{age}: expected an `{key}` rule spec")
         rules["rstar_age"] = d[key]
         files["rstar_age"] = str(age)
     return rules | {"_files": files}
@@ -200,7 +232,7 @@ def profile_tier(cfg: dict, profile: str, tier: str | None) -> str:
     prof = cfg["profiles"][profile]
     tier = tier or prof["default_tier"]
     if tier not in prof["tiers"]:
-        raise SystemExit(f"tier {tier} is not allowed for the {profile} profile: {prof['tiers']}")
+        raise Refused(f"tier {tier} is not allowed for the {profile} profile: {prof['tiers']}")
     return tier
 
 
@@ -399,12 +431,51 @@ def check_judgment_binary(cfg: dict, binary: Path) -> None:
                 continue
             jb = judgment_binary(binary)
             if not jb.exists():
-                raise SystemExit(f"{jb} not found: build oal-cli (cargo build --release)")
+                raise Refused(f"{jb} not found: build oal-cli (cargo build --release)")
             cmd = [str(jb), "identity", "--rstar", cfg["_rules"]["rstar"]]
             cmd += ["--family", str(_repo_path(f["file"]))]
             out = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if out.returncode != 0:
-                raise SystemExit(f"stratum {st['name']}: {out.stderr.strip()[-500:]}")
+                raise Refused(f"stratum {st['name']}: {out.stderr.strip()[-500:]}")
+
+
+# The parent whose judgment manifest `check_judgment_module` compares: an integration
+# (development) parent, never a held-out one.
+JUDGMENT_CHECK_PARENT = 1000
+
+
+def check_judgment_module(cfg: dict, binary: Path) -> None:
+    """With the judgment stratum available, the native module's in-process judgment generator
+    (`oal_engine.JudgmentFamily`, which builds the stratum's parents) must be built for the
+    frozen R*, as `check_judgment_binary` requires of `oal-judgment`: its manifest for a
+    development parent names R* as every role's policy and is byte-identical to
+    `oal-judgment manifest` for the same parent and cell."""
+    for st in cfg["strata"]:
+        if not st["_available"]:
+            continue
+        for f in st["_families"]:
+            doc = _family_doc(f)
+            if not is_judgment(doc):
+                continue
+            jf = _judgment_family(str(_repo_path(f["file"])))
+            if jf is None:
+                continue  # no in-process generator: the binary builds every parent
+            cell = judgment_cells(doc)[0][0]
+            text = jf.manifest(cell, JUDGMENT_CHECK_PARENT)
+            rstar = cfg["_rules"]["rstar"]
+            if tomllib.loads(text)["policy"]["default"] != rstar:
+                raise Refused(
+                    f"stratum {st['name']}: the native module's judgment generator is built for "
+                    f"another R* than the frozen {rstar}"
+                )
+            given = generate_manifest(
+                binary, str(_repo_path(f["file"])), f["name"], cell, JUDGMENT_CHECK_PARENT
+            )
+            if text != given:
+                raise Refused(
+                    f"stratum {st['name']}: the native module's judgment manifest is not "
+                    "oal-judgment's (another build)"
+                )
 
 
 @functools.lru_cache(maxsize=16)
@@ -526,6 +597,26 @@ def resolve_focal(focal: dict | None, manifest: str) -> dict | None:
         "time_us": round(float(job["release_s"]) * 1_000_000),
         "value": job["value"],
     }
+
+
+_FLEET_LINE = re.compile(r'^fleet = "(/[^"\n]*)"$', re.MULTILINE)
+
+
+def portable_manifest(text: str) -> str:
+    """The manifest text with an absolute fleet path inside this checkout written relative to
+    the scenarios directory, as the family files write it (and as the engine hashes it,
+    `oal_scenario::portable_population`): what the ledger's `manifest_sha256` hashes, so it does
+    not depend on where the checkout is. Any other text is returned unchanged."""
+    repo = os.path.realpath(REPO)
+    base = os.path.realpath(REPO / "scenarios")
+
+    def sub(m: re.Match) -> str:
+        path = os.path.realpath(m.group(1))
+        if os.path.commonpath([path, repo]) != repo:
+            return m.group(0)
+        return f'fleet = "{Path(os.path.relpath(path, base)).as_posix()}"'
+
+    return _FLEET_LINE.sub(sub, text)
 
 
 def _sha(b: bytes | str) -> str:
@@ -896,7 +987,7 @@ def _process_parent(task: dict) -> dict:
         "index": task["index"],
         "status": "processed",
         "physics_digest": physics,
-        "manifest_sha256": _sha(manifest),
+        "manifest_sha256": _sha(portable_manifest(manifest)),
         "assets": assets,
         "behaviour": {
             "split_share": float(beh["split_share"]),
@@ -947,6 +1038,162 @@ def stratum_task(cfg: dict, a: Assignment) -> dict:
     }
 
 
+# ----------------------------------------------------------------------------
+# Resuming F: the generation record
+# ----------------------------------------------------------------------------
+
+# The generation's outputs, each written to a temporary name and renamed into place (rows.jsonl
+# last), then GENERATION, written the same way, binds them: their SHA-256 and what they were
+# generated under (the program freeze the directory is bound to, the configuration, the rules,
+# the profile, tier and parent cap). A directory without a valid record holds an interrupted
+# generation, which restarts from nothing (generation is a pure function of the binding, so it
+# reproduces the same bytes).
+GENERATION = "generation.json"
+GENERATION_SCHEMA = "oal.f.generation/1"
+GENERATED = ("tensors.npz", "ledger.jsonl", RUN_SEALED, "run.json", "rows.jsonl")
+# Files of the directory a restart keeps: the program freeze binding program_freeze wrote for
+# this invocation (and the earlier bindings a development rebinding set aside).
+KEEP_ON_RESTART = ("freeze-binding.json", "freeze-binding.*.json")
+# A corpus whose sealed contents were opened, or locked against, is never regenerated or
+# re-audited: f_seal's model lock and unsealing log.
+USED = ("model_lock.json", "sealed/unsealed.jsonl")
+
+
+def generation_binding(
+    cfg: dict, profile: str, tier: str, max_parents: int | None, out: Path
+) -> dict:
+    """What a generation is bound to: rerunning with the same binding gives the same bytes."""
+    from oal.program import freeze as programfreeze
+
+    bound = programfreeze.binding(out) or {}
+    rules = cfg["_rules"]
+    return {
+        "profile": profile,
+        "tier": tier,
+        "max_parents": max_parents,
+        "source": source_namespace(cfg, profile),
+        "config_sha256": config_sha256(cfg),
+        "rule_files_sha256": {
+            k: hashlib.sha256(Path(v).read_bytes()).hexdigest() for k, v in rules["_files"].items()
+        },
+        "program_freeze_fingerprint": bound.get("fingerprint"),
+    }
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _read_record(path: Path) -> dict | None:
+    try:
+        doc = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def generation_problems(out: Path, binding: dict | None = None) -> list[str]:
+    """Why the generation in `out` is not complete and bound to `binding` (every key given is
+    compared; None compares only the outputs with their record). Empty when it is."""
+    rec = _read_record(Path(out) / GENERATION)
+    if rec is None:
+        return ["no generation record (generation never finished)"]
+    if rec.get("schema") != GENERATION_SCHEMA:
+        return [f"generation record schema {rec.get('schema')!r} is not {GENERATION_SCHEMA}"]
+    problems = []
+    have = rec.get("binding") or {}
+    for k, v in (binding or {}).items():
+        if have.get(k) != v:
+            problems.append(f"generated under another {k}")
+    outputs = rec.get("outputs") or {}
+    for name in GENERATED:
+        path = Path(out) / name
+        if not path.is_file() or outputs.get(name) != _file_sha256(path):
+            problems.append(f"{name} is not the file its generation record binds")
+    return problems
+
+
+def prepare_generation(out: Path, binding: dict) -> str:
+    """`"resume"` when `out` holds a complete generation bound to `binding` (generation is
+    skipped; audit, verify and the dry run are redone), otherwise `"generate"` after removing
+    whatever an interrupted or other generation left (development only: a production corpus
+    generated under another binding, or whose files no longer match their record, is refused).
+    A corpus with a model lock or an unsealing is refused in every profile."""
+    out = Path(out)
+    used = [name for name in USED if (out / name).exists()]
+    if used:
+        raise Refused(
+            f"{out} holds {used}: its sealed contents were locked or opened, so it is never "
+            "regenerated or re-audited"
+        )
+    rec = _read_record(out / GENERATION)
+    if rec is not None:
+        problems = generation_problems(out, binding)
+        if not problems:
+            return "resume"
+        if binding["profile"] == "production":
+            raise Refused(
+                f"{out} holds a production corpus that is not this run's: "
+                + "; ".join(problems)
+                + ". A production corpus is generated once"
+            )
+    if out.exists():
+        keep = {p for pat in KEEP_ON_RESTART for p in out.glob(pat)}
+        for p in sorted(out.iterdir()):
+            if p in keep:
+                continue
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+    return "generate"
+
+
+def _atomic_write(path: Path, write) -> None:
+    """Write `path` through `write(file object)` to a temporary name, flush it to disk and
+    rename it into place, so a reader never sees a partial file."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.tmp")
+    with open(tmp, "wb") as f:
+        write(f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+class _Progress:
+    """Progress of a generation on a fixed wall-clock cadence, from its own thread: one line
+    with the nominal elapsed time every `cadence_s` seconds and nothing else. Lines are not tied
+    to batches, parents or quota cells, whose counts depend on outcomes and stay sealed
+    (ruling C)."""
+
+    def __init__(self, log, cadence_s: float):
+        self.log = log
+        self.cadence_s = float(cadence_s)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _loop(self) -> None:
+        ticks = 0
+        while not self._stop.wait(self.cadence_s):
+            ticks += 1
+            self.log(json.dumps({"elapsed_s": round(ticks * self.cadence_s, 3)}), file=sys.stderr)
+
+    def __enter__(self):
+        if self.cadence_s > 0 and math.isfinite(self.cadence_s):
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join()
+
+
 def run(
     cfg: dict,
     profile: str,
@@ -957,14 +1204,35 @@ def run(
     fork_workers: int = 1,
     max_parents: int | None = None,
     log=print,
+    progress_s: float = 60.0,
 ) -> dict:
+    """Generate the corpus into `out`, or resume one (`prepare_generation`): a complete
+    generation bound to the same program freeze, configuration, rules, profile, tier and cap is
+    kept and nothing is generated. Progress goes to `log` every `progress_s` seconds of wall
+    time and carries the elapsed time only."""
     out.mkdir(parents=True, exist_ok=True)
     tier = profile_tier(cfg, profile, tier)
     rules = cfg["_rules"]
     binary = oal_binary()
     if not binary.exists():
-        raise SystemExit(f"oal binary {binary} not found; build it or set OAL_BIN")
+        raise Refused(f"oal binary {binary} not found; build it or set OAL_BIN")
     check_judgment_binary(cfg, binary)
+    check_judgment_module(cfg, binary)
+    from oal.program import f_audit
+
+    # F's decision recorded for this evaluation freeze stands: a directory that does not hold
+    # it (deleted, moved, new) is never generated into again.
+    rec = f_audit.recorded_decision(out)
+    if rec is not None and not f_audit.holds_decision(out, rec):
+        raise Refused(f_audit._stands(out, rec, ["it holds no freeze.json of that decision"]))
+    binding = generation_binding(cfg, profile, tier, max_parents, out)
+    if prepare_generation(out, binding) == "resume":
+        log(
+            json.dumps({"generation": "resumed: bound to this freeze and configuration"}),
+            file=sys.stderr,
+        )
+        info = json.loads((out / "run.json").read_text())
+        return info | json.loads((out / RUN_SEALED).read_text()) | {"resumed": True}
     from oal.qwen.dataset import SPLIT_SCHEME
 
     quota = quotas(cfg, tier)
@@ -1006,8 +1274,12 @@ def run(
     import multiprocessing as mp
 
     ctx = mp.get_context("spawn")
-    with ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_init_worker) as pool:
+    with (
+        _Progress(log, progress_s),
+        ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_init_worker) as pool,
+    ):
         while pos < len(parents) and open_quota():
+            start = pos
             batch = parents[pos : pos + chunk]
             pos += len(batch)
             plan = []
@@ -1023,6 +1295,12 @@ def run(
                 i: pool.submit(process_parent, t) for i, (_, _, _, t) in enumerate(plan) if t
             }
             for i, (index, seed, a, task) in enumerate(plan):
+                # A serial run stops at the parent that fills the last open quota: the batch's
+                # later parents are neither considered nor recorded, so the ledger, the counts
+                # and parents_considered do not depend on --jobs (the batch size).
+                if not open_quota():
+                    pos = start + i
+                    break
                 key = (a.split, a.stratum)
                 base = {
                     "kind": "parent",
@@ -1106,23 +1384,7 @@ def run(
                     left[key] -= 1
                     accepted.append(row)
                     tensors.append(r["tensors"])
-            done = {k: quota[k] - left[k] for k in quota}
-            log(
-                json.dumps(
-                    {
-                        "progress": pos,
-                        "accepted": len(accepted),
-                        "processed": stats["processed"],
-                        "wall_s": round(time.perf_counter() - t0, 1),
-                        "filled": {f"{k[0]}/{k[1]}": v for k, v in done.items() if v},
-                    }
-                ),
-                file=sys.stderr,
-            )
     wall = time.perf_counter() - t0
-    _write_jsonl(out / "rows.jsonl", accepted)
-    _write_jsonl(out / "ledger.jsonl", ledger)
-    _save_tensors(out / "tensors.npz", tensors)
     shortfall = {
         f"{k[0]}/{k[1]}": {"quota": quota[k], "accepted": quota[k] - left[k], "missing": left[k]}
         for k in quota
@@ -1135,13 +1397,29 @@ def run(
     for s, v in loss.items():
         if v > cfg["stratum_loss_stop_rate"]:
             stop.append(f"stratum {s} lost {v:.4f} > {cfg['stratum_loss_stop_rate']}")
+    stop_conditions = {
+        "oversize_rate_within_stop_rate": oversize_rate <= cfg["oversize_stop_rate"],
+        "stratum_loss_within_stop_rate": all(
+            v <= cfg["stratum_loss_stop_rate"] for v in loss.values()
+        ),
+    }
+    quotas_met = {f"{k[0]}/{k[1]}": left[k] == 0 for k in quota}
+    sealed_info = {
+        "parents_considered": pos,
+        "shortfall": shortfall,
+        "stats": dict(stats),
+        "sampled": dict(sampled),
+        "oversize_rate": oversize_rate,
+        "stratum_loss": loss,
+        "stop": stop,
+        "cost_measured": dict(cost) | {"wall_s": wall},
+    }
     run_info = {
         "schema": CORPUS_SCHEMA,
         "protocol": cfg["protocol"],
         "profile": profile,
         "evidence": "simulated",
         "source": source_namespace(cfg, profile),
-        "parents_considered": pos,
         "config_sha256": config_sha256(cfg),
         "split_scheme": SPLIT_SCHEME,
         "select_scheme": SELECT_SCHEME,
@@ -1166,26 +1444,46 @@ def run(
         "tier_quotas": cfg["tiers"][tier],
         "index_cap": int(cfg["profiles"][profile]["stop"]),
         "quotas": {f"{k[0]}/{k[1]}": v for k, v in quota.items()},
-        "shortfall": shortfall,
-        "stats": dict(stats),
-        "sampled": dict(sampled),
-        "oversize_rate": oversize_rate,
-        "stratum_loss": loss,
-        "stop": stop,
+        "quotas_met": quotas_met,
+        "stop_conditions": stop_conditions,
+        "stopped": not all(stop_conditions.values()),
         "max_length_bytes": max_length,
         "jobs": jobs,
         "fork_workers": fork_workers,
-        "cost_measured": dict(cost) | {"wall_s": wall},
+        "cost": {"wall_s": wall},
         "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t_start)),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    (out / "run.json").write_text(json.dumps(run_info, indent=2, sort_keys=True) + "\n")
-    return run_info
+    # Every output is renamed into place whole, rows.jsonl last; the generation record that
+    # binds them comes after all of them.
+    _save_tensors(out / "tensors.npz", tensors)
+    _write_jsonl(out / "ledger.jsonl", ledger)
+
+    def sealed_json(f) -> None:
+        os.fchmod(f.fileno(), 0o600)
+        f.write((json.dumps(sealed_info, indent=2, sort_keys=True) + "\n").encode())
+
+    _atomic_write(out / RUN_SEALED, sealed_json)
+    _atomic_write(
+        out / "run.json",
+        lambda f: f.write((json.dumps(run_info, indent=2, sort_keys=True) + "\n").encode()),
+    )
+    _write_jsonl(out / "rows.jsonl", accepted)
+    record = {
+        "schema": GENERATION_SCHEMA,
+        "binding": binding,
+        "outputs": {name: _file_sha256(out / name) for name in GENERATED},
+    }
+    _atomic_write(
+        out / GENERATION,
+        lambda f: f.write((json.dumps(record, indent=2, sort_keys=True) + "\n").encode()),
+    )
+    # In-process callers (the audit's tests) get both; nothing protected is printed.
+    return run_info | sealed_info
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
-    with open(path, "wb") as f:
-        f.writelines(_canon(r) + b"\n" for r in rows)
+    _atomic_write(path, lambda f: f.writelines(_canon(r) + b"\n" for r in rows))
 
 
 def _save_tensors(path: Path, tensors: list[dict]) -> None:
@@ -1200,7 +1498,7 @@ def _save_tensors(path: Path, tensors: list[dict]) -> None:
             if tensors
             else np.zeros((0, *shapes[k]), dt)
         )
-    np.savez_compressed(path, **arrays)
+    _atomic_write(path, lambda f: np.savez_compressed(f, **arrays))
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -1224,7 +1522,9 @@ def arrays_sha256(arrays: dict[str, np.ndarray]) -> str:
 
 def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
     """Build the Qwen JSONL splits with the dataset tooling and the numeric companion (one
-    `DemoDataset` per split) from the stored rows and tensors. Pure function of the inputs."""
+    `DemoDataset` per split) from the stored rows and tensors. Pure function of the inputs.
+    The written reports carry no label statistic; `_sealed` in the returned summary holds them
+    for the sealed document."""
     from oal.qwen import dataset
     from oal.qwen.canonical import file_sha256
     from oal.ranker.demonstrations import TARGETS, DemoDataset
@@ -1242,11 +1542,27 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
     max_length = int(cfg["max_tokens"]) - int(cfg["template_overhead"])
     built = dataset.build(list(enumerate(rows, start=1)), holdout=holdout, max_length=max_length)
     built.input_sha256 = file_sha256(run_dir / "rows.jsonl")
-    report = dataset.write(built, dest / "qwen")
     if built.rejections:
-        raise RuntimeError(f"the dataset tooling rejected {len(built.rejections)} accepted rows")
+        raise RuntimeError("the dataset tooling rejected accepted rows")
     index = {dataset.example_id(r): i for i, r in enumerate(rows)}
-    numeric = {}
+    # F's own whole-parent assignment decides every split (`assign`: the held-out hardware
+    # stratum takes the parent first, the split hash only otherwise). The dataset tooling
+    # re-derives a split from the family and the hash; any disagreement refuses the assembly
+    # rather than letting an earlier partition rule move a row.
+    acache: dict = {}
+    for split, examples in built.splits.items():
+        for e in examples:
+            r = rows[index[e.example_id]]
+            if not (split == r["fork"]["audit"]["split"] == assign(cfg, r["parent"], acache).split):
+                raise RuntimeError(
+                    f"{e.example_id}: the dataset split {split} is not F's assignment"
+                )
+    # Released row counts: the fitting splits only (ruling C); the rest are sealed.
+    report = dataset.write(
+        built, dest / "qwen", label_statistics=False, count_splits=("train", "dev")
+    )
+    numeric: dict[str, dict] = {}
+    numeric_rows: dict[str, int] = {}
     (dest / "numeric").mkdir(exist_ok=True)
     for split, examples in sorted(built.splits.items()):
         idx = [index[e.example_id] for e in examples]
@@ -1287,8 +1603,8 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
             },
         )
         ds.save(dest / "numeric" / f"{split}.npz")
+        numeric_rows[split] = len(idx)
         numeric[split] = {
-            "rows": len(idx),
             "arrays_sha256": arrays_sha256(ds.arrays()),
             "meta_sha256": _sha(_canon(ds.meta)),
         }
@@ -1313,10 +1629,15 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
         "row_hashes_sha256": file_sha256(dest / "row_hashes.jsonl"),
         "tensors_sha256": arrays_sha256(tens),
         "rows_sha256": file_sha256(run_dir / "rows.jsonl"),
-        "statistics": report["statistics"],
     }
     (dest / "assembly.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
-    return summary
+    # Label statistics and per-split row counts are returned for the sealed document only.
+    return summary | {
+        "_sealed": {
+            "dataset_statistics": dataset.statistics(built),
+            "numeric_rows": numeric_rows,
+        }
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -1325,9 +1646,13 @@ def assemble(run_dir: Path, dest: Path, cfg: dict) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Exit codes (the program's one convention): 0 done; 2 refused before anything was done
+    (wrong input, another binding, a missing file); 3 a registered check failed or a stop
+    condition was reached (a result, never retried); anything else is an infrastructure
+    failure."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    r = sub.add_parser("run", help="generate the corpus")
+    r = sub.add_parser("run", help="generate the corpus, or resume a complete generation")
     r.add_argument("--profile", choices=("development", "production"), required=True)
     r.add_argument("--out", type=Path, required=True)
     r.add_argument("--config", type=Path, default=CONFIG)
@@ -1335,6 +1660,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--jobs", type=int, default=8)
     r.add_argument("--fork-workers", type=int, default=1)
     r.add_argument("--max-parents", type=int, default=None)
+    r.add_argument(
+        "--progress-s", type=float, default=60.0, help="wall-clock seconds between progress lines"
+    )
     a = sub.add_parser("assemble", help="build the Qwen splits and numeric companion")
     a.add_argument("dir", type=Path)
     a.add_argument("--into", default="assembled")
@@ -1347,32 +1675,97 @@ def main(argv: list[str] | None = None) -> int:
     v = sub.add_parser("verify", help="recompute the hashes of a freeze")
     v.add_argument("dir", type=Path)
     v.add_argument("--config", type=Path, default=CONFIG)
+    d = sub.add_parser(
+        "dryrun-record",
+        help="write RUN/dryrun.json from the exact-resume dry run's output and read it back",
+    )
+    d.add_argument("dir", type=Path)
+    d.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        default=None,
+        help="the dry run's standard output (without it: read back the recorded result only)",
+    )
+    d.add_argument("--config", type=Path, default=CONFIG)
+    k = sub.add_parser(
+        "c-admission",
+        help="exit 0 when the corpus admits Experiment C on its own evidence, 3 otherwise; "
+        "writes RUN/c_admission.json whole",
+    )
+    k.add_argument("dir", type=Path)
+    k.add_argument("--config", type=Path, default=CONFIG)
+    k.add_argument(
+        "--development", action="store_true", help="accept a development corpus (a rehearsal)"
+    )
     args = ap.parse_args(argv)
-    cfg = load_config(args.config)
-    if args.cmd == "run":
-        info = run(
-            cfg,
-            args.profile,
-            args.out,
-            tier=args.tier,
-            jobs=args.jobs,
-            fork_workers=args.fork_workers,
-            max_parents=args.max_parents,
-        )
-        print(json.dumps({k: info[k] for k in ("stats", "shortfall", "stop", "cost_measured")}))
-        return 3 if info["stop"] else 0
-    if args.cmd == "assemble":
-        s = assemble(args.dir, args.dir / args.into, cfg)
-        print(json.dumps({k: s[k] for k in ("dataset_sha256", "split_sha256", "numeric_sha256")}))
-        return 0
-    from oal.program import f_audit
+    try:
+        # The configuration's own checks raise ValueError (tomllib's errors are ValueErrors).
+        cfg = load_config(args.config)
+    except (ValueError, KeyError, OSError) as e:
+        print(f"f_corpus {args.cmd}: configuration refused: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        if args.cmd == "run":
+            info = run(
+                cfg,
+                args.profile,
+                args.out,
+                tier=args.tier,
+                jobs=args.jobs,
+                fork_workers=args.fork_workers,
+                max_parents=args.max_parents,
+                progress_s=args.progress_s,
+            )
+            print(
+                json.dumps(
+                    {
+                        "quotas_met": all(info["quotas_met"].values()),
+                        "stop_conditions": info["stop_conditions"],
+                        "resumed": bool(info.get("resumed")),
+                        "wall_s": round(info["cost"]["wall_s"], 1),
+                    }
+                )
+            )
+            return EXIT_BLOCKED if info["stopped"] else 0
+        if args.cmd == "assemble":
+            s = assemble(args.dir, args.dir / args.into, cfg)
+            print(
+                json.dumps({k: s[k] for k in ("dataset_sha256", "split_sha256", "numeric_sha256")})
+            )
+            os.chmod(args.dir / args.into, 0o700)
+            return 0
+        from oal.program import f_audit
 
-    if args.cmd == "audit":
-        ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
-        return 0 if ok else 4
-    ok = f_audit.verify_freeze(args.dir, cfg)
-    return 0 if ok else 4
+        if args.cmd == "audit":
+            ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
+            return 0 if ok else EXIT_BLOCKED
+        if args.cmd == "c-admission":
+            production = not args.development
+            problems, rental = f_audit.c_admission(args.dir, cfg, production=production)
+            doc = f_audit.record_admission(args.dir, problems, rental, production=production)
+            print(json.dumps(doc), file=sys.stderr)
+            return 0 if not problems else EXIT_BLOCKED
+        if args.cmd == "dryrun-record":
+            if args.output is not None:
+                f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))
+            elif not (args.dir / f_audit.DRYRUN_FILE).exists():
+                raise Refused(f"no recorded dry run in {args.dir} and no output to record")
+            # The dry run's work and result are held back (predictions with dev targets).
+            f_audit.hold_back(args.dir)
+            result, why = f_audit.dryrun_condition(args.dir)
+            print(json.dumps({"dryrun": result, "why": why}), file=sys.stderr)
+            return 0 if result == "pass" else EXIT_BLOCKED
+        ok = f_audit.verify_freeze(args.dir, cfg)
+        return 0 if ok else EXIT_BLOCKED
+    except (Refused, FileNotFoundError) as e:
+        print(f"f_corpus {args.cmd}: refused: {e}", file=sys.stderr)
+        return EXIT_REFUSED
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import f_corpus as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())

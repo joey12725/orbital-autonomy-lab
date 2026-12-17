@@ -14,14 +14,19 @@ a REVISION file written by launch.sh from `git archive`, and the code hash
 stands in for the git status check.
 
 The training corpus is Experiment F's frozen corpus: the dataset directory is
-`RUN/assembly-a/qwen` and its freeze record `RUN/freeze.json` (or the record
-named by `write --f-freeze`). A real manifest needs that record to say profile
-production, tier full, status frozen, a clean tree, every rental condition
-true and the corpus gates passed, with dataset, split and file hashes equal to
-the dataset's (ruling: "Require production status, all ten checks, matching
-build and hashes ... A successful reassembly of a development manifest cannot
-pass"). `write` refuses anything else; `verify` re-reads the record, checks its
-hash against the manifest and applies the same rules; on the instance it
+its rental bundle `RUN/exports/qwen` (train and development splits only) and
+its freeze record `RUN/freeze.json` (or the record named by `write
+--f-freeze`). A real manifest needs that record (schema oal.f.freeze/3) to say
+profile production, tier full, status frozen, a clean tree, all ten leakage
+checks passed, every integrity check and quota met, every rental condition
+true, the corpus gates passed and a sealed commitment, with the bundle's
+dataset, split and file hashes equal to the dataset's (ruling: "Require
+production status, all ten checks, matching build and hashes ... A successful
+reassembly of a development manifest cannot pass"). A dataset directory that
+holds any test or held-out file is refused outright, rehearsal or not
+(docs/amendments-before-freeze.md, ruling A): nothing that ships to a GPU host
+may hold a sealed split. `write` refuses anything else; `verify` re-reads the
+record, checks its hash against the manifest and applies the same rules; on the instance it
 applies them to the summary the manifest recorded. The record's own `rental`
 decision stays `no-go` until the GPU host clears its `unverified` items, so it
 is recorded, not required.
@@ -53,7 +58,9 @@ REPO = Path(__file__).resolve().parents[2]
 SCHEMA = "oal.lambda.freeze/2"
 # Experiment F's freeze record (oal.program.f_audit.FREEZE_SCHEMA; a test pins the two together,
 # as this module is standard library only and cannot import it).
-F_FREEZE_SCHEMA = "oal.f.freeze/2"
+F_FREEZE_SCHEMA = "oal.f.freeze/3"
+# Splits no rental bundle may hold (file names and report entries starting with them).
+SEALED_SPLITS = ("test", "holdout")
 # The machine-checked rental conditions f_audit.rental_conditions writes; each must be true.
 F_RENTAL_CONDITIONS = (
     "production_status_frozen",
@@ -176,11 +183,28 @@ def config_entry(path: Path, root: Path) -> dict:
     }
 
 
+def sealed_split_files(data: Path, report: dict | None = None) -> list[str]:
+    """Every file under `data`, file named by its report, or report split that holds a test
+    or held-out split. Empty means the directory may ship."""
+    names = {p.relative_to(data).as_posix() for p in data.rglob("*") if p.is_file()}
+    if isinstance(report, dict):
+        names |= set(report.get("files") or {})
+        splits = (report.get("statistics") or {}).get("splits")
+        names |= set(splits or {}) if isinstance(splits, dict) else set()
+    return sorted(n for n in names if Path(n).name.startswith(SEALED_SPLITS))
+
+
 def dataset_entry(data: Path, root: Path) -> dict:
     report_path = data / "report.json"
     if not report_path.is_file():
         raise FreezeError(f"{data} has no report.json; build the dataset first")
     report = json.loads(report_path.read_text())
+    sealed = sealed_split_files(data, report)
+    if sealed:
+        raise FreezeError(
+            f"{data} holds sealed splits ({', '.join(sealed[:5])}); a rental bundle holds the "
+            "train and dev splits only (Experiment F's RUN/exports/qwen)"
+        )
     for name, digest in report["files"].items():
         if file_sha256(data / name) != digest:
             raise FreezeError(f"{data / name} does not match its dataset report")
@@ -195,16 +219,20 @@ def dataset_entry(data: Path, root: Path) -> dict:
 
 
 def default_f_freeze(data: Path) -> Path:
-    """Where Experiment F keeps the freeze record of a dataset it assembled:
-    RUN/assembly-a/qwen -> RUN/freeze.json."""
+    """Where Experiment F keeps the freeze record of its rental bundle:
+    RUN/exports/qwen -> RUN/freeze.json."""
     return data.resolve().parent.parent / "freeze.json"
 
 
 def f_freeze_summary(record: dict) -> dict:
     """The fields of an F freeze record a launch depends on."""
     rental = record.get("rental") or {}
-    hashes = record.get("hashes") or {}
+    bundle = (record.get("exports") or {}).get("qwen") or {}
     git = record.get("git") or {}
+    checks = record.get("checks") or {}
+    leakage = checks.get("leakage") if isinstance(checks.get("leakage"), dict) else {}
+    integrity = checks.get("integrity") if isinstance(checks.get("integrity"), dict) else {}
+    sealed = record.get("sealed") or {}
     return {
         "schema": record.get("schema"),
         "profile": record.get("profile"),
@@ -216,9 +244,15 @@ def f_freeze_summary(record: dict) -> dict:
         "corpus_gates_pass": (rental.get("corpus_gates") or {}).get("pass"),
         "rental_decision": rental.get("decision"),
         "rental_unverified": rental.get("unverified"),
-        "dataset_sha256": hashes.get("dataset_sha256"),
-        "split_sha256": hashes.get("split_sha256"),
-        "qwen_files": hashes.get("qwen_files"),
+        "leakage_checks_passed": sorted(
+            k for k, v in leakage.items() if isinstance(v, dict) and v.get("status") == "pass"
+        ),
+        "integrity": integrity,
+        "quotas_met": (record.get("quotas_met") or {}).get("all"),
+        "sealed_commitment": sealed.get("commitment"),
+        "dataset_sha256": bundle.get("dataset_sha256"),
+        "split_sha256": bundle.get("split_sha256"),
+        "qwen_files": bundle.get("files"),
     }
 
 
@@ -243,6 +277,15 @@ def f_freeze_problems(summary: dict | None, dataset: dict) -> list[str]:
         problems.append(f"F freeze rental conditions not true: {', '.join(unmet)}")
     if summary.get("corpus_gates_pass") is not True:
         problems.append("F freeze corpus gates did not pass")
+    if summary.get("leakage_checks_passed") != sorted(str(i) for i in range(1, 11)):
+        problems.append("F freeze does not record all ten leakage checks passed")
+    integrity = summary.get("integrity") if isinstance(summary.get("integrity"), dict) else {}
+    if not integrity or not all(v is True for v in integrity.values()):
+        problems.append("F freeze integrity checks did not all pass")
+    if summary.get("quotas_met") is not True:
+        problems.append("F freeze quotas not met")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(summary.get("sealed_commitment") or "")):
+        problems.append("F freeze records no sealed commitment")
     for key, ds_key in (
         ("dataset_sha256", "dataset_sha256"),
         ("split_sha256", "split_sha256"),

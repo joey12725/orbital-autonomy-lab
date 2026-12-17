@@ -65,7 +65,7 @@ def test_renders_with_every_experiment_not_run(tmp_path):
     secs = _sections(html)
     assert list(secs) == list("abcdef")  # protocol order
     for letter, sec in secs.items():
-        assert _first_line(sec).startswith("Not run."), letter
+        assert _first_line(sec).startswith("Not run:"), letter
         assert "No confirmatory verdict." in sec
         outcomes = re.findall(r"Result: <strong>(.*?)</strong>", sec)
         assert outcomes and set(outcomes) == {rp.NOT_AVAILABLE}, letter
@@ -95,7 +95,7 @@ def test_renders_synthetic_development_rows_for_one_experiment(tmp_path):
         "f": "not_run",
     }
     b = _sections(html)["b"]
-    assert _first_line(b).startswith("Development only.")
+    assert _first_line(b).startswith("Development only:")
     assert "No confirmatory verdict." in b
     assert set(re.findall(r"Result: <strong>(.*?)</strong>", b)) == {rp.NOT_AVAILABLE}
     assert "Development diagnostics" in b and "<svg" in b and "<table" in b
@@ -108,7 +108,7 @@ def test_held_out_rows_without_entry_gates_are_not_run(tmp_path):
     html, sections = rp.build_report(tmp_path)
     b = next(s for s in sections if s.letter == "b")
     assert b.status.state == "not_run" and "gate" in b.status.reason
-    assert _first_line(_sections(html)["b"]).startswith("Not run.")
+    assert _first_line(_sections(html)["b"]).startswith("Not run:")
     assert {c.outcome for c in b.claims} == {rp.NOT_AVAILABLE}
 
 
@@ -119,7 +119,10 @@ def test_held_out_rows_from_another_commit_carry_no_verdict(tmp_path):
     frozen |= {"native_module_sha256": "9" * 64, "binaries_sha256": PRODUCTION_BINARIES}
     (tmp_path / "freeze.json").write_text(json.dumps({"git_revision": "2" * 40, **frozen}))
     gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
-    (tmp_path / "gates.json").write_text(json.dumps({"git_revision": "2" * 40, "gates": gates}))
+    bound = {"complete": True, "freeze_fingerprint": "f" * 64, "native_module_sha256": "9" * 64}
+    (tmp_path / "gates.json").write_text(
+        json.dumps({"git_revision": "2" * 40, "gates": gates, **bound})
+    )
     _, sections = rp.build_report(tmp_path)
     b = next(s for s in sections if s.letter == "b")
     assert b.status.state == "incomplete"
@@ -142,7 +145,7 @@ def test_refuses_mock_rows(tmp_path, row, capsys):
     with pytest.raises(rp.MockRowsError, match="rows.jsonl:2"):
         rp.build_report(tmp_path)
     out = tmp_path / "r.html"
-    assert rp.main(["--runs", str(tmp_path), "--out", str(out)]) == 3
+    assert rp.main(["--runs", str(tmp_path), "--out", str(out)]) == 2
     assert not out.exists()
     assert "report refused" in capsys.readouterr().err
 
@@ -256,8 +259,8 @@ def _c_fixture(d: Path, study_status: str, parents: int) -> dict:
         ),
         "policies": {"rstar_age": {"weighted_mean": 0.5, "uniform_mean": 0.5}},
         "contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "lower": 0.5, "upper": 1.5}},
-        "evidence_rule": {"c1_reading": FIXTURE},
-        "verdict": "no evidence for useful judgment (fixture)",
+        "exclusion_rule": {"c1_reading": FIXTURE},
+        "verdict": "five-point gain not excluded",
         "eval_rows_sha256": rp.sha256_file(d / "eval_rows.jsonl"),
         "projection": {
             "cpu_s_per_episode": 0.001,
@@ -291,13 +294,13 @@ def test_c_is_development_or_a_pilot_until_trained_on_the_frozen_f_corpus(tmp_pa
     assert "stale" in st.status(tmp_path / "eval").qualifiers
     _c_fixture(tmp_path / "eval", "scored", 1024)
     assert st.status(tmp_path / "eval").state == "complete"
-    assert st.claims(tmp_path / "eval")[0].outcome.startswith("no evidence")
+    assert st.claims(tmp_path / "eval")[0].outcome == "five-point gain not excluded"
 
 
 def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path):
     d = tmp_path / "e" / "dev"
     d.mkdir(parents=True)
-    fp = {"schema": "oal.program.e.row/2", "revision": "abc", "tree_dirty": False, "binary": "b"}
+    fp = {"schema": "oal.program.e.row/3", "revision": "abc", "tree_dirty": False, "binary": "b"}
     row = {"seed": 500000, "arm": "E1-nominal-1.00", "split_share": 0.5, "fingerprint": fp}
     (d / "rows.jsonl").write_text(json.dumps({**row, "evidence": FIXTURE}) + "\n")
     run = {"split": "dev", "fingerprint": fp, "seeds": [500000], "arms": ["E1-nominal-1.00"]}
@@ -307,40 +310,47 @@ def test_an_e_analysis_from_before_amendment_7_is_stale_not_development(tmp_path
     assert st.state == "incomplete" and "stale" in st.qualifiers
 
 
-def test_f_development_freeze_shows_gate_values_and_is_development(tmp_path):
+def test_f_freeze_report_shows_pass_fail_only_and_is_development(tmp_path):
+    """Ruling C: the report shows pass or fail and the fixed threshold only, on every profile;
+    a gate value or a count in the record (here injected) never reaches the page, and an
+    unmet quota is named by its cell, never by how many rows are missing."""
     from oal.program import f_audit
 
     d = tmp_path / "f" / "dev"
     d.mkdir(parents=True)
     (d / "rows.jsonl").write_text(json.dumps({"evidence": FIXTURE}) + "\n")
     gates = {"test_decisive": {"min": 150, "pass": False, "value": 58}}
-    (d / "freeze.json").write_text(
-        json.dumps(
-            {
-                "schema": f_audit.FREEZE_SCHEMA,
-                "status": "development",
-                "profile": "development",
-                "tier": "smoke",
-                # The shape f_corpus writes (python/oal/program/f_corpus.py, by split/stratum).
-                "shortfall": {
-                    "train/A1": {"quota": 32, "accepted": 32, "missing": 0},
-                    "train/judgment": {"quota": 32, "accepted": 0, "missing": 32},
-                },
-                "rental": {
-                    "decision": "no-go",
-                    "corpus_gates": {"checks": gates, "pass": False},
-                    "conditions": {"production_status_frozen": False},
-                    "unverified": ["token fit"],
-                },
-            }
-        )
-    )
+    freeze = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "development",
+        "profile": "development",
+        "tier": "smoke",
+        "quotas_met": {"all": False, "cells": {"train/A1": True, "train/judgment": False}},
+        "shortfall": {"train/judgment": {"quota": 32, "accepted": 0, "missing": 32}},
+        "rental": {
+            "decision": "no-go",
+            "corpus_gates": {"checks": gates, "pass": False},
+            "conditions": {"production_status_frozen": False},
+            "unverified": ["token fit"],
+        },
+        "cost_measured": {"corpus_wall_s": 12.5, "audit_wall_s": 3.0},
+    }
+    (d / "freeze.json").write_text(json.dumps(freeze))
     s = rp.FStudy("")
     st = s.status(d)
     assert st.state == "development"
-    assert st.qualifiers == ("shortfall: train/judgment 32 of 32 missing",)
+    assert st.qualifiers == ("quota not met: train/judgment",)
+    assert st.counts == {}
     (t,) = s.tables(d)
-    assert "test_decisive" in t.html and "58" in t.html and "no-go" in t.caption
+    assert "test_decisive" in t.html and "150" in t.html and "no-go" in t.caption
+    assert "58" not in t.html and "32" not in t.html + " ".join(st.qualifiers)
+    # Quotas not met: no cost is derived (a rate over accepted decisions would release a
+    # sealed count; one over planned decisions would be wrong).
+    assert s.cost(d) is None
+    # An older schema is no freeze at all.
+    (d / "freeze.json").write_text(json.dumps(freeze | {"schema": "oal.f.freeze/2"}))
+    st = s.status(d)
+    assert st.state == "incomplete" and "freeze/3" in st.reason and s.tables(d) == []
 
 
 # ---------------------------------------------------------------------------------------------
@@ -372,6 +382,7 @@ def _record(frozen: bool = True, fingerprint: str = FP, mode: str = "eval") -> d
     """A program freeze record as oal.program.freeze.build_record writes it (the hashes of
     the build are fixtures; the analysis code digest is this tree's own)."""
     from oal.program import freeze as fz
+    from oal.program import seeds
 
     return {
         "schema": fz.SCHEMA,
@@ -385,6 +396,7 @@ def _record(frozen: bool = True, fingerprint: str = FP, mode: str = "eval") -> d
         "fingerprint": fingerprint,
         "analysis_code_digest": fz.analysis_code_digest(),
         "frozen_files": _a_eval_family_hashes(),
+        "seed_registry_sha256": seeds.REVIEWED_SHA256,
         "machine": {"platform": FIXTURE},
         "created_utc": "2026-12-14T19:30:00Z",
         "resumes": [],
@@ -396,9 +408,15 @@ def _bind(runs: Path, letter: str, frozen: bool = True) -> Path:
     from oal.program import freeze as fz
 
     d = runs / letter / "eval"
-    fz.bind_run(runs, _record(frozen), letter, d)
+    rec = _record(frozen)
+    fz.bind_run(runs, rec, letter, d)
     gates = {g: {"status": "passed"} for g in GATES_ALL}
-    (runs / "gates.json").write_text(json.dumps({"git_revision": REV, "gates": gates}))
+    bound = {
+        "complete": True,
+        "freeze_fingerprint": rec["fingerprint"],
+        "native_module_sha256": rec["native_module_sha256"],
+    }
+    (runs / "gates.json").write_text(json.dumps({"git_revision": REV, "gates": gates, **bound}))
     return d
 
 
@@ -580,6 +598,7 @@ def _e_runs(runs: Path, *, bind: bool = True) -> tuple[Path, Path]:
     if bind:
         _bind(runs, "e")
     _write(ev, _parents(EVAL, {"E1-nominal-1.25": 0.05}, split="eval"), _run("eval", EVAL))
+    em.lock_mask(dev)  # ruling F: the eligibility mask is locked before evaluation
     em.analyse(ev, dev=dev, resamples=500)
     return dev, ev
 
@@ -593,6 +612,10 @@ def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
     assert e.status.state == "complete", e.status
     primary = e.claims[0]
     assert primary.outcome == "positive storage effect" and "n = 64" in primary.detail
+    # Ruling F: the 24-cycle block carries the transient-state warning; it is service evidence
+    # only with G5 passed (this fixture's gate record; test_program_e_mission covers a failed G5).
+    caps = " ".join(f.caption for f in rp.EStudy("").tables(ev))
+    assert "Transient-state warning" in caps and "service-evidence gate G5 passed" in caps
 
     rows = (ev / "rows.jsonl").read_text()
     lines = rows.splitlines()
@@ -609,6 +632,69 @@ def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
     (dev / "rows.jsonl").write_text(dev_rows + dev_rows.splitlines()[0] + "\n")
     _, e = _section(runs, "e")
     assert e.status.state == "incomplete" and "development rows" in e.status.reason
+
+
+def test_e_opens_with_periodic_operation_not_demonstrated_and_shows_the_full_matrix(tmp_path):
+    """Section 4 of the decision: with an all-false locked mask E opens with "Periodic
+    operation was not demonstrated in development. All three periodic comparisons were
+    ineligible before evaluation."; the glossary says "E1 after 24 scripted cycles"; the
+    finite-duration block carries descriptive paired 95% intervals over every complete assigned
+    pair and the transient-state warning; the full convergence matrix shows the criteria failed
+    at cycles 22 to 24 and the first eligibility; and the report says that the 24 cycles are one
+    carried history per arm and that failing the rule shows neither stationarity nor permanent
+    non-convergence. A mask with an eligible contrast does not open with that sentence."""
+    from test_program_e_mission import DEV, EVAL, _parents, _run, _write
+
+    from oal.program import e_mission as em
+
+    runs = tmp_path / "program"
+    dev, ev = runs / "e" / "dev", runs / "e" / "eval"
+    _write(dev, _parents(DEV, {}, bad={(DEV[0], "E1-nominal-1.00")}), _run("dev", DEV))
+    _bind(runs, "e")
+    _write(
+        ev, _parents(EVAL, {}, bad={(EVAL[2], "E1-tight-0.75")}, split="eval"), _run("eval", EVAL)
+    )
+    assert not any(em.lock_mask(dev)["mask"].values())
+    a = em.analyse(ev, dev=dev, resamples=500)
+    assert em.mask_all_false(a)
+    html, e = _section(runs, "e")
+    sec = _sections(html)["e"]
+    lead = em.PERIODIC_NOT_DEMONSTRATED
+    assert lead in _text(sec)
+    assert sec.index(lead) < sec.index("<p class=first>")  # E opens with it
+    terms = " ".join(d for _, _, d in rp.TERMS) + " ".join(d for _, d in rp.GLOSSARY)
+    assert "E1 after 24 scripted cycles" in terms and "E1 periodic operation" not in terms
+    assert "E1 periodic operation" not in html
+    assert em.ONE_HISTORY in e.notes and em.ONE_HISTORY in _text(sec)
+    assert "one carried history per arm" in em.ONE_HISTORY
+    assert "neither instability nor stationarity, nor permanent non-convergence" in em.ONE_HISTORY
+    tables = rp.EStudy("").tables(ev)
+    finite = next(f for f in tables if f.caption.startswith("Table E2"))
+    assert (
+        "descriptive paired-parent bootstrap intervals over every assigned parent with both arms "
+        "complete" in finite.caption
+    )
+    assert "Transient-state warning" in finite.caption
+    matrix = next(f for f in tables if f.caption.startswith("Table E4b"))
+    # One row per parent, folded on screen and printed open (the same table twice).
+    assert matrix.html.startswith("<details class=entries>")
+    assert "<div class=print-only>" in matrix.html
+    assert matrix.html.count("<tr>") == 2 * (len(EVAL) + 1)
+    assert "converged (eligible from cycle 8)" in matrix.html
+    assert "<td>C / C / C</td>" in matrix.html and "never eligible" not in matrix.html
+    assert "cycles 22, 23 and 24" in matrix.caption and "C charge" in matrix.caption
+    own = (ev / "report.html").read_text()
+    assert lead in own and em.ONE_HISTORY in own
+    # The opening's verdict for E is the adviser's lead, the same words E's own report opens with.
+    assert rp.EStudy("").short_verdict(ev) == em.PERIODIC_SHORT
+    assert own.index(em.PERIODIC_SHORT) < own.index("</header>")
+    # An eligible contrast: no such opening.
+    _write(dev, _parents(DEV, {}), _run("dev", DEV))
+    (dev / em.MASK_FILE).unlink()
+    em.lock_mask(dev)
+    em.analyse(ev, dev=dev, resamples=500)
+    html, e = _section(runs, "e")
+    assert lead not in html and not e.opening
 
 
 # Keys the plan and the report read from oal-mission's own output files.
@@ -653,7 +739,7 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
     (root / "experiments/program").mkdir(parents=True)
     for x in "abe":
         (root / f"experiments/program/run_{x}.sh").write_text("")
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)["experiments"]
     assert plan["a"]["measured"]["cpu_s_per_unit"] == pytest.approx(3.6 * 8 / a_rows)
     assert plan["b"]["measured"]["cpu_s_per_unit"] == pytest.approx(0.004)
     assert plan["e"]["measured"]["cpu_s_per_unit"] == pytest.approx(30.0)  # E1 thread CPU
@@ -662,9 +748,10 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
         and plan["e"]["measured"]["cold_measured"]
     )
     assert plan["e"]["memory"]["peak_rss_gib_per_arm"] == pytest.approx(2400 / 1024, abs=0.01)
-    for x in "abe":
-        assert plan[x]["reason"].startswith("largest tier within its cap"), plan[x]
-    assert plan["e"]["tier"] != "omit" and plan["e"]["projected_minutes"] <= 45
+    for x in "abe":  # ruling G: the registered plan is the full allocation, uncapped
+        assert plan[x]["tier"] == pl.SPECS[x].tiers[0].name, plan[x]
+        assert plan[x]["reason"].startswith("registered full"), plan[x]
+        assert plan[x]["projected_minutes"] > 0, plan[x]
 
     cost = rp.EStudy("").cost(e)
     assert cost["peak_rss_mib"] == 2400.0 and cost["threads"] == 2
@@ -675,9 +762,13 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
         "e": "development",
     }
     text = _text(html)
-    assert "Experiment E (dev) 30.0 s CPU per E1 arm 2 workers; peak RSS 2,400 MiB" in text
-    assert "Experiment B (dev) 4.00 ms CPU per episode" in text
-    assert "Experiment A (dev)" in text
+    e_row = "Experiment E (development run) 30.0 s CPU per E1 arm development 2 threads"
+    assert f"{e_row}; peak RSS 2,400 MiB" in text
+    assert "Experiment B (development run) 4.00 ms CPU per episode development 4 threads" in text
+    assert (
+        "Experiment A (development run) 11.11 ms worker time per scored row development 8 threads"
+        in text
+    )
 
 
 def test_an_e_claim_needs_the_periodic_estimate_over_all_64_parents(tmp_path):
@@ -716,3 +807,47 @@ def test_an_unmeasured_e_cold_start_cost_is_none_not_zero(tmp_path):
     measured = pl.measured_cost(tmp_path / "program", "e")
     assert measured["cold_cpu_s"] == measured["cpu_s_per_unit"]
     assert measured["cold_measured"] is False
+
+
+def test_scored_rows_and_engine_runs_are_distinct_counts():
+    """Ruling I: a cut condition's executed twin and the baseline are engine runs, not rows;
+    the cost record and the report keep the two counts apart."""
+    from oal.program import a_rules
+
+    manifest = {"throughput_measured": {"wall_s": 6.0}, "engine_runs": 3, "workers": 1}
+    c = a_rules.cost_from_manifest(manifest, rows=1)
+    assert c["rows"] == 1 and c["engine_runs"] == 3
+    assert c["worker_seconds_per_engine_run"] == pytest.approx(2.0)
+    assert c["worker_seconds_per_scored_row"] == pytest.approx(6.0)
+
+
+def test_the_report_shows_scored_rows_and_engine_runs_apart(tmp_path):
+    """Ruling I: the engineering section prints A's scored rows and engine runs as two counts,
+    also for the invocation history a resumable sweep records."""
+    runs = tmp_path / "program"
+    d = runs / "a" / "dev" / "analysis"
+    d.mkdir(parents=True)
+    cost = {"invocations": 1, "worker_seconds": 3.5, "engine_runs": 1764, "rows": 1008}
+    (d / "summary.json").write_text(json.dumps({"cost": cost}))
+    text = _text(rp.build_report(runs)[0])
+    assert "3.5 worker-seconds for 1,008 scored rows" in text
+    assert "1,764 engine runs (executed twins and baselines included; not a row count)" in text
+
+
+def test_a_gate_record_of_another_freeze_or_native_module_opens_nothing(tmp_path, a_eval_namespace):
+    """The gates must have run on the frozen build: a record bound to another freeze
+    fingerprint or another native module, or one that never completed, is no gate record."""
+    runs = tmp_path / "program"
+    d = _bind(runs, "a")
+    _a_analyse(d, a_eval_namespace)
+    good = json.loads((runs / "gates.json").read_text())
+    assert _section(runs, "a")[1].status.state == "complete"
+    for key, value in (
+        ("freeze_fingerprint", "0" * 64),
+        ("native_module_sha256", "0" * 64),
+        ("complete", None),
+    ):
+        (runs / "gates.json").write_text(json.dumps({**good, key: value}))
+        _, a = _section(runs, "a")
+        assert a.status.state == "not_run" and "frozen build" in a.status.reason, key
+        assert {c.outcome for c in a.claims} == {rp.NOT_AVAILABLE}

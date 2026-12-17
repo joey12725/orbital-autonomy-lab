@@ -559,11 +559,20 @@ def _append_log(out: Path, rec: dict) -> None:
 
 
 def _truncate_log(out: Path, upto_update: int) -> None:
+    """Keep the log's lines up to the checkpoint's update (the resumed run writes the rest
+    again), through a temporary file and a rename. A last line cut short by a kill (no newline
+    after it) is dropped; a line that does not parse anywhere else is refused."""
     path = out / "train_log.jsonl"
     if not path.exists():
         return
-    keep = [ln for ln in path.read_text().splitlines() if json.loads(ln)["update"] <= upto_update]
-    path.write_text("".join(ln + "\n" for ln in keep))
+    text = path.read_text()
+    lines = text.splitlines()
+    if lines and not text.endswith("\n"):
+        lines.pop()
+    keep = [ln for ln in lines if json.loads(ln)["update"] <= upto_update]
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(ln + "\n" for ln in keep))
+    os.replace(tmp, path)
 
 
 def load_dataset_hashes(data_dir: Path) -> dict:
@@ -689,7 +698,6 @@ def write_run_record(ctx: TrainContext, discovery: dict, ckpt: Path | None, args
         {
             "started_unix": round(time.time(), 3),
             "resumed_from": ckpt.name if ckpt else None,
-            "host": platform.node(),
             "python": platform.python_version(),
             "torch": torch.__version__,
             "transformers": transformers.__version__,

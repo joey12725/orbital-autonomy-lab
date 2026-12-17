@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from oal.program import d_rl
+from oal.program import d_rl, report
 from oal.rl import TRAINERS
 from oal.rl import pilot as P
 
@@ -273,6 +273,25 @@ def test_a_complete_pilot_carries_pilot_status_everywhere_and_the_caption_verbat
     assert "Results do not establish an algorithm" in svg
 
 
+def test_the_full_design_is_read_from_the_seed_registry_and_the_pilot_tiers(tmp_path, monkeypatch):
+    """d_rl holds no copy of the trainer seeds: the full design is the pilot's full tier, which
+    must name every trainer seed of the registry. A registry or a tier naming other seeds makes
+    the same complete pilot no longer the registered design."""
+    root = make_pilot(tmp_path / "p")
+    data = d_rl.load(root)
+    assert d_rl.completeness(data)["full_pilot"]
+    monkeypatch.setattr(P, "registered_trainer_seeds", lambda reg=None: (4101, 4102, 4103))
+    assert not d_rl.completeness(data)["full_pilot"]
+    assert d_rl.registered_full_tier() is None
+    monkeypatch.setattr(P, "TIERS", {**P.TIERS, "full": (4101, 4102, 4103)})
+    assert d_rl.registered_full_tier() == (4101, 4102, 4103)
+    assert not d_rl.completeness(data)["full_pilot"]  # the plan trained other seeds
+    monkeypatch.undo()
+    monkeypatch.setattr(P, "TIERS", {**P.TIERS, "full": (3101, 3102)})
+    assert d_rl.registered_full_tier() is None
+    assert not d_rl.completeness(data)["full_pilot"]
+
+
 def test_the_analysis_never_orders_the_methods(tmp_path):
     rep = d_rl.analyze(
         make_pilot(tmp_path / "p", scores={"ddqn": 0.9, "ippo": 0.1, "rippo": 0.5}),
@@ -297,6 +316,29 @@ def test_an_incomplete_pilot_never_uses_the_registered_caption(tmp_path):
     assert row["n_parents"] == 0 and "never evaluated" in row["note"]
     reduced = d_rl.analyze(make_pilot(tmp_path / "q", tier="3101", seeds=(3101,)), resamples=200)
     assert reduced["caption"] != d_rl.CAPTION
+
+
+def test_a_trainer_killed_mid_line_leaves_an_analysable_pilot_and_a_bad_line_is_refused(
+    tmp_path,
+):
+    """A trainer killed while it wrote a metrics row, and never resumed, leaves that row cut
+    short: the analysis and the report read the run without it, exactly as if the kill had
+    come just before the row. A line that does not parse anywhere else is refused."""
+    whole = make_pilot(tmp_path / "w", incomplete={("ippo", 3103)})
+    root = make_pilot(tmp_path / "eval" / "pilot", incomplete={("ippo", 3103)})
+    path = root / "runs" / "ippo-3103" / "metrics.jsonl"
+    with path.open("a") as fh:
+        fh.write('{"wave": 99, "algo": "ip')
+    a = d_rl.analyze(whole, resamples=200)
+    b = d_rl.analyze(root, resamples=200)
+    assert json.dumps(a, sort_keys=True, default=str).replace(str(whole), "") == json.dumps(
+        b, sort_keys=True, default=str
+    ).replace(str(root), "")
+    assert report.DStudy().status(root.parent).state == "incomplete"
+    lines = path.read_text().splitlines(keepends=True)
+    path.write_text('{"wave": 1, "al\n' + "".join(lines[1:]))
+    with pytest.raises(d_rl.AnalysisRefused, match="line 1 "):
+        d_rl.analyze(root, resamples=200)
 
 
 def test_the_analysis_refuses_mock_rows_broken_pairing_and_mixed_provenance(tmp_path):
@@ -428,8 +470,30 @@ def test_the_report_shim_calls_a_harness_check_a_harness_check(tmp_path):
     st = report.DStudy().status(run_dir)
     assert st.state == "incomplete" and "harness check" in st.reason
     assert st.qualifiers == ("harness check",)
-    frags = report.DStudy().tables(run_dir) + report.DStudy().figures(run_dir)
-    assert frags and all(f.evidence != "pilot" for f in frags)
+    # Ruling H: no section 5 table, figure or caption for anything but a complete, valid pilot.
+    assert report.DStudy().tables(run_dir) + report.DStudy().figures(run_dir) == []
+
+
+def test_the_report_shows_the_section_5_table_and_caption_only_for_a_complete_pilot(tmp_path):
+    """Ruling H: the program report carries D's section 5 table and its caption for a complete,
+    valid nine-run pilot, and nothing of it for a complete matched prefix (an incomplete pilot)
+    or an incomplete run."""
+    from oal.program import report
+
+    full = tmp_path / "full" / "eval"
+    d_rl.analyze(make_pilot(full / "pilot"), resamples=200)
+    assert report.DStudy().status(full).state == "complete"
+    tables = report.DStudy().tables(full)
+    assert tables and tables[0].evidence == "pilot" and d_rl.CAPTION in tables[0].caption
+    assert report.DStudy().figures(full)
+    for name, kw in (
+        ("prefix", {"tier": "3101", "seeds": (3101,)}),
+        ("short", {"incomplete": {("ippo", 3103)}}),
+    ):
+        run_dir = tmp_path / name / "eval"
+        d_rl.analyze(make_pilot(run_dir / "pilot", **kw), resamples=200)
+        assert report.DStudy().status(run_dir).state == "incomplete", name
+        assert report.DStudy().tables(run_dir) == [] and report.DStudy().figures(run_dir) == []
 
 
 # ---------------------------------------------------------------------------------------------
@@ -624,3 +688,230 @@ def test_a_pilot_mode_run_refuses_any_budget_but_the_registered_one(tmp_path, bu
     P.check_budget("pilot", P.BUDGET)
     P.check_budget("harness", budget)
     P.check_budget("calibrate", budget)
+
+
+# ---------------------------------------------------------------------------------------------
+# The uncapped pilot (rulings G and H; entry 95): no implicit deadline reaches a trainer
+# ---------------------------------------------------------------------------------------------
+
+
+class _Proc:
+    def wait(self):
+        return 0
+
+
+_REAL_RUN_BLOCK = P.run_block  # before any fixture replaces it
+
+
+def test_the_uncapped_pilot_reaches_the_trainers_with_no_deadline(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """Ruling G retired D's one-hour default: `pilot` without --cap-min passes no deadline to
+    its blocks, and a block's trainer command carries no --deadline, so `train` runs with
+    deadline None and stops only at the registered budget."""
+    assert P.build_parser().parse_args(["pilot", "--out", "x"]).cap_min is None
+    real_run_block = _REAL_RUN_BLOCK
+    seen = []
+    monkeypatch.setattr(P, "run_block", lambda *a, **k: seen.append(a) or [])
+    assert P.main(["pilot", "--out", str(tmp_path / "p"), "--tier", "full"]) == 0
+    assert [a[0] for a in seen] == [3101, 3102, 3103]
+    assert all(a[5] is None for a in seen)  # run_block(seed, mode, root, budget, n, deadline)
+    plan = json.loads((tmp_path / "p" / "plan.json").read_text())
+    assert plan["cap_min"] is None and plan["deadline"] is None and plan["uncapped"] is True
+    # A block's three trainer commands, as the real run_block builds them: none has a deadline.
+    cmds = []
+    monkeypatch.setattr(P.subprocess, "Popen", lambda cmd, **k: cmds.append(cmd) or _Proc())
+    real_run_block(3101, "pilot", tmp_path / "blk", P.BUDGET, None, None, None, tmp_path / "c")
+    assert len(cmds) == 3 and all("--deadline" not in c for c in cmds), cmds
+    assert all(c[c.index("--decisions") + 1] == str(P.BUDGET) for c in cmds)
+    args = P.build_parser().parse_args(cmds[0][3:])  # after `python -m oal.rl.pilot`
+    assert args.cmd == "train" and args.deadline is None
+
+
+def test_a_contingency_cap_must_be_positive_and_no_block_starts_past_it(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """Ruling G: in a bounded contingency D trains only with a positive remainder of its
+    window; a cap that has run out before a block starts leaves that block unstarted."""
+    calls, _ = stubbed_pilot
+    for bad in (0.0, -1.0):
+        with pytest.raises(ValueError, match="positive"):
+            P.pilot(tmp_path / f"bad{bad}", "full", bad, None)
+        assert not (tmp_path / f"bad{bad}").exists()
+    res = P.pilot(tmp_path / "late", "full", 1e-9, None)  # the cap has passed at once
+    assert "run_block" not in calls
+    assert {r["status"] for r in res["runs"]} == {"not started"}
+    assert len(res["runs"]) == 9
+    assert json.loads((tmp_path / "late" / "plan.json").read_text())["uncapped"] is False
+
+
+def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
+    """The uncapped invocation end to end through the real run_d.sh: `run_d.sh eval` (what
+    run_all.sh runs for the registered plan, under its launcher and program lock) calls the
+    pilot with the plan's tier and no --cap-min. Nothing is built or trained: cargo and
+    maturin are stand-ins, and the interpreter records the pilot's arguments instead of
+    running it."""
+    import fcntl
+    import os
+    import sys
+
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    log = tmp_path / "pilot-args"
+    py = fake / "python"
+    py.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in\n'
+        f'  *" -m oal.rl.pilot "*) echo "$@" >> "{log}"; exit 0 ;;\n'
+        '  *" -m oal.program.freeze "* | *" -m oal.program.d_rl "*) exit 0 ;;\n'
+        "esac\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    env = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("OAL_BIN", "PYTHONPATH", "OAL_LAUNCH_ID", "OAL_PROGRAM_LOCK_FD")
+        },
+        "HOME": str(tmp_path),
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "OAL_PYTHON": str(py),
+        "OAL_RUNS": str(tmp_path / "runs"),
+        "OAL_ALLOW_DIRTY": "1",
+        "OAL_D_SEEDS": "3101,3102,3103",
+    }
+    # As run_all.sh runs it: through the launcher, under the program lock run_all.sh holds,
+    # counted under the program's freeze record (one per case: a done launch is final for it).
+    lock = tmp_path / "runs" / "program" / "program.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    launcher = [sys.executable, "-m", "oal.program.launch", "--steps",
+                str(lock.parent / "steps.jsonl"), "--name", "d", "--threads", "20", "--tier",
+                "full", "--freeze", str(lock.parent / "freeze.json"), "--"]  # fmt: skip
+    for extra, want in (([], None), (["--cap-min", "12.5"], "12.5")):
+        log.unlink(missing_ok=True)
+        (lock.parent / "freeze.json").write_text(json.dumps({"fingerprint": f"fp-{want}"}))
+        r = subprocess.run(
+            [*launcher, "bash", str(RUN_D), "eval", "--workers", "6", *extra],
+            capture_output=True,
+            text=True,
+            env={**env, "OAL_PROGRAM_LOCK_FD": str(fd)},
+            pass_fds=(fd,),
+            cwd=REPO / "python",
+            check=False,
+        )
+        assert r.returncode == 0, r.stderr[-2000:]
+        args = log.read_text().split()
+        assert args[:3] == ["-m", "oal.rl.pilot", "pilot"], args
+        assert args[args.index("--tier") + 1] == "full"
+        if want is None:
+            assert "--cap-min" not in args, args
+            parsed = P.build_parser().parse_args(args[2:])
+            assert parsed.cap_min is None
+        else:
+            assert args[args.index("--cap-min") + 1] == want
+    os.close(fd)
+
+
+# ---------------------------------------------------------------------------------------------
+# A crashed trainer is an infrastructure failure, never a result (ruling G; the exit codes of the
+# program: 0 done, 2 refused, 3 blocked, anything else retried by the launcher)
+# ---------------------------------------------------------------------------------------------
+
+
+def _block(seed: int, status: str, code: int | None, crash: str | None = None) -> list[dict]:
+    out = []
+    for algo in P.METHODS:
+        bad = algo == crash
+        out.append(
+            {
+                "algo": algo,
+                "trainer_seed": seed,
+                "status": "failed" if bad else status,
+                "exit_code": 137 if bad else code,
+            }
+        )
+    return out
+
+
+def test_a_crashed_trainer_makes_the_pilot_exit_for_a_retry_and_stops_later_blocks(
+    tmp_path, stubbed_pilot, monkeypatch
+):
+    """An out-of-memory kill of one trainer in block 3101: the pilot exits 1 (retried by the
+    launcher with identical inputs, every run resuming from its checkpoint) and starts no later
+    block, so the blocks keep their order. A run stopped by a contingency's cap (incomplete,
+    exit 0) is not a crash; a trainer's own refusal (exit 2) is a refusal."""
+    seen = []
+
+    def blocks(seed, *a, **k):
+        seen.append(seed)
+        return _block(seed, "complete", 0, crash="ippo" if seed == 3101 else None)
+
+    monkeypatch.setattr(P, "run_block", blocks)
+    assert P.main(["pilot", "--out", str(tmp_path / "p"), "--tier", "full"]) == 1
+    assert seen == [3101]
+    runs = json.loads((tmp_path / "p" / "runs.json").read_text())
+    assert [r["exit_code"] for r in runs] == [0, 137, 0]
+    # The real run_block: a trainer that exits 1 without a summary is a failed run.
+    monkeypatch.setattr(P.subprocess, "Popen", lambda cmd, **k: _Exit(1))
+    res = _REAL_RUN_BLOCK(3101, "pilot", tmp_path / "b", P.BUDGET, None, None, None, tmp_path / "c")
+    assert len(P.crashed_runs(res)) == 3
+    # A cap that stops the training is not a crash.
+    seen.clear()
+    monkeypatch.setattr(P, "run_block", lambda seed, *a, **k: _block(seed, "incomplete", 0))
+    assert P.main(["pilot", "--out", str(tmp_path / "q"), "--tier", "full", "--cap-min", "60"]) == 0
+    monkeypatch.setattr(P, "run_block", lambda seed, *a, **k: _block(seed, "failed", 2))
+    assert P.main(["pilot", "--out", str(tmp_path / "r"), "--tier", "3101"]) == 2
+    # A refusal before anything is done exits 2, never as an uncaught exception.
+    assert P.main(["pilot", "--out", str(tmp_path / "s"), "--tier", "full", "--cap-min", "0"]) == 2
+
+
+def test_a_retried_pilot_keeps_the_first_launchs_deadline(tmp_path, stubbed_pilot, monkeypatch):
+    """The launcher retries a crashed pilot with the same
+    --cap-min. The retry used to count the cap again from its own start, moving the trainers'
+    deadline past the contingency window's end. It keeps the first launch's deadline; a new
+    cap (a later run_all passes what is left of the window) counts from now."""
+    deadlines = []
+
+    def blocks(seed, mode, root, budget, n, deadline, *a, **k):
+        deadlines.append(deadline)
+        return _block(seed, "complete", 0, crash="ippo")
+
+    monkeypatch.setattr(P, "run_block", blocks)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(P.time, "time", lambda: clock[0])
+    out = str(tmp_path / "p")
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "10"]) == 1
+    first = json.loads((tmp_path / "p" / "plan.json").read_text())["deadline"]
+    assert first == 1_000_000.0 + 600
+    clock[0] += 240  # the retry starts four minutes later
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "10"]) == 1
+    assert deadlines == [first, first]
+    assert json.loads((tmp_path / "p" / "plan.json").read_text())["deadline"] == first
+    # A new cap: counted from this launch.
+    assert P.main(["pilot", "--out", out, "--tier", "full", "--cap-min", "5"]) == 1
+    assert deadlines[-1] == clock[0] + 300
+
+
+class _Exit:
+    def __init__(self, code):
+        self.code = code
+
+    def wait(self):
+        return self.code

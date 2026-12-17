@@ -13,5 +13,6 @@ crate-type = ["cdylib"]
 [dependencies]
 oal-batch.workspace = true
 oal-contract.workspace = true
+oal-policy.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py311", "extension-module"] }
 numpy = "0.30"

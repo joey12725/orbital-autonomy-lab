@@ -20,6 +20,11 @@ identical decoded choices (constrained and free) on dev records.
 This proves pipeline correctness only: data handling, the response-only loss,
 LoRA attachment, optimizer, checkpointing and exact resume. It says nothing
 about how well any Qwen checkpoint will choose actions.
+
+Exit codes (the program's one convention, experiments/program/README.md): 0 the gate
+passed; 2 refused before anything ran (an unreadable or empty `--data` directory); 3 the
+gate ran and failed (a registered check, never retried); anything else, including a
+training subprocess that crashed, is an infrastructure failure.
 """
 
 from __future__ import annotations
@@ -36,6 +41,7 @@ from pathlib import Path
 from oal.qwen import config as qconfig
 from oal.qwen import dataset, tiny
 
+EXIT_REFUSED, EXIT_BLOCKED = 2, 3
 TOTAL_UPDATES = 20
 INTERRUPT_AT = 10
 BASE_CONFIG = "qwen3.5-0.8b"
@@ -100,7 +106,8 @@ def prepare_inputs(
         max_length=cfg["sequence"]["max_tokens"] - cfg["sequence"]["template_overhead_tokens"],
     )
     built.input_sha256 = dataset.file_sha256(raw)
-    dataset.write(built, work / "data")
+    # A rental bundle holds the fitting splits only (jobs/lambda/freeze.py refuses any other).
+    dataset.write(dataset.fitting_only(built), work / "data")
     return {"config": config_path, "data": work / "data", "base": base}
 
 
@@ -259,6 +266,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=2)
     ap.add_argument("--data", type=Path, default=None, help="written split directory to use")
     args = ap.parse_args(argv)
+    if args.data is not None:
+        try:
+            if not dataset.load_split(args.data, "dev"):
+                raise ValueError(f"{args.data} has no dev rows to decode")
+        except (OSError, KeyError, ValueError) as e:
+            print(f"dryrun: refused: {e}", file=sys.stderr)
+            return EXIT_REFUSED
     if args.work:
         result = run_gate(Path(args.work), args.threads, args.data)
     else:
@@ -266,8 +280,12 @@ def main(argv: list[str] | None = None) -> int:
             result = run_gate(Path(tmp), args.threads, args.data)
     print(json.dumps(result, indent=2, sort_keys=True))
     print("PASS" if result["passed"] else "FAIL", "- pipeline correctness only")
-    return 0 if result["passed"] else 1
+    return 0 if result["passed"] else EXIT_BLOCKED
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.qwen import dryrun as _module  # noqa: PLW0406
+
+    raise SystemExit(_module.main())

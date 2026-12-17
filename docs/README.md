@@ -42,7 +42,7 @@ Where a page and the code disagree, the code and its tests are right.
 | [preregistration.md](preregistration.md) | Protocol | **OAL-CPU-01**: six CPU-only experiments, A to F, with their seeds, gates, analyses, decision rules and stop rules, written before any scored run. Sections 1 to 11 are not edited. Section 12 is the deviation log. |
 | [amendments.md](amendments.md) | Protocol | Rulings and amendments of 14 December 2026, made after a review of the first integrated build and before any held-out run: ten rulings, eight amendments, deviation entries 1 to 57, the run plan and drop order, and the conditions under which a verdict is not available. |
 | [amendments-experiment-f.md](amendments-experiment-f.md) | Protocol | The same day's rulings on Experiment F: the amended teacher `fork-v1/2`, sampling, scoring, deviation entries 58 to 75 and the go/no-go gates for a GPU rental. |
-| [amendments-before-freeze.md](amendments-before-freeze.md) | Protocol | Rulings A to J of 15 December 2026, deviation entries 76 to 104 and the checklist that must pass before the program is frozen. It withdraws the affirmative claim of Experiment C, restores every experiment to its full allocation and fixes one exploratory screen that could justify GPU time. Not every ruling is implemented yet. |
+| [amendments-before-freeze.md](amendments-before-freeze.md) | Protocol | Rulings A to J of 15 December 2026, deviation entries 76 to 184 and the checklist that must pass before the program is frozen. It withdraws the affirmative claim of Experiment C, restores every experiment to its full allocation and fixes one exploratory screen that could justify GPU time. Entries 105 to 143 record, on 16 December 2026 and before any held-out seed was run, the program as built, including two decisions: ruling G's 20-thread ceiling read literally (entry 123) and the reading of Experiment B's primary hypothesis (entry 128). Entries 144 to 181, also of 16 December 2026 and before any held-out run, record later changes as built, among them the report's readings, B's empty-prefix convention disclosed before opening (entry 162), the section 8 profile (entries 178 to 180) the report's reading of the launcher's and F's records (entry 181) and the repairs from the program's rehearsal (entries 182 to 184). Ruling J's development screen has not been built: the hindsight-only `nested` mode of `python/oal/explore/rollout.py` cannot decide it. |
 
 Section 12 of the protocol, the deviation log, points to the three amendment pages. They hold the entries.
 
@@ -59,7 +59,7 @@ Section 12 of the protocol, the deviation log, points to the three amendment pag
 | "section N", "§N" | [preregistration.md](preregistration.md) |
 | "G0" to "G6" | The integration gates, [preregistration.md, section 1.2](preregistration.md#12-integration-gates) |
 | "ruling N", "amendment N", "the decision record", "run plan", "drop order" | [amendments.md](amendments.md) |
-| "deviation entry N", "entry N" | [amendments.md](amendments.md) for 1 to 57, [amendments-experiment-f.md](amendments-experiment-f.md) for 58 to 75, [amendments-before-freeze.md](amendments-before-freeze.md) for 76 to 104 |
+| "deviation entry N", "entry N" | [amendments.md](amendments.md) for 1 to 57, [amendments-experiment-f.md](amendments-experiment-f.md) for 58 to 75, [amendments-before-freeze.md](amendments-before-freeze.md) for 76 to 184 |
 | "ruling A" to "ruling J", "the freeze checklist" | [amendments-before-freeze.md](amendments-before-freeze.md) |
 | "the F rulings", "the Experiment F ruling", a ruling number next to `fork-v1/2`, W1 to W12 | [amendments-experiment-f.md](amendments-experiment-f.md) |
 | "R\*", "R\*age" | The frozen strongest rule and its age-tuned counterpart. R\* is `experiments/program/frozen/rstar.json`, written by Experiment A; R\*age is `experiments/program/frozen/rstar_age.json`, written by Experiment C |
@@ -72,7 +72,7 @@ Section 12 of the protocol, the deviation log, points to the three amendment pag
 | [crates/oal-orbit/README.md](../crates/oal-orbit/README.md) | The orbit, shadow, visibility and link model, and its limits. |
 | [crates/oal-contract/fixtures/README.md](../crates/oal-contract/fixtures/README.md) | Machine-readable fixtures of the policy contract for consumers outside Rust. |
 | [python/README.md](../python/README.md) | The Python environment boundary, the RL baselines, the ranker and the training entry points. |
-| [experiments/program/README.md](../experiments/program/README.md) | Every runner of the program, its inputs, outputs and tests, and the report. |
+| [experiments/program/README.md](../experiments/program/README.md) | Every runner of the program, its inputs, outputs and tests, and the report; the section 8 profile (`run_profile.sh`), the holdback list (`f_seal holdback`) and how to stop and resume `run_all.sh`. Under development; no held-out result. |
 | [jobs/README.md](../jobs/README.md) | The rented-GPU launch kit and the go/no-go checklist, currently no-go. |
 | [views/README.md](../views/README.md) | The trace viewer and the `oal.trace/1` format. |
 | [experiments/geometry/README.md](../experiments/geometry/README.md) | Measured cost of the geometric contact path. |

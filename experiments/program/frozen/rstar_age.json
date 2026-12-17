@@ -11,7 +11,7 @@
   "family_digest": "2bbe33ebc67266d374e65471402243f15f97bbbcbbef66e21ecffba8030947f8",
   "binary": {
     "name": "oal-judgment",
-    "sha256": "f97fb1b5bfeb0e200290465df9c9f05d22fc3e8a0fadf7e56aef1f82312acfd4"
+    "sha256": "cba868d598f7f1b39eabd902d7224b1086491f96d16e9440e69150fe3e3b8b3e"
   },
   "comparison": {
     "rstar": "edf_pull",

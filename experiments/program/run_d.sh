@@ -4,7 +4,7 @@
 #   experiments/program/run_d.sh dev|eval [--workers N]                # the unified form (below)
 #   experiments/program/run_d.sh calibrate [--decisions 20000]        # setup measurement
 #   experiments/program/run_d.sh harness [--decisions N] [--eval-parents N]   # harness check
-#   experiments/program/run_d.sh pilot [--tier full|3101-3102|3101] [--cap-min 60]
+#   experiments/program/run_d.sh pilot [--tier full|3101-3102|3101] [--cap-min M]
 #
 # calibrate: 20,000 submitted decisions per method (Independent Double DQN, IPPO, recurrent
 #   IPPO) through the full training path on integration parents, the three methods running
@@ -18,8 +18,10 @@
 #   order, three runs at a time (two torch threads each), 1,000,000 submitted decisions per run,
 #   initial and final greedy evaluation on the same 256 parents, then the analysis. --tier picks
 #   a reduced tier of the drop order (3101-3102 or 3101; smaller tiers are incomplete pilots).
-#   --cap-min is the wall-clock cap for the training blocks: a run still training at the cap is
-#   checkpointed, marked incomplete and never evaluated. Rerunning the same command resumes
+#   The pilot is uncapped: without --cap-min no deadline reaches a trainer (rulings G and H).
+#   --cap-min, a documented contingency's training cap (positive; run_all.sh passes its window
+#   less 3 minutes), stops the training blocks: a run still training at the cap is
+#   checkpointed, marked incomplete and never evaluated, and a later block is not started. Rerunning the same command resumes
 #   every run from its checkpoint after checking its fingerprint. The checkpoint restart check
 #   runs first; one that is not equivalent blocks the pilot (exit 3) before R* or any trainer
 #   seed touches the 256 parents. R* rows and the restart check are reused only from the same
@@ -47,12 +49,17 @@ dev) mode=calibrate ;;
 eval)
     mode=pilot
     if [[ " ${PROGRAM_REST[*]-} " != *" --tier "* && -n ${OAL_D_SEEDS:-} ]]; then
-        case $OAL_D_SEEDS in
-        3101,3102,3103) PROGRAM_REST+=(--tier full) ;;
-        3101,3102) PROGRAM_REST+=(--tier 3101-3102) ;;
-        3101) PROGRAM_REST+=(--tier 3101) ;;
-        *) echo "OAL_D_SEEDS=$OAL_D_SEEDS is not a tier of the drop order" >&2; exit 2 ;;
-        esac
+        # The tier whose registered trainer seeds these are (oal.rl.pilot.TIERS, read from the
+        # seed registry).
+        tier=$(program_py -c 'import sys
+from oal.rl.pilot import TIERS
+print(next((k for k, v in TIERS.items() if ",".join(map(str, v)) == sys.argv[1]), ""))' \
+            "$OAL_D_SEEDS")
+        [[ -n $tier ]] || {
+            echo "OAL_D_SEEDS=$OAL_D_SEEDS is not a tier of the drop order" >&2
+            exit 2
+        }
+        PROGRAM_REST+=(--tier "$tier")
     fi
     ;;
 esac

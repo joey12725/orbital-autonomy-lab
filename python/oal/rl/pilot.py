@@ -25,8 +25,14 @@ Modes, each with its own seeds (checked against experiments/program/seeds.toml):
 
     python -m oal.rl.pilot calibrate --out DIR [--decisions 20000]
     python -m oal.rl.pilot harness   --out DIR [--decisions N] [--trainer-seed 3999]
-    python -m oal.rl.pilot pilot     --out DIR [--tier full|3101-3102|3101] [--cap-min 60]
+    python -m oal.rl.pilot pilot     --out DIR [--tier full|3101-3102|3101] [--cap-min M]
     python -m oal.rl.pilot train ...   (one run; used by the three commands above)
+
+The pilot is uncapped (rulings G and H of docs/amendments-before-freeze.md): without
+``--cap-min`` no deadline reaches a trainer, and every run stops only at the first complete
+16-episode wave reaching 1,000,000 submitted decisions. ``--cap-min`` exists only for a
+documented contingency (run_all.sh passes its window less three minutes); it must be positive,
+and a block whose deadline has passed before it starts is not started.
 
 A run directory is resumable: rerunning the same command continues from
 ``checkpoints/latest.pt`` after checking the run's fingerprint (commit, native module, `oal`
@@ -70,13 +76,29 @@ HARNESS_TRAINER_SEED = 3999
 # calibration and the harness check, and a disjoint tail for the harness evaluation.
 INTEGRATION_TRAIN = (1000, 1936)
 INTEGRATION_EVAL = (1936, 2000)
-# Reduced tiers of the drop order (rulings, run plan, drop order 3): matched three-method
-# blocks of these trainer seeds. Smaller tiers are incomplete pilots.
-TIERS = {"full": (3101, 3102, 3103), "3101-3102": (3101, 3102), "3101": (3101,)}
 CHECKPOINT_EVERY = 50  # waves
 # Threads stepping the per-parent engines of a wave (they release the GIL). The trainer's
 # torch threads idle while the engines step, so a trainer stays near two busy cores.
 STEP_WORKERS = 2
+# Prefetch threads of each trainer's training and evaluation manifest sources.
+MANIFEST_WORKERS = 1
+EVAL_MANIFEST_WORKERS = 1
+
+
+def thread_layout() -> dict[str, int]:
+    """Every thread pool the pilot configures, idle or busy (ruling G's 20-thread total ceiling
+    counts them all): per trainer process its torch pool (the main thread included), its engine
+    step workers and the prefetch threads of its two manifest sources; the orchestrating process
+    keeps the torch pool of its in-process restart check while the three trainers run."""
+    per = TORCH_THREADS + STEP_WORKERS + MANIFEST_WORKERS + EVAL_MANIFEST_WORKERS
+    return {
+        "trainers": len(METHODS),
+        "per_trainer": per,
+        "orchestrator": TORCH_THREADS,
+        "total": len(METHODS) * per + TORCH_THREADS,
+    }
+
+
 EVAL_NAMESPACE = "rl_eval_pilot"
 # The build every pilot artifact is bound to (amendment 1: "Bind rows, manifests and invocation
 # histories to frozen inputs. Only matching rows usable."). R* rows carry these fields, the
@@ -92,6 +114,29 @@ BUILD_KEYS = (
 
 class PilotBlocked(RuntimeError):
     """The registered pilot may not train (D row: a restart mismatch blocks the pilot)."""
+
+
+class PilotRefused(ValueError, RuntimeError):
+    """The pilot refuses before doing anything: a dirty tree, an unknown tier or a cap that is
+    not positive (exit 2, never retried)."""
+
+
+class PilotCrashed(RuntimeError):
+    """A trainer of a block failed as infrastructure (a crash, a kill, an out-of-memory exit):
+    the pilot exits 1 so the launcher retries with identical inputs and every run resumes from
+    its checkpoint. A run stopped by a contingency's cap is not a crash."""
+
+
+def crashed_runs(results: list[dict]) -> list[dict]:
+    """Runs of a block whose trainer did not finish as a trainer finishes: a non-zero exit, or
+    no summary of a complete run or of a run stopped by the cap (``incomplete``). Blocks the
+    pilot never started (``not started``, past a cap) are not runs."""
+    return [
+        r
+        for r in results
+        if r.get("status") != "not started"
+        and (r.get("exit_code") != 0 or r.get("status") not in ("complete", "incomplete"))
+    ]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -111,6 +156,18 @@ def registered_trainer_seeds(reg: dict | None = None) -> tuple[int, ...]:
         if e["name"] == "rl_interactions":
             return tuple(int(s) for s in e["trainer_seeds"])
     raise KeyError("no rl_interactions stream in the registry")
+
+
+def _tiers() -> dict[str, tuple[int, ...]]:
+    """Reduced tiers of the drop order (rulings, run plan, drop order 3): matched three-method
+    blocks of every registered trainer seed, of the first two and of the first, read from the
+    seed registry (never a copy of it); named after the registered design. Smaller tiers are
+    incomplete pilots."""
+    s = registered_trainer_seeds()
+    return {"full": s, "3101-3102": s[:2], "3101": s[:1]}
+
+
+TIERS = _tiers()
 
 
 def namespace(name: str, reg: dict | None = None) -> list[int]:
@@ -330,12 +387,22 @@ def evaluate_policy(policy, parents: list[int], source) -> list[dict]:
 
 
 def read_jsonl(path: Path) -> list[dict]:
+    """Every row of a JSON-lines file. A last line cut short by a kill (no newline after it)
+    is skipped; a line that does not parse anywhere else is refused."""
     if not path.is_file():
         return []
+    text = path.read_text()
+    lines = text.splitlines()
     out = []
-    for line in path.read_text().splitlines():
-        if line.strip():
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
             out.append(json.loads(line))
+        except json.JSONDecodeError:
+            if i == len(lines) - 1 and not text.endswith("\n"):
+                continue
+            raise ValueError(f"{path} line {i + 1} is not JSON") from None
     return out
 
 
@@ -424,8 +491,8 @@ def train_run(
     (out / "checkpoints").mkdir(parents=True, exist_ok=True)
     t_start = time.perf_counter()
     cpu_start = _cpu_seconds()
-    source = ManifestSource(oal_bin, workers=1)
-    eval_source = ManifestSource(oal_bin, workers=1, cache_dir=eval_cache)
+    source = ManifestSource(oal_bin, workers=MANIFEST_WORKERS)
+    eval_source = ManifestSource(oal_bin, workers=EVAL_MANIFEST_WORKERS, cache_dir=eval_cache)
     fp = fingerprint(algo, trainer_seed, mode, budget, eval_parents, source)
     cls = TRAINERS[algo]
     factory = mixture_factory(source, rule=rstar_spec(), step_workers=STEP_WORKERS)
@@ -439,10 +506,18 @@ def train_run(
                 for k in set(fp) | set(saved.get("fingerprint", {}))
                 if fp.get(k) != saved.get("fingerprint", {}).get(k)
             )
-            raise RuntimeError(f"{out}: refusing to resume, the fingerprint differs in {diff}")
+            raise PilotRefused(f"{out}: refusing to resume, the fingerprint differs in {diff}")
         trainer = cls.from_checkpoint(latest, factory)
-        progress = json.loads(progress_path.read_text())
-        progress["restarts"] = int(progress.get("restarts", 0)) + 1
+        # Missing only after a kill between the first checkpoint and its progress file.
+        progress = json.loads(progress_path.read_text()) if progress_path.is_file() else {}
+        # A restart is training taken up again. A run whose training had finished (its final
+        # checkpoint written, or its progress saying so) redoes no training when its block is
+        # launched again: at most its evaluation.
+        trained = (out / "checkpoints" / "final.pt").is_file() or progress.get("status") in (
+            "trained",
+            "complete",
+        )
+        progress["restarts"] = int(progress.get("restarts", 0)) + (0 if trained else 1)
         kept = [r for r in read_jsonl(out / "metrics.jsonl") if r["wave"] <= trainer.wave]
         write_jsonl(out / "metrics.jsonl", kept)
         log(f"[{algo} {trainer_seed}] resumed at wave {trainer.wave}, {trainer.transitions} dec")
@@ -537,7 +612,8 @@ def train_run(
     complete = status == "trained"
     train_wall = wall0 + time.perf_counter() - t_start
     if complete and not (out / "checkpoints" / "final.pt").is_file():
-        shutil.copyfile(latest, out / "checkpoints" / "final.pt")
+        shutil.copyfile(latest, out / "checkpoints" / "final.pt.tmp")
+        (out / "checkpoints" / "final.pt.tmp").replace(out / "checkpoints" / "final.pt")
 
     evaluation: dict[str, Any] = {}
     eval_s = 0.0
@@ -782,9 +858,11 @@ def calibrate(root: Path, decisions: int, oal_bin, trainer_seed: int) -> dict:
         "threads": {
             "torch_per_trainer": TORCH_THREADS,
             "trainers": len(METHODS),
-            "manifest_workers_per_trainer": 1,
+            "manifest_workers_per_trainer": MANIFEST_WORKERS,
+            "eval_manifest_workers_per_trainer": EVAL_MANIFEST_WORKERS,
             "engine_step_threads_per_trainer": STEP_WORKERS,
             "engine_workers_per_parent": 1,
+            "configured_pools_total": thread_layout()["total"],
         },
         "block_wall_s": wall,
         "load_average": os.getloadavg(),
@@ -846,19 +924,46 @@ def print_calibration(report: dict) -> None:
             f"{v['eval_s'] / 60:.1f} min for 1,000,000 decisions"
         )
     print(
-        f"projected nine-run matrix, three at a time (8 threads): "
+        f"projected nine-run matrix, three at a time "
+        f"({thread_layout()['total']} configured threads): "
         f"{p['matrix_three_at_a_time_s'] / 60:.1f} min"
     )
     print(
-        f"if all nine ran at once (about 20 threads; a departure from 'three concurrent', "
+        f"if all nine ran at once ({9 * thread_layout()['per_trainer']} configured threads, "
+        "above the 20-thread ceiling; a departure from 'three concurrent', "
         f"contention unmeasured): {p['matrix_nine_at_once_s_unmeasured'] / 60:.1f} min"
     )
 
 
+def first_deadline(root: Path, tier: str, cap_min: float | None) -> float | None:
+    """The training deadline of a capped pilot: ``cap_min`` minutes from the first launch
+    given that cap, kept in ``plan.json``. A retry of a crashed pilot (the launcher's, with
+    identical inputs, so the same ``--cap-min``) keeps the first launch's deadline instead of
+    counting the cap again from its own start, which would push the trainers past the end of
+    the contingency window. A new cap (``run_all.sh`` resumed later passes what is left of the
+    window) counts from now. None when uncapped."""
+    if cap_min is None:
+        return None
+    try:
+        old = json.loads((root / "plan.json").read_text())
+    except (OSError, ValueError):
+        old = None
+    if (
+        isinstance(old, dict)
+        and old.get("tier") == tier
+        and old.get("cap_min") == cap_min
+        and isinstance(old.get("deadline"), (int, float))
+    ):
+        return float(old["deadline"])
+    return time.time() + 60 * cap_min
+
+
 def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     """The registered pilot: the checkpoint restart check, R* on the 256 parents, then the
-    tier's matched blocks in seed order, three runs at a time. A run stopped by the cap is
-    checkpointed and incomplete.
+    tier's matched blocks in seed order, three runs at a time. Uncapped unless ``cap_min``
+    (a contingency only, positive): a run stopped by the cap is checkpointed and incomplete,
+    and a block is not started once the deadline has passed. A retry with the same cap keeps
+    the first launch's deadline (:func:`first_deadline`).
 
     R* rows and the restart check are reused only when they carry this build's fingerprint
     (BUILD_KEYS) and the frozen R*; otherwise they are recomputed. A restart check that is not
@@ -866,13 +971,18 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     from oal.rl.mixture import ManifestSource
 
     if tier not in TIERS:
-        raise ValueError(f"tier must be one of {sorted(TIERS)}")
+        raise PilotRefused(f"tier must be one of {sorted(TIERS)}")
+    if cap_min is not None and not cap_min > 0:
+        raise PilotRefused(
+            f"--cap-min {cap_min}: a contingency's training cap must be positive; without a "
+            "positive remainder D does not start training (ruling G)"
+        )
     if git_state()["git_dirty"] and os.environ.get("OAL_ALLOW_DIRTY") != "1":
-        raise RuntimeError("the pilot runs on a frozen commit; the work tree has changes")
+        raise PilotRefused("the pilot runs on a frozen commit; the work tree has changes")
     root.mkdir(parents=True, exist_ok=True)
     cache = root / "manifests"
     parents = evaluation_parents("pilot")
-    deadline = time.time() + 60 * cap_min if cap_min else None
+    deadline = first_deadline(root, tier, cap_min)
     src = ManifestSource(oal_bin, workers=2, cache_dir=cache)
     build = build_fingerprint(src)
     plan = {
@@ -886,6 +996,8 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
         "eval_namespace": EVAL_NAMESPACE,
         "eval_parents": len(parents),
         "cap_min": cap_min,
+        "deadline": deadline,
+        "uncapped": deadline is None,
         "rstar": rstar_spec(),
         **git_state(),
         **module_fingerprint(),
@@ -918,7 +1030,34 @@ def pilot(root: Path, tier: str, cap_min: float | None, oal_bin) -> dict:
     src.close()
     results = []
     for seed in TIERS[tier]:
+        if deadline is not None and time.time() >= deadline:
+            results += [
+                {
+                    "algo": a,
+                    "trainer_seed": seed,
+                    "status": "not started",
+                    "reason": "the contingency's training cap had passed before this block",
+                }
+                for a in METHODS
+            ]
+            continue
         results += run_block(seed, "pilot", root, BUDGET, None, deadline, oal_bin, cache)
+        bad = crashed_runs(results)
+        if bad:
+            # No later block starts: the retry resumes this block's runs from their
+            # checkpoints first, so the blocks keep their registered order.
+            write_json(root / "runs.json", results)
+            what = ", ".join(
+                f"{r.get('algo')}-{r.get('trainer_seed')} exit {r.get('exit_code')} "
+                f"status {r.get('status')}"
+                for r in bad
+            )
+            if any(r.get("exit_code") == 2 for r in bad):  # a trainer refused to resume
+                raise PilotRefused(f"a trainer of block {seed} refused: {what}")
+            raise PilotCrashed(
+                f"trainer failure in block {seed}: {what}; rerun the same command to resume "
+                "every run from its checkpoint"
+            )
     write_json(root / "runs.json", results)
     return {"plan": plan, "runs": results}
 
@@ -1010,7 +1149,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pilot", help="the registered pilot (frozen commit only)")
     p.add_argument("--out", required=True)
     p.add_argument("--tier", default="full", choices=sorted(TIERS))
-    p.add_argument("--cap-min", type=float, default=60.0)
+    p.add_argument(
+        "--cap-min",
+        type=float,
+        default=None,
+        help="a contingency's training cap in minutes (positive); none by default: uncapped",
+    )
     p.add_argument("--oal-bin", default=None)
     r = sub.add_parser("restart-check", help="checkpoint restart equivalence")
     r.add_argument("--out", required=True)
@@ -1023,18 +1167,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "train":
         parents = evaluation_parents(args.mode, args.eval_parents)
         cache = Path(args.eval_cache) if args.eval_cache else None
-        s = train_run(
-            args.algo,
-            args.trainer_seed,
-            args.mode,
-            Path(args.out),
-            args.decisions,
-            parents,
-            deadline=args.deadline,
-            oal_bin=args.oal_bin,
-            eval_cache=cache,
-            discard_weights=args.discard_weights,
-        )
+        try:
+            s = train_run(
+                args.algo,
+                args.trainer_seed,
+                args.mode,
+                Path(args.out),
+                args.decisions,
+                parents,
+                deadline=args.deadline,
+                oal_bin=args.oal_bin,
+                eval_cache=cache,
+                discard_weights=args.discard_weights,
+            )
+        except PilotRefused as e:
+            print(f"train refused: {e}", file=sys.stderr)
+            return 2
         print(json.dumps({k: s[k] for k in ("algo", "trainer_seed", "status", "transitions")}))
         return 0 if s["status"] in ("complete", "incomplete") else 1
     if args.cmd == "calibrate":
@@ -1091,9 +1239,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "pilot":
         try:
             res = pilot(Path(args.out), args.tier, args.cap_min, args.oal_bin)
+        except PilotRefused as e:
+            print(f"pilot refused: {e}", file=sys.stderr)
+            return 2
         except PilotBlocked as e:
             print(f"blocked: {e}", file=sys.stderr)
             return 3
+        except PilotCrashed as e:
+            # An infrastructure failure, never a result: the launcher retries (ruling G).
+            print(f"pilot: {e}", file=sys.stderr)
+            return 1
         print(
             json.dumps(
                 [{k: s.get(k) for k in ("algo", "trainer_seed", "status")} for s in res["runs"]]
@@ -1108,4 +1263,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.rl import pilot as _module  # noqa: PLW0406
+
+    raise SystemExit(_module.main())

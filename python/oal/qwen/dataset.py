@@ -463,8 +463,48 @@ def _bucket_rank(name: str) -> int:
     return labels.index(name)
 
 
-def write(built: BuiltDataset, out_dir: str | Path) -> dict:
-    """Write one JSONL per split plus report.json. Returns the report."""
+FIT_SPLITS = ("train", "dev")
+
+
+def fitting_only(built: BuiltDataset) -> BuiltDataset:
+    """The train and dev splits alone: all a fitting process or a rental bundle may hold
+    (docs/amendments-before-freeze.md, ruling A). Test and held-out rows and the rejections
+    are left out."""
+    return BuiltDataset(
+        {k: v for k, v in built.splits.items() if k in FIT_SPLITS},
+        [],
+        built.holdout,
+        built.counter,
+        built.max_length,
+        input_sha256=built.input_sha256,
+    )
+
+
+def row_counts(built: BuiltDataset, count_splits: tuple[str, ...] | None = None) -> dict:
+    """Row counts per split, without any label statistic (target actions, teacher decisions,
+    lengths): the report of a corpus whose label statistics are sealed. With `count_splits`,
+    only those splits' row counts appear; every other count (other splits, rejections) is
+    sealed too."""
+    names = sorted(built.splits) if count_splits is None else sorted(count_splits)
+    return {
+        "counter": built.counter,
+        "max_length": built.max_length,
+        "splits": {n: {"rows": len(built.splits.get(n, []))} for n in names},
+        "rejected": {"rows": len(built.rejections)} if count_splits is None else "sealed",
+        "label_statistics": "sealed",
+    }
+
+
+def write(
+    built: BuiltDataset,
+    out_dir: str | Path,
+    *,
+    label_statistics: bool = True,
+    count_splits: tuple[str, ...] | None = None,
+) -> dict:
+    """Write one JSONL per split plus report.json. Returns the report. With
+    `label_statistics=False` the report carries row counts only (`row_counts`, restricted to
+    `count_splits` when given)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     files = {}
@@ -484,7 +524,7 @@ def write(built: BuiltDataset, out_dir: str | Path) -> dict:
         "split_scheme": {"name": SPLIT_SCHEME, "bounds": list(SPLIT_BOUNDS)},
         "holdout": built.holdout.to_json(),
         "files": files,
-        "statistics": statistics(built),
+        "statistics": statistics(built) if label_statistics else row_counts(built, count_splits),
     }
     (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
     return report

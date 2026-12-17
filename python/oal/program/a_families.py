@@ -6,7 +6,7 @@ cuts of 2, 10 and 30 minutes and four return conditions. This module renders the
 manifests the ``split`` generator reads (``scenarios/families/prereg-a/``) so that every
 protocol number lives in one place and the checked-in files can be verified against it::
 
-    python -m oal.program.a_families --check   # exit 1 if a file differs
+    python -m oal.program.a_families --check   # exit 2 if a file differs (refused)
     python -m oal.program.a_families --write
 
 The evaluation variants under ``eval/`` are the development manifests plus the test-only
@@ -290,8 +290,14 @@ def main(argv: list[str] | None = None) -> int:
     bad = stale_files()
     for b in bad:
         print(f"stale: {b}", file=sys.stderr)
-    return 1 if bad else 0
+    # A checked-in manifest that differs from the table is a wrong input: run_a.sh refuses
+    # before anything runs (exit 2, the program's convention), never an infrastructure failure.
+    return 2 if bad else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import a_families as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())
