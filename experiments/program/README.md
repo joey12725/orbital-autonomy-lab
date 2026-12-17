@@ -713,8 +713,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   and answers. `python -m oal.program.f_seal holdback` prints the one list
   (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
   releasable or held back and why; with `--runs runs/program` it classifies every file of a
-  run and exits 3 for one the list does not name, and lists the releasable files that hold
-  this machine's paths and what of this machine would remain after the scrub; `python -m
+  run and exits 3 for one the list does not name (in `attic/` the superseded freeze, gate and
+  plan records and the freeze bindings are releasable, and every other file of the development
+  runs and rehearsals set aside before the freeze is held back), and lists the releasable files
+  that hold this machine's paths and what of this machine would remain after the scrub; `python -m
   oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the scrubbed copy to
   publish, with `RELEASE_SCRUB.json` mapping each altered file's original SHA-256 (the one
   the records state) to its published one (step 14 of "From a clean commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
@@ -1179,6 +1181,24 @@ result could not be drawn shows no verdict, and its state reads **not drawn** in
 line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict` (or
 `OAL_REPORT_STRICT=1`, as the test suite and `check.sh` build it) fails on all of these
 instead.
+
+**The report after the run.** A report built from a finished evaluation freeze by another
+commit than the frozen one has, right after its opening (the findings table, which links to
+it, the terms, the labels and the contents) and before the first study, **Changed after the
+run**: the frozen experiment commit, the reporting commit, the original report's SHA-256 (from
+`runs/program/report.html` while the frozen commit wrote it, else from the tracked record
+`docs/results/report-history.json`), the entries written after the run and every correction,
+one line each, and the statement that no number, interval, count or verdict changed. It also
+tells the three report hashes apart: the original, the rebuilt page before path removal and
+the published page, which `RELEASE_SCRUB.json` maps when the scrub altered the file. The
+entries from 187 onward are read from `docs/amendments-after-run.md` into a dated section
+**After the run** after the deviation log (none when the file is missing), never under the
+statement that every entry precedes every held-out result; "entry N" on the page resolves
+against both, and a citation of an entry neither holds refuses the page. The placement screen,
+whose analysis was not in the registered run directory, is named as run separately with its
+own record (`docs/placement-screen.md`). `python -m oal.program.report_numbers compare OLD NEW`
+lists every number, interval, figure coordinate and identifier one build has and the other
+lacks, over the whole page and per section; `... text REPORT` prints a report as plain text.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are

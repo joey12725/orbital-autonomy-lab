@@ -184,7 +184,8 @@ def test_f_states_the_pending_lock_with_verified_fields_only(tmp_path):
     (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc))
     text = rp.note_text(s.not_scored(d)[0])
     assert (
-        f"The C ranker is locked by its own learner lock (sha256 {doc['lock_sha256']}, fitted "
+        "The C ranker is locked by its own learner lock (content digest, lock_sha256: "
+        f"{doc['lock_sha256']}, fitted "
         "on this freeze's corpus) and is separate from the joint F model lock." in text
     )
     (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc | {"thresholds": {}}))
@@ -323,7 +324,9 @@ def test_d_shows_its_descriptive_intervals_and_a_figure_with_its_own_caption(tmp
     assert "percentage points" in t1.caption and "95%" in t1.caption
     assert "seed-averaged final minus R* (pp)" in t2.html and "SD across seeds" in t2.html
     (fig,) = s.figures(full)
-    assert "Intervals" not in fig.caption and "no interval" in fig.caption
+    # The figure's own description first, then section 5's mandatory caption, as Table D1.
+    assert fig.caption.startswith(d_rl.curve_caption()) and "no interval" in fig.caption
+    assert d_rl.CAPTION in t1.caption and fig.caption.endswith(d_rl.CAPTION)
     assert "trainer seed 3101" in fig.html and "class=legend" in fig.html
     ticks = re.findall(r">([0-9.]+[kM]?)</text>", fig.html)
     assert {"0", "250k", "500k", "750k", "1M"} <= set(ticks)

@@ -748,3 +748,15 @@ def test_the_readmes_say_what_release_replaces_and_that_stated_hashes_are_origin
         if ln.startswith("| 183 |")
     )
     assert f"`{f_seal.SCRUB_RECORD}`" in entry and "the host name" in entry
+
+
+def test_attic_development_runs_are_held_back_and_its_superseded_records_released():
+    for p in (
+        "attic/a-dev.20261217T113649Z/rows.jsonl",
+        "attic/c-dev.20261217T113649Z/analysis.json",
+        "attic/rehearsal-fc.20261217T124557Z/f/rows.jsonl",
+        "attic/a-dev.20261217T113649Z/traces/t.bin",
+    ):
+        assert f_seal.release_status(p)[0] == f_seal.HOLD, p
+    for p in ("attic/20261216T0000Z/freeze.json", "attic/x/gates.json", "attic/x/plan.json"):
+        assert f_seal.release_status(p)[0] == f_seal.RELEASE, p
