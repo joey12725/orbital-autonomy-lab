@@ -27,8 +27,10 @@ freeze.json whose released fields differ from the sealed copy, naming the fields
 
 **Release and holdback** (`RELEASE_LIST`, printed by `python -m oal.program.f_seal holdback
 [--runs RUNS/program]`): every path under runs/program, releasable or held back with the reason,
-while the joint lock is pending. The held-back files F writes are owner-only (mode 0600,
-directories 0700: `restrict`, applied by `f_audit.hold_back` before the decision is published);
+while the joint lock is pending. In `attic/` only the superseded freeze, gate and plan records
+are releasable; the development runs and rehearsals set aside there are held back. The held-back
+files F writes are owner-only (mode 0600, directories 0700: `restrict`, applied by
+`f_audit.hold_back` before the decision is published);
 C writes its own owner-only when fitted on F's corpus. With `--runs` it also lists the releasable
 files that hold this machine's paths and whatever of this machine would remain after the scrub;
 `python -m oal.program.f_seal release --runs RUNS/program --out NEW_DIR` copies the releasable
@@ -251,6 +253,14 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     ("attic/*/freeze*.json", RELEASE, "a superseded freeze record"),
     ("attic/*/gates*.json", RELEASE, "superseded gate verdicts"),
     ("attic/*/plan*.json", RELEASE, "a superseded plan"),
+    # Everything else run_all.sh set aside before the freeze: development runs (a-dev.*,
+    # c-dev.*) and rehearsals. They predate the held-out run, so none holds a sealed value,
+    # but none is a registered result, and a rehearsal of F and C holds F's development rows.
+    (
+        "attic/**",
+        HOLD,
+        "development runs and rehearsals set aside before the freeze: not registered results",
+    ),
     ("contenders.json", HOLD, "the operator's contenders for the model lock: " + _C_INTERNAL),
     # Records the report reads beside the six studies (report.PROGRAM_RECORDS): the section 8
     # profile (run_profile.sh) and ruling J's placement screen, on development parents only.
