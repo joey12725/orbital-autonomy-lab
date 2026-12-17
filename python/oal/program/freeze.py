@@ -18,6 +18,11 @@ different build, schema, seed registry, policy or protocol. The fingerprint does
 dirty state, so a resume from a dirty tree is recorded with its paths and sets the record (and
 the run's binding) to ``frozen: false``: the report gives no confirmatory verdict from it.
 
+A new evaluation record also lists, outside the fingerprint, every earlier evaluation freeze of
+the same runs directory (``earlier_evaluation_freezes``): a new commit after an earlier freeze,
+for example after the entry gates' retries were spent without a verdict, is disclosed with the
+run that replaced it.
+
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
 through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
 DIR`` writes or resumes this one record and binds the run directory to its fingerprint
@@ -514,10 +519,97 @@ def freeze_path(runs: Path, mode: str) -> Path:
     return runs / ("freeze.json" if mode == "eval" else "freeze-dev.json")
 
 
+GATES_STEP = ("gates", "G0-G6")  # the launcher's step name and tier for the entry gates
+
+
+def earlier_evaluation_freezes(runs: Path, fingerprint: str) -> list[dict]:
+    """The evaluation freezes this runs directory ran under before the one with
+    ``fingerprint``: every other fingerprint of the steps file and every superseded record set
+    aside in ``attic/``. For each: its revision when its record was kept, what its entry gates
+    came to (``verdict``, ``retries spent``: three attempts that never wrote a verdict,
+    ``incomplete`` or ``not run``), the per-gate statuses of its kept gates record, and the
+    studies it started. A new evaluation freeze records this list outside its fingerprint, so
+    a new commit after an earlier freeze is disclosed with the run, whatever the report shows;
+    ``disclosure`` says what kind of restart it was."""
+    from oal.program import launch
+
+    steps = runs / "steps.jsonl"
+    try:
+        rows = launch._read_rows(steps)
+    except ValueError as e:
+        raise FreezeError(f"the steps file cannot be read for earlier freezes: {e}") from e
+    order = [r.get("freeze_fingerprint") for r in rows]
+    kept: dict[str, dict] = {}
+    for kind in ("freeze", "gates"):
+        for p in sorted(runs.glob(f"attic/*/{kind}.json")):
+            try:
+                doc = json.loads(p.read_text())
+            except (OSError, ValueError):
+                continue
+            fp = doc.get("fingerprint" if kind == "freeze" else "freeze_fingerprint")
+            if isinstance(doc, dict) and fp and (kind == "gates" or doc.get("mode") == "eval"):
+                kept.setdefault(fp, {}).setdefault(kind, (p, doc))
+                order.append(fp)
+    out = []
+    for fp in dict.fromkeys(f for f in order if isinstance(f, str) and f and f != fingerprint):
+        mine = [r for r in rows if r.get("freeze_fingerprint") == fp]
+        rec = launch.work_record(steps, GATES_STEP[0], fp, GATES_STEP[1])
+        gate_lines = [r for r in mine if r.get("name") == GATES_STEP[0]]
+        if rec["final"] is not None:
+            gates = "verdict"
+        elif rec["spent"] > 2 or any(r.get("status") == "not run" for r in gate_lines):
+            gates = "retries spent"
+        else:
+            gates = "incomplete" if gate_lines else "not run"
+        started = sorted(
+            {
+                str(r.get("name"))
+                for r in mine
+                if r.get("status") == "started" and r.get("name") != GATES_STEP[0]
+            }
+        )
+        fz = kept.get(fp, {}).get("freeze")
+        gz = kept.get(fp, {}).get("gates")
+        if started:
+            disclosure = "a new freeze after held-out studies had started under this one"
+        elif gates == "retries spent":
+            disclosure = (
+                "a new commit after the entry gates' retries were spent without a verdict, "
+                "before any held-out row"
+            )
+        else:
+            disclosure = "a new commit before any held-out row"
+        out.append(
+            {
+                "fingerprint": fp,
+                "git_revision": fz[1].get("git_revision") if fz else None,
+                "created_utc": fz[1].get("created_utc") if fz else None,
+                "record": str(fz[0].relative_to(runs)) if fz else None,
+                "gates": gates,
+                "gates_attempts": rec["attempts"],
+                "gates_retries_spent": rec["spent"],
+                "gates_record": None
+                if gz is None
+                else {
+                    "path": str(gz[0].relative_to(runs)),
+                    "complete": gz[1].get("complete") is True,
+                    "statuses": {
+                        g: (v or {}).get("status")
+                        for g, v in sorted((gz[1].get("gates") or {}).items())
+                    },
+                },
+                "studies_started": started,
+                "disclosure": disclosure,
+            }
+        )
+    return out
+
+
 def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
     """Write the record, or record a resume when the same fingerprint is already frozen.
     Raises :class:`FreezeError` on a different fingerprint. Returns the path and
-    ``"written"`` or ``"resumed"``."""
+    ``"written"`` or ``"resumed"``. A new evaluation record lists the earlier evaluation
+    freezes of the same runs directory (:func:`earlier_evaluation_freezes`)."""
     path = freeze_path(runs, record["mode"])
     runs.mkdir(parents=True, exist_ok=True)
     if path.exists():
@@ -549,6 +641,12 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
                 old["work_tree_clean"] = False
             write_atomic(path, json.dumps(old, indent=2) + "\n")
             return path, "resumed"
+    if record["mode"] == "eval":
+        # Outside the fingerprint: the disclosure of every earlier evaluation freeze.
+        record = {
+            **record,
+            "earlier_evaluation_freezes": earlier_evaluation_freezes(runs, record["fingerprint"]),
+        }
     write_atomic(path, json.dumps(record, indent=2) + "\n")
     return path, "written"
 

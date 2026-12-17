@@ -112,6 +112,47 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     assert json.loads((runs / "freeze.json").read_text())["fingerprint"] == rec["fingerprint"]
 
 
+def test_a_new_commit_after_spent_gate_retries_is_disclosed_by_the_new_freeze(tmp_path, native):
+    """The entry gates crashed three times under a first evaluation freeze, so no verdict and
+    no held-out row exist: a new commit is allowed, and the new freeze record discloses the
+    earlier freeze (outside its fingerprint), with its revision, its gates' spent retries and
+    the studies it started (none)."""
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    first = fz.build_record("eval", root=root)
+    fz.write_freeze(runs, first)
+    assert json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"] == []
+    old = first["fingerprint"]
+    crash = {"exit": None, "status": "crashed", "classification": "infrastructure failure"}
+    lines = []
+    for i in range(3):
+        start = {"name": "gates", "tier": "G0-G6", "status": "started", "launch_id": f"L{i}"}
+        attempt = {"classification": "crashed"}
+        end = {**crash, "name": "gates", "tier": "G0-G6", "launch_id": f"L{i}"}
+        lines += [start, {**end, "attempts": [attempt]}]
+    lines.append({"name": "gates", "tier": "G0-G6", "status": "not run", "attempts": []})
+    (runs / "steps.jsonl").write_text(
+        "".join(json.dumps({**r, "freeze_fingerprint": old}) + "\n" for r in lines)
+    )
+    attic = runs / "attic" / "1"
+    attic.mkdir(parents=True)
+    (runs / "freeze.json").rename(attic / "freeze.json")
+    (root / "experiments/program/a_policies.toml").write_text("the fix\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "fix")
+    second = fz.build_record("eval", root=root)
+    assert fz.write_freeze(runs, second)[1] == "written"
+    written = json.loads((runs / "freeze.json").read_text())
+    assert written["fingerprint"] == second["fingerprint"] != old
+    (earlier,) = written["earlier_evaluation_freezes"]
+    assert earlier["fingerprint"] == old and earlier["git_revision"] == first["git_revision"]
+    assert earlier["gates"] == "retries spent" and earlier["gates_retries_spent"] == 3
+    assert earlier["studies_started"] == [] and earlier["record"] == "attic/1/freeze.json"
+    assert earlier["disclosure"].startswith("a new commit after the entry gates' retries")
+    # A resume keeps the record as written.
+    assert fz.write_freeze(runs, fz.build_record("eval", root=root))[1] == "resumed"
+    assert json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"] == [earlier]
+
+
 def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
     """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
     evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under
