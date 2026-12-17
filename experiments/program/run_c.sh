@@ -1,40 +1,42 @@
 #!/usr/bin/env bash
-# Experiment C (protocol OAL-CPU-01, section 4): does a numerical ranker exercise useful
-# judgment about stale messages?
+# Experiment C (protocol OAL-CPU-01, section 4, under rulings A and D of
+# docs/amendments-before-freeze.md): can a five-point gain of a learned ranker over R*age at
+# the matched focal decision be excluded?
 #
-#   experiments/program/run_c.sh dev  [--workers N] [--parents N] [--demo-parents N]
-#                                     [--train-seeds 2101[,2102,2103]] [--epochs N]
+#   experiments/program/run_c.sh dev  [--workers N] [--parents N] [--f-corpus DIR]
+#                                     [--demo-parents N] [--train-seeds 2101[,2102,2103]]
+#                                     [--epochs N]
 #   experiments/program/run_c.sh eval [--workers N] [--tier 1024|512|256]
 #
 # One command runs the whole experiment: the R*age comparison on the 128 judgment-development
-# parents (dev only; it rewrites experiments/program/frozen/rstar_age.json), the four-salt focal
-# demonstrations, 3 information treatments x training seeds, the validation threshold choice,
-# the evaluation of 15 policies on every parent x 8 cells, and the analysis (analysis.json,
-# report.md, manifest.json). Development output never carries a verdict.
+# parents (dev rewrites experiments/program/frozen/rstar_age.json; eval replays the same rows and
+# refuses a frozen file they do not reproduce byte for byte), the fitting inputs, 3 views x
+# training seeds (27 members), the threshold choice on development decisions, the learner pass of
+# check 8 and the learner lock, then 15 policies on every parent x 8 cells and the analysis
+# (analysis.json, report.md, manifest.json, learner_lock.json).
 #
-# Every C run is a PILOT (study_status "pilot" on every row and table): the rankers are trained
-# on a private demonstration set this run builds (one judgment focal decision per parent), not
-# on the frozen, audited Experiment F corpus with a judgment stratum that section 4 requires
-# (F ruling 6, deviation log entries 54-55). An eval tier below 1,024 parents is a pilot for
-# that reason too. The models and thresholds are fitted inside the run that scores them;
-# manifest.json records their hashes. A rerun resumes: it reads back rows and loads rankers it
-# already produced from the same inputs, and a held-out rerun refuses to refit models or
-# thresholds once its evaluation rows exist. A dev run draws its private demonstrations from the
-# integration namespace (1000-1999, at most 1,000 parents), never from the shared
-# demonstrations stream, whose parents are F's production corpus. Either way C takes its
-# partition from F's own assignment: it trains on F-train parents, chooses thresholds on F-dev
-# parents and never generates a parent F assigns to its test split or hardware holdout; eval
-# reads F's frozen train and dev partitions (parents.json of the sealed corpus).
+# eval trains only on Experiment F's frozen production full corpus through its train and dev
+# exports ($OAL_RUNS/program/f/eval, read by oal.program.f_export.open_split): no private
+# demonstrations, no automatic split. It refuses a corpus that is missing, development, reduced,
+# unsealed, built by another build, or without ten leakage passes. The only verdicts are
+# "five-point gain excluded" and "five-point gain not excluded" (ruling D); an eval tier below
+# 1,024 parents is a pilot with no verdict.
 #
-# Like every runner, C binds its run directory to the one program freeze record
-# (program_freeze), which must hold this oal-judgment's SHA-256. eval runs from a clean,
-# committed tree with the registered training seeds (2101-2103), 60 epochs and the default
-# private demonstration set; it refuses to start without Experiment F's sealed, audited
-# production corpus ($OAL_RUNS/program/f/eval/freeze.json at status frozen, with a judgment
-# stratum and sealed partitions: the run plan seals the corpus before C), and needs a frozen
-# rstar_age.json refitted (run_c.sh dev, committed) with the same family and oal-judgment
-# binary; it refuses a stale one. The frozen R* (frozen/rstar.json) is passed to oal-judgment
-# as --rstar; both refuse an R* other than edf_pull, the rule C's construction is built on.
+# dev never gives a verdict. With --f-corpus DIR (a development F corpus, run_f.sh dev) it
+# rehearses the whole F-to-C handoff on development data; without it, it keeps the development
+# PILOT path: private demonstrations from the integration namespace (1000-1999), partitioned by
+# F's assignment, labelled pilot on every row and table.
+#
+# The learner lock is written once, before any evaluation cell is generated. A rerun resumes from
+# it and refuses a changed lock, model file, source or build (exit 2, naming the run directory to
+# archive: for example a dev --f-corpus rehearsal over an earlier pilot's lock in the same
+# output directory). A registered check that fails or blocks exits 3; neither is retried. A
+# rejected or errored evaluation cell voids the contrasts that read it and is listed in the
+# analysis, which is still written. Like every runner, C binds its run
+# directory to the one program freeze record (program_freeze), which must hold this
+# oal-judgment's SHA-256; eval runs from a clean, committed tree with the registered training
+# seeds (2101-2103) and 60 epochs. The frozen R* (frozen/rstar.json) is passed to oal-judgment as
+# --rstar; both refuse an R* other than edf_pull, the rule C's construction is built on.
 #
 # Arguments and environment (OAL_PYTHON, OAL_BIN, CARGO_TARGET_DIR, OAL_RUNS) are common to
 # every runner: see experiments/program/common.sh. `oal-judgment` is taken from OAL_BIN's
@@ -48,8 +50,9 @@ extra=()
 set -- "${PROGRAM_REST[@]+"${PROGRAM_REST[@]}"}"
 while [[ $# -gt 0 ]]; do
     case $1 in
-    --demo-parents | --train-seeds | --epochs)
+    --demo-parents | --train-seeds | --epochs | --f-corpus)
         [[ $PROGRAM_SPLIT == dev ]] || { echo "$1 is for development runs only" >&2; exit 2; }
+        [[ $1 == --f-corpus ]] && set -- "$1" "$(realpath -m "$2")" "${@:3}"
         extra+=("$1" "$2"); shift 2 ;;
     --tier)
         [[ $PROGRAM_SPLIT == eval ]] || { echo "--tier is for eval runs only" >&2; exit 2; }
@@ -79,11 +82,29 @@ program_build
 JUDGMENT_BIN=$(dirname "$OAL_BIN")/oal-judgment
 [[ -x $JUDGMENT_BIN ]] || { echo "no oal-judgment next to $OAL_BIN" >&2; exit 2; }
 mkdir -p "$PROGRAM_OUT"
+# A refusal changes nothing in the run directory: program_freeze binds it (a development run of
+# another build rebinds it, keeping the old binding beside), and when C then refuses (exit 2,
+# for example a learner lock of another build) the bindings are put back as they were.
+bindings=$(cd "$PROGRAM_OUT" && ls -1 freeze-binding*.json 2>/dev/null || true)
+binding_was=
+[[ -f $PROGRAM_OUT/freeze-binding.json ]] && binding_was=$(cat "$PROGRAM_OUT/freeze-binding.json")
 program_freeze
 if [[ $PROGRAM_SPLIT == eval ]]; then
     extra+=(--f-corpus "$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program/f/eval")
 fi
+rc=0
 program_py -m oal.program.c_judgment run --split "$PROGRAM_SPLIT" --out "$PROGRAM_OUT" \
     --bin "$JUDGMENT_BIN" --threads "$PROGRAM_WORKERS" --freeze "$PROGRAM_FREEZE_RECORD" \
-    "${extra[@]+"${extra[@]}"}"
+    "${extra[@]+"${extra[@]}"}" || rc=$?
+if [[ $rc == 2 ]]; then
+    for f in "$PROGRAM_OUT"/freeze-binding*.json; do
+        if [[ -e $f ]] && ! grep -qxF "$(basename "$f")" <<<"$bindings"; then rm -f "$f"; fi
+    done
+    if [[ -n $binding_was ]]; then
+        printf '%s\n' "$binding_was" >"$PROGRAM_OUT/freeze-binding.json.tmp"
+        mv -f "$PROGRAM_OUT/freeze-binding.json.tmp" "$PROGRAM_OUT/freeze-binding.json"
+    fi
+    echo "   (the run directory's freeze binding is as it was before this run)" >&2
+fi
+[[ $rc == 0 ]] || exit "$rc"
 echo "== done: $PROGRAM_OUT/report.md" >&2

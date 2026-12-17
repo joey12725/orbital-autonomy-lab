@@ -1,0 +1,9 @@
+# The one Rust toolchain of this repository. The frozen files pin the SHA-256 of release
+# binaries (experiments/program/frozen/rstar_age.json, rstar.json rows), and those bytes
+# reproduce only with this exact compiler: the program freeze records `rustc -vV`
+# (python/oal/program/freeze.py) and an evaluation freeze refuses binaries built by another
+# release. CI installs the same channel (.github/workflows/check.yml).
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

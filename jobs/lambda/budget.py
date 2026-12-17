@@ -403,7 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "cost":
         minutes = Fraction(Decimal(args.hours)) * 60
         if minutes.denominator != 1:
-            raise SystemExit("duration must be a whole number of minutes")
+            print("duration must be a whole number of minutes", file=sys.stderr)
+            return 2
         rate = money(args.rate)
         compute = compute_cost(int(minutes), rate)
         print(json.dumps({

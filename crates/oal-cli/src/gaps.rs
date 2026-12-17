@@ -839,11 +839,10 @@ pub fn cli_run(args: impl Iterator<Item = String>) -> Result<String, String> {
         "throughput_measured": headline,
         "invocations": invocations,
     });
-    std::fs::write(
+    provenance::write_atomic(
         &mpath,
-        serde_json::to_string_pretty(&m).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("{}: {e}", mpath.display()))?;
+        &(serde_json::to_string_pretty(&m).map_err(|e| e.to_string())? + "\n"),
+    )?;
     eprintln!(
         "oal gaps: {} units, {} rows written, {} skipped, {} errors; {} episodes in {:.2} wall s \
          ({:.2} ms wall per episode on {} workers; {} CPU ms per episode) (measured)",

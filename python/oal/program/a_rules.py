@@ -584,6 +584,16 @@ FUNNEL = (
     ("value_staged_by_deadline", "staged by the deadline", "staged_by_deadline_share"),
     ("value_accepted", "accepted (split value)", "accepted_share"),
 )
+# The heading of each Figure A2 plot: the stage it shows, in plain words.
+A2_HEADING = {
+    "value_finished": "Finished on the island inside the cut",
+    "value_staged": "Staged for return by the cut end",
+    "value_staged_by_deadline": "Staged for return by the deadline",
+    "value_accepted": "Accepted: credited on time (split value)",
+    "on_time_value": "All on-time credit (not a funnel stage)",
+}
+# The heading of each Figure A3 plot: the baseline subtracted, in plain words.
+A3_BASELINE = {"static_split": "static placement", "local_only": "local-only"}
 FUNNEL_REQUIRED = (
     "value_finished",
     "value_staged",
@@ -915,17 +925,21 @@ def figure_a2(
     mode: str,
     check: Mapping | None = None,
 ) -> str:
-    """Mean share of offered value at one funnel stage (or on time), by return regime."""
+    """Mean share of offered value at one funnel stage (or on time), by return regime. The
+    stage is the heading above the plot; the axis title is the same short one on every stage,
+    so it fits the plot height."""
     title = {c: t for c, t, _ in FUNNEL}
     title["on_time_value"] = "credited on time, all (not a funnel stage)"
     chart = Chart(
         x_domain=(-0.5, len(RETURNS) - 0.5),
         y_domain=(0.0, 1.0),
         x_label="Return regime (all families and cuts)",
-        y_label=f"Share of offered value {title[metric]}",
+        y_label="Share of offered value",
         width=420,
-        height=300,
+        height=318,
+        margin=(32, 18, 48, 54),
     )
+    chart.heading(A2_HEADING[metric])
     chart.axes(
         list(range(len(RETURNS))), [0, 0.25, 0.5, 0.75, 1.0], x_fmt=lambda v: RETURNS[round(v)]
     )
@@ -970,8 +984,9 @@ def figure_a2(
         )
     return chart.render(
         f"Figure A2: {title[metric]} share by return regime ({mode}, simulated)",
-        f"{len(seeds)} parents; value-weighted over the nine family-cut conditions of each "
-        "return regime. " + note,
+        f"{len(seeds):,} parents; pooled by job value over the nine family-cut conditions of "
+        "each return regime, so long cuts count more: not comparable with the equal-weight "
+        "shares of Table A1. " + note,
     )
 
 
@@ -982,8 +997,11 @@ def figure_a3(
     scores: Mapping[str, np.ndarray],
     mode: str,
 ) -> str:
-    """Sorted per-parent paired differences on the primary aggregate, lower tail marked."""
-    qs = np.linspace(0, 1, 41)
+    """Sorted per-parent paired differences on the primary aggregate against ``baseline``, one
+    line per policy in its series colour and dash pattern (so the lines stay apart without
+    colour), with the bottom 5% of parents shaded. The baseline is the heading above the plot;
+    the report names the lines in a legend of line samples."""
+    qs = np.linspace(0, 1, 101)
     vals = []
     for p in adaptive:
         vals += list(100 * (scores[p] - scores[baseline]))
@@ -991,32 +1009,63 @@ def figure_a3(
     chart = Chart(
         x_domain=(0.0, 1.0),
         y_domain=(yt[0], yt[-1]),
-        x_label="Parent quantile of the paired difference",
-        y_label=f"Primary aggregate minus {short_name(baseline)}, pp",
-        width=560,
+        x_label="Parent quantile of the difference",
+        y_label="Difference, points",
+        width=420,
         height=320,
-        margin=(14, 60, 48, 58),
+        margin=(32, 30, 48, 58),
     )
-    chart.axes([0, 0.05, 0.25, 0.5, 0.75, 1.0], yt)
+    chart.heading(f"Against {A3_BASELINE.get(short_name(baseline), short_name(baseline))}")
+    x0, x5 = chart.sx(0.0), chart.sx(0.05)
+    chart.layers.append(
+        f'<g class="band"><title>bottom 5% of parents</title><rect x="{x0:.1f}" '
+        f'y="{chart.top}" width="{x5 - x0:.1f}" height="{chart.plot_h:.1f}"/></g>'
+    )
+    chart.axes([0, 0.25, 0.5, 0.75, 1.0], yt)
     chart.hline(0.0, "0")
-    k = len(adaptive)
-    for i, p in enumerate(adaptive):
+    for p in adaptive:
         d = 100 * (scores[p] - scores[baseline])
-        for q in qs:
-            v = float(np.quantile(d, q))
-            chart.marker(
-                q,
-                v,
-                _series(order, p),
-                dx=(i - (k - 1) / 2) * 3,
-                filled=q > 0.05,
-                title=f"{short_name(p)} q{q:.3f}: {v:+.2f} pp",
-            )
+        pts = [(float(q), float(np.quantile(d, q))) for q in qs]
+        chart.polyline(
+            pts,
+            _series(order, p),
+            f"{short_name(p)} minus {short_name(baseline)}: 5th percentile "
+            f"{float(np.quantile(d, 0.05)):+.2f} points, median "
+            f"{float(np.quantile(d, 0.5)):+.2f} points",
+        )
     return chart.render(
         f"Figure A3: distribution of paired outcomes vs {short_name(baseline)} ({mode}, simulated)",
-        f"{len(next(iter(scores.values())))} parents. Quantiles of the per-parent paired "
-        "difference on the primary aggregate; hollow markers are the bottom 5%.",
+        f"{len(next(iter(scores.values()))):,} parents. Quantiles of the per-parent paired "
+        "difference on the primary aggregate, one line per policy; the shaded band is the "
+        "bottom 5% of parents.",
     )
+
+
+def uncut_ratios(order: Sequence[str], m: Matrix, seeds: Sequence[int]) -> dict[str, dict]:
+    """The uncut comparison of Figure A3 as numbers, per policy: over (parent, ample
+    condition) pairs, the ratio of the cut split share to the same policy's split share in the
+    uncut condition of the same family and cut length. Pairs with a zero uncut share are
+    omitted and counted. Reports the pairs kept, the share below 1, the 5th percentile and the
+    median of the ratio."""
+    out = {}
+    for p in order:
+        ratios = []
+        zero = 0
+        for f, reg in PRIMARY:
+            cut = m.value(p, (f, reg), "split_share", seeds)
+            unc = m.value(p, (f, reg.replace("_ample", "_uncut")), "split_share", seeds)
+            ok = unc > 0
+            zero += int((~ok).sum())
+            ratios += list(cut[ok] / unc[ok])
+        r = np.array(ratios, dtype=float)
+        out[short_name(p)] = {
+            "pairs": len(r),
+            "omitted": zero,
+            "below_1": float(np.mean(r < 1)) if len(r) else None,
+            "p5": float(np.quantile(r, 0.05)) if len(r) else None,
+            "median": float(np.quantile(r, 0.5)) if len(r) else None,
+        }
+    return out
 
 
 def figure_a3_uncut(
@@ -1662,6 +1711,7 @@ def analyse(
         "pairwise_marginal95_descriptive": [d.as_dict() for d in agg95.values()],
         "qualification": rule,
         "uncut_zero_omitted": omitted,
+        "uncut_ratio": uncut_ratios(order, m, seeds),
         "funnel_check": fcheck,
         "traces": traces,
         "cost": cost_from_manifest(run_manifest, len(rows)),
@@ -1953,4 +2003,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: the exception classes other modules
+    # raise are the package module's, and only its main() catches them.
+    from oal.program import a_rules as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())

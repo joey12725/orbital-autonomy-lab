@@ -177,8 +177,10 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "for b in oal oal-mission oal-judgment; do "
         'printf "built %s" "$b" > "$CARGO_TARGET_DIR/release/$b"; '
         "done\n"
-        'printf "%s\\n%s\\n%s\\n" "$RUSTFLAGS" "$CFLAGS" "$OAL_BUILD_SCHEME" '
-        '> "$CARGO_TARGET_DIR/cargo-env"\n'
+        # cargo reads CARGO_ENCODED_RUSTFLAGS (0x1f-separated) before RUSTFLAGS: one flag per
+        # field, never split on whitespace. Written here with the separators as spaces.
+        'printf "%s\\n%s\\n%s\\n%s\\n" "$(printf %s "$CARGO_ENCODED_RUSTFLAGS" | tr "\\037" " ")" '
+        '"$CFLAGS" "$OAL_BUILD_SCHEME" "${RUSTFLAGS-unset}" > "$CARGO_TARGET_DIR/cargo-env"\n'
     )
     cargo.chmod(0o755)
     # A stand-in maturin: `build ... -o DIR` writes a wheel holding an oal_engine module that
@@ -202,6 +204,9 @@ def _build(tmp_path: Path, split: str, given: Path | None) -> subprocess.Complet
         "HOME": str(tmp_path),  # no ~/.cargo/bin: the stand-in cargo is the one on PATH
         "PATH": f"{fake}:{os.environ['PATH']}",
         "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        # Flags a caller left behind are replaced, never combined with the build's own.
+        "RUSTFLAGS": "--cfg left_behind",
+        "CARGO_ENCODED_RUSTFLAGS": "--cfg\x1fleft_behind",
     }
     env.pop("OAL_BIN", None)
     env.pop("PYTHONPATH", None)
@@ -277,7 +282,10 @@ def test_the_binaries_are_built_the_one_path_independent_way(tmp_path):
 
     r = _build(tmp_path, "eval", None)
     assert r.returncode == 0, r.stderr
-    rust, c, scheme = (tmp_path / "target" / "cargo-env").read_text().splitlines()
+    rust, c, scheme, plain = (tmp_path / "target" / "cargo-env").read_text().splitlines()
+    # A RUSTFLAGS left in the environment would be ignored by cargo beside the encoded flags,
+    # and would mislead whoever reads it: it is unset.
+    assert plain == "unset"
     root = PROGRAM.parent.parent.resolve()
     target = (tmp_path / "target").resolve()
     for flags, opt in ((rust, "--remap-path-prefix="), (c, "-ffile-prefix-map=")):
@@ -297,69 +305,76 @@ def test_the_binaries_are_built_the_one_path_independent_way(tmp_path):
     assert "program_cargo_env" in (REPO / "CONTRIBUTING.md").read_text()
 
 
-def test_a_budgeted_run_all_runs_a_reduced_e_tier_under_its_timeout(tmp_path):
-    """Program review F3: under --budget-minutes every step runs under `timeout`, which can only
-    run a program. A reduced E tier of the drop order (here the six E1 arms) used to be launched
-    as a shell function, so it exited 127 and never ran. It now goes through run_e.sh --arms.
-    The real run_all.sh and common.sh run in a copy of the tree whose runners are stand-ins
-    that record how they were called; the plan is made from synthetic development costs."""
-    import json
-    import shutil
-    import time
-
-    from oal.program import plan as pl
-
-    root = tmp_path / "root"
-    prog = root / "experiments" / "program"
+def test_a_build_path_with_whitespace_is_refused_clearly(tmp_path):
+    """Review finding: the remapping flags held the checkout's path, and cargo split RUSTFLAGS
+    (and cc CFLAGS) on whitespace, so a build at a path with a space failed with an obscure
+    rustc error. The rustc flags now go as CARGO_ENCODED_RUSTFLAGS, and since CFLAGS has no
+    escaping a path with whitespace is refused before cargo runs, naming the path."""
+    spaced = tmp_path / "sp ace"
+    spaced.mkdir()
+    script = f'source "{PROGRAM / "common.sh"}"; program_cargo_env; echo reached'
+    for var in ("CARGO_TARGET_DIR", "CARGO_HOME"):
+        env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target"), var: str(spaced)}
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+        )
+        assert r.returncode == 2, (var, r.stdout, r.stderr)
+        assert "reached" not in r.stdout
+        assert "holds whitespace" in r.stderr and str(spaced) in r.stderr, r.stderr
+    # The checkout itself: a copy of common.sh under a path with a space.
+    prog = spaced / "experiments" / "program"
     prog.mkdir(parents=True)
-    for name in ("run_all.sh", "common.sh"):
-        shutil.copy(PROGRAM / name, prog / name)
-    (root / "python").symlink_to(REPO / "python")
-    runs = tmp_path / "runs"
-    calls = tmp_path / "calls.log"
-    stub = f'#!/bin/sh\necho "$(basename "$0") $*" >> "{calls}"\n'
-    for name in [*(f"run_{x}.sh" for x in "abcdef"), "freeze.sh"]:
-        (prog / name).write_text(stub)
-        (prog / name).chmod(0o755)
-    # Synthetic development costs (fixtures): 30 CPU s per E arm, warm or cold, 1 MiB per arm.
-    # At 8 E threads the twelve-arm tier projects over E's 45-minute cap, six E1 arms fit.
-    e = runs / "program" / "e" / "dev"
-    e.mkdir(parents=True)
-    per_arm = {
-        "E1-nominal-1.00": {"cpu_s_mean": 30.0, "solo_peak_rss_mib_max": 1.0},
-        "E2-nominal-1.00": {"cpu_s_mean": 30.0},
-    }
-    analysis = {"periodic": {}, "unconditional": {}, "cost": {"per_arm": per_arm}}
-    e.joinpath("analysis.json").write_text(json.dumps(analysis))
-    # The windows count from a first start 11 minutes ago, so E (start offset 10) is due now.
-    t0 = int(time.time()) - 11 * 60
-    start = {"schema": "oal.program.start/1", "t0_epoch": t0, "mode": "dev", "budget_minutes": 600}
-    (runs / "program" / "start-dev.json").write_text(json.dumps(start))
-    env = {
-        **_HOST_ENV,
-        "OAL_PYTHON": sys.executable,
-        "OAL_RUNS": str(runs),
-        "OAL_BIN": str(tmp_path / "prebuilt" / "oal"),
-    }
+    (prog / "common.sh").write_text((PROGRAM / "common.sh").read_text())
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target")}
     r = subprocess.run(
-        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "20", "--budget-minutes", "600"],
+        ["bash", "-c", f'source "{prog / "common.sh"}"; program_cargo_env; echo reached'],
         capture_output=True,
         text=True,
         env=env,
         check=False,
-        timeout=600,
     )
-    assert r.returncode == 0, r.stderr[-2000:]
-    plan = json.loads((runs / "program" / "plan-dev.json").read_text())
-    assert plan["experiments"]["e"]["tier"] == "64x6-E1", plan["experiments"]["e"]
-    steps = [
-        json.loads(line) for line in (runs / "program" / "steps-dev.jsonl").read_text().splitlines()
-    ]
-    e_steps = [s for s in steps if s["name"] == "e"]
-    assert e_steps and e_steps[-1]["exit"] == 0 and e_steps[-1]["status"] == "done", (
-        e_steps,
-        r.stderr[-2000:],
+    assert r.returncode == 2 and "holds whitespace" in r.stderr, r.stderr
+    # Without whitespace the flags are encoded one per field, and RUSTFLAGS is unset.
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "target"), "RUSTFLAGS": "-C x"}
+    r = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                f'source "{PROGRAM / "common.sh"}"; program_cargo_env; '
+                'printf "%s" "$CARGO_ENCODED_RUSTFLAGS"; echo; echo "${RUSTFLAGS-unset}"'
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
     )
-    assert "cap 45" in r.stderr  # launched under its window's timeout
-    e_calls = [ln for ln in calls.read_text().splitlines() if ln.startswith("run_e.sh")]
-    assert e_calls == [f"run_e.sh dev --workers 8 --arms {pl.E_ARMS_E1}"], e_calls
+    assert r.returncode == 0, r.stderr
+    encoded, plain = r.stdout.splitlines()
+    fields = encoded.split("\x1f")
+    assert all(f.startswith("--remap-path-prefix=") for f in fields), fields
+    assert plain == "unset"
+
+
+def test_a_checkout_inside_the_target_directory_or_cargo_home_is_refused(tmp_path):
+    """Found while checking the operator sequence: a clone made inside CARGO_TARGET_DIR built
+    another oal-judgment than the same commit elsewhere, because the target directory's
+    remapping (the last, most specific prefix) matched the checkout first and named it
+    /target/... instead of /oal. A pin then never matches such a build; it is refused."""
+    target = tmp_path / "target"
+    prog = target / "out" / "clone" / "experiments" / "program"
+    prog.mkdir(parents=True)
+    (prog / "common.sh").write_text((PROGRAM / "common.sh").read_text())
+    script = f'source "{prog / "common.sh"}"; program_cargo_env; echo reached'
+    for var, value in (("CARGO_TARGET_DIR", target), ("CARGO_HOME", target)):
+        env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(tmp_path / "elsewhere"), var: str(value)}
+        r = subprocess.run(
+            ["bash", "-c", script], capture_output=True, text=True, env=env, check=False
+        )
+        assert r.returncode == 2, (var, r.stdout, r.stderr)
+        assert "reached" not in r.stdout and "lies inside" in r.stderr, r.stderr
+    # A target directory inside the checkout (the default, target/) is fine.
+    env = {**_HOST_ENV, "CARGO_TARGET_DIR": str(prog.parent.parent / "target")}
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0 and "reached" in r.stdout, r.stderr

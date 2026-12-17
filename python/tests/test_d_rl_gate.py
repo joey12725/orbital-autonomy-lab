@@ -449,6 +449,126 @@ def test_a_capped_run_is_incomplete_unevaluated_and_resumes_to_the_same_result(t
 
 
 @needs_bin
+def test_a_run_launched_again_after_its_training_finished_counts_no_restart(tmp_path):
+    """A block launched again runs every method again. A method whose training had finished
+    (final checkpoint written) redoes none of it, so it is no restart: neither after a
+    complete run nor after a kill during its evaluation."""
+    kw = {
+        "mode": "harness",
+        "budget": 3000,
+        "eval_parents": P.evaluation_parents("harness", 4),
+        "oal_bin": OAL_BIN,
+        "log": lambda *_: None,
+    }
+    out = tmp_path / "run"
+    first = P.train_run("ddqn", 3999, out=out, **kw)
+    assert first["status"] == "complete" and first["restarts"] == 0
+    again = P.train_run("ddqn", 3999, out=out, **kw)
+    assert again["status"] == "complete" and again["restarts"] == 0
+    # Killed during the evaluation: the final evaluation and the summary were never written.
+    (out / "eval_final.jsonl").unlink()
+    (out / "summary.json").unlink()
+    after_kill = P.train_run("ddqn", 3999, out=out, **kw)
+    assert after_kill["status"] == "complete" and after_kill["restarts"] == 0
+    for k in ("transitions", "waves", "gradient_updates"):
+        assert after_kill[k] == first[k], k
+
+
+def _same_state(a, b) -> bool:
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_state(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_state(x, y) for x, y in zip(a, b))
+    if isinstance(a, torch.Tensor):
+        return torch.equal(a, b)
+    if isinstance(a, np.ndarray):
+        return np.array_equal(a, b)
+    return a == b
+
+
+@needs_bin
+def test_a_trainer_killed_while_writing_resumes_to_the_uninterrupted_rows_and_checkpoint(
+    tmp_path, monkeypatch
+):
+    """A trainer killed partway through a metrics line resumes from its checkpoint: the cut
+    line and the rows written past the checkpoint are dropped and recomputed, so the run ends
+    with exactly the uninterrupted run's rows (but their wall times), checkpoint and
+    evaluation. A kill while the final checkpoint was copied, or between the first checkpoint
+    and its progress file, is resumed too. A bad line before the last is still refused."""
+    parents = P.evaluation_parents("harness", 4)
+    kw = {
+        "mode": "harness",
+        "budget": 3000,
+        "eval_parents": parents,
+        "oal_bin": OAL_BIN,
+        "log": lambda *_: None,
+    }
+    whole = P.train_run("ddqn", 3999, out=tmp_path / "whole", **kw)
+    assert whole["status"] == "complete" and whole["waves"] >= 4
+    lines = (tmp_path / "whole" / "metrics.jsonl").read_bytes().splitlines(keepends=True)
+
+    def strip(rows):
+        return [{k: v for k, v in r.items() if k != "wall_s"} for r in rows]
+
+    def cut_at_wave_2(name):
+        ticks = iter([0.0, 0.0] + [1e18] * 10_000)
+        cut = P.train_run(
+            "ddqn", 3999, out=tmp_path / name, deadline=1.0, clock=lambda: next(ticks), **kw
+        )
+        assert cut["status"] == "incomplete" and cut["waves"] == 2
+        return tmp_path / name / "metrics.jsonl"
+
+    # Killed in wave 4's row, after wave 3's row was written past the wave-2 checkpoint.
+    metrics = cut_at_wave_2("cut")
+    with metrics.open("ab") as fh:
+        fh.write(lines[2] + lines[3][: len(lines[3]) // 2])
+    # Killed while the final checkpoint was copied: the copy is never left as final.pt.
+    real_copy = P.shutil.copyfile
+
+    class Killed(Exception):
+        pass
+
+    def killed_copy(src, dst):
+        Path(dst).write_bytes(Path(src).read_bytes()[:100])
+        raise Killed
+
+    monkeypatch.setattr(P.shutil, "copyfile", killed_copy)
+    with pytest.raises(Killed):
+        P.train_run("ddqn", 3999, out=tmp_path / "cut", **kw)
+    monkeypatch.setattr(P.shutil, "copyfile", real_copy)
+    assert not (tmp_path / "cut" / "eval_final.jsonl").exists()
+    resumed = P.train_run("ddqn", 3999, out=tmp_path / "cut", **kw)
+    assert resumed["status"] == "complete"
+    a = P.read_jsonl(tmp_path / "whole" / "metrics.jsonl")
+    b = P.read_jsonl(tmp_path / "cut" / "metrics.jsonl")
+    assert strip(a) == strip(b) and len(b) == whole["waves"]
+    assert (tmp_path / "cut" / "metrics.jsonl").read_bytes().endswith(b"\n")
+    for tag in ("init", "final", "latest"):
+        sa = torch.load(tmp_path / "whole" / "checkpoints" / f"{tag}.pt", weights_only=False)
+        sb = torch.load(tmp_path / "cut" / "checkpoints" / f"{tag}.pt", weights_only=False)
+        assert _same_state(sa, sb), tag
+    for tag in ("init", "final"):
+        ea = (tmp_path / "whole" / f"eval_{tag}.jsonl").read_bytes()
+        assert ea == (tmp_path / "cut" / f"eval_{tag}.jsonl").read_bytes(), tag
+    for k in ("transitions", "episodes", "waves", "gradient_updates", "training_totals"):
+        assert whole[k] == resumed[k], k
+
+    # Killed between the first checkpoint and its progress file: the resume still starts.
+    cut_at_wave_2("noprogress")
+    (tmp_path / "noprogress" / "progress.json").unlink()
+    again = P.train_run("ddqn", 3999, out=tmp_path / "noprogress", **kw)
+    b = P.read_jsonl(tmp_path / "noprogress" / "metrics.jsonl")
+    assert again["status"] == "complete" and strip(a) == strip(b)
+
+    # A bad line anywhere but at the end is refused, not skipped.
+    metrics = cut_at_wave_2("bad")
+    body = metrics.read_bytes().splitlines(keepends=True)
+    metrics.write_bytes(body[0][:20] + b"\n" + b"".join(body[1:]))
+    with pytest.raises(ValueError, match="line 1 "):
+        P.train_run("ddqn", 3999, out=tmp_path / "bad", **kw)
+
+
+@needs_bin
 def test_resume_refuses_a_different_fingerprint(tmp_path):
     parents = P.evaluation_parents("harness", 2)
     P.train_run("ippo", 3999, "harness", tmp_path, 1, parents, oal_bin=OAL_BIN, log=lambda *_: None)

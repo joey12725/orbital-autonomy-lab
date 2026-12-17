@@ -1,5 +1,5 @@
-"""The program freeze (oal.program.freeze), the run plan and the archive (oal.program.plan).
-Every cost and row here is a synthetic test fixture."""
+"""The program freeze (oal.program.freeze) and the archive of the run plan (oal.program.plan;
+the plan itself: test_program_plan.py). Every cost and row here is a synthetic test fixture."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from oal.program import freeze as fz
 from oal.program import plan as pl
 
 REPO = Path(__file__).resolve().parents[2]
+SEEDS = "experiments/program/seeds.toml"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -29,11 +30,18 @@ def _repo(tmp_path: Path) -> Path:
         "experiments/program/a_policies.toml",
         "experiments/program/frozen/rstar.json",
         "docs/preregistration.md",
+        "docs/amendments.md",
+        "docs/amendments-experiment-f.md",
+        "docs/amendments-before-freeze.md",
         "python/oal/program/x.py",
     ):
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(rel + "\n")
+    # The registry is the reviewed one: an evaluation freeze refuses any other. The log is
+    # the real one: an evaluation freeze refuses one that does not disclose B's convention.
+    for rel in (SEEDS, "docs/amendments-before-freeze.md"):
+        (root / rel).write_bytes((REPO / rel).read_bytes())
     layout = root / "crates/oal-contract/fixtures/layout.json"
     layout.parent.mkdir(parents=True)
     layout.write_text(json.dumps({"schema": "oal.obs/2", "schema_digest": "oal.obs/2:feed"}))
@@ -89,10 +97,258 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     again = fz.build_record("eval", root=root)
     assert fz.write_freeze(runs, again)[1] == "resumed"
     assert len(json.loads((runs / "freeze.json").read_text())["resumes"]) == 1
-    (root / "experiments/program/seeds.toml").write_text("changed\n")
+    (root / "experiments/program/a_policies.toml").write_text("changed\n")
     _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "change")
+    with pytest.raises(fz.FreezeError, match="never resumed against a different build") as e:
+        fz.write_freeze(runs, fz.build_record("eval", root=root))
+    # After a new commit the refusal names the remedy. No held-out directory is
+    # bound to the old freeze, so its freeze, gates and plan are moved aside together ...
+    assert "No held-out run directory is bound to it" in str(e.value)
+    assert "freeze.json, gates.json and plan.json together aside" in str(e.value)
+    # ... but once one is bound, that freeze is final.
+    bound = runs / "a" / "eval"
+    bound.mkdir(parents=True)
+    (bound / fz.BINDING).write_text(json.dumps({"fingerprint": rec["fingerprint"]}))
+    with pytest.raises(fz.FreezeError, match=r"bound to it \(a/eval\): that freeze is final"):
+        fz.write_freeze(runs, fz.build_record("eval", root=root))
+    assert json.loads((runs / "freeze.json").read_text())["fingerprint"] == rec["fingerprint"]
+
+
+def test_a_new_commit_after_spent_gate_retries_is_disclosed_by_the_new_freeze(tmp_path, native):
+    """The entry gates crashed three times under a first evaluation freeze, so no verdict and
+    no held-out row exist: a new commit is allowed, and the new freeze record discloses the
+    earlier freeze (outside its fingerprint), with its revision, its gates' spent retries and
+    the studies it started (none)."""
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    first = fz.build_record("eval", root=root)
+    fz.write_freeze(runs, first)
+    assert json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"] == []
+    old = first["fingerprint"]
+    crash = {"exit": None, "status": "crashed", "classification": "infrastructure failure"}
+    lines = []
+    for i in range(3):
+        start = {"name": "gates", "tier": "G0-G6", "status": "started", "launch_id": f"L{i}"}
+        attempt = {"classification": "crashed"}
+        end = {**crash, "name": "gates", "tier": "G0-G6", "launch_id": f"L{i}"}
+        lines += [start, {**end, "attempts": [attempt]}]
+    lines.append({"name": "gates", "tier": "G0-G6", "status": "not run", "attempts": []})
+    (runs / "steps.jsonl").write_text(
+        "".join(json.dumps({**r, "freeze_fingerprint": old}) + "\n" for r in lines)
+    )
+    attic = runs / "attic" / "1"
+    attic.mkdir(parents=True)
+    (runs / "freeze.json").rename(attic / "freeze.json")
+    (root / "experiments/program/a_policies.toml").write_text("the fix\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "fix")
+    second = fz.build_record("eval", root=root)
+    assert fz.write_freeze(runs, second)[1] == "written"
+    written = json.loads((runs / "freeze.json").read_text())
+    assert written["fingerprint"] == second["fingerprint"] != old
+    (earlier,) = written["earlier_evaluation_freezes"]
+    assert earlier["fingerprint"] == old and earlier["git_revision"] == first["git_revision"]
+    assert earlier["gates"] == "retries spent" and earlier["gates_retries_spent"] == 3
+    assert earlier["studies_started"] == [] and earlier["record"] == "attic/1/freeze.json"
+    assert earlier["disclosure"].startswith("a new commit after the entry gates' retries")
+    # A resume keeps the record as written.
+    assert fz.write_freeze(runs, fz.build_record("eval", root=root))[1] == "resumed"
+    assert json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"] == [earlier]
+
+
+@pytest.mark.parametrize("work", ["started", "decided", "both in the attic"])
+def test_a_new_freeze_never_restarts_a_program_whose_held_out_work_began(tmp_path, native, work):
+    """Entry 153: once a held-out study has started, or F has decided, under an evaluation
+    freeze, no new commit restarts the program. Moving freeze.json (and F's corpus) aside, as
+    the refusal of another build advised, let a new freeze be written and F decide a second
+    time under it. Now the new freeze is refused (exit 2) whatever was moved aside, steps file
+    and decision record included, and the refusal of another build no longer advises moving
+    the freeze aside; the entry gates' spent retries with nothing started still allow it."""
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    first = fz.build_record("eval", root=root)
+    fz.write_freeze(runs, first)
+    old = first["fingerprint"]
+    gates = {"name": "gates", "status": "started", "freeze_fingerprint": old}
+    lines = [gates]
+    if work in ("started", "both in the attic"):
+        lines.append({"name": "f", "status": "started", "freeze_fingerprint": old})
+    (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    if work in ("decided", "both in the attic"):
+        line = {"schema": "oal.f.decision/1", "program_freeze_fingerprint": old, "passed": False}
+        (runs / "f-decisions.jsonl").write_text(json.dumps(line) + "\n")
+    (root / "experiments/program/a_policies.toml").write_text("another commit\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "next")
+    second = fz.build_record("eval", root=root)
+    with pytest.raises(fz.FreezeError, match="never resumed") as e:
+        fz.write_freeze(runs, second)
+    assert "that freeze is final" in str(e.value) and "aside" not in str(e.value)
+    attic = runs / "attic" / "x"
+    attic.mkdir(parents=True)
+    moved = ["freeze.json"]
+    if work == "both in the attic":
+        moved += ["steps.jsonl", "f-decisions.jsonl"]
+    for name in moved:
+        (runs / name).rename(attic / name)
+    with pytest.raises(fz.FreezeError, match="never restarts a program") as e:
+        fz.write_freeze(runs, second)
+    assert ("F decided under freeze" in str(e.value)) == (work != "started")
+    assert ("f started under freeze" in str(e.value)) == (work != "decided")
+    assert not (runs / "freeze.json").exists()
+    # The same freeze written again (its record moved aside) is no new freeze.
+    assert fz.write_freeze(runs, first)[1] == "written"
+
+
+def _launch_lines(name: str, fp: str, lid: str, attempts: list, status: str = "failed") -> list:
+    start = {"name": name, "status": "started", "freeze_fingerprint": fp, "launch_id": lid}
+    end = {"name": name, "status": status, "freeze_fingerprint": fp, "launch_id": lid}
+    return [start, {**end, "attempts": attempts}]
+
+
+STOPPED = {
+    "exit": 130,
+    "classification": "interrupted",
+    "note": "interrupted before the attempt started",
+}
+WINDOW = {
+    "exit": 124,
+    "classification": "capped",
+    "note": "the window had ended before the attempt",
+}
+REFUSED = {"exit": 2, "classification": "refused", "peak_rss_mib_process": 1.0}
+INFRA = {"exit": 1, "classification": "infrastructure failure", "peak_rss_mib_process": 1.0}
+
+
+def test_a_launch_that_ran_nothing_or_was_refused_untouched_does_not_make_a_freeze_final(
+    tmp_path, native
+):
+    """A probe found: one launch under an evaluation freeze that ran no command (stopped before
+    its first attempt, or a window that had ended), or whose runner refused (exit 2) before it
+    bound anything, made every later evaluation freeze impossible, so a cause only a commit can
+    remove left the program stuck for ever. Such a launch is no held-out work; a refused launch
+    is, once a binding, a row or (for F) a decision of that study exists anywhere under the
+    runs directory, the attic and any other place included; and so is every launch that ran."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def work(lines: list) -> list[str]:
+        (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+        return fz.held_out_work(runs, "fp-new")
+
+    assert work(_launch_lines("a", "fp-old", "L1", [STOPPED], "interrupted")) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [WINDOW], "not run")) == []
+    crash = {"name": "a", "status": "crashed", "launch_id": "L1", "attempts": []}
+    assert work([_launch_lines("a", "fp-old", "L1", [])[0], crash]) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [REFUSED])) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [INFRA, REFUSED])) != []
+    assert work(_launch_lines("a", "fp-old", "L1", [INFRA])) != []
+    # A start no line closes may still run: held-out work.
+    assert work(_launch_lines("a", "fp-old", "L1", [REFUSED])[:1]) != []
+    # A refused launch with a trace of the study anywhere under the runs directory is final.
+    lines = _launch_lines("a", "fp-old", "L1", [REFUSED]) + _launch_lines(
+        "f", "fp-old", "L2", [REFUSED]
+    )
+    assert work(lines) == []
+    traces = {
+        "attic/x/a/eval/freeze-binding.json": {"experiment": "a", "fingerprint": "fp-old"},
+        "old/binding.json/freeze-binding.2026.json": {"experiment": "a", "mode": "eval"},
+        "elsewhere/a/eval/rows.jsonl": {"seed": 1},
+        "somewhere/f-decisions.jsonl": {"program_freeze_fingerprint": "fp-old"},
+    }
+    for rel, doc in traces.items():
+        path = runs / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc) + "\n")
+        want = "f" if "decisions" in rel else "a"
+        assert any(w.startswith(f"{want} started") for w in work(lines)), rel
+        path.unlink()
+    # A development binding of the study is no trace of held-out work.
+    dev = runs / "a" / "dev" / fz.BINDING
+    dev.parent.mkdir(parents=True)
+    dev.write_text(json.dumps({"experiment": "a", "mode": "dev"}))
+    assert work(lines) == []
+    # End to end: the new commit's freeze is written and discloses the launches.
+    root = _repo(tmp_path)
+    first = fz.build_record("eval", root=root)
+    lines = _launch_lines("a", first["fingerprint"], "L1", [REFUSED])
+    lines += _launch_lines("b", first["fingerprint"], "L2", [STOPPED], "interrupted")
+    (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    (root / "experiments/program/a_policies.toml").write_text("the fix\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "fix")
+    assert fz.write_freeze(runs, fz.build_record("eval", root=root))[1] == "written"
+    (earlier,) = json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"]
+    assert earlier["studies_started"] == ["a", "b"]
+    assert earlier["disclosure"].startswith("a new commit after launches of held-out studies")
+
+
+def test_held_out_work_moved_anywhere_under_the_runs_directory_still_counts(tmp_path, native):
+    """A probe found: steps.jsonl and f-decisions.jsonl moved to runs/program/old/ (not the
+    attic) let a new evaluation freeze be written, and F decide a second time. The whole runs
+    directory is scanned."""
+    runs = tmp_path / "runs"
+    old = runs / "old" / "deeper"
+    old.mkdir(parents=True)
+    lines = _launch_lines("f", "fp-old", "L1", [INFRA, {**INFRA, "exit": 0}], "done")
+    (old / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    rec = {"program_freeze_fingerprint": "fp-old", "passed": False}
+    (old / "f-decisions.jsonl").write_text(json.dumps(rec) + "\n")
+    assert fz.held_out_work(runs, "fp-new") == [
+        "f started under freeze fp-old (old/deeper/steps.jsonl)",
+        "F decided under freeze fp-old (old/deeper/f-decisions.jsonl)",
+    ]
+
+
+def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
+    """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
+    evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under
+    its runs/ are held-out rows: no evaluation plan is written after them."""
+    runs = tmp_path / "program"
+    pilot = runs / "d" / "eval" / "pilot"
+    pilot.mkdir(parents=True)
+    (pilot / fz.BINDING).write_text(json.dumps({"fingerprint": "fp-d", "mode": "eval"}))
+    remedy = fz._stale_freeze_remedy(runs, {"fingerprint": "fp-d", "created_utc": "x"})
+    assert remedy.startswith("Held-out run directories are bound to it (d/eval/pilot)")
+    assert "aside" not in remedy
+    assert pl.held_out_rows_exist(runs) == []
+    for rows in (pilot / "rstar.jsonl", pilot / "runs" / "ippo-1" / "metrics.jsonl"):
+        rows.parent.mkdir(parents=True, exist_ok=True)
+        rows.write_text('{"seed": 1}\n')
+        assert pl.held_out_rows_exist(runs) == ["d"]
+        with pytest.raises(pl.PlanError, match="held-out rows already exist for d"):
+            pl.write_plan(runs, {"mode": "eval"})
+        rows.unlink()
+
+
+def test_the_freeze_binds_the_registration_and_its_decision_records(tmp_path, native):
+    root = _repo(tmp_path)
+    rec = fz.build_record("eval", root=root)
+    assert set(rec["decision_records_sha256"]) == set(fz.BOUND_RECORDS)
+    assert len(fz.BOUND_RECORDS) == 4 and fz.REGISTRATION in fz.BOUND_RECORDS
+    for rel in fz.BOUND_RECORDS:
+        assert rec["decision_records_sha256"][rel] == fz._sha(root / rel), rel
+    assert rec["decision_record_sha256"] == fz.digest(rec["decision_records_sha256"])
+    # An extra record (OAL_DECISION_RECORD) joins the digest under its own key.
+    extra = tmp_path / "ruling.md"
+    extra.write_text("ruling\n")
+    more = fz.build_record("eval", root=root, decision_record=extra)
+    assert more["decision_records_sha256"]["OAL_DECISION_RECORD:ruling.md"] == fz._sha(extra)
+    assert more["decision_record_sha256"] != rec["decision_record_sha256"]
+    # An amendment edited after the freeze changes the fingerprint: the run is not resumed.
+    runs = tmp_path / "runs"
+    fz.write_freeze(runs, rec)
+    log = root / "docs/amendments-before-freeze.md"
+    log.write_text(log.read_text() + "an entry added after the freeze\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "entry")
     with pytest.raises(fz.FreezeError, match="never resumed against a different build"):
         fz.write_freeze(runs, fz.build_record("eval", root=root))
+    # The evaluation freeze refuses to bind a registration without all its decision records;
+    # a development record says it bound none.
+    _git(root, "rm", "-q", "docs/amendments-experiment-f.md")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "rm")
+    with pytest.raises(fz.FreezeError, match="absent: docs/amendments-experiment-f.md"):
+        fz.build_record("eval", root=root)
+    dev = fz.build_record("dev", root=root)
+    assert dev["decision_record_sha256"] is None
+    assert dev["decision_records_sha256"]["docs/amendments-experiment-f.md"] is None
 
 
 def test_freeze_refuses_a_native_schema_that_differs_from_the_layout(tmp_path, monkeypatch):
@@ -100,91 +356,6 @@ def test_freeze_refuses_a_native_schema_that_differs_from_the_layout(tmp_path, m
     monkeypatch.setattr(fz, "native_module", lambda: {"available": True, "schema_digest": "x"})
     with pytest.raises(fz.FreezeError, match="differs from the committed layout"):
         fz.build_record("dev", root=root)
-
-
-def _dev_costs(runs: Path, e1_cpu_s: float, rss_mib: float = 3000.0, workers: int = 3) -> None:
-    a = runs / "a/dev/analysis"
-    a.mkdir(parents=True)
-    a.joinpath("summary.json").write_text(
-        json.dumps({"cost": {"worker_seconds_per_scored_row": 0.01}})
-    )
-    b = runs / "b/dev/report"
-    b.mkdir(parents=True)
-    b.joinpath("summary.json").write_text(
-        json.dumps({"throughput_measured": {"cpu_s_per_episode": 0.002}})
-    )
-    e = runs / "e/dev"
-    e.mkdir(parents=True)
-    # The shape oal.program.e_mission.analyse writes (cost.per_arm by arm label).
-    per_arm = {"E1-nominal-1.00": {"cpu_s_mean": e1_cpu_s}, "E2-nominal-1.00": {"cpu_s_mean": 1.0}}
-    e.joinpath("analysis.json").write_text(
-        json.dumps({"periodic": {}, "unconditional": {}, "cost": {"per_arm": per_arm}})
-    )
-    # The keys oal-mission writes to batches.jsonl (crates/oal-cli/src/bin/oal-mission.rs).
-    batch = {"peak_rss_mib": rss_mib * workers, "workers_admitted": workers, "arms_run": 12}
-    e.joinpath("batches.jsonl").write_text(
-        json.dumps({**batch, "workers_requested": workers, "per_arm_peak_mib": rss_mib}) + "\n"
-    )
-
-
-def _root_with_runners(tmp_path: Path, letters="abe") -> Path:
-    root = tmp_path / "root"
-    (root / "experiments/program").mkdir(parents=True)
-    for x in letters:
-        (root / f"experiments/program/run_{x}.sh").write_text("")
-    return root
-
-
-def test_plan_freezes_the_largest_tier_that_fits_each_cap(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=78.0)
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)
-    e = plan["experiments"]["e"]
-    # 64 x 12 and 64 x 6 E1 arms overrun the 45-minute cap at 8 threads with 20% headroom
-    assert e["tier"] == "64x2-nominal" and e["env"]["OAL_E_ARMS"] == pl.E_ARMS_TWO
-    assert e["projected_minutes"] <= e["cap_minutes"] == 45
-    assert plan["experiments"]["a"]["tier"] == "full" and plan["experiments"]["a"]["protected"]
-    for x in "cdf":
-        assert plan["experiments"][x]["tier"] == "not run"
-        assert "runner absent" in plan["experiments"][x]["reason"]
-    assert sum(plan["experiments"][x]["threads"] for x in "abf") <= 20
-
-    cheap = tmp_path / "cheap"
-    _dev_costs(cheap, e1_cpu_s=5.0)
-    assert (
-        pl.make_plan(cheap, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["e"]["tier"]
-        == "64x12"
-    )
-    # a short budget shrinks every cap: min(author cap, budget - 15 - start)
-    short = pl.make_plan(cheap, "eval", 20, 40, mem_gib=64, root=root)
-    assert short["experiments"]["e"]["cap_minutes"] == 15
-    assert short["experiments"]["a"]["cap_minutes"] == 25
-
-
-def test_plan_bounds_e_workers_by_memory_and_omits_what_cannot_run(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=5.0, rss_mib=3072.0)
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=11.5, root=root)["experiments"]["e"]
-    assert e["memory"]["workers_that_fit"] == 2 and e["threads"] == 2
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=6, root=root)["experiments"]["e"]
-    assert e["tier"] == "omit" and e["threads"] == 0
-    # no measured cost: a budgeted plan cannot size the tier, so it omits (never guesses)
-    bare = tmp_path / "bare"
-    p = pl.make_plan(bare, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
-    assert p["e"]["tier"] == "omit" and p["a"]["tier"] == "full"
-
-
-def test_the_evaluation_plan_precedes_the_first_scored_row(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    plan = pl.make_plan(runs, "eval", 8, None, mem_gib=64, root=root)
-    assert pl.write_plan(runs, plan) == (runs / "plan.json", "written")
-    assert pl.write_plan(runs, pl.make_plan(runs, "eval", 20, 60, root=root))[1] == "kept"
-    (runs / "plan.json").unlink()
-    d = runs / "a/eval"
-    d.mkdir(parents=True)
-    d.joinpath("rows.jsonl").write_text('{"seed": 100000}\n')
-    with pytest.raises(pl.PlanError, match="precede the first scored row"):
-        pl.write_plan(runs, plan)
 
 
 def test_archive_keeps_complete_consecutive_64_parent_blocks(tmp_path):
@@ -270,142 +441,6 @@ def test_analysis_binding_records_rows_freeze_and_code(tmp_path, native):
     assert fz.analysis_binding(tmp_path / "loose/rows.jsonl")["freeze_fingerprint"] is None
 
 
-def test_budgeted_e_needs_a_measured_peak_and_prices_unmeasured_cold_arms_as_e1(tmp_path):
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
-    _dev_costs(runs, e1_cpu_s=5.0)
-    (runs / "e/dev/batches.jsonl").unlink()  # no measured peak resident memory
-    e = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["e"]
-    assert e["tier"] == "omit" and "peak RSS" in e["reason"]
-    # Without a budget E runs alone and oal-mission admits workers by its own measured peak.
-    assert pl.make_plan(runs, "eval", 20, None, mem_gib=64, root=root)["experiments"]["e"][
-        "tier"
-    ] == ("64x12")
-    a = json.loads((runs / "e/dev/analysis.json").read_text())
-    del a["cost"]["per_arm"]["E2-nominal-1.00"]  # no cold-start arm measured
-    (runs / "e/dev/analysis.json").write_text(json.dumps(a))
-    cost = pl.measured_cost(runs, "e")
-    assert cost["cold_cpu_s"] == 5.0 and cost["cold_measured"] is False
-    spec = pl.SPECS["e"]
-    assert pl.tier_cpu_s(spec, spec.tiers[0], cost) == 64 * 12 * 5.0
-
-
-def _budget_plan(tmp_path) -> dict:
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abcdef")
-    _dev_costs(runs, e1_cpu_s=5.0)
-    for x in "cdf":
-        (runs / x / "dev").mkdir(parents=True, exist_ok=True)
-        (runs / x / "dev/cost.json").write_text(json.dumps({"cpu_s_per_unit": 0.001}))
-    return pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)
-
-
-def test_run_all_launches_f_before_e_and_nothing_before_its_start(tmp_path):
-    """The author's timeline at 20 threads. A 8, B 4 and F 8 start at 0; E (from
-    minute 10) waits for threads inside its fixed window; C and D start at 45."""
-    plan = _budget_plan(tmp_path)
-    assert plan["order"] == ["a", "b", "f", "e", "c", "d"]
-    th = {x: e["threads"] for x, e in plan["experiments"].items()}
-    assert (th["a"], th["b"], th["f"], th["e"], th["c"], th["d"]) == (8, 4, 8, 8, 6, 6)
-    pending = list(plan["order"])
-    assert pl.launchable(plan, 0, pending, 0, 20) == ["a", "b", "f"]
-    assert pl.launchable(plan, 9.9, ["e", "c", "d"], 0, 20) == []  # E not before minute 10
-    assert pl.launchable(plan, 10, ["e", "c", "d"], 20, 20) == []  # E waits for threads
-    assert pl.launchable(plan, 25, ["e", "c", "d"], 8, 20) == ["e"]  # A and B done
-    assert pl.launchable(plan, 44, ["c", "d"], 8, 20) == []
-    assert pl.launchable(plan, 45, ["c", "d"], 8, 20) == ["c", "d"]
-    # E's window still ends at start + cap from the run's first start: 55 minutes.
-    e = plan["experiments"]["e"]
-    assert e["start_minutes"] + e["cap_minutes"] == 55
-    # What the plan does not run is recorded at once, before its start offset, using no thread.
-    plan["experiments"]["c"]["tier"] = "omit"
-    plan["experiments"]["d"]["tier"] = "not run"
-    assert pl.launchable(plan, 0, ["e", "c", "d"], 20, 20) == ["c", "d"]
-
-
-def test_drop_order_last_fallbacks_as_written(tmp_path):
-    """Drop order 3: D keeps trainer block 3101 only, "else checkpoint and stop" (never
-    omitted); drop order 5: below the quarter tier F is "harness only"; C and E are omitted."""
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abcdef")
-    _dev_costs(runs, e1_cpu_s=500.0)
-    for x, unit in (("c", 1.0), ("d", 0.01), ("f", 60.0)):
-        (runs / x / "dev").mkdir(parents=True, exist_ok=True)
-        (runs / x / "dev/cost.json").write_text(json.dumps({"cpu_s_per_unit": unit}))
-    exps = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]
-    d = exps["d"]
-    assert d["tier"] == "1-block" and d["env"] == {"OAL_D_SEEDS": "3101"}
-    assert d["projected_minutes"] > d["cap_minutes"] and "checkpoints at the cap" in d["reason"]
-    assert exps["f"]["tier"] == "omit" and "harness check only" in exps["f"]["reason"]
-    assert exps["c"]["tier"] == "omit" and "harness" not in exps["c"]["reason"]
-    assert exps["e"]["tier"] == "omit"
-    assert exps["a"]["tier"] == "full" and exps["b"]["tier"] == "full"  # protected
-
-
-def test_run_all_resume_keeps_the_original_windows(tmp_path):
-    """A resumed run_all counts every window from the run's first start (kept in
-    start-dev.json), so A and B whose 25-minute windows have passed are not given new ones."""
-    import shutil
-    import time
-
-    root = tmp_path / "root"
-    prog = root / "experiments/program"
-    prog.mkdir(parents=True)
-    for name in ("common.sh", "run_all.sh"):
-        shutil.copy(REPO / "experiments/program" / name, prog / name)
-    (root / "python").symlink_to(REPO / "python")
-    (prog / "freeze.sh").write_text("#!/usr/bin/env bash\nexit 0\n")
-    for x in "abcdef":
-        (prog / f"run_{x}.sh").write_text(
-            f'#!/usr/bin/env bash\necho "{x} $*" >>"$OAL_RUNS/launched"\n'
-        )
-    for p in prog.glob("*.sh"):
-        p.chmod(0o755)
-    runs = tmp_path / "out"
-    (runs / "program").mkdir(parents=True)
-    t0 = int(time.time()) - 30 * 60
-    start = runs / "program/start-dev.json"
-    start.write_text(json.dumps({"schema": "oal.program.start/1", "t0_epoch": t0}))
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "OAL_PYTHON": str(Path(__import__("sys").executable)),
-        "OAL_RUNS": str(runs),
-        "OAL_BIN": "/bin/true",
-        "HOME": str(tmp_path),
-    }
-    r = subprocess.run(
-        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "4", "--budget-minutes", "120"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=600,
-    )
-    assert r.returncode == 0, r.stderr
-    assert "resuming: windows count from the first start" in r.stderr
-    assert not (runs / "launched").exists(), (runs / "launched").read_text()
-    steps = [json.loads(x) for x in (runs / "program/steps-dev.jsonl").read_text().splitlines()]
-    by = {s["name"]: s for s in steps}
-    for x in "ab":
-        assert by[x]["status"] == "not run" and "window passed" in by[x]["reason"]
-    for x in "cdef":  # no measured development cost: recorded at once, never waited for
-        assert by[x]["status"] == "skipped", by[x]
-    assert json.loads(start.read_text())["t0_epoch"] == t0
-    # A development run whose whole budget has passed is over: the next one starts the clock.
-    old = int(time.time()) - 200 * 60
-    start.write_text(json.dumps({"schema": "oal.program.start/1", "t0_epoch": old}))
-    (runs / "program/steps-dev.jsonl").unlink()
-    r = subprocess.run(
-        ["bash", str(prog / "run_all.sh"), "dev", "--workers", "4", "--budget-minutes", "120"],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=600,
-    )
-    assert r.returncode == 0, r.stderr
-    assert "resuming" not in r.stderr
-    assert sorted(x.split()[0] for x in (runs / "launched").read_text().splitlines()) == ["a", "b"]
-    assert json.loads(start.read_text())["t0_epoch"] > old
-
-
 def test_one_build_identity_for_every_runner(tmp_path, native):
     """The record holds the SHA-256 of every binary of the build (oal, oal-mission and C's
     oal-judgment), by the one definition D's pilot and C's analysis use too, and the frozen
@@ -480,55 +515,135 @@ def test_the_evaluation_freeze_refuses_binaries_not_built_path_independently(
         fz.build_record("eval", root=root, oal_bin=bins / "oal")
     assert fz.build_record("dev", root=root, oal_bin=bins / "oal")["build_scheme"]
     monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(fz, "rust_toolchain", _pinned_toolchain)
     rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
     assert rec["frozen"] and rec["build_scheme"] == fz.BUILD_SCHEME
     assert set(rec["binaries_sha256"]) == set(fz.BINARIES)
 
 
-def test_the_plan_projects_c_as_cs_own_projection_does(tmp_path):
-    """Program review F4: C's demonstrations, R*age runs and serial training do not shrink with
-    the tier, and training does not speed up with threads. The plan used to fold them into a
-    per-episode rate divided by C's threads, so it accepted 1,024 parents for a C that its own
-    projection puts over the 60-minute cap. Every number here is a synthetic fixture."""
-    from oal.program import c_judgment as cj
-
-    runs, root = tmp_path / "runs", _root_with_runners(tmp_path, "abec")
-    proj = {
-        "cpu_s_per_episode": 0.01,
-        "episode_runs_fixed": 77120.0,
-        "episode_runs_per_eval_parent": 120.0,
-        "episode_runs_full": 200000,
-        "training_s_full_serial": 2700.0,
-        "python_s_full": 0.0,
+def _pinned_toolchain(root=None, release="1.100.0"):
+    return {
+        "pinned_channel": "1.100.0",
+        "rustc": {"version": f"rustc {release} (x)", "release": release, "host": "h"},
     }
-    c = runs / "c" / "dev"
-    c.mkdir(parents=True)
-    c.joinpath("analysis.json").write_text(
-        json.dumps({"schema": "oal.program.c/1", "projection": proj})
+
+
+def test_the_repository_pins_its_rust_toolchain():
+    """Review finding: the binary pins of the frozen files reproduce only with rustc 1.100.0,
+    and nothing pinned it. rust-toolchain.toml now does, with rustfmt and clippy, and the
+    freeze record holds `rustc -vV` as run in the checkout."""
+    import tomllib
+
+    t = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]
+    assert t["channel"] == "1.100.0"
+    assert {"rustfmt", "clippy"} <= set(t["components"])
+    assert fz.pinned_channel(REPO) == "1.100.0"
+    got = fz.rust_toolchain(REPO)
+    assert got["pinned_channel"] == "1.100.0"
+    if got["rustc"] is not None:  # rustc on PATH: rustup honours the file in the checkout
+        assert got["rustc"]["release"] == "1.100.0" and got["rustc"]["commit-hash"]
+
+
+def test_the_freeze_records_rustc_and_refuses_another_release_for_eval(
+    tmp_path, native, monkeypatch
+):
+    root = _repo(tmp_path)
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    for b in fz.BINARIES:
+        (bins / b).write_text(f"built {b}")
+    monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(fz, "rust_toolchain", lambda root=None: _pinned_toolchain(root, "1.99.0"))
+    with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root=None: {"pinned_channel": "1.100.0", "rustc": None}
     )
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
-    assert plan["threads"] == 6 and plan["cap_minutes"] == 60
-    # C's own projection: 1,024 parents take (200,000 x 0.01 / 6 + 2,700) s x 1.2 = 60.7 min.
-    full = cj.projected_wall_s(proj, 1024, 6) * pl.HEADROOM / 60
-    assert full == pytest.approx((200000 * 0.01 / 6 + 2700) * 1.2 / 60)
-    assert full > plan["cap_minutes"]
-    assert plan["tier"] == "512-parents" and plan["env"]["OAL_C_PARENTS"] == "512"
-    assert plan["projected_minutes"] == pytest.approx(
-        cj.projected_wall_s(proj, 512, 6) * pl.HEADROOM / 60, abs=0.01
+    with pytest.raises(fz.FreezeError, match="pinned Rust toolchain"):
+        fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    # A development record keeps whatever it found, and every record holds it.
+    dev = fz.build_record("dev", root=root, oal_bin=bins / "oal")
+    assert dev["rust_toolchain"] == {"pinned_channel": "1.100.0", "rustc": None}
+    monkeypatch.setattr(fz, "rust_toolchain", _pinned_toolchain)
+    rec = fz.build_record("eval", root=root, oal_bin=bins / "oal")
+    assert rec["rust_toolchain"]["rustc"]["release"] == "1.100.0"
+    # The toolchain is part of the fingerprint: another compiler is another build.
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root=None: {**_pinned_toolchain(), "rustc": {"release": "x"}}
     )
-    assert plan["projected_minutes"] <= plan["cap_minutes"]
-    # The tier's projection is C's own for every tier and thread count.
-    cost = pl.measured_cost(runs, "c")
-    for t in pl.SPECS["c"].tiers:
-        n = int(t.env["OAL_C_PARENTS"])
-        for threads in (1, 6, 20):
-            assert pl.tier_minutes(pl.SPECS["c"], t, cost, threads) == pytest.approx(
-                cj.projected_wall_s(proj, n, threads) * pl.HEADROOM / 60
-            )
-    # Training alone over the cap leaves no tier: C is omitted, never started to be killed.
-    over = {**proj, "training_s_full_serial": 3100.0}
-    c.joinpath("analysis.json").write_text(
-        json.dumps({"schema": "oal.program.c/1", "projection": over})
+    assert (
+        fz.build_record("dev", root=root, oal_bin=bins / "oal")["fingerprint"] != rec["fingerprint"]
     )
-    plan = pl.make_plan(runs, "eval", 20, 120, mem_gib=64, root=root)["experiments"]["c"]
-    assert plan["tier"] == "omit"
+
+
+def test_the_evaluation_freeze_refuses_frozen_pins_of_another_build(tmp_path, native, monkeypatch):
+    """rstar.json, rstar_age.json and the E mask must name the binaries this tree builds; the
+    evaluation freeze refuses each stale pin with the command that refreezes it."""
+    import hashlib
+
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for b in fz.BINARIES:
+        (bindir / b).write_text(f"build of {b}\n")
+    bins = fz.build_identity(bindir / "oal")
+    monkeypatch.setenv("OAL_BUILD_SCHEME", fz.BUILD_SCHEME)
+    monkeypatch.setattr(
+        fz, "rust_toolchain", lambda root: {"pinned_channel": "1", "rustc": {"release": "1"}}
+    )
+    frozen = root / "experiments/program/frozen"
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": "0" * 64}}))
+    a = runs / "a/dev"
+    a.mkdir(parents=True)
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 10000, "binary_sha256": "0" * 64}) + "\n")
+    sha = hashlib.sha256((a / "rows.jsonl").read_bytes()).hexdigest()
+    (frozen / "rstar.json").write_text(json.dumps({"rows_sha256": sha}))
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "pins")
+    with pytest.raises(fz.FreezeError) as e:
+        fz.build_record("eval", root=root, oal_bin=bindir / "oal", runs=runs)
+    msg = str(e.value)
+    for command in ("run_a.sh dev", "run_c.sh dev", "run_e.sh dev"):
+        assert command in msg, msg
+    # Pins of this build: the freeze is written.
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": bins["oal-judgment"]}}))
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 10000, "binary_sha256": bins["oal"]}) + "\n")
+    sha = hashlib.sha256((a / "rows.jsonl").read_bytes()).hexdigest()
+    (frozen / "rstar.json").write_text(json.dumps({"rows_sha256": sha}))
+    _git(root, "add", "-A")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "refrozen")
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    e_dev = runs / "e/dev"
+    e_dev.mkdir(parents=True)
+    fp = {"revision": head, "tree_dirty": False, "binary_sha256": bins["oal-mission"]}
+    (e_dev / "eligibility.json").write_text(json.dumps({"fingerprint": fp}))
+    rec = fz.build_record("eval", root=root, oal_bin=bindir / "oal", runs=runs)
+    assert rec["frozen"] and rec["binaries_sha256"] == bins
+    # A development freeze never refuses on the pins: development is where they are refrozen.
+    (frozen / "rstar_age.json").write_text(json.dumps({"binary": {"sha256": "0" * 64}}))
+    assert fz.build_record("dev", root=root, oal_bin=bindir / "oal", runs=runs)["mode"] == "dev"
+
+
+def test_the_evaluation_freeze_refuses_until_b_convention_is_disclosed(
+    tmp_path, native, monkeypatch
+):
+    """B's empty-prefix convention is disclosed before opening: the evaluation freeze refuses
+    while B_CONVENTION_ENTRY is not set, names no entry of the log, or names an entry about
+    something else. A development freeze does not need it."""
+    from oal.program import report as rp
+
+    root = _repo(tmp_path)
+    assert fz.build_record("eval", root=root)["frozen"]
+    for n, why in (
+        (None, "names no deviation-log entry"),
+        (99_999, "which is not in the log"),
+        (159, "which is not about it"),
+    ):
+        monkeypatch.setattr(rp, "B_CONVENTION_ENTRY", n)
+        with pytest.raises(fz.FreezeError, match="needs B's convention disclosed") as e:
+            fz.build_record("eval", root=root)
+        assert why in str(e.value)
+        fz.build_record("dev", root=root)  # does not raise

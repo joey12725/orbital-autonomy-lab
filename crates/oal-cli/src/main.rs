@@ -169,9 +169,13 @@ fn main() -> ExitCode {
             println!("{s}");
             ExitCode::SUCCESS
         }
+        // Every error a command returns is a stop it chose, with its reason: a bad argument, a
+        // missing or stale input, a resume onto another build's rows. Like oal-judgment and
+        // oal-mission it exits 2 (the program's "refused"), so the launcher never retries it as
+        // an infrastructure failure; a panic (101) or a signal still reads as one.
         Err(e) => {
             eprintln!("oal: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }

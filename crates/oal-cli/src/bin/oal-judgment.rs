@@ -666,6 +666,104 @@ mod tests {
         );
     }
 
+    /// Direct execution of one candidate, without the focal barrier's cloned engine: a fresh
+    /// engine from the parent seed, `R*` at every request, the candidate at the focal request
+    /// (found by its key) and the hidden future re-keyed at the focal barrier.
+    fn direct(ep: &JudgmentEpisode, key: DecisionKey, candidate: u8, salt: u64) -> Engine {
+        let mut e = Engine::new(&ep.loaded.scenario, ep.plan.parent, Capture::Off).unwrap();
+        let mut seen = 0;
+        loop {
+            match e.advance().unwrap() {
+                Boundary::Terminal => {
+                    assert_eq!(seen, 1, "the focal request appears exactly once");
+                    return e;
+                }
+                Boundary::Decisions(reqs) => {
+                    if reqs.iter().any(|r| r.key == key) {
+                        seen += 1;
+                        if salt != 0 {
+                            e.reseed_future(salt);
+                        }
+                    }
+                    let out: Vec<(DecisionKey, Choice)> = reqs
+                        .iter()
+                        .map(|r| {
+                            if r.key == key {
+                                (r.key, Choice::pick(candidate))
+                            } else {
+                                (r.key, rstar().decide(&r.record))
+                            }
+                        })
+                        .collect();
+                    e.submit(&out).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Ruling D: a native candidate fork equals direct execution of the same candidate in the
+    /// applied focal action, the whole continuation (the run digest chains every record) and
+    /// every scored field, for every candidate, the parent's own future and a re-keyed one, in
+    /// cells of both ages and both advertised loads.
+    #[test]
+    fn native_candidate_forks_equal_direct_execution() {
+        use oal_core::ledger::{Outcome, RecordKind, Subject};
+        let fam = JudgmentFamily::prereg().unwrap();
+        let cells = fam.cells();
+        let picks = [cells[0], cells[cells.len() - 1], cells[2], cells[5]];
+        for cell in picks {
+            let ep = generate(&fam, 300_005, cell).unwrap();
+            let f = drive_to_focal(&ep).unwrap();
+            check(&ep, &f).unwrap();
+            let menu = f.record.candidates.len() as u8;
+            assert!(menu >= 4, "{}", cell.label());
+            for c in 0..menu {
+                for salt in [0u64, 3] {
+                    let forked = fork(&f, c, salt, &ep.plan.valued_jobs).unwrap();
+                    let e = direct(&ep, f.key, c, salt);
+                    // The applied focal action is the requested candidate.
+                    let want = f.record.candidates[c as usize].action;
+                    let applied: Vec<Outcome> = e
+                        .ledger()
+                        .records()
+                        .iter()
+                        .filter(|r| {
+                            r.kind == RecordKind::DecisionApplied
+                                && r.actor == Some(f.key.node)
+                                && matches!(r.subject, Subject::Decision { seq, .. } if seq == f.key.seq)
+                        })
+                        .map(|r| r.outcome)
+                        .collect();
+                    assert_eq!(
+                        applied,
+                        vec![Outcome::Applied(want)],
+                        "{} c{c}",
+                        cell.label()
+                    );
+                    // Scoring of the direct run, field by field.
+                    let s = oal_eval::summarize(&e);
+                    let q = oal_eval::qualifying_jobs(&e, &s.cohort);
+                    let label = oal_eval::labels::decision_labels(&e, &s.cohort)
+                        .into_iter()
+                        .find(|d| d.node == f.key.node && d.seq == f.key.seq);
+                    let valued: BTreeSet<JobId> =
+                        ep.plan.valued_jobs.iter().map(|j| JobId(*j)).collect();
+                    let got = valued.iter().filter(|j| q.contains(j)).count();
+                    let d = ForkOut {
+                        share: s.split_share,
+                        equal_share: got as f64 / valued.len().max(1) as f64,
+                        focal_qualifying: label.as_ref().is_some_and(|d| d.qualifying),
+                        focal_reserve: label.as_ref().is_some_and(|d| d.executor_crossed_reserve),
+                        focal_executor: label.as_ref().map(|d| d.executor.0),
+                        hard_violations: u64::from(e.check_invariants().is_err()),
+                        digest: s.digest,
+                    };
+                    assert_eq!(forked, d, "{} candidate {c} salt {salt}", cell.label());
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_cell_reaches_its_focal_decision_and_every_candidate_finishes() {
         let fam = JudgmentFamily::prereg().unwrap();

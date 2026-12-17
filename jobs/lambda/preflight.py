@@ -171,6 +171,16 @@ def main(argv: list[str] | None = None) -> int:
 
     cl.check("training corpus is F's frozen production corpus", rental_corpus)
 
+    def no_sealed_split():
+        # Ruling A, for rehearsals too: the shipped directory holds train and dev rows only.
+        d = Path(ctx["manifest"]["dataset"]["path"])
+        d = d if d.is_absolute() else freeze.REPO / d
+        report = json.loads((d / "report.json").read_text())
+        sealed = freeze.sealed_split_files(d, report)
+        return not sealed, ("holds " + ", ".join(sealed[:5])) if sealed else "train and dev only"
+
+    cl.check("dataset holds no sealed split", no_sealed_split)
+
     def config_matches():
         m = ctx["manifest"]
         cfg_path = (freeze.REPO / rental["config"]).resolve()

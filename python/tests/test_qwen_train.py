@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import resource
 import subprocess
 import sys
 
@@ -205,3 +207,33 @@ def test_token_fit_checks_every_valid_response_against_the_token_limit(tiny_part
     assert res["min_bytes_per_token"] is not None
     tight = fit(tok, rows, cfg, res["longest"] - 1)
     assert not tight["passed"] and tight["over_count"] >= 1
+
+
+def test_a_resume_drops_the_log_line_cut_by_a_kill_and_the_lines_past_its_checkpoint(tmp_path):
+    """A run killed while it appended a log line resumes from its checkpoint at update 3: the
+    cut line and the lines past the checkpoint go (the resumed run writes them again), the
+    lines up to it are kept byte for byte, and a kill during that rewrite loses none of them. A
+    line that does not parse anywhere but at the end is refused."""
+    from oal.qwen.train_lora import _truncate_log
+
+    rows = [json.dumps({"update": u, "loss": 1.0 / u}, sort_keys=True) + "\n" for u in range(1, 6)]
+    log = tmp_path / "train_log.jsonl"
+    log.write_text("".join(rows) + rows[0][:9])
+    _truncate_log(tmp_path, 3)
+    assert log.read_text() == "".join(rows[:3])
+    # Killed while the kept lines were written back (the file size limit cuts the write).
+    log.write_text("".join(rows) + rows[0][:9])
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (len(rows[0]), hard))
+    try:
+        with pytest.raises(OSError):
+            _truncate_log(tmp_path, 3)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    for p in tmp_path.glob("*.tmp"):
+        os.unlink(p)
+    _truncate_log(tmp_path, 3)
+    assert log.read_text() == "".join(rows[:3])
+    log.write_text(rows[0][:9] + "\n" + "".join(rows[1:]))
+    with pytest.raises(ValueError):
+        _truncate_log(tmp_path, 3)

@@ -6,7 +6,9 @@
 //! timer is cancelled rather than left to announce a retry that cannot succeed, also after the
 //! attempt in doubt has been denied and the job is left open. All times are simulated.
 
-use oal_contract::{Action, AssetId, AttemptState, Choice, LocalRecord, Policy, Time};
+use oal_contract::{
+    Action, AssetId, AttemptState, Choice, LocalEventKind, LocalRecord, Policy, Time,
+};
 use oal_core::{AttemptId, Capture, Engine, JobId, RecordKind, Scenario, Subject};
 
 const D: AssetId = AssetId(999);
@@ -199,4 +201,69 @@ fn a_retry_deadline_that_lands_on_the_current_instant_fires_then() {
     let e = run(&sc, "query_deadline");
     assert_eq!(deadlines(&e), vec![t0]);
     assert_eq!(copies_to_f(&e).first().map(|c| c.0), Some(t0));
+}
+
+/// `query_deadline`, except that at a decision taken at the instant of its own retry deadline
+/// it asks the peer in doubt for status again (or defers) instead of copying, so the job stays
+/// open at that instant. It does so at most `left` times, so that a deadline firing again and
+/// again would still end.
+struct QueryAtDeadline {
+    rule: Box<dyn Policy>,
+    left: u32,
+}
+
+impl Policy for QueryAtDeadline {
+    fn name(&self) -> &str {
+        "query_at_deadline"
+    }
+    fn decide(&mut self, r: &LocalRecord) -> Choice {
+        let at_deadline = r
+            .history
+            .iter()
+            .any(|ev| ev.kind == LocalEventKind::RetryDeadline && ev.at == r.now);
+        if !at_deadline || self.left == 0 {
+            return self.rule.decide(r);
+        }
+        self.left -= 1;
+        let pick = r
+            .candidates
+            .iter()
+            .find(|c| matches!(c.action, Action::Query { .. }))
+            .or_else(|| r.candidates.iter().find(|c| c.action == Action::Defer));
+        Choice {
+            candidate: pick.map(|c| c.id),
+            confidence: None,
+        }
+    }
+}
+
+/// A deadline that lands on the current instant fires there once (`retry_fired`), however
+/// often the job's deadline is re-evaluated at that instant. Here the deadline is minute 40
+/// (the minute-44 last feasible start less a 4-minute margin), and D, the peer in doubt,
+/// releases a job of its own at minute 40, so its changed advertisement reaches E at that
+/// instant, after the deadline has fired, and re-evaluates E's deadline there. E keeps the job
+/// open at the deadline (it queries instead of copying), so without the once-only guard the
+/// re-evaluation arms the deadline again for the current instant and it fires a second time
+/// (review finding: no test held the guard).
+#[test]
+fn a_retry_deadline_on_the_current_instant_fires_only_once_when_the_job_stays_open() {
+    let mut sc = busy_from(load(&["hidden=late"]), min(40), &[D]);
+    sc.protocol.retry_margin = min(4).saturating_since(min(0));
+    let e = run_with(&sc, || {
+        Box::new(QueryAtDeadline {
+            rule: oal_policy::by_name("query_deadline").expect("known policy"),
+            left: 3,
+        })
+    });
+    // E kept the job open at the deadline instant: its copy to F comes later.
+    assert!(
+        copies_to_f(&e).iter().all(|c| c.0 > min(40)),
+        "{:?}",
+        copies_to_f(&e)
+    );
+    assert_eq!(
+        deadlines(&e),
+        vec![min(40)],
+        "the deadline fires exactly once"
+    );
 }

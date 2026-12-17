@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "oal.f.freeze/2",
+  "$id": "oal.f.freeze/3",
   "title": "Experiment F freeze manifest (runs/program/f/<mode>/freeze.json)",
-  "description": "Written by `python -m oal.program.f_corpus audit` (python/oal/program/f_audit.py). The corpus files stay under runs/ (git-ignored); this schema and the summary fields are what is committed and reviewed. status is `frozen` only for a production run with every stratum available, every leakage check passing, regeneration (with the actual-barrier probes), the stochastic probe and double assembly identical, no stop condition, full quotas for its tier and a clean tree; a build missing a stratum or check 8 stays `development` (F ruling 6). `rental` holds the machine-checked rental gates (F rulings, 'Go/no-go for the rental') and lists what only the GPU host can verify; the four-baseline table is sealed in sealed/baselines.json and only its hash appears here.",
+  "description": "Written by `python -m oal.program.f_corpus audit` (python/oal/program/f_audit.py). Schema /3 (docs/amendments-before-freeze.md, ruling C) releases, until the model lock, only pass or fail for every outcome-dependent gate, non-outcome provenance, the fixed quotas, integrity status and commitments: every count, value and label statistic behind them (row and parent counts by split, shortfalls, stop measurements, rental-gate values, the baseline table, leakage details) is in sealed/sealed.json, committed as SHA-256('oal.f.commit/1' 0 nonce 0 canonical(sealed)) with a private nonce, and opened only by a logged unsealing after every planned contender is locked (python -m oal.program.f_seal, f_score --unseal). status is `frozen` only for a production run with every stratum available, all ten leakage checks passing (check 8 included), every integrity check passing, quotas met, the program freeze record holding the build and a clean tree; a development profile or a missing stratum stays `development`. `exports` holds the split-specific fitting exports (train and development only) that Experiment C and the rental open.",
   "type": "object",
   "required": [
     "schema",
@@ -29,16 +29,18 @@
     "checks",
     "rental",
     "quotas",
-    "shortfall",
-    "stop",
-    "oversize_rate",
-    "stratum_loss",
-    "statistics",
-    "cost_measured"
+    "cost_measured",
+    "disclosure",
+    "source",
+    "program_freeze",
+    "exports",
+    "sealed",
+    "quotas_met",
+    "model_lock"
   ],
   "properties": {
     "schema": {
-      "const": "oal.f.freeze/2"
+      "const": "oal.f.freeze/3"
     },
     "protocol": {
       "type": "string"
@@ -184,7 +186,9 @@
         "schema_digest",
         "module_sha256",
         "oal_cli_sha256",
-        "layout_sha256"
+        "layout_sha256",
+        "binaries_sha256",
+        "projection"
       ]
     },
     "renderer": {
@@ -222,10 +226,8 @@
         "row_hashes_sha256",
         "snapshot_audit_sha256",
         "outcome_audit_sha256",
-        "leakage_sha256",
         "labels_sha256",
-        "audit_fields_sha256",
-        "baselines_sealed"
+        "audit_fields_sha256"
       ],
       "properties": {
         "dataset_sha256": {
@@ -246,22 +248,62 @@
       "type": "object",
       "required": [
         "leakage",
-        "regeneration",
-        "stochastic_probe",
-        "double_assembly",
-        "distinct_parents_per_split"
+        "integrity"
       ],
+      "additionalProperties": false,
       "properties": {
         "leakage": {
           "type": "object",
           "minProperties": 10,
           "maxProperties": 10,
-          "additionalProperties": {
+          "propertyNames": {
             "enum": [
-              "pass",
-              "fail",
-              "not_applicable"
+              "1",
+              "2",
+              "3",
+              "4",
+              "5",
+              "6",
+              "7",
+              "8",
+              "9",
+              "10"
             ]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "name",
+              "status"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "pass",
+                  "fail",
+                  "not_applicable"
+                ]
+              }
+            }
+          }
+        },
+        "integrity": {
+          "type": "object",
+          "required": [
+            "regeneration",
+            "selected_barrier_probe",
+            "stochastic_probe",
+            "double_assembly",
+            "tensors_match_rows",
+            "distinct_parents_per_split",
+            "stop_conditions"
+          ],
+          "additionalProperties": {
+            "type": "boolean"
           }
         }
       }
@@ -272,44 +314,30 @@
         "type": "integer"
       }
     },
-    "shortfall": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "object",
-        "required": [
-          "quota",
-          "accepted",
-          "missing"
-        ]
-      }
-    },
-    "stop": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      }
-    },
-    "oversize_rate": {
-      "type": "number"
-    },
-    "stratum_loss": {
-      "type": "object"
-    },
-    "statistics": {
-      "type": "object",
-      "required": [
-        "splits",
-        "rejected_decisions",
-        "parents"
-      ]
-    },
     "cost_measured": {
       "type": "object",
       "required": [
-        "wall_s",
-        "continuations",
-        "fork_transitions"
-      ]
+        "corpus_wall_s",
+        "audit_wall_s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "corpus_wall_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "audit_wall_s": {
+          "type": "number"
+        },
+        "audit_jobs": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
     },
     "tier": {
       "enum": [
@@ -366,6 +394,169 @@
       "properties": {
         "decision": {
           "type": "string"
+        },
+        "corpus_gates": {
+          "type": "object",
+          "required": [
+            "pass",
+            "checks"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "pass": {
+              "type": "boolean"
+            },
+            "checks": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": [
+                  "pass"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "pass": {
+                    "type": "boolean"
+                  },
+                  "required": {},
+                  "min": {
+                    "type": "number"
+                  },
+                  "max": {
+                    "type": "number"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "disclosure": {
+      "type": "string"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "namespace"
+      ],
+      "properties": {
+        "namespace": {
+          "type": "string"
+        }
+      }
+    },
+    "program_freeze": {
+      "type": "object",
+      "required": [
+        "path",
+        "fingerprint",
+        "mode",
+        "frozen",
+        "holds_this_build"
+      ],
+      "properties": {
+        "holds_this_build": {
+          "type": "boolean"
+        }
+      }
+    },
+    "exports": {
+      "type": "object",
+      "required": [
+        "train",
+        "dev",
+        "qwen"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "train": {
+          "$ref": "#/$defs/export"
+        },
+        "dev": {
+          "$ref": "#/$defs/export"
+        },
+        "qwen": {
+          "type": "object",
+          "required": [
+            "dataset_sha256",
+            "split_sha256",
+            "files"
+          ],
+          "properties": {
+            "files": {
+              "type": "object",
+              "propertyNames": {
+                "not": {
+                  "pattern": "^(test|holdout)"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sealed": {
+      "type": "object",
+      "required": [
+        "path",
+        "scheme",
+        "commitment",
+        "nonce"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "const": "sealed/sealed.json"
+        },
+        "scheme": {
+          "const": "oal.f.commit/1"
+        },
+        "commitment": {
+          "$ref": "#/$defs/sha256"
+        },
+        "nonce": {
+          "const": "private (sealed/nonce)"
+        }
+      }
+    },
+    "quotas_met": {
+      "type": "object",
+      "required": [
+        "all",
+        "cells"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "type": "boolean"
+        },
+        "cells": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "model_lock": {
+      "type": "object",
+      "required": [
+        "schema",
+        "planned_contenders",
+        "rule"
+      ],
+      "properties": {
+        "schema": {
+          "const": "oal.f.model_lock/1"
+        },
+        "planned_contenders": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
         }
       }
     }
@@ -374,6 +565,18 @@
     "sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$"
+    },
+    "export": {
+      "type": "object",
+      "required": [
+        "manifest_sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "manifest_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
     }
   }
 }
