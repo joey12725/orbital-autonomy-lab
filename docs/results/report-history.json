@@ -1,0 +1,6 @@
+{
+ "schema": "oal.program.report-history/1",
+ "what": "the report the frozen code wrote at the end of the registered run, kept byte for byte with the run's records as runs/program/report.html; a later commit rebuilds a corrected report from the same run files, which may replace that file in a working copy",
+ "original_sha256": "b891b31132e96d2f95615cf3b50c5e87446788aff814171ee6892c3eec29fc9b",
+ "built_at_commit": "f2dc4e1846eab4e963fa8e7054e484e063ef29e9"
+}
