@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -96,9 +97,11 @@ TRANSIENT_WARNING = (
     "transient-state warning: the arms need not have reached a periodic state by cycle 24, so "
     "these differences describe a finite-duration run and may change with a longer warm-up"
 )
+# The adviser's lead for E when the locked mask is all false (ruling F): its first sentence is
+# also E's verdict in the main report's opening, so the two surfaces say the same thing.
+PERIODIC_SHORT = "Periodic operation was not demonstrated in development."
 PERIODIC_NOT_DEMONSTRATED = (
-    "Periodic operation was not demonstrated in development. All three periodic comparisons "
-    "were ineligible before evaluation."
+    PERIODIC_SHORT + " All three periodic comparisons were ineligible before evaluation."
 )
 ONE_HISTORY = (
     "The convergence rule tests near-repetition at one phase across all nodes, so irregular "
@@ -107,6 +110,30 @@ ONE_HISTORY = (
     "fail. The 24 cycles are one carried history per arm: they supply no independent "
     "replication and no average over incident phases."
 )
+# The exploratory differences after exactly 24 scripted cycles are never named by the periodic
+# contrasts ("periodic", "primary"): one plain name per contrast, the same in E's own report and
+# in the program report.
+AFTER_24_LABEL = {
+    "storage_125_vs_100": "battery 125% minus 100%, nominal cooling",
+    "storage_100_vs_075": "battery 100% minus 75%, nominal cooling",
+    "interaction": "tight minus nominal cooling, of (battery 125% minus 100%)",
+}
+AFTER_24_PREFIX = "E1 after 24 scripted cycles: "
+
+
+def after_24_label(c: Contrast) -> str:
+    """The exploratory row's name of a confirmatory contrast, or a cold-start sensitivity's
+    plain name ('E2 cold start: battery 125% minus 100%')."""
+    plain = AFTER_24_LABEL.get(c.name)
+    if plain is not None:
+        return AFTER_24_PREFIX + plain
+    m = re.match(r"(E\d) cold start ([\d.]+) minus ([\d.]+)$", c.label)
+    if not m:
+        return c.label
+    hi, lo = (round(float(x) * 100) for x in m.group(2, 3))
+    return f"{m.group(1)} cold start: battery {hi}% minus {lo}%"
+
+
 EXPLORATORY_LABEL = (
     "exploratory: after exactly 24 warm-up cycles over every assigned parent, regardless of "
     "convergence; possibly non-stationary"
@@ -881,10 +908,10 @@ def _estimate_table(block: Mapping[str, Mapping | None], cs: Sequence[Contrast])
     for c in cs:
         e = block.get(c.name)
         if e is None:
-            rows.append(f"<tr><td>{escape(c.label)}</td><td colspan=4>no rows</td></tr>")
+            rows.append(f"<tr><td>{escape(after_24_label(c))}</td><td colspan=4>no rows</td></tr>")
             continue
         rows.append(
-            f"<tr><td>{escape(c.label)}</td><td class=num>{e['parents']}</td>"
+            f"<tr><td>{escape(after_24_label(c))}</td><td class=num>{e['parents']}</td>"
             f"<td class=num>{e['estimate']:+.2f}</td><td class=num>{_ci(e['nominal'])}</td>"
             f"<td class=num>{_ci(e.get('adjusted'))}</td></tr>"
         )
@@ -1341,10 +1368,11 @@ def summary(a: Mapping) -> str:
     for c in CONFIRMATORY:
         e = a["unconditional"].get(c.name)
         if e is None:
-            lines.append(f"{c.label}: no rows")
+            lines.append(f"{after_24_label(c)}: no rows")
             continue
         lines.append(
-            f"{c.label}: {e['estimate']:+.2f} pts, 95% {_ci(e['nominal'])}, n={e['parents']}"
+            f"{after_24_label(c)}: {e['estimate']:+.2f} pts, 95% {_ci(e['nominal'])}, "
+            f"n={e['parents']}"
         )
     lines.append("-- convergence (converged / parents; failing criteria)")
     for arm, x in a["convergence_criteria"].items():
