@@ -5,6 +5,7 @@ the sealed baselines, the rental gates and the freeze. Development seeds only.""
 from __future__ import annotations
 
 import json
+import os
 import tomllib
 from collections import Counter
 from pathlib import Path
@@ -1735,7 +1736,22 @@ def test_a_rental_only_failure_leaves_a_valid_corpus_admitting_c(corpus, tmp_pat
     problems, rental = admission(run)
     assert problems == [] and rental["dryrun"] == "fail" and rental["decision"] == "no-go"
     assert F.main(["c-admission", str(run), "--development"]) == 0
+    # The admission is one record in F's run directory, written whole, for the launcher and the
+    # report: admitted, why not, the rental state and the decision it was made on.
+    rec = json.loads((run / f_audit.ADMISSION_FILE).read_text())
+    assert rec["schema"] == f_audit.ADMISSION_SCHEMA
+    assert rec["c_admitted"] is True and rec["problems"] == [] and rec["production"] is False
+    assert rec["rental"]["dryrun"] == "fail" and rec["rental"]["decision"] == "no-go"
+    assert rec["freeze_sha256"] == _sha(run / "freeze.json")
+    assert (
+        rec["sealed_commitment"]
+        == json.loads((run / "freeze.json").read_text())["sealed"]["commitment"]
+    )
+    assert rec["audit_passed"] is True
     assert F.main(["c-admission", str(run)]) == 3  # a development corpus admits no held-out C
+    rec = json.loads((run / f_audit.ADMISSION_FILE).read_text())
+    assert rec["c_admitted"] is False and rec["production"] is True and rec["problems"]
+    assert not list(run.glob(f".{f_audit.ADMISSION_FILE}*"))  # renamed into place
 
     def trial(edit):
         d = tmp_path / f"trial-{len(list(tmp_path.glob('trial-*')))}"
@@ -1773,6 +1789,79 @@ def test_a_rental_only_failure_leaves_a_valid_corpus_admitting_c(corpus, tmp_pat
     d = trial(lambda d: (d / "freeze.json").unlink())
     assert admission(d)[0] == ["no audit decision (freeze.json): F's audit is missing"]
     assert F.main(["c-admission", str(d), "--development"]) == 3
+    rec = json.loads((d / f_audit.ADMISSION_FILE).read_text())
+    assert rec["c_admitted"] is False and rec["freeze_sha256"] is None
+    assert rec["problems"] == ["no audit decision (freeze.json): F's audit is missing"]
+
+
+def test_fs_run_directory_is_all_listed_and_its_held_back_files_are_owner_only(
+    corpus, tmp_path, monkeypatch, request
+):
+    """Every file F's run directory holds after the audit, the verification, C's admission and
+    the dry run's record is in the release list, and every one the list holds back (rows,
+    ledger, tensors, assemblies, every export with the rental bundle, parents.json, the dry
+    run's work and result, the sealed files) is owner-only, made so by the program before the
+    decision is published. A relaunch that keeps the decision, and the dry run's read-back,
+    restrict them again (a kill before the restriction leaves nothing open for good)."""
+    import os as _os
+    import stat
+
+    from oal.program import f_audit, f_seal
+
+    umask = _os.umask(0o022)
+    request.addfinalizer(lambda: _os.umask(umask))
+    d = _generation_copy(corpus, tmp_path / "f" / "dev")
+    _audit_fixture(monkeypatch, _evidence())
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 0
+    assert F.main(["verify", str(d)]) == 0
+    F.main(["c-admission", str(d), "--development"])
+    frozen = json.loads((d / "freeze.json").read_text())["exports"]["qwen"]["dataset_sha256"]
+    (d / "dryrun" / "run-a").mkdir(parents=True)
+    (d / "dryrun" / "predictions-a.jsonl").write_text('{"target": "x"}\n')
+    out = tmp_path / "dryrun.out"
+    out.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "checks": {"resumed_in_fresh_process": True},
+                "dataset": {"dataset_sha256": frozen},
+            }
+        )
+        + "\nPASS - pipeline correctness only\n"
+    )
+    assert F.main(["dryrun-record", str(d), str(out)]) == 0
+
+    def check() -> dict:
+        modes = {}
+        for p in sorted(d.rglob("*")):
+            rel = p.relative_to(d).as_posix()
+            if p.is_file():
+                got = f_seal.release_status(f"f/dev/{rel}")
+                assert got is not None, rel
+                modes[rel] = (got[0], stat.S_IMODE(p.stat().st_mode))
+        held = {r: m for r, (s, m) in modes.items() if s == f_seal.HOLD}
+        for name in ("rows.jsonl", "parents.json", "dryrun.json", "sealed/nonce"):
+            assert name in held, name
+        assert any(r.startswith("exports/qwen/") for r in held)
+        assert any(r.startswith("dryrun/") for r in held)
+        assert all(m == 0o600 for m in held.values()), held
+        return modes
+
+    modes = check()
+    assert modes["freeze.json"][0] == f_seal.RELEASE
+    assert modes[f_audit.ADMISSION_FILE][0] == f_seal.RELEASE
+    for p in d.rglob("*"):
+        p.chmod(0o755 if p.is_dir() else 0o644)
+    _no_second_adjudication(monkeypatch)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 0  # kept, and restricted again
+    for p in (d / "dryrun", d / "dryrun.json"):
+        p.chmod(0o755 if p.is_dir() else 0o644)
+    assert F.main(["dryrun-record", str(d)]) == 0  # read back, and restricted again
+    check()
+    for p in d.iterdir():
+        held = f_seal.release_status(f"f/dev/{p.name}" + ("/-" if p.is_dir() else ""))
+        if held[0] == f_seal.HOLD and p.is_dir():
+            assert stat.S_IMODE(p.stat().st_mode) == 0o700, p.name
 
 
 def test_the_audit_compares_the_stored_tensors_with_the_rows(corpus, tmp_path, monkeypatch):
@@ -2044,19 +2133,19 @@ def test_a_completed_audit_decision_is_never_recomputed_or_replaced(corpus, tmp_
     d = _generation_copy(corpus, tmp_path / "run")
     _audit_fixture(monkeypatch, _evidence())
     # Killed between the sealing and the released record: no decision exists yet.
-    real_write = F._atomic_write
+    real_replace = os.replace
 
-    def killed_at_freeze(path, write):
-        if Path(path).name == "freeze.json":
+    def killed_at_freeze(src, dst):
+        if Path(dst).name == "freeze.json":
             raise _Killed
-        real_write(path, write)
+        real_replace(src, dst)
 
-    monkeypatch.setattr(F, "_atomic_write", killed_at_freeze)
+    monkeypatch.setattr(os, "replace", killed_at_freeze)
     with pytest.raises(_Killed):
         f_audit.audit_and_freeze(d, cfg, jobs=1)
     assert (d / "sealed/sealed.json").exists() and not (d / "freeze.json").exists()
     assert f_audit.completed_decision(d, cfg) is None
-    monkeypatch.setattr(F, "_atomic_write", real_write)
+    monkeypatch.setattr(os, "replace", real_replace)
     assert F.main(["audit", str(d), "--jobs", "1"]) == 0  # the interrupted audit is completed
     first = _decision(d)
     assert first["passed"] is True
@@ -2094,6 +2183,362 @@ def test_a_completed_audit_decision_is_never_recomputed_or_replaced(corpus, tmp_
     with pytest.raises(F.Refused, match="never recomputed or replaced"):
         f_audit.audit_and_freeze(d2, cfg, jobs=1)
     assert (d2 / "freeze.json").read_bytes() == text[: len(text) // 2]
+
+
+# Every released field that decides anything is bound to the sealed decision (F1).
+DECIDING_FIELDS = (
+    ("checks", "leakage", "3", "status"),
+    ("checks", "leakage", "8", "status"),
+    ("checks", "integrity", "regeneration"),
+    ("checks", "integrity", "double_assembly"),
+    ("checks", "integrity", "tensors_match_rows"),
+    ("checks", "integrity", "stop_conditions"),
+    ("status",),
+    ("reasons",),
+    ("quotas", "train/A1"),
+    ("quotas_met", "all"),
+    ("tier",),
+    ("tier_quotas",),
+    ("profile",),
+    ("rental", "decision"),
+    ("rental", "conditions", "all_ten_leakage_checks_pass"),
+    ("rental", "corpus_gates", "pass"),
+    ("inputs", "rows_sha256"),
+    ("inputs", "parents_sha256"),
+    ("hashes", "dataset_sha256"),
+    ("exports", "train", "manifest_sha256"),
+    ("config", "sha256"),
+    ("program_freeze", "fingerprint"),
+    ("program_freeze", "holds_this_build"),
+    ("git", "clean"),
+    ("model_lock", "planned_contenders"),
+    ("sealed", "commitment"),
+)
+
+
+def _flip(value):
+    """Another value of the same kind: a pass bit turned, a hash or a name changed."""
+    if isinstance(value, bool):
+        return not value
+    if value == "pass":
+        return "fail"
+    if value == "fail":
+        return "pass"
+    if isinstance(value, str):
+        return ("0" if value[:1] != "0" else "1") + value[1:]
+    if isinstance(value, int):
+        return value + 1
+    if isinstance(value, list):
+        return value[:-1] if value else ["edited"]
+    if isinstance(value, dict):
+        return {**value, "edited": 1}
+    raise AssertionError(f"no flip for {value!r}")
+
+
+def _set(doc: dict, path: tuple, value) -> None:
+    for k in path[:-1]:
+        doc = doc[k]
+    doc[path[-1]] = value
+
+
+def _get(doc: dict, path: tuple):
+    for k in path:
+        doc = doc[k]
+    return doc
+
+
+def test_every_released_field_that_decides_is_bound_to_the_sealed_decision(
+    corpus, tmp_path, monkeypatch
+):
+    """A completed decision's freeze.json is checked against the copy of the released record
+    sealed with it. Each deciding field flipped in turn (check statuses, status, reasons,
+    quotas, rental bits, tier, the hashes of the inputs, the commitment) is refused by the
+    resume path (`completed_decision`, exit 2), verify (exit 3), C's admission, the export
+    reader's `freeze_problems` and `open_split` (what C reads). A failed decision edited to read
+    as a pass is refused the same way: its pass bits are never returned."""
+    import shutil
+
+    from oal.program import f_audit, f_export
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: have.get(k, 0) for k in real_quotas(c, t)})
+    _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    build = f_export.current_build()
+    original = json.loads((run / "freeze.json").read_text())
+    # Untouched, the decision admits C on every path.
+    assert f_audit.completed_decision(run, cfg)["sealed"] == original["sealed"]
+    assert f_audit.verify_problems(run, cfg) == []
+    assert f_audit.c_admission(run, cfg, production=False, build=build)[0] == []
+    assert f_export.freeze_problems(original, run, production=False) == []
+    f_export.open_split(run, "train", production=False, build=build)
+    for path in DECIDING_FIELDS:
+        d = tmp_path / ("flip-" + "-".join(path).replace("/", "_"))
+        shutil.copytree(run, d)
+        doc = json.loads((d / "freeze.json").read_text())
+        _set(doc, path, _flip(_get(doc, path)))
+        (d / "freeze.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+        name = ".".join(path)
+        with pytest.raises(F.Refused, match="never recomputed or replaced"):
+            f_audit.completed_decision(d, cfg)
+        assert any(p.startswith("decision: ") for p in f_audit.verify_problems(d, cfg)), name
+        assert F.main(["verify", str(d)]) == 3, name
+        problems = f_audit.c_admission(d, cfg, production=False, build=build)[0]
+        assert any("decision: " in p for p in problems), name
+        assert F.main(["c-admission", str(d), "--development"]) == 3, name
+        assert any(
+            p.startswith("decision: ") for p in f_export.freeze_problems(doc, d, production=False)
+        ), name
+        with pytest.raises(f_export.ExportError, match="decision: "):
+            f_export.open_split(d, "train", production=False, build=build)
+        if path[0] != "sealed":  # an edited field is named (never its value)
+            assert name in "; ".join(f_audit.decision_problems(d, doc)), name
+        shutil.rmtree(d)
+
+    # The reviewer's case: a failed decision whose released bits were edited to a pass.
+    monkeypatch.undo()
+    d = _generation_copy(corpus, tmp_path / "failed")
+    failing = _evidence()
+    failing["checks"][2]["status"] = "fail"
+    _audit_fixture(monkeypatch, failing)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 3
+    doc = json.loads((d / "freeze.json").read_text())
+    doc["checks"]["leakage"]["3"]["status"] = "pass"
+    doc["reasons"] = []
+    (d / "freeze.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    _no_second_adjudication(monkeypatch)
+    with pytest.raises(F.Refused, match=r"checks\.leakage\.3\.status"):
+        f_audit.completed_decision(d, F.load_config())
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 2
+    assert F.main(["verify", str(d)]) == 3
+    assert F.main(["c-admission", str(d), "--development"]) == 3
+
+
+# ----------------------------------------------------------------------------
+# One decision per program freeze, recorded outside the corpus directory (F2)
+# ----------------------------------------------------------------------------
+
+EVAL_FP = "e" * 64
+
+
+def _eval_bound(monkeypatch, tmp_path: Path, mode: str = "eval") -> Path:
+    """Every directory bound to one program freeze of `mode` in tmp_path/program (what run_f.sh
+    makes with program_freeze before each step). Returns the program directory."""
+    from oal.program import freeze as programfreeze
+
+    program = tmp_path / "program"
+    program.mkdir(parents=True, exist_ok=True)
+    rec = program / ("freeze.json" if mode == "eval" else "freeze-dev.json")
+    rec.write_text(json.dumps({"fingerprint": EVAL_FP, "mode": mode}))
+    bound = {"freeze": str(rec), "fingerprint": EVAL_FP, "mode": mode, "frozen": mode == "eval"}
+    monkeypatch.setattr(programfreeze, "binding", lambda d: dict(bound))
+    return program
+
+
+def _eval_generation(corpus, dest: Path) -> Path:
+    """The fixture's generation in `dest`, its record bound to the program freeze EVAL_FP."""
+    d = _generation_copy(corpus, dest)
+    rec = json.loads((d / F.GENERATION).read_text())
+    rec["binding"]["program_freeze_fingerprint"] = EVAL_FP
+    (d / F.GENERATION).write_text(json.dumps(rec))
+    return d
+
+
+def _records(program: Path) -> list[dict]:
+    from oal.program import f_audit
+
+    log = program / f_audit.DECISIONS
+    out = []
+    for line in log.read_text().splitlines() if log.exists() else []:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _held_back_modes(d: Path) -> dict[str, int]:
+    """The mode of every entry of F's run directory the release list holds back."""
+    import stat
+
+    from oal.program import f_seal
+
+    out = {}
+    for p in sorted(d.iterdir()):
+        got = f_seal.release_status(f"f/eval/{p.name}" + ("/-" if p.is_dir() else ""))
+        if got and got[0] == f_seal.HOLD:
+            out[p.name] = stat.S_IMODE(p.stat().st_mode)
+            for q in p.rglob("*") if p.is_dir() else []:
+                out[str(q.relative_to(d))] = stat.S_IMODE(q.stat().st_mode)
+    return out
+
+
+def _owner_only(d: Path) -> None:
+    modes = _held_back_modes(d)
+    assert {"rows.jsonl", "ledger.jsonl", "exports", "parents.json", "sealed"} <= set(modes)
+    assert all(m in (0o600, 0o700) for m in modes.values()), modes
+
+
+KILL_POINTS = ("exports", "sealed", "staged", "torn", "recorded", "renamed")
+
+
+@pytest.mark.parametrize("kill", KILL_POINTS)
+def test_a_kill_between_any_two_writes_leaves_no_decision_or_exactly_one(
+    corpus, tmp_path, monkeypatch, request, kill
+):
+    """The writes that make F's decision exist under an evaluation freeze, in order: the
+    exports, the sealed document, freeze.json staged, the held-back files restricted, one line
+    of the program's decision record (runs/program/f-decisions.jsonl), freeze.json renamed into
+    place. A kill before the record's line is complete leaves no decision: the next audit
+    completes one (a line cut by the kill stays, apart, and decides nothing). A kill after it
+    leaves exactly one, which the next audit keeps and verify verifies, without a second
+    adjudication. Either way the program records exactly one decision, the one freeze.json
+    holds, and every held-back file is owner-only."""
+    import os as _os
+
+    from oal.program import f_audit, f_export, f_seal
+
+    umask = _os.umask(0o022)  # files are created readable by others unless restricted
+    request.addfinalizer(lambda: _os.umask(umask))
+    program = _eval_bound(monkeypatch, tmp_path)
+    d = _eval_generation(corpus, tmp_path / "f" / "eval")
+    _audit_fixture(monkeypatch, _evidence())
+    real = {"sealed": f_seal.write_sealed, "record": f_audit.record_decision, "os": _os.replace}
+
+    def after(fn):
+        def killed(*a, **k):
+            fn(*a, **k)
+            raise _Killed
+
+        return killed
+
+    def before(*_a, **_k):
+        raise _Killed
+
+    def torn(run_dir, released, sha):
+        with open(program / f_audit.DECISIONS, "ab") as f:
+            f.write(b'{"schema": "oal.f.decision/1", "program_freeze_fing')
+        raise _Killed
+
+    def renamed(src, dst):
+        real["os"](src, dst)
+        if Path(dst).name == "freeze.json":
+            raise _Killed
+
+    patch = {
+        "exports": (f_export, "write_exports", before),
+        "sealed": (f_seal, "write_sealed", after(real["sealed"])),
+        "staged": (f_audit, "hold_back", before),
+        "torn": (f_audit, "record_decision", torn),
+        "recorded": (f_audit, "record_decision", after(real["record"])),
+        "renamed": (_os, "replace", renamed),
+    }[kill]
+    original = getattr(*patch[:2])
+    monkeypatch.setattr(*patch)
+    with pytest.raises(_Killed):
+        f_audit.audit_and_freeze(d, F.load_config(), jobs=1)
+    monkeypatch.setattr(*patch[:2], original)
+    decided = _records(program)
+    assert len(decided) == (1 if kill in ("recorded", "renamed") else 0)
+    if decided:
+        assert not (d / "freeze.json").exists() or kill == "renamed"
+        _no_second_adjudication(monkeypatch)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 0
+    after_relaunch = _records(program)
+    assert len(after_relaunch) == 1
+    doc = json.loads((d / "freeze.json").read_text())
+    assert after_relaunch[0]["freeze_sha256"] == _sha(d / "freeze.json")
+    assert after_relaunch[0]["commitment"] == doc["sealed"]["commitment"]
+    assert after_relaunch[0]["passed"] is True
+    if decided:
+        assert after_relaunch == decided
+    if kill == "torn":  # the fragment is kept on a line of its own
+        lines = (program / f_audit.DECISIONS).read_text().splitlines()
+        assert len(lines) == 2 and lines[0].endswith("program_freeze_fing")
+    assert not (d / f_audit.STAGED).exists()
+    assert F.main(["verify", str(d)]) == 0
+    _owner_only(d)
+
+
+def test_a_recorded_decision_stands_whatever_happens_to_the_corpus_directory(
+    corpus, tmp_path, monkeypatch, capsys
+):
+    """Under an evaluation freeze F decides once: with the program's record present, no audit
+    of the same work decides again whether freeze.json was deleted, cut or edited, the
+    directory deleted, moved aside and generated anew, or the sealed builder called directly.
+    Each refusal (exit 2) says that the recorded decision stands and that F is incomplete or
+    failed, never to move the corpus away; the record keeps its one line. A development freeze
+    keeps no program record, and a development rerun decides again (repeatable)."""
+    import shutil
+
+    from oal.program import f_audit
+
+    cfg = F.load_config()
+    program = _eval_bound(monkeypatch, tmp_path)
+    d = _eval_generation(corpus, tmp_path / "f" / "eval")
+    failing = _evidence()
+    failing["checks"][2]["status"] = "fail"
+    _audit_fixture(monkeypatch, failing)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 3
+    (first,) = _records(program)
+    assert first["passed"] is False and first["leakage"]["3"] == "fail"
+    assert first["freeze_sha256"] == _sha(d / "freeze.json")
+    text = (d / "freeze.json").read_bytes()
+    _audit_fixture(monkeypatch, _evidence())  # a second adjudication would now pass
+    _no_second_adjudication(monkeypatch)
+    capsys.readouterr()
+
+    def refused() -> str:
+        assert F.main(["audit", str(d), "--jobs", "1"]) == 2
+        err = capsys.readouterr().err
+        assert "stands" in err and "incomplete or failed" in err, err
+        assert "move" not in err, err
+        assert _records(program) == [first]
+        return err
+
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 3  # kept: a failure stays a failure
+    (d / "freeze.json").unlink()
+    refused()
+    (d / "freeze.json").write_bytes(text[: len(text) // 2])
+    refused()
+    doc = json.loads(text)
+    doc["checks"]["leakage"]["3"]["status"] = "pass"
+    doc["reasons"] = []
+    (d / "freeze.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    refused()
+    (d / "freeze.json").write_bytes(text)
+    (d / "sealed" / "nonce").write_text("0" * 64 + "\n")
+    refused()
+    # Moved aside (or deleted) and generated anew at the same place.
+    shutil.move(d, tmp_path / "aside")
+    with pytest.raises(F.Refused, match="stands"):
+        _fixture_run(d)
+    assert not any(d.iterdir())  # nothing was generated
+    d.rmdir()
+    _eval_generation(corpus, d)  # a generation made anyway
+    refused()
+    # The sealed builder itself, called on the new directory, publishes nothing.
+    monkeypatch.undo()
+    _eval_bound(monkeypatch, tmp_path)
+    _audit_fixture(monkeypatch, _evidence())
+    with pytest.raises(F.Refused, match="already records"):
+        f_audit.finalize(d, cfg, _evidence())
+    assert not (d / "freeze.json").exists() and _records(program) == [first]
+    with pytest.raises(F.Refused, match="stands"):
+        f_audit.completed_decision(d, cfg)
+    # Development: no program record; deleting the decision lets a rerun decide again.
+    monkeypatch.undo()
+    dev = _eval_bound(monkeypatch, tmp_path / "dev", mode="dev")
+    e = _eval_generation(corpus, tmp_path / "dev" / "f" / "dev")
+    _audit_fixture(monkeypatch, failing)
+    assert F.main(["audit", str(e), "--jobs", "1"]) == 3
+    (e / "freeze.json").unlink()
+    _audit_fixture(monkeypatch, _evidence())
+    assert F.main(["audit", str(e), "--jobs", "1"]) == 0
+    assert not (dev / f_audit.DECISIONS).exists()
 
 
 def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):

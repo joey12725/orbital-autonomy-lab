@@ -19,8 +19,17 @@ The released freeze record holds the commitment
 
 so the sealed contents cannot be changed after the freeze, while a small enumerable summary
 cannot be recovered from the commitment by trying candidate values (the nonce is private).
-Large files (rows, tensors, ledger) are committed by their plain SHA-256. Sealed files, raw rows
-and their assemblies are owner-only (mode 0600, directories 0700).
+Large files (rows, tensors, ledger) are committed by their plain SHA-256. The sealed document
+also holds the released record itself (`released`: freeze.json without its `sealed` reference),
+so every released field that decides anything (check statuses, status, reasons, quotas, rental
+bits, tier, the hashes of the inputs) is bound to the commitment: `read_sealed` refuses a
+freeze.json whose released fields differ from the sealed copy, naming the fields only.
+
+**Release and holdback** (`RELEASE_LIST`, printed by `python -m oal.program.f_seal holdback
+[--runs RUNS/program]`): every path under runs/program, releasable or held back with the reason,
+while the joint lock is pending. The held-back files F writes are owner-only (mode 0600,
+directories 0700: `restrict`, applied by `f_audit.hold_back` before the decision is published);
+other studies' held-back files are listed for the releaser, their writers unchanged.
 
 **Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock RUN
 CONTENDERS.json --c-run C_RUN`): before any sealed value is shown, every planned contender has
@@ -54,6 +63,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -68,6 +78,8 @@ SEALED_FILE = "sealed/sealed.json"
 NONCE_FILE = "sealed/nonce"
 UNSEAL_LOG = "sealed/unsealed.jsonl"
 LOCK_FILE = "model_lock.json"
+# The sealed copy of the released record (freeze.json without its `sealed` reference).
+RELEASED_KEY = "released"
 # What a locked contender records (ruling C: "final checkpoints, preprocessing, thresholds,
 # decoding and scoring choices"), plus its declared prediction seed set.
 LOCKED_FIELDS = ("checkpoints", "preprocessing", "thresholds", "decoding", "scoring")
@@ -140,11 +152,175 @@ def read_sealed(run_dir: Path, released: dict) -> dict:
     doc = json.loads(body)
     if doc.get("schema") != SEALED_SCHEMA:
         raise SealError(f"sealed schema {doc.get('schema')!r} is not {SEALED_SCHEMA}")
+    if RELEASED_KEY in doc:
+        differ = released_differences(doc[RELEASED_KEY], released)
+        if differ:
+            raise SealError(
+                f"the released record differs from the decision sealed with it in {differ}"
+            )
     return doc
+
+
+def released_view(freeze_doc: dict) -> dict:
+    """What the sealed document binds of a released record: all of it but the reference to the
+    sealed document itself, as JSON (what freeze.json holds)."""
+    view = {k: v for k, v in (freeze_doc or {}).items() if k != "sealed"}
+    return json.loads(json.dumps(view))
+
+
+def released_differences(sealed_copy: Any, freeze_doc: dict, depth: int = 4) -> list[str]:
+    """The released fields (dotted paths, at most `depth` deep; names only, never a value) in
+    which `freeze_doc` differs from the copy sealed with the decision. Empty when they agree."""
+
+    def walk(a: Any, b: Any, prefix: str, left: int) -> list[str]:
+        if canonical(a) == canonical(b):
+            return []
+        if left == 0 or not isinstance(a, dict) or not isinstance(b, dict):
+            return [prefix or "(the whole record)"]
+        out = []
+        for k in sorted(set(a) | set(b)):
+            path = f"{prefix}.{k}" if prefix else str(k)
+            out += walk(a[k], b[k], path, left - 1) if k in a and k in b else [path]
+        return out or [prefix or "(the whole record)"]
+
+    return walk(sealed_copy, released_view(freeze_doc), "", depth)
 
 
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+# ----------------------------------------------------------------------------
+# Release and holdback: every path under runs/program
+# ----------------------------------------------------------------------------
+
+RELEASE = "releasable"
+HOLD = "held back"
+# Until the joint lock and a logged unsealing (review of the operator sequence: "Publish
+# report.html plus C's report.md"). Paths are relative to runs/program; `*` is one path
+# segment or part of one, `**` any number of segments; the first pattern that matches decides.
+# A study directory's own segment (`dev`, `eval`, a set-aside `dev.<time>`) is `*`. F's own
+# held-back files are owner-only by the program (f_audit.hold_back); the others are listed for
+# the releaser and their writers are unchanged. A path matching no pattern is a defect of this
+# list (`python -m oal.program.f_seal holdback --runs DIR` exits 3).
+_F_ROWS = "raw rows, answer labels and their order (reconstruct every sealed F statistic)"
+_C_INTERNAL = (
+    "learner-lock internals of C (thresholds, selection tables, F export memberships and rows "
+    "by stratum): the report states C's lock status and digest"
+)
+_C_ANALYSIS = (
+    "raw C analysis: calibration bins with counts, threshold tables, thresholds, fallback "
+    "rates and per-seed detail (reconstructible F information)"
+)
+RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
+    # Anywhere: console logs and a runner's binding to the program freeze.
+    ("**/*.log", HOLD, "console log (may print detail a released surface withholds)"),
+    ("**/*.out", HOLD, "console output of a command (may print withheld detail)"),
+    ("**/freeze-binding.json", RELEASE, "binding of a run directory to the program freeze"),
+    ("**/freeze-binding.*.json", RELEASE, "an earlier binding a development rebinding set aside"),
+    ("**/COMMIT", RELEASE, "the revision a runner ran"),
+    # The program.
+    ("report.html", RELEASE, "the program's report: the release surface"),
+    ("freeze.json", RELEASE, "the program freeze record (build, fingerprint, revision)"),
+    ("freeze-dev*.json", RELEASE, "the development freeze record and earlier ones"),
+    ("gates*.json", RELEASE, "entry gate verdicts"),
+    ("plan*.json", RELEASE, "the plan (immutable once frozen)"),
+    ("steps*.jsonl", RELEASE, "the launcher's record of attempts, exits and costs"),
+    ("timings*.json", RELEASE, "measured costs"),
+    ("contingency*.json", RELEASE, "the contingency record (window and drop order)"),
+    ("f-decisions.jsonl", RELEASE, "F's program decision record: commitment, hash, pass bits"),
+    ("checklist/*.json", RELEASE, "freeze checklist attestations (provenance)"),
+    ("attic/*/freeze*.json", RELEASE, "a superseded freeze record"),
+    ("attic/*/gates*.json", RELEASE, "superseded gate verdicts"),
+    ("attic/*/plan*.json", RELEASE, "a superseded plan"),
+    ("contenders.json", HOLD, "the operator's contenders for the model lock: " + _C_INTERNAL),
+    # Experiments A, B and E: rows, analyses, traces and reports hold no sealed F value and no
+    # withheld C detail.
+    ("a/**", RELEASE, "Experiment A's rows, analysis, sweeps and traces"),
+    ("b/**", RELEASE, "Experiment B's rows and report"),
+    ("e/**", RELEASE, "Experiment E's rows, trajectories, analysis and report"),
+    # Experiment D: results releasable, trained weights held back.
+    ("d/**/checkpoints/**", HOLD, "checkpoint internals: trained weights and optimiser state"),
+    ("d/**/*.pt", HOLD, "checkpoint internals: trained weights"),
+    ("d/**/*.pt.tmp", HOLD, "checkpoint internals: a checkpoint being written"),
+    ("d/**", RELEASE, "Experiment D's runs, evaluations, curves and report"),
+    # Experiment C (written by c_judgment and c_lock).
+    ("c/*/report.md", RELEASE, "C's own report: a release surface"),
+    ("c/*/manifest.json", RELEASE, "C's run manifest: provenance and status"),
+    ("c/*/fit_cost.json", RELEASE, "measured costs and the fixed decision counts"),
+    ("c/*/eval_rows.*", RELEASE, "C's judgment rows on its own parents (no F row)"),
+    ("c/*/rstar_age_rows.*", RELEASE, "R*age's rows on C's own parents (no F row)"),
+    ("c/*/policy_rows.jsonl", RELEASE, "the locked rankers' choices on C's own parents"),
+    ("c/*/demo_rows.*", RELEASE, "C's development demonstrations (development only, no F row)"),
+    ("c/*/analysis.json", HOLD, _C_ANALYSIS),
+    ("c/*/learner_lock.json", HOLD, _C_INTERNAL),
+    ("c/*/check8_learner.json", HOLD, "check 8 detail of the fitted rankers: " + _C_INTERNAL),
+    ("c/*/blocked.json", HOLD, "the selection tables of a blocked threshold choice"),
+    ("c/*/models/**", HOLD, "fitted ranker weights and their stage keys"),
+    # Experiment F (f_corpus, f_audit, f_export, f_seal; the dry run's work directory).
+    ("f/*/freeze.json", RELEASE, "F's released record: pass or fail, provenance, commitments"),
+    ("f/*/.freeze.json.tmp", RELEASE, "F's released record being written (not yet a decision)"),
+    ("f/*/c_admission.json", RELEASE, "whether F's corpus admits C, by property and pass bits"),
+    ("f/*/generation.json", RELEASE, "the generation's binding and output hashes"),
+    ("f/*/run.json", RELEASE, "the generation's provenance, fixed quotas and wall time"),
+    ("f/*/wall.json", RELEASE, "wall times of the generation, audit and dry run"),
+    ("f/*/run_sealed.json", HOLD, "sealed generation detail: shortfalls, stop measurements"),
+    ("f/*/rows.jsonl", HOLD, _F_ROWS),
+    ("f/*/ledger.jsonl", HOLD, "per-parent and per-decision ledger: sealed counts and order"),
+    ("f/*/tensors.npz", HOLD, _F_ROWS),
+    ("f/*/parents.json", HOLD, "train and dev memberships (equal to sealed split counts)"),
+    ("f/*/assembly-*/**", HOLD, "assembled splits with labels, the test and holdout included"),
+    ("f/*/audit/**", HOLD, "detailed audit logs"),
+    ("f/*/exports/**", HOLD, "the train, dev and rental exports: every label, tie and rule action"),
+    ("f/*/dryrun/**", HOLD, "the dry run's work: predictions with dev targets, checkpoints"),
+    ("f/*/dryrun.json", HOLD, "the dry run's result with dev exact match (report: pass bit)"),
+    ("f/*/sealed/**", HOLD, "the sealed document, the private nonce and the unsealing log"),
+    ("f/*/model_lock.json", HOLD, "the joint model lock: " + _C_INTERNAL),
+    ("f/*/answers/**", HOLD, "a contender's answers on sealed test examples"),
+    ("f/*/scores/**", HOLD, "scores on sealed test examples (released through the report)"),
+)
+
+
+def _pattern_regex(pattern: str) -> re.Pattern:
+    segs = pattern.split("/")
+    out = []
+    for i, seg in enumerate(segs):
+        last = i == len(segs) - 1
+        if seg == "**":
+            out.append(".+" if last else "(?:[^/]+/)*")
+        else:
+            out.append(re.escape(seg).replace(r"\*", "[^/]*") + ("" if last else "/"))
+    return re.compile("".join(out) + r"\Z")
+
+
+_RELEASE_RE = tuple((_pattern_regex(p), s, w, p) for p, s, w in RELEASE_LIST)
+
+
+def release_status(rel: str) -> tuple[str, str, str] | None:
+    """(status, why, pattern) of a path relative to runs/program, or None when the list does
+    not name it."""
+    rel = Path(rel).as_posix()
+    for rx, status, why, pattern in _RELEASE_RE:
+        if rx.match(rel):
+            return status, why, pattern
+    return None
+
+
+def release_listing(runs: Path) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """Every file under `runs` (runs/program) with its status and reason, and the files the
+    list does not name."""
+    runs = Path(runs)
+    rows, unlisted = [], []
+    for p in sorted(runs.rglob("*")):
+        if p.is_dir():
+            continue
+        rel = p.relative_to(runs).as_posix()
+        got = release_status(rel)
+        if got is None:
+            unlisted.append(rel)
+        else:
+            rows.append((rel, got[0], got[1]))
+    return rows, unlisted
 
 
 # ----------------------------------------------------------------------------
@@ -392,6 +568,10 @@ def write_lock(
     problems = frozen_config_problems(freeze_doc, cfg)
     if not problems:
         problems += contender_plan_problems(freeze_doc, cfg)
+    try:  # a lock is never bound to a record that differs from the decision sealed with it
+        read_sealed(run_dir, freeze_doc)
+    except (SealError, ValueError) as e:
+        problems.append(str(e))
     if c_run is not None:
         entry, _doc = c_contender_entry(Path(c_run))
         contenders.setdefault(C_CONTENDER, entry)
@@ -509,7 +689,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     v = sub.add_parser("verify", help="check the sealed contents against the commitment")
     v.add_argument("dir", type=Path)
+    h = sub.add_parser(
+        "holdback",
+        help="print what a releaser may publish and what is held back while the joint lock is "
+        "pending (status, pattern, reason); with --runs, every file of a run directory",
+    )
+    h.add_argument(
+        "--runs",
+        type=Path,
+        default=None,
+        help="runs/program: print status and path of every file under it; exit 3 when a file "
+        "is not in the list",
+    )
     args = ap.parse_args(argv)
+    if args.cmd == "holdback":
+        return _holdback_main(args.runs)
     try:
         if args.cmd == "lock":
             doc = json.loads(args.contenders.read_text())
@@ -525,6 +719,27 @@ def main(argv: list[str] | None = None) -> int:
     except (SealError, OSError, json.JSONDecodeError) as e:
         print(f"f_seal: {e}", file=sys.stderr)
         return 2
+
+
+def _holdback_main(runs: Path | None) -> int:
+    if runs is None:
+        for pattern, status, why in RELEASE_LIST:
+            print(f"{status}\t{pattern}\t{why}")
+        return 0
+    if not Path(runs).is_dir():
+        print(f"f_seal holdback: refused: {runs} is not a directory", file=sys.stderr)
+        return 2
+    rows, unlisted = release_listing(runs)
+    for rel, status, _why in rows:
+        print(f"{status}\t{rel}")
+    for rel in unlisted:
+        print(f"not listed\t{rel}")
+    held = sum(1 for r in rows if r[1] == HOLD)
+    print(
+        json.dumps({"files": len(rows) + len(unlisted), "held_back": held, "not_listed": unlisted}),
+        file=sys.stderr,
+    )
+    return 3 if unlisted else 0
 
 
 if __name__ == "__main__":

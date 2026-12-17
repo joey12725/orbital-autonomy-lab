@@ -1128,7 +1128,7 @@ def prepare_generation(out: Path, binding: dict) -> str:
     if used:
         raise Refused(
             f"{out} holds {used}: its sealed contents were locked or opened, so it is never "
-            "regenerated or re-audited; move it away first"
+            "regenerated or re-audited"
         )
     rec = _read_record(out / GENERATION)
     if rec is not None:
@@ -1139,7 +1139,7 @@ def prepare_generation(out: Path, binding: dict) -> str:
             raise Refused(
                 f"{out} holds a production corpus that is not this run's: "
                 + "; ".join(problems)
-                + ". A production corpus is generated once; move it away first"
+                + ". A production corpus is generated once"
             )
     if out.exists():
         keep = {p for pat in KEEP_ON_RESTART for p in out.glob(pat)}
@@ -1218,6 +1218,16 @@ def run(
         raise Refused(f"oal binary {binary} not found; build it or set OAL_BIN")
     check_judgment_binary(cfg, binary)
     check_judgment_module(cfg, binary)
+    from oal.program import f_audit
+
+    # F's decision recorded for this evaluation freeze stands: a directory that does not hold
+    # it (deleted, moved, new) is never generated into again.
+    rec = f_audit.recorded_decision(out)
+    if rec is not None and not any(
+        p.is_file() and _file_sha256(p) == rec.get("freeze_sha256")
+        for p in (out / "freeze.json", out / f_audit.STAGED)
+    ):
+        raise Refused(f_audit._stands(out, rec, ["it holds no freeze.json of that decision"]))
     binding = generation_binding(cfg, profile, tier, max_parents, out)
     if prepare_generation(out, binding) == "resume":
         log(
@@ -1683,7 +1693,8 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--config", type=Path, default=CONFIG)
     k = sub.add_parser(
         "c-admission",
-        help="exit 0 when the corpus admits Experiment C on its own evidence, 3 otherwise",
+        help="exit 0 when the corpus admits Experiment C on its own evidence, 3 otherwise; "
+        "writes RUN/c_admission.json whole",
     )
     k.add_argument("dir", type=Path)
     k.add_argument("--config", type=Path, default=CONFIG)
@@ -1733,17 +1744,18 @@ def main(argv: list[str] | None = None) -> int:
             ok = f_audit.audit_and_freeze(args.dir, cfg, jobs=args.jobs, sample=args.sample)
             return 0 if ok else EXIT_BLOCKED
         if args.cmd == "c-admission":
-            problems, rental = f_audit.c_admission(args.dir, cfg, production=not args.development)
-            print(
-                json.dumps({"c_admitted": not problems, "problems": problems, "rental": rental}),
-                file=sys.stderr,
-            )
+            production = not args.development
+            problems, rental = f_audit.c_admission(args.dir, cfg, production=production)
+            doc = f_audit.record_admission(args.dir, problems, rental, production=production)
+            print(json.dumps(doc), file=sys.stderr)
             return 0 if not problems else EXIT_BLOCKED
         if args.cmd == "dryrun-record":
             if args.output is not None:
                 f_audit.record_dryrun(args.dir, args.output.read_text(encoding="utf-8"))
             elif not (args.dir / f_audit.DRYRUN_FILE).exists():
                 raise Refused(f"no recorded dry run in {args.dir} and no output to record")
+            # The dry run's work and result are held back (predictions with dev targets).
+            f_audit.hold_back(args.dir)
             result, why = f_audit.dryrun_condition(args.dir)
             print(json.dumps({"dryrun": result, "why": why}), file=sys.stderr)
             return 0 if result == "pass" else EXIT_BLOCKED
