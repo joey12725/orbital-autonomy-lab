@@ -67,6 +67,13 @@ def _dev_costs(
     )
 
 
+# A's and B's development cost per unit in the contingency tests whose later study's window
+# must hold the launch overhead before it: their windows (about 11 s and 6 s at twenty threads,
+# with the headroom) are the slack. At 0.00025 s the slack was about 3 s, and a loaded host
+# (load 16 to 20 on 24 CPUs) spent it before D's or E's launch.
+WINDOW_SLACK_S = 0.001
+
+
 def _cost_json(runs: Path, letter: str, cpu_s_per_unit: float) -> None:
     d = runs / letter / "dev"
     d.mkdir(parents=True, exist_ok=True)
@@ -829,8 +836,8 @@ def test_both_reduced_mission_launches_run_through_a_real_timeout(tmp_path, budg
         rss_mib=1.0,
         analysis_s=30.0,
         # A and B's windows give E the launch overhead's slack at twenty threads.
-        a_s=0.00025,
-        b_s=0.00025,
+        a_s=WINDOW_SLACK_S,
+        b_s=WINDOW_SLACK_S,
     )
     r = _run_all(
         root,
@@ -882,7 +889,7 @@ def test_d_does_not_start_training_without_a_positive_remainder(tmp_path):
     # A and B cost next to nothing; F, E and C have no measured cost, so the contingency
     # omits them; D is sized from its cost.
     # A and B's windows give D the launch overhead's slack at twenty threads.
-    _dev_costs(runs / "program", a_s=0.00025, b_s=0.00025)
+    _dev_costs(runs / "program", a_s=WINDOW_SLACK_S, b_s=WINDOW_SLACK_S)
     shutil.rmtree(runs / "program" / "e")
     _cost_json(runs / "program", "d", 0.0000001)
     r = _run_all(
