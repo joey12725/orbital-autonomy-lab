@@ -1847,3 +1847,14 @@ def test_cs_held_back_files_fitted_on_fs_corpus_are_owner_only_when_written(tmp_
         assert os.umask(0o022) == 0o022
     finally:
         os.umask(before)
+
+
+def test_the_released_report_prints_no_host_name():
+    """C's report.md, which is released, printed the machine's host name in its
+    measured-cost block. The run records the CPU model and the thread count only, and an
+    analysis written before still holding a host name is rendered without it."""
+    a = _synthetic_analysis("eval", _f_corpus())
+    a["timings_measured"] = {"threads": 20, "host": "box-seventeen", "cpu_model": "Some CPU"}
+    md = c.render(a)
+    assert "box-seventeen" not in md and '"host"' not in md
+    assert '"threads": 20' in md and '"cpu_model": "Some CPU"' in md

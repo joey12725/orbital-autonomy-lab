@@ -525,6 +525,26 @@ def test_the_attestation_template_names_every_slot(tmp_path, capsys):
     )
 
 
+def _bind_registered(ctx: cl.Context, fingerprint: str = "fp" * 32) -> dict:
+    """An evaluation freeze of HEAD on the reviewed registry, and A, B, F and C bound to it."""
+    from oal.program import freeze, seeds
+
+    ctx.runs.mkdir(parents=True, exist_ok=True)
+    rec = {
+        "mode": "eval",
+        "fingerprint": fingerprint,
+        "git_revision": HEAD,
+        "seed_registry_sha256": seeds.REVIEWED_SHA256,
+    }
+    (ctx.runs / "freeze.json").write_text(json.dumps(rec))
+    for letter in "abfc":
+        d = ctx.runs / letter / "eval"
+        d.mkdir(parents=True, exist_ok=True)
+        b = {"mode": "eval", "frozen": True, "fingerprint": fingerprint, "git_revision": HEAD}
+        (d / freeze.BINDING).write_text(json.dumps(b))
+    return rec
+
+
 def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monkeypatch):
     """A rehearsal found after-ab, after-f and after-c missing with "no check observes this"
     although the run directory holds A's and B's rows, F's production record and C's lock.
@@ -549,6 +569,7 @@ def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monke
             return states[self.letter]
 
     monkeypatch.setattr(report, "study_for", lambda letter: Study(letter))
+    _bind_registered(ctx)
     states["a"] = report.Status("complete", {"rows": 1_024 * 216}, "complete held-out matrix")
     states["b"] = report.Status("incomplete", {"rows": 640 * 191}, "its retries are spent")
     assert cl.held_out_complete(ctx, "a").status == cl.PASS
@@ -559,7 +580,7 @@ def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monke
     assert cl.held_out_complete(ctx, "b").status == cl.MISSING
     # F: the released production record at full quotas, bound to its sealed commitment.
     f = ctx.runs / "f" / "eval"
-    f.mkdir(parents=True)
+    f.mkdir(parents=True, exist_ok=True)
     quotas = {"train/A1": 3_584, "dev/A1": 768, "test/A1": 768, "holdout-hardware/hw": 512}
     doc = {
         "schema": "oal.f.freeze/3",
@@ -617,3 +638,56 @@ def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monke
         direct = [x for x in item.checks if x.source != "none" and "mask" not in x.what]
         assert direct and all(x.status == cl.PASS for x in direct), (i, item.checks)
         assert any(x.what.startswith("the rest:") for x in item.checks), i
+    # F and C bound to another build's freeze are no registered result of this one.
+    from oal.program import freeze
+
+    for letter, check in (("f", cl.f_production), ("c", cl.c_learner_lock)):
+        d = ctx.runs / letter / "eval"
+        binding = json.loads((d / freeze.BINDING).read_text())
+        (d / freeze.BINDING).write_text(json.dumps(binding | {"fingerprint": "1" * 64}))
+        bad = check(ctx)
+        assert bad.status == cl.FAIL and "bound to another build's freeze" in bad.detail, letter
+
+
+def test_the_direct_after_checks_pass_only_a_registered_run_of_this_freeze(tmp_path, monkeypatch):
+    """The after-ab, after-f and after-c checks passed a run on practice seeds bound to another
+    commit's freeze, which the report calls not registered. Each direct check now also requires
+    the registry pin, the registered held-out seeds and the run's binding to this freeze's
+    fingerprint and commit, with the report's own functions (F and C: in the test above)."""
+    from oal.program import freeze, report, seeds
+
+    ctx = _ctx(tmp_path)
+
+    class Study:
+        def status(self, run_dir):
+            return report.Status("complete", {"rows": 1_024 * 216}, "complete")
+
+    monkeypatch.setattr(report, "study_for", lambda letter: Study())
+    a = ctx.runs / "a" / "eval"
+    assert "no program freeze record" in cl.held_out_complete(ctx, "a").detail
+    rec = _bind_registered(ctx)
+    assert cl.held_out_complete(ctx, "a").status == cl.PASS
+    # Practice parents outside the registered held-out namespace.
+    (a / "rows.jsonl").write_text(json.dumps({"seed": 60210000}) + "\n")
+    bad = cl.held_out_complete(ctx, "a")
+    assert bad.status == cl.FAIL and "outside the registered held-out namespace" in bad.detail
+    (a / "rows.jsonl").unlink()
+    # A freeze on another registry.
+    (ctx.runs / "freeze.json").write_text(json.dumps(rec | {"seed_registry_sha256": "0" * 64}))
+    bad = cl.held_out_complete(ctx, "a")
+    assert bad.status == cl.FAIL and "not the reviewed registry" in bad.detail
+    assert seeds.REVIEWED_SHA256 not in bad.detail
+    (ctx.runs / "freeze.json").write_text(json.dumps(rec))
+    # Bound to another build's freeze, by an invocation that was not frozen, at another commit,
+    # or not bound at all.
+    binding = json.loads((a / freeze.BINDING).read_text())
+    for change, why in (
+        ({"fingerprint": "1" * 64}, "bound to another build's freeze"),
+        ({"frozen": False}, "not frozen"),
+        ({"git_revision": "b" * 40}, "differs from the frozen commit"),
+    ):
+        (a / freeze.BINDING).write_text(json.dumps(binding | change))
+        bad = cl.held_out_complete(ctx, "a")
+        assert bad.status == cl.FAIL and why in bad.detail, (change, bad.detail)
+    (a / freeze.BINDING).unlink()
+    assert "not bound to the program freeze" in cl.held_out_complete(ctx, "a").detail

@@ -698,7 +698,6 @@ def write_run_record(ctx: TrainContext, discovery: dict, ckpt: Path | None, args
         {
             "started_unix": round(time.time(), 3),
             "resumed_from": ckpt.name if ckpt else None,
-            "host": platform.node(),
             "python": platform.python_version(),
             "torch": torch.__version__,
             "transformers": transformers.__version__,

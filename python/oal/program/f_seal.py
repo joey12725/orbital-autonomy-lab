@@ -30,9 +30,11 @@ freeze.json whose released fields differ from the sealed copy, naming the fields
 while the joint lock is pending. The held-back files F writes are owner-only (mode 0600,
 directories 0700: `restrict`, applied by `f_audit.hold_back` before the decision is published);
 C writes its own owner-only when fitted on F's corpus. With `--runs` it also lists the releasable
-files that hold the runs root or the home directory; `python -m oal.program.f_seal release --runs
-RUNS/program --out NEW_DIR` copies the releasable files, those paths replaced by fixed
-placeholders, and refuses when a held-back file would be copied (`scrubbed_copy`).
+files that hold this machine's paths and whatever of this machine would remain after the scrub;
+`python -m oal.program.f_seal release --runs RUNS/program --out NEW_DIR` copies the releasable
+files, those paths replaced by fixed placeholders, with a record of each altered file's original
+and published hashes, and refuses when a held-back file would be copied or anything of this
+machine remains (`scrubbed_copy`).
 
 **Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock RUN
 CONTENDERS.json --c-run C_RUN`): before any sealed value is shown, every planned contender has
@@ -68,8 +70,11 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import time
+from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -340,53 +345,511 @@ def release_listing(runs: Path) -> tuple[list[tuple[str, str, str]], list[str]]:
     return rows, unlisted
 
 
-# This machine's paths in releasable files (run manifests, freeze records, trace headers):
-# replaced, in the scrubbed copy a releaser publishes, by fixed placeholders.
+# This machine's paths in releasable files (run manifests, freeze records, gate commands, trace
+# headers): replaced, in the scrubbed copy a releaser publishes, by fixed placeholders. The
+# markers come from this process and from the run's own records, because release may run later,
+# from another shell or another checkout. Most specific first: a longer path is replaced before
+# a shorter one it lies in.
 RUNS_PLACEHOLDER = "<runs-root>"
+CHECKOUT_PLACEHOLDER = "<checkout>"
+PYTHON_PLACEHOLDER = "<python-env>"
+TARGET_PLACEHOLDER = "<target>"
+NATIVE_PLACEHOLDER = "<native-module>"
+TMP_PLACEHOLDER = "<tmp>"
 HOME_PLACEHOLDER = "<home>"
+PLACEHOLDERS = {
+    RUNS_PLACEHOLDER: "the directory holding runs/program",
+    CHECKOUT_PLACEHOLDER: "the repository checkout the run used",
+    PYTHON_PLACEHOLDER: "the Python interpreter's environment (sys.prefix)",
+    TARGET_PLACEHOLDER: "the cargo target directory (CARGO_TARGET_DIR)",
+    NATIVE_PLACEHOLDER: "the directory of the loaded oal_engine extension",
+    TMP_PLACEHOLDER: "the temporary directory",
+    HOME_PLACEHOLDER: "the home directory",
+}
+# The record the copy carries of what the scrub changed: every altered file with the SHA-256 of
+# its original bytes (the hashes the report and the other records state) and of its published
+# bytes, and the placeholders used.
+SCRUB_RECORD = "RELEASE_SCRUB.json"
+SCRUB_SCHEMA = "oal.release.scrub/1"
+# Repository paths whose absolute form in a record names the checkout the run used.
+CHECKOUT_ANCHORS = ("experiments/program", "experiments/fleet", "scenarios/families")
+# Characters that continue a path component: a marker followed by one is another path.
+_PATH_CHAR = rb"A-Za-z0-9._~+-"
+# Characters that end a path token in text, JSON, HTML or a command line.
+_TOKEN_END = b" \t\r\n\"'<>`,;|()[]{}="
+# Files whose text is HTML or XML: a placeholder is written there escaped.
+_MARKUP = (".html", ".htm", ".svg", ".xml")
 
 
 class ReleaseRefused(SealError):
     """The scrubbed release copy is refused before anything is written."""
 
 
-def path_markers(runs: Path) -> list[tuple[bytes, bytes]]:
-    """(path, placeholder) pairs no released file may hold, most specific first: the runs
-    root (the directory holding ``runs/program``) and the home directory, each as given and
-    resolved."""
+def _paths_of(p: str) -> list[str]:
+    """``p`` as given (absolute) and resolved."""
+    return list(dict.fromkeys((os.path.abspath(p), os.path.realpath(p))))
+
+
+def _deep_enough(p: str) -> bool:
+    # A top-level directory (/usr, /tmp, /opt) names nothing of this machine.
+    return len(Path(p).parts) >= 3
+
+
+def _env_root(python: str) -> str:
+    """The environment an interpreter path lies in: the directory above its bin/ (Scripts/)."""
+    d = os.path.dirname(python)
+    return os.path.dirname(d) if os.path.basename(d) in ("bin", "Scripts") else d
+
+
+def _target_of(native: str) -> str | None:
+    """The cargo target directory above a native module built into ``program-pyext``."""
+    parts = Path(native).parts
+    if "program-pyext" in parts[1:]:
+        return str(Path(*parts[: parts.index("program-pyext")]))
+    return None
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def recorded_paths(runs: Path) -> dict[str, list[str]]:
+    """What the run's own records say about the machine: the freeze record's path (whose
+    runs/program gives the runs root), the interpreter the gates ran, the native module, the
+    repository-relative files the freeze hashed (whose absolute form in a record names the
+    checkout) and the host names C and the dry run recorded."""
     runs = Path(runs)
-    pairs = [(str(r), RUNS_PLACEHOLDER) for r in (runs.absolute().parent, runs.resolve().parent)]
-    pairs += [(str(h), HOME_PLACEHOLDER) for h in (Path.home(), Path.home().resolve())]
-    out: list[tuple[bytes, bytes]] = []
-    for text, ph in sorted(pairs, key=lambda x: -len(x[0])):
-        if len(text) > 1 and text.encode() not in [t for t, _ in out]:
-            out.append((text.encode(), ph.encode()))
+    out: dict[str, list[str]] = {"freeze": [], "python": [], "native": [], "repo": [], "host": []}
+    for rel in ("freeze*.json", "attic/*/freeze*.json"):
+        for p in sorted(runs.glob(rel)):
+            doc = _load_json(p)
+            if not isinstance(doc, dict):
+                continue
+            out["native"].append((doc.get("native_module") or {}).get("path"))
+            for key in ("frozen_files", "decision_records_sha256"):
+                out["repo"] += list((doc.get(key) or {}).keys())
+    for rel in ("gates*.json", "attic/*/gates*.json"):
+        for p in sorted(runs.glob(rel)):
+            doc = _load_json(p)
+            if isinstance(doc, dict):
+                out["freeze"].append(doc.get("freeze"))
+                out["python"].append(doc.get("python"))
+                out["native"].append(doc.get("native_module_path"))
+    for p in sorted(runs.rglob("freeze-binding*.json")):
+        doc = _load_json(p)
+        if isinstance(doc, dict):
+            out["freeze"].append(doc.get("freeze"))
+    for p in sorted(runs.glob("c/*/analysis.json")):
+        doc = _load_json(p)
+        if isinstance(doc, dict):
+            out["host"].append((doc.get("timings_measured") or {}).get("host"))
+    for p in sorted(runs.glob("f/*/dryrun/*/run.json")):
+        doc = _load_json(p)
+        if isinstance(doc, dict):
+            out["host"] += [(s or {}).get("host") for s in doc.get("segments") or []]
+    return {
+        k: list(dict.fromkeys(str(v) for v in vs if isinstance(v, str) and v))
+        for k, vs in out.items()
+    }
+
+
+def _home_of(p: str) -> str | None:
+    parts = Path(p).parts
+    if len(parts) >= 3 and parts[1] in ("home", "Users"):
+        return str(Path(*parts[:3]))
+    if len(parts) >= 2 and parts[1] == "root":
+        return "/root"
+    return None
+
+
+def _token_before(data: bytes, end: int) -> bytes:
+    """The path token in ``data`` that ends at ``end``."""
+    start = end
+    while start > 0 and data[start - 1] not in _TOKEN_END:
+        start -= 1
+    return data[start:end]
+
+
+def _checkouts_in(data: bytes, anchors: list[str]) -> set[str]:
+    """Absolute paths in ``data`` that hold a repository path below them: the checkouts."""
+    out = set()
+    for a in anchors:
+        needle = b"/" + a.encode()
+        i = data.find(needle)
+        while i != -1:
+            after = data[i + len(needle) : i + len(needle) + 1]
+            if not after or not re.match(rb"[" + _PATH_CHAR + rb"]", after):
+                tok = _token_before(data, i)
+                if tok.startswith(b"/"):
+                    out.add(tok.decode("utf-8", "replace"))
+            i = data.find(needle, i + 1)
     return out
+
+
+def _runs_roots_in(data: bytes, runs: Path) -> set[str]:
+    """Absolute paths in ``data`` that hold ``program/`` followed by a file or directory of
+    this run (``runs`` is runs/program): where the run's root was when a record was written
+    (a run directory moved or copied since)."""
+    out = set()
+    needle = b"/program/"
+    i = data.find(needle)
+    while i != -1:
+        tok = _token_before(data, i)
+        end = j = i + len(needle)
+        while end < len(data) and data[end] not in _TOKEN_END:
+            end += 1
+        rest = data[j:end].decode("utf-8", "replace").strip("/")
+        if tok.startswith(b"/") and not tok.endswith(b"/experiments") and rest:
+            first = rest.split("/")[0]
+            if first and first not in (".", "..") and (runs / first).exists():
+                out.add(tok.decode("utf-8", "replace"))
+        i = data.find(needle, i + 1)
+    return out
+
+
+@dataclass
+class Markers:
+    """This machine's identifying strings for a run: paths with their placeholders (most
+    specific first), home directories, login names and host names."""
+
+    paths: list[tuple[str, str]]
+    homes: list[str]
+    logins: list[str]
+    hosts: list[str]
+    _variants: dict = field(default_factory=dict, repr=False)
+
+    def needles(self) -> list[bytes]:
+        """Every form of every marker path, for a quick test."""
+        if "needles" not in self._variants:
+            self._variants["needles"] = list(
+                dict.fromkeys(f for m, _ in self.paths for f, _k in _forms(m))
+            )
+        return self._variants["needles"]
+
+    def variants(self, markup: bool) -> list[tuple[str, list[tuple[re.Pattern, bytes]]]]:
+        if markup not in self._variants:
+            self._variants[markup] = [(ph, _variants(m, ph, markup)) for m, ph in self.paths]
+        return self._variants[markup]
+
+
+def machine_markers(runs: Path, texts: Iterable[bytes] = ()) -> Markers:
+    """The markers of ``runs`` (runs/program), from this process and from the run's records:
+    the runs root (as given, resolved, as the freeze path its records hold and wherever a
+    record names a file of this run under another root), the checkout
+    (this code's and every one a record names), the interpreter's environment (sys.prefix and
+    the interpreter the gates ran), the cargo target and native module directories
+    (CARGO_TARGET_DIR and the freeze and gate records), the temporary directory and the home
+    directory, each as given and resolved; ``texts`` are the releasable records' bytes, searched
+    for runs roots and checkouts."""
+    import getpass
+    import socket
+    import tempfile
+
+    runs = Path(runs)
+    rec = recorded_paths(runs)
+    pairs: list[tuple[str, str]] = []
+    homes = {str(Path.home()), os.path.realpath(Path.home())}
+    try:
+        import pwd
+
+        homes.add(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        pass
+    # Where the records name the runs root (a path followed by program/ and a file of this run:
+    # the run was moved or copied since) and the checkout (a path ending in a file the freeze hashed or in one of the
+    # program's directories).
+    checkouts = {str(Path(__file__).resolve().parents[3])}
+    roots = [str(runs.absolute().parent), str(runs.resolve().parent)]
+    roots += [os.path.dirname(os.path.dirname(f)) for f in rec["freeze"]]
+    anchors = sorted(set(rec["repo"]) | set(CHECKOUT_ANCHORS), key=len, reverse=True)
+    for data in texts:
+        data = data.replace(b"\\/", b"/")
+        checkouts |= _checkouts_in(data, anchors)
+        roots += sorted(_runs_roots_in(data, runs))
+    # The runs root.
+    pairs += [(p, RUNS_PLACEHOLDER) for r in roots for p in _paths_of(r)]
+    # The checkout, unless it lies in a runs root.
+    root_set = {p for p, _ in pairs}
+    for c in checkouts:
+        if not any(c == r or c.startswith(r + "/") for r in root_set):
+            pairs += [(p, CHECKOUT_PLACEHOLDER) for p in _paths_of(c)]
+    # The interpreter's environment.
+    envs = [sys.prefix, sys.exec_prefix, _env_root(sys.executable)]
+    for py in [sys.executable, *rec["python"]]:
+        envs += [_env_root(p) for p in _paths_of(py)]
+    pairs += [(p, PYTHON_PLACEHOLDER) for e in envs for p in _paths_of(e)]
+    # The cargo target and the native module.
+    targets = [os.environ.get("CARGO_TARGET_DIR", "")]
+    natives = []
+    for n in rec["native"]:
+        for p in _paths_of(n):
+            t = _target_of(p)
+            targets.append(t or "")
+            if t is None:
+                natives.append(os.path.dirname(p))
+    pairs += [(p, TARGET_PLACEHOLDER) for t in targets if t for p in _paths_of(t)]
+    pairs += [(p, NATIVE_PLACEHOLDER) for n in natives for p in _paths_of(n)]
+    # The temporary directory.
+    for t in (tempfile.gettempdir(), os.environ.get("TMPDIR", "")):
+        if t:
+            pairs += [(p, TMP_PLACEHOLDER) for p in _paths_of(t)]
+    # The home directory, this process's and the one the records' paths lie in.
+    for p in [*rec["freeze"], *rec["python"], *rec["native"], *checkouts]:
+        if (h := _home_of(p)) is not None:
+            homes.add(h)
+    homes = {h for h in homes if h and h != "/"}
+    pairs += [(p, HOME_PLACEHOLDER) for h in homes for p in _paths_of(h)]
+    seen: dict[str, str] = {}
+    for text, ph in pairs:
+        text = text.rstrip("/")
+        if not text or text in seen:
+            continue
+        if ph in (RUNS_PLACEHOLDER, HOME_PLACEHOLDER) or _deep_enough(text):
+            seen[text] = ph
+    paths = sorted(seen.items(), key=lambda x: (-len(x[0]), x[0]))
+    logins = set()
+    for get in (getpass.getuser, lambda: os.environ.get("USER", ""), os.getlogin):
+        try:
+            logins.add(get())
+        except (OSError, KeyError, ImportError):
+            pass
+    logins |= {Path(h).name for h in homes}
+    hosts = {socket.gethostname(), *rec["host"]}
+    hosts |= {h.split(".")[0] for h in hosts}
+    hosts = {h for h in hosts if len(h) > 1 and h.lower() != "localhost"}
+    return Markers(
+        paths,
+        sorted(homes, key=len, reverse=True),
+        sorted(n for n in logins if n and n != "/"),
+        sorted(hosts),
+    )
+
+
+def _forms(text: str) -> list[tuple[bytes, bytes]]:
+    """``text`` (a marker) as plain text and as JSON, URL and HTML escape it, each with the
+    kind of escape its placeholder takes."""
+    import html
+    from urllib.parse import quote
+
+    return [
+        (text.encode(), b""),
+        (text.replace("/", "\\/").encode(), b""),
+        (json.dumps(text)[1:-1].encode(), b""),
+        (quote(text, safe="/").encode(), b"url"),
+        (quote(text, safe="").encode(), b"url0"),
+        (html.escape(text).encode(), b"html"),
+    ]
+
+
+def _variants(marker: str, ph: str, markup: bool) -> list[tuple[re.Pattern, bytes]]:
+    """The patterns of ``marker``'s forms (each ending where a path component ends) with the
+    placeholder ``ph`` escaped alike; in HTML or XML (``markup``) the plain form's placeholder
+    is HTML-escaped. A form equal to an earlier one is skipped."""
+    import html
+    from urllib.parse import quote
+
+    out, seen = [], set()
+    for form, kind in _forms(marker):
+        if kind == b"url":
+            rep = quote(ph, safe="/").encode()
+        elif kind == b"url0":
+            rep = quote(ph, safe="").encode()
+        elif kind == b"html" or markup:
+            rep = html.escape(ph).encode()
+        else:
+            rep = ph.encode()
+        if form in seen:
+            continue
+        seen.add(form)
+        rx = re.compile(re.escape(form) + rb"(?![" + _PATH_CHAR + rb"])")
+        out.append((rx, rep))
+    return out
+
+
+def scrub(data: bytes, rel: str, markers: Markers) -> tuple[bytes, list[str]]:
+    """``data`` with every marker path replaced by its placeholder, in each form a text file
+    may hold it (plain, JSON-escaped, URL-quoted, HTML-escaped), and the placeholders used. A
+    file that is not UTF-8 text, or is compressed, is returned unchanged: what it holds stays
+    and is reported by :func:`remaining`."""
+    if _compressed(data) or not any(n in data for n in markers.needles()):
+        return data, []
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data, []
+    used = []
+    for ph, variants in markers.variants(rel.lower().endswith(_MARKUP)):
+        for rx, rep in variants:
+            data, n = rx.subn(rep, data)
+            if n:
+                used.append(ph)
+    return data, list(dict.fromkeys(used))
+
+
+def _compressed(data: bytes) -> bool:
+    return (
+        data[:2] == b"\x1f\x8b"
+        or data[:3] == b"BZh"
+        or data[:6] == b"\xfd7zXZ\x00"
+        or (data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"\x28\xb5\x2f\xfd"))
+    )
+
+
+def _inflated(data: bytes, name: str, depth: int = 0) -> list[tuple[str, bytes]]:
+    """``data`` and, for a compressed file (zip and npz members, gzip, bzip2, xz), what it
+    holds, each with a name; a compressed file that cannot be read is named with its reason."""
+    import bz2
+    import gzip
+    import io
+    import lzma
+    import zipfile
+
+    out = [(name, data)]
+    if depth > 2 or not _compressed(data):
+        return out
+    try:
+        if data[:2] == b"PK":
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for info in z.infolist():
+                    out += _inflated(z.read(info), f"{name}:{info.filename}", depth + 1)
+        elif data[:2] == b"\x1f\x8b":
+            out += _inflated(gzip.decompress(data), f"{name}:gunzip", depth + 1)
+        elif data[:3] == b"BZh":
+            out += _inflated(bz2.decompress(data), f"{name}:bunzip2", depth + 1)
+        elif data[:6] == b"\xfd7zXZ\x00":
+            out += _inflated(lzma.decompress(data), f"{name}:unxz", depth + 1)
+        else:
+            out.append((f"{name}: zstd-compressed, cannot be read here", b"\x00unreadable"))
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, lzma.LZMAError):
+        out.append((f"{name}: compressed and cannot be read", b"\x00unreadable"))
+    return out
+
+
+def _views(data: bytes) -> list[bytes]:
+    """``data`` and its JSON-unescaped, URL-unquoted and HTML-unescaped readings (each only
+    when the file holds such an escape)."""
+    import html
+    from urllib.parse import unquote_to_bytes
+
+    out = [data]
+    j = data
+    if b"\\" in data:
+        j = re.sub(
+            rb"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)).encode("utf-8", "replace"),
+            data.replace(b"\\/", b"/"),
+        )
+        out.append(j)
+    u = unquote_to_bytes(j) if b"%" in j else j
+    if u is not j:
+        out.append(u)
+    if b"&" in u:
+        out.append(html.unescape(u.decode("utf-8", "replace")).encode())
+    return out
+
+
+def remaining(data: bytes, rel: str, markers: Markers) -> list[str]:
+    """What of this machine a (scrubbed) file still holds, in any form: the home directory,
+    the login name as a path component, the host name, a ``<home>/`` remainder (a private
+    path under the home directory no other marker covers), also JSON-escaped, URL-quoted,
+    HTML-escaped and inside compressed files. Each item names the path or word found."""
+    found: list[str] = []
+    rxs = []
+    if markers.homes:
+        alt = b"|".join(re.escape(h.encode()) for h in markers.homes)
+        rxs.append(
+            ("the home directory", re.compile(rb"(?:" + alt + rb")(?![" + _PATH_CHAR + rb"])"))
+        )
+    if markers.logins:
+        alt = b"|".join(re.escape(n.encode()) for n in markers.logins)
+        rxs.append(
+            (
+                "the login name as a path component",
+                re.compile(rb"(?<=[/\\])(?:" + alt + rb")(?![" + _PATH_CHAR + rb"])"),
+            )
+        )
+    if markers.hosts:
+        alt = b"|".join(re.escape(h.encode()) for h in markers.hosts)
+        rxs.append(
+            (
+                "the host name",
+                re.compile(rb"(?<![A-Za-z0-9-])(?:" + alt + rb")(?![A-Za-z0-9-])", re.IGNORECASE),
+            )
+        )
+    rxs.append(("a private path under the home directory", re.compile(re.escape(b"<home>/"))))
+    for name, blob in _inflated(data, rel):
+        if blob == b"\x00unreadable":
+            found.append(name)
+            continue
+        for view in _views(blob):
+            for what, rx in rxs:
+                for m in rx.finditer(view):
+                    end = m.end()
+                    while end < len(view) and view[end] not in _TOKEN_END:
+                        end += 1
+                    tok = _token_before(view, m.start()) + view[m.start() : end]
+                    item = f"{name}: {what}: {tok.decode('utf-8', 'replace')}"
+                    if item not in found:
+                        found.append(item)
+    return found
+
+
+def _releasable(runs: Path) -> list[str]:
+    rows, _ = release_listing(runs)
+    return [rel for rel, status, _why in rows if status == RELEASE]
+
+
+# Files larger than this are rows, not records: they are not searched for a checkout (what they
+# hold is still scrubbed and checked).
+_RECORD_MAX_BYTES = 64 << 20
+
+
+def release_plan(runs: Path) -> tuple[list[tuple[str, str, bytes | None, list[str]]], list[str]]:
+    """Every releasable file under ``runs``: (path, SHA-256 of its original bytes, its scrubbed
+    bytes when the scrub altered it, else None, placeholders used), and every occurrence of this
+    machine that remains after the scrub (``remaining``), each prefixed with its file."""
+    runs = Path(runs)
+    rels = _releasable(runs)
+    markers = machine_markers(
+        runs,
+        (
+            (runs / rel).read_bytes()
+            for rel in rels
+            if (runs / rel).stat().st_size <= _RECORD_MAX_BYTES
+        ),
+    )
+    plan, left = [], []
+    for rel in rels:
+        orig = (runs / rel).read_bytes()
+        data, used = scrub(orig, rel, markers)
+        sha = hashlib.sha256(orig).hexdigest()
+        plan.append((rel, sha, data if data != orig else None, used))
+        left += remaining(data, rel, markers)
+        del orig, data
+    return plan, left
 
 
 def releasable_with_paths(runs: Path) -> list[tuple[str, list[str]]]:
-    """Every releasable file under ``runs`` that holds the runs root or the home directory,
-    with the placeholders that would replace them."""
-    markers = path_markers(runs)
-    rows, _ = release_listing(runs)
-    out = []
-    for rel, status, _why in rows:
-        if status != RELEASE:
-            continue
-        data = (Path(runs) / rel).read_bytes()
-        hit = list(dict.fromkeys(ph.decode() for t, ph in markers if t in data))
-        if hit:
-            out.append((rel, hit))
-    return out
+    """Every releasable file under ``runs`` that holds this machine's paths, with the
+    placeholders that would replace them."""
+    plan, _ = release_plan(runs)
+    return [(rel, used) for rel, _s, data, used in plan if data is not None]
 
 
 def scrubbed_copy(runs: Path, out: Path) -> dict:
     """Copy every releasable file under ``runs`` (runs/program) to the new directory ``out``,
-    at the same relative path, with the runs root and the home directory replaced by
-    :data:`RUNS_PLACEHOLDER` and :data:`HOME_PLACEHOLDER`. Refused (:class:`ReleaseRefused`,
-    nothing written) when ``out`` exists and is not empty or lies inside ``runs``, when a file is
-    not in the list, when a releasable path is a link to a held-back or outside file (a
-    held-back file would be copied), and when a file that is not text holds such a path."""
+    at the same relative path, with this machine's paths (:func:`machine_markers`) replaced by
+    fixed placeholders (:data:`PLACEHOLDERS`), and write :data:`SCRUB_RECORD` there: each
+    altered file with the SHA-256 of its original and of its published bytes. Refused
+    (:class:`ReleaseRefused`, nothing written) when ``out`` exists and is not empty or lies
+    inside ``runs``, when a file is not in the list, when a releasable path is a link to a
+    held-back or outside file (a held-back file would be copied), and while anything of this
+    machine remains after the scrub (:func:`remaining`: the home directory, the login name as a
+    path component, the host name or a ``<home>/`` remainder, in any form), naming each file
+    and what it holds."""
     runs, out = Path(runs), Path(out)
     if not runs.is_dir():
         raise ReleaseRefused(f"{runs} is not a directory")
@@ -395,17 +858,15 @@ def scrubbed_copy(runs: Path, out: Path) -> dict:
         raise ReleaseRefused(f"{out} exists and is not an empty directory: give a new one")
     if out.resolve() == real or real in out.resolve().parents:
         raise ReleaseRefused(f"{out} lies inside {runs}")
-    rows, unlisted = release_listing(runs)
+    _rows, unlisted = release_listing(runs)
     if unlisted:
         raise ReleaseRefused(
             f"{len(unlisted)} files the list does not name (e.g. {unlisted[0]}): classify them "
             "first (holdback --runs)"
         )
-    markers = path_markers(runs)
-    plan: list[tuple[str, bytes]] = []
-    for rel, status, _why in rows:
-        if status != RELEASE:
-            continue
+    if (runs / SCRUB_RECORD).exists():
+        raise ReleaseRefused(f"{runs / SCRUB_RECORD} exists: the copy writes its own")
+    for rel in _releasable(runs):
         p = runs / rel
         target = p.resolve()
         if p.is_symlink() or target != real / rel:
@@ -416,24 +877,41 @@ def scrubbed_copy(runs: Path, out: Path) -> dict:
                     f"{rel} links to {'a held-back' if inside else 'an outside'} file "
                     f"({target}): a held-back file would be copied"
                 )
-        data = p.read_bytes()
-        if any(t in data for t, _ in markers):
-            try:
-                data.decode("utf-8")
-            except UnicodeDecodeError:
-                raise ReleaseRefused(
-                    f"{rel} is not text and holds this machine's path: it cannot be scrubbed"
-                ) from None
-            for t, ph in markers:
-                data = data.replace(t, ph)
-        plan.append((rel, data))
-    scrubbed = 0
-    for rel, data in plan:
+    plan, left = release_plan(runs)
+    if left:
+        raise ReleaseRefused(
+            f"{len(left)} occurrences of this machine remain after the scrub (remove or "
+            "rewrite them in the run directory, then release again):\n  " + "\n  ".join(left)
+        )
+    files = [
+        {
+            "path": rel,
+            "original_sha256": sha,
+            "published_sha256": hashlib.sha256(data).hexdigest(),
+            "placeholders": used,
+        }
+        for rel, sha, data, used in plan
+        if data is not None
+    ]
+    used_all = list(dict.fromkeys(ph for f in files for ph in f["placeholders"]))
+    record = {
+        "schema": SCRUB_SCHEMA,
+        "what": "files of this copy whose machine paths were replaced by placeholders; every "
+        "SHA-256 the report and the run's records state is of the original bytes "
+        "(original_sha256), published_sha256 is of the file in this copy",
+        "placeholders": {ph: PLACEHOLDERS[ph] for ph in used_all},
+        "files": files,
+    }
+    for rel, _sha, data, _used in plan:
         dest = out / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        scrubbed += data != (runs / rel).read_bytes()
-    return {"out": str(out), "files": len(plan), "scrubbed": scrubbed}
+        if data is None:
+            shutil.copyfile(runs / rel, dest)
+        else:
+            dest.write_bytes(data)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / SCRUB_RECORD).write_text(json.dumps(record, indent=1) + "\n")
+    return {"out": str(out), "files": len(plan), "scrubbed": len(files), "record": SCRUB_RECORD}
 
 
 # ----------------------------------------------------------------------------
@@ -816,9 +1294,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     rel = sub.add_parser(
         "release",
-        help="copy every releasable file of a run directory into a new directory, with the "
-        "runs root and the home directory replaced by fixed placeholders; refused (exit 2, "
-        "nothing written) when a held-back file would be copied",
+        help="copy every releasable file of a run directory into a new directory, with this "
+        "machine's paths replaced by fixed placeholders, and write RELEASE_SCRUB.json there "
+        "(each altered file's original and published SHA-256); refused (exit 2, nothing "
+        "written) when a held-back file would be copied or anything of this machine remains",
     )
     rel.add_argument("--runs", type=Path, required=True, help="runs/program")
     rel.add_argument("--out", type=Path, required=True, help="a new (or empty) directory")
@@ -864,9 +1343,14 @@ def _holdback_main(runs: Path | None) -> int:
     for rel in unlisted:
         print(f"not listed\t{rel}")
     # Releasable files that hold this machine's paths: publish the scrubbed copy (release).
-    paths = releasable_with_paths(runs)
+    # What would remain after the scrub (the home directory, the login name, the host name, a
+    # <home>/ remainder) is listed: release refuses while any remains.
+    plan, left = release_plan(runs) if not unlisted else ([], [])
+    paths = [(rel, used) for rel, _sha, data, used in plan if data is not None]
     for rel, hit in paths:
         print(f"releasable, holds a path\t{rel}\t{','.join(hit)}")
+    for item in left:
+        print(f"remains after the scrub\t{item}")
     held = sum(1 for r in rows if r[1] == HOLD)
     print(
         json.dumps(
@@ -875,14 +1359,21 @@ def _holdback_main(runs: Path | None) -> int:
                 "held_back": held,
                 "not_listed": unlisted,
                 "releasable_with_paths": len(paths),
+                "remaining_after_scrub": len(left),
             }
         ),
         file=sys.stderr,
     )
     if paths:
         print(
-            f"{len(paths)} releasable files hold the runs root or the home directory: publish "
-            f"the copy `python -m oal.program.f_seal release --runs {runs} --out NEW_DIR` writes",
+            f"{len(paths)} releasable files hold this machine's paths: publish the copy "
+            f"`python -m oal.program.f_seal release --runs {runs} --out NEW_DIR` writes",
+            file=sys.stderr,
+        )
+    if left:
+        print(
+            f"{len(left)} occurrences of this machine would remain after the scrub (listed as "
+            "'remains after the scrub'): release refuses until they are gone",
             file=sys.stderr,
         )
     return 3 if unlisted else 0
