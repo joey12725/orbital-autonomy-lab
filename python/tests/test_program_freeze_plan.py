@@ -153,6 +153,49 @@ def test_a_new_commit_after_spent_gate_retries_is_disclosed_by_the_new_freeze(tm
     assert json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"] == [earlier]
 
 
+@pytest.mark.parametrize("work", ["started", "decided", "both in the attic"])
+def test_a_new_freeze_never_restarts_a_program_whose_held_out_work_began(tmp_path, native, work):
+    """Entry 153: once a held-out study has started, or F has decided, under an evaluation
+    freeze, no new commit restarts the program. Moving freeze.json (and F's corpus) aside, as
+    the refusal of another build advised, let a new freeze be written and F decide a second
+    time under it. Now the new freeze is refused (exit 2) whatever was moved aside, steps file
+    and decision record included, and the refusal of another build no longer advises moving
+    the freeze aside; the entry gates' spent retries with nothing started still allow it."""
+    root = _repo(tmp_path)
+    runs = tmp_path / "runs"
+    first = fz.build_record("eval", root=root)
+    fz.write_freeze(runs, first)
+    old = first["fingerprint"]
+    gates = {"name": "gates", "status": "started", "freeze_fingerprint": old}
+    lines = [gates]
+    if work in ("started", "both in the attic"):
+        lines.append({"name": "f", "status": "started", "freeze_fingerprint": old})
+    (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    if work in ("decided", "both in the attic"):
+        line = {"schema": "oal.f.decision/1", "program_freeze_fingerprint": old, "passed": False}
+        (runs / "f-decisions.jsonl").write_text(json.dumps(line) + "\n")
+    (root / "experiments/program/a_policies.toml").write_text("another commit\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "next")
+    second = fz.build_record("eval", root=root)
+    with pytest.raises(fz.FreezeError, match="never resumed") as e:
+        fz.write_freeze(runs, second)
+    assert "that freeze is final" in str(e.value) and "aside" not in str(e.value)
+    attic = runs / "attic" / "x"
+    attic.mkdir(parents=True)
+    moved = ["freeze.json"]
+    if work == "both in the attic":
+        moved += ["steps.jsonl", "f-decisions.jsonl"]
+    for name in moved:
+        (runs / name).rename(attic / name)
+    with pytest.raises(fz.FreezeError, match="never restarts a program") as e:
+        fz.write_freeze(runs, second)
+    assert ("F decided under freeze" in str(e.value)) == (work != "started")
+    assert ("f started under freeze" in str(e.value)) == (work != "decided")
+    assert not (runs / "freeze.json").exists()
+    # The same freeze written again (its record moved aside) is no new freeze.
+    assert fz.write_freeze(runs, first)[1] == "written"
+
+
 def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
     """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
     evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under
