@@ -449,9 +449,46 @@ HELD_OUT_ROWS = {"a": ("A 1,024 x 216", 1_024 * 216), "b": ("B 640 x 192", 640 *
 F_SPLIT_QUOTAS = {"train": 3_584, "dev": 768, "test": 768, "holdout-hardware": 512}
 
 
+def registered_run_problems(ctx: Context, letter: str, run_dir: Path) -> list[str]:
+    """Why a held-out run directory is not a registered result of this freeze, with the
+    report's own functions: the seed registry pin (``report.registry_problem``), the registered
+    held-out seeds (``report.seed_problem``), and the run's binding to the fingerprint and the
+    commit of runs/program/freeze.json (``report._binding``, ``report.run_revision``)."""
+    from oal.program import report
+
+    freeze = _json(ctx.runs / "freeze.json")
+    if freeze is None:
+        return ["no program freeze record (runs/program/freeze.json)"]
+    out = []
+    if why := report.registry_problem(freeze):
+        out.append(why)
+    if why := report.seed_problem(letter, run_dir):
+        out.append(f"not a registered result: {why}")
+    b = report._binding(letter, run_dir)
+    if b is None:
+        out.append("the run is not bound to the program freeze's fingerprint")
+    elif b.get("fingerprint") != freeze.get("fingerprint"):
+        out.append("the run was bound to another build's freeze")
+    elif b.get("mode") != "eval" or b.get("frozen") is not True:
+        out.append(
+            "the run was bound by an invocation that was not frozen "
+            f"(mode {b.get('mode')}, frozen {b.get('frozen')})"
+        )
+    rev = report.run_revision(letter, run_dir)
+    if rev != freeze.get("git_revision"):
+        out.append(
+            f"run commit {str(rev)[:12]} differs from the frozen commit "
+            f"{str(freeze.get('git_revision'))[:12]}"
+            if rev
+            else "the run records no commit"
+        )
+    return out
+
+
 def held_out_complete(ctx: Context, letter: str) -> Check:
     """A's or B's held-out run complete at full size with its analysis, as the report reads it
-    (``report.study_for(letter).status``: the confirmatory analysis of every row)."""
+    (``report.study_for(letter).status``: the confirmatory analysis of every row), and a
+    registered result of this freeze (``registered_run_problems``)."""
     from oal.program import report
 
     label, want = HELD_OUT_ROWS[letter]
@@ -463,6 +500,9 @@ def held_out_complete(ctx: Context, letter: str) -> Check:
     detail = f"{st.state}: {st.reason}; {got} rows of {want:,}"
     if st.state == "not_run":
         return Check(what, MISSING, detail, f"recorded: {run_dir}")
+    bad = registered_run_problems(ctx, letter, run_dir)
+    if bad:
+        return Check(what, FAIL, "; ".join([detail, *bad]), f"recorded: {run_dir}")
     ok = st.state == "complete" and rows == want
     return Check(what, PASS if ok else FAIL, detail, f"recorded: {run_dir}")
 
@@ -470,7 +510,8 @@ def held_out_complete(ctx: Context, letter: str) -> Check:
 def f_production(ctx: Context) -> Check:
     """F's production corpus under the evaluation freeze: the released record of the full tier
     with the registered quotas met (3,584/768/768/512), bound to its sealed commitment
-    (``f_seal.read_sealed``, which also compares every released field with the sealed copy)."""
+    (``f_seal.read_sealed``, which also compares every released field with the sealed copy),
+    and a registered result of this freeze (``registered_run_problems``)."""
     from oal.program import f_seal
 
     run_dir = ctx.runs / "f" / "eval"
@@ -494,6 +535,7 @@ def f_production(ctx: Context) -> Check:
         f_seal.read_sealed(run_dir, doc)
     except (f_seal.SealError, OSError) as e:
         bad.append(f"the record does not verify against its commitment: {e}")
+    bad += registered_run_problems(ctx, "f", run_dir)
     if bad:
         return Check(what, FAIL, "; ".join(bad), f"recorded: {run_dir}/freeze.json")
     return Check(
@@ -507,7 +549,7 @@ def f_production(ctx: Context) -> Check:
 def c_learner_lock(ctx: Context) -> Check:
     """C's learner lock of the held-out run: intact (``c_lock.problems``), every locked model
     file with its hash, fitted on F's production corpus of this run (the same sealed
-    commitment)."""
+    commitment), and a registered result of this freeze (``registered_run_problems``)."""
     import hashlib
 
     from oal.program import c_corpus, c_lock
@@ -533,6 +575,7 @@ def c_learner_lock(ctx: Context) -> Check:
         bad.append("not fitted on F's production corpus")
     elif src.get("sealed_commitment") != (fdoc.get("sealed") or {}).get("commitment"):
         bad.append("fitted on another F corpus than runs/program/f/eval")
+    bad += registered_run_problems(ctx, "c", run_dir)
     if bad:
         return Check(what, FAIL, "; ".join(bad), f"recorded: {path}")
     return Check(
