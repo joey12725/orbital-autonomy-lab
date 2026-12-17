@@ -437,3 +437,151 @@ def test_cut_lines_kept_beside_the_records_are_reported(tmp_path):
         "They are kept for audit and read as no record: runs/program/steps.jsonl.torn, 1 line; "
         "runs/program/e/eval/invocations.jsonl.torn, 2 lines." in eng
     )
+
+
+def _held_out_section(html: str, letter: str) -> str:
+    return html.split(f"<section id='exp-{letter}'")[1].split(">", 1)[1].split("</section>")[0]
+
+
+def _outputs(html: str, letter: str) -> list[tuple[str, str, str]]:
+    """The registered outputs of experiment ``letter``: (output, status, where or why)."""
+    sec = html[html.index("<section id=outputs>") :].split("</section>")[0]
+    out = []
+    for row in re.findall(r"<tr>(.*?)</tr>", sec):
+        cells = [_text(c).strip() for c in re.findall(r"<td[^>]*>(.*?)</td>", row)]
+        if cells and cells[0] == letter.upper():
+            out.append((cells[1], cells[3], cells[4]))
+    return out
+
+
+def test_a_refused_held_out_launch_is_never_described_by_the_development_run(tmp_path):
+    """Under an evaluation freeze, A's held-out launch refused (exit 2) before any row: the
+    status, the findings table, Registered outputs and Not run state the refusal; the
+    development run is shown only as labelled diagnostics. A later launch under the same
+    freeze that wrote rows wins; with no line under this freeze the run is not started; before
+    an evaluation freeze the development run is described as before."""
+    from test_program_report import _a_analyse
+
+    runs = tmp_path / "program"
+    _bind(runs, "a")
+    _a_analyse(runs / "a" / "dev", range(10000, 10012))
+    refused = _end(
+        "a",
+        status="failed",
+        exit=2,
+        classification="refused",
+        reason="tier full",
+        attempts=[{"exit": 2, "classification": "refused"}],
+        freeze_fingerprint=FP,
+    )
+    _write_steps(runs, [_end("gates", freeze_fingerprint=FP), refused])
+    html, a = _section(runs, "a")
+    why = (
+        "held-out launch refused (exit 2) before writing any row: its launch record gives no "
+        "reason; the runner wrote it to standard error"
+    )
+    assert (a.status.state, a.status.reason, a.held_out) == (
+        "not_run",
+        why,
+        "held-out launch refused (exit 2)",
+    )
+    sec = _text(_held_out_section(html, "a")).strip()
+    assert sec.startswith(f"Experiment A — Rule-policy performance during a split Not run: {why}.")
+    assert "Development only" not in sec
+    assert "Development diagnostics These describe the development run" in sec
+    assert "Table A1" in sec  # the development tables, labelled
+    glance = _text(html[html.index("<h2 id=findings>") :].split("</table>")[0])
+    assert "A No verdict: held-out launch refused (exit 2)" in glance
+    outputs = _outputs(html, "a")
+    assert outputs and all(
+        (s, w) == ("not run", f"the study is not run ({why})")
+        for o, s, w in outputs
+        if o != "The entire tuning grid"
+    )
+    # The tuning grid is registered as a development output: it is shown from that run.
+    assert {o: s for o, s, _ in outputs}["The entire tuning grid"] == "shown"
+    unrun = _text(html[html.index("<section id=not-run>") :].split("</section>")[0])
+    assert f"Experiment A: not run: {why}." in unrun and "development only" not in unrun
+    # Only a line of an earlier freeze: this freeze has not started the held-out run.
+    _write_steps(runs, [refused | {"freeze_fingerprint": OTHER}])
+    html, a = _section(runs, "a")
+    assert a.status.reason == "the held-out run has not started under this freeze"
+    assert "A No verdict: held-out run not started" in _text(html)
+    # run_all.sh's line for a study it did not start gives the reason.
+    gate = _end("a", status="not run", exit=0, reason="entry gate (G0 G1) not passed")
+    _write_steps(runs, [gate | {"freeze_fingerprint": FP}])
+    a = _section(runs, "a")[1]
+    assert (
+        a.status.reason == "run_all did not start the held-out run: entry gate (G0 G1) not passed"
+    )
+    # Before an evaluation freeze nothing changes: the development run is development only.
+    (runs / "freeze.json").unlink()
+    html, a = _section(runs, "a")
+    assert a.status.state == "development" and not a.held_out
+    assert "Development only" in _text(_held_out_section(html, "a"))
+
+
+def test_a_later_launch_with_rows_wins_over_an_earlier_refusal(tmp_path, monkeypatch):
+    """A refusal, then a launch under the same freeze that wrote the held-out rows: the rows'
+    result stands."""
+    from test_program_report import _a_analyse, a_eval_namespace
+
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace.__wrapped__(monkeypatch))
+    refused = _end("a", status="failed", exit=2, classification="refused", freeze_fingerprint=FP)
+    _write_steps(runs, [refused, _end("a", freeze_fingerprint=FP)])
+    a = _section(runs, "a")[1]
+    assert a.status.state == "complete" and not a.held_out
+
+
+def test_c_blocked_before_any_row_reads_unavailable_with_the_check(tmp_path):
+    """C blocked at the learner pass of check 8 (exit 3) before any held-out row: the section,
+    the decision and every registered output of C read unavailable with the check named, never
+    C's development pilot; the threshold choice names its ranker from blocked.json; C not
+    admitted on F's corpus says so."""
+    from test_program_report import _c_fixture
+
+    runs = tmp_path / "program"
+    d = _bind(runs, "c")
+    _c_fixture(runs / "c" / "dev", "pilot", 128)
+    (d / "check8_learner.json").write_text(json.dumps({"status": "fail"}))
+    blocked = _end(
+        "c",
+        status="failed",
+        exit=3,
+        classification="blocked",
+        reason="tier 1024-parents",
+        freeze_fingerprint=FP,
+    )
+    _write_steps(runs, [_end("gates", freeze_fingerprint=FP), blocked])
+    html, c = _section(runs, "c")
+    why = (
+        "held-out launch blocked by a registered check (exit 3) before writing any row: the "
+        "learner pass of check 8 failed (check8_learner.json): no lock, no evaluation"
+    )
+    assert (c.status.state, c.status.reason) == ("not_run", why)
+    assert {(x.outcome, x.detail) for x in c.claims} == {("unavailable", f"not run: {why}")}
+    sec = _text(_held_out_section(html, "c")).strip()
+    assert f"Not run: {why}." in sec and "Development only" not in sec
+    assert "Every decision below is unavailable." in sec
+    assert "C No verdict: blocked by a registered check (exit 3)" in _text(html)
+    outputs = _outputs(html, "c")
+    assert outputs and {(s, w) for _, s, w in outputs} == {
+        ("unavailable", f"the study is not run ({why})")
+    }
+    assert "runs/program/c/eval/report.md" not in _text(html.split("id=holdback")[1])
+    # The threshold choice of ruling A, from blocked.json.
+    msg = "no threshold triple of 27 is free of violations across validation seeds and forks"
+    (d / "blocked.json").write_text(json.dumps({"blocked": {"no_msgs": msg}}))
+    c = _section(runs, "c")[1]
+    assert c.status.reason.endswith(f"C's threshold choice (ruling A), ranker_no_msgs: {msg}")
+    # Not admitted on F's corpus: run_all.sh's admission line and its not-run line.
+    line = _admission(runs, admitted=False)
+    unrun = _end("c", status="not run", exit=0, reason="needs f complete at its full tier")
+    _write_steps(runs, [line, unrun | {"freeze_fingerprint": FP}])
+    html, c = _section(runs, "c")
+    assert c.held_out == "not admitted on F's corpus"
+    assert c.status.reason == (
+        "run_all did not start the held-out run: F's corpus does not admit C (needs f complete "
+        "at its full tier; see C's admission under Entry gates)"
+    )

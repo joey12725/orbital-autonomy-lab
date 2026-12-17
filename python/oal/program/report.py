@@ -5587,6 +5587,10 @@ class Section:
     # Why the study's protected outputs are not shown (F before its logged unsealing), "" when
     # nothing is sealed.
     sealed: str = ""
+    # What became of the held-out run, in a few words, when an evaluation freeze exists and the
+    # held-out run left no row (:func:`held_out_outcome`); the development run is then shown
+    # only as labelled diagnostics. "" otherwise.
+    held_out: str = ""
 
 
 def _gate_ok(
@@ -5750,6 +5754,95 @@ def registry_problem(freeze: Mapping | None) -> str | None:
     return seedreg.record_pin_problem(freeze, seedreg.REGISTRY)
 
 
+def c_blocked_check(run_dir: Path) -> str:
+    """The registered check that blocked C's run in ``run_dir`` before any held-out row, by
+    name: the threshold choice of ruling A (``blocked.json``, with C's own message for each
+    treatment) or the learner pass of check 8 (``check8_learner.json``, its status only). ""
+    when neither record says so."""
+    doc = _json(run_dir / "blocked.json") or {}
+    blocked = doc.get("blocked")
+    if isinstance(blocked, Mapping) and blocked:
+        return "; ".join(
+            f"C's threshold choice (ruling A), ranker_{t}: {m}" for t, m in blocked.items()
+        )
+    if isinstance(blocked, list) and blocked:
+        return "; ".join(str(m) for m in blocked)
+    check = _json(run_dir / "check8_learner.json") or {}
+    if check.get("status") not in (None, "pass"):
+        return "the learner pass of check 8 failed (check8_learner.json): no lock, no evaluation"
+    return ""
+
+
+def held_out_outcome(
+    letter: str, rows: Sequence[Mapping], freeze: Mapping, run_dir: Path
+) -> tuple[str, str]:
+    """What became of experiment ``letter``'s held-out run under the evaluation freeze
+    ``freeze`` when it left no row, from the last line of its step under this freeze
+    (``rows``, the held-out step records): ``(short, reason)``, the short form for the findings
+    table. A refusal (exit 2), a registered check that blocked it (exit 3, named from C's
+    records in ``run_dir`` or the line), a line of run_all.sh that started nothing (not run or
+    skipped, with its reason; C's admission on F's corpus named), an operator's stop, a crash,
+    another failure, or no line at all (not started under this freeze)."""
+    mine = [
+        r for r in this_freeze_lines(rows, freeze) if str(r.get("name", "")).split("@")[0] == letter
+    ]
+    if not mine:
+        return (
+            "held-out run not started",
+            "the held-out run has not started under this freeze",
+        )
+    last = mine[-1]
+    status, cls, code = str(last.get("status") or ""), last.get("classification"), last.get("exit")
+    why = str(last.get("reason") or "")
+    if re.fullmatch(r"tier .*", why):
+        why = ""  # the launcher's default: the tier it ran, not a reason
+    none = "before writing any row"
+    if status in NOT_STARTED:
+        admission = [r for r in this_freeze_lines(rows, freeze) if r.get("name") == ADMISSION_STEP]
+        did = (
+            "skipped the held-out run" if status == "skipped" else "did not start the held-out run"
+        )
+        if letter == "c" and admission and admission[-1].get("status") == "not admitted":
+            return (
+                "not admitted on F's corpus",
+                f"run_all {did}: F's corpus does not admit C ({why or 'no reason recorded'}; "
+                + "see C's admission under Entry gates)",
+            )
+        return f"{status} by run_all", f"run_all {did}: {why or 'no reason recorded'}"
+    if cls == "refused":
+        return (
+            "held-out launch refused (exit 2)",
+            f"held-out launch refused (exit 2) {none}: "
+            + (why or "its launch record gives no reason; the runner wrote it to standard error"),
+        )
+    if cls == "blocked":
+        check = (c_blocked_check(run_dir) if letter == "c" else "") or why
+        return (
+            "blocked by a registered check (exit 3)",
+            f"held-out launch blocked by a registered check (exit 3) {none}: "
+            + (
+                check
+                or "its launch record does not name the check; the runner wrote it to "
+                "standard error"
+            ),
+        )
+    if (sigs := operator_stop(last)) is not None:
+        return (
+            "held-out launch interrupted",
+            "held-out launch stopped by the operator"
+            + (f" ({', '.join(sigs)})" if sigs else "")
+            + f" {none}",
+        )
+    if status == "crashed":
+        return "held-out launch crashed", f"held-out launch crashed {none}"
+    return (
+        f"held-out launch {status or 'ended'}",
+        f"held-out launch {status or 'ended'} (exit {code}"
+        + (f", {cls}" if cls and cls != status else "")
+        + f") {none}",
+    )
+
+
 def collect(
     runs: Path, protocol_text: str, studies: Mapping[str, Study] | None = None
 ) -> tuple[list[Section], dict]:
@@ -5775,6 +5868,7 @@ def collect(
         dv = study.status(dev_dir)
         notes: list[str] = []
         unregistered = None
+        held_out = ""
         if ev.state != "not_run":
             split, st, run_dir = "eval", ev, eval_dir
             ok, why = _gate_ok(gates, GATES[letter], freeze)
@@ -5844,6 +5938,14 @@ def collect(
                 Status("incomplete", ev.counts, spent, (RETRIES_SPENT,)),
                 eval_dir,
             )
+            held_out = "out of retries before any row"
+        elif freeze is not None and freeze.get("mode") == "eval":
+            # Under an evaluation freeze a study with no held-out row is described by what
+            # became of its held-out run, never by its development run, which is shown only as
+            # labelled diagnostics.
+            held_out, why = held_out_outcome(letter, eval_lines, freeze, eval_dir)
+            st = Status("not_run", {}, why)
+            split, run_dir = ("dev", dev_dir) if dv.state != "not_run" else ("none", eval_dir)
         elif dv.state != "not_run":
             split, st, run_dir = "dev", dv, dev_dir
             if st.state != "development":
@@ -5897,6 +5999,9 @@ def collect(
             opening = study.opening(run_dir)
             notes.extend(part(f"The notes of experiment {X}", lambda: study.notes(run_dir), []))
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
+        if held_out and letter == "c":
+            # Ruling D: a comparison that is not there reads unavailable, with its reason.
+            claims = [replace(c, outcome="unavailable") for c in claims]
         tables = figures = []
         if split != "none":
             tables = part(f"The tables of experiment {X}", lambda: study.tables(run_dir), [])
@@ -5923,7 +6028,7 @@ def collect(
             question=sec.question if sec else "",
             status=st,
             split=split,
-            dev_status=dv if split == "eval" else None,
+            dev_status=dv if split == "eval" or (held_out and split == "dev") else None,
             claims=claims,
             tables=tables,
             figures=figures,
@@ -5936,6 +6041,7 @@ def collect(
             verdict=verdict,
             run_dir=str(run_dir) if split != "none" else "",
             sealed=sealed,
+            held_out=held_out,
         )
 
     for letter in LETTERS:
@@ -6276,6 +6382,8 @@ def dev_line(sec: Section) -> str:
     return DEV_DECIDED.get(sec.letter, DEV_LINE)
 
 
+# After the development line when the held-out run left no row (Section.held_out).
+DEV_SHOWN = " Its tables and figures below are development diagnostics only."
 DEV_PILOT = {
     "c": " Its rankers were a pilot, trained on C's own demonstrations, not on F's frozen corpus."
 }
@@ -6309,6 +6417,8 @@ def _status_line(sec: Section) -> str:
     }[sec.split]
     if sec.unregistered:
         where = "on practice seeds, not the registered held-out parents"
+    if sec.held_out:
+        where = ""  # the status is the held-out run's, which has no row
     tail = ", ".join(x for x in (where, counts) if x)
     return (
         f"<p class=first><span class='state state-{st.state}'>{escape(label)}:</span> "
@@ -7041,6 +7151,7 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
                 escape(
                     dev_line(sec)
                     + (DEV_PILOT.get(sec.letter, "") if "pilot" in dev.qualifiers else "")
+                    + (DEV_SHOWN if sec.held_out else "")
                 )
                 + "</p>"
                 if dev.state == "development"
@@ -7080,22 +7191,28 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
         answer.append(
             f"<p><strong>No confirmatory verdict.</strong> The study is "
             f"{escape(STATE_TEXT[st.state].lower())}: {escape(st.reason)}. Every decision "
-            f"below is <em>{NOT_AVAILABLE}</em>.</p>"
+            f"below is <em>{'unavailable' if sec.held_out and sec.letter == 'c' else NOT_AVAILABLE}"
+            "</em>.</p>"
         )
     answer += _claims_html(sec.claims)
-    # Results beside the decision first, each limit under the limits heading only.
+    # Results beside the decision first, each limit under the limits heading only. With no
+    # held-out row they are the development run's, shown with its diagnostics instead.
     limits = [n for n in sec.notes if isinstance(n, Limit)]
+    results: list[str] = []
     for n in sec.notes:
         if isinstance(n, (Block, Limit, Outstanding)):
             continue
         ev = getattr(n, "evidence", "")
-        answer.append(f"<p class=notes>{_ev(ev) + ' ' if ev else ''}{escape(n)}</p>")
+        results.append(f"<p class=notes>{_ev(ev) + ' ' if ev else ''}{escape(n)}</p>")
     for b in (n for n in sec.notes if isinstance(n, Block)):
-        answer.append(
+        results.append(
             f"<h3>{escape(b.heading)}</h3>"
             + (f"<p class=notes>{_ev(b.evidence)}</p>" if b.evidence else "")
             + b.html
         )
+    diagnostics = bool(sec.held_out) and sec.split == "dev"
+    if not diagnostics:
+        answer += results
     if sec.limits or limits:
         extra = EXTRA_CANNOT.get(sec.letter)
         answer.append(
@@ -7106,7 +7223,14 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
             + "</div>"
         )
     evidence = []
-    if sec.tables or sec.figures:
+    if diagnostics:
+        evidence.append(
+            "<h3>Development diagnostics</h3><p class=notes>These describe the development run "
+            "on development seeds, not the held-out run, which left no row. They are not "
+            "evidence for any pre-registered decision.</p>"
+        )
+        evidence += results
+    elif sec.tables or sec.figures:
         lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
         evidence.append(f"<h3>{lab}</h3>")
         if st.state != "complete":
@@ -8663,6 +8787,9 @@ class RegisteredOutput:
     sealed: bool = False
     # Further parts of the output shown elsewhere: (what, caption regex).
     also: tuple[tuple[str, str], ...] = ()
+    # Registered as an output of the development run (A's tuning grid): shown from it even
+    # when the held-out run left no row.
+    development: bool = False
 
 
 REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
@@ -8683,6 +8810,7 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
         "section 2, development and tuning",
         "caption",
         r"^The entire tuning grid",
+        development=True,
     ),
     RegisteredOutput("a", "Figure A1, paired differences", "section 2", "caption", r"^Figure A1\b"),
     RegisteredOutput(
@@ -8874,7 +9002,7 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
 @dataclass(frozen=True)
 class OutputState:
     output: RegisteredOutput
-    state: str  # shown | file | not_run | sealed | missing
+    state: str  # shown | file | not_run | unavailable (C) | sealed | missing
     where: str  # the anchor or file when shown, the reason otherwise
     label: str = ""  # the link text when shown: the table or figure number, or the section
     also: tuple[tuple[str, str, str], ...] = ()  # (what, anchor, label) of further parts
@@ -8903,6 +9031,17 @@ def resolve_outputs(
         sec = by.get(o.letter)
         if sec is None:
             out.append(OutputState(o, "not_run", "the study is not in this report"))
+            continue
+        if sec.held_out and not o.development:
+            # The held-out run left no row: a development table is never the registered output.
+            st = sec.status
+            out.append(
+                OutputState(
+                    o,
+                    "unavailable" if o.letter == "c" else "not_run",
+                    f"the study is {STATE_TEXT[st.state].lower()} ({st.reason})",
+                )
+            )
             continue
         if o.how == "caption":
             hit = next(
@@ -8950,6 +9089,7 @@ OUTPUT_STATE_TEXT = {
     "shown": "shown",
     "file": "in a file",
     "not_run": "not run",
+    "unavailable": "unavailable",
     "sealed": "sealed",
     "missing": "missing",
 }
@@ -9059,7 +9199,7 @@ def _not_run_section(
             items.append((f"Gate {g}", st or "not recorded"))
     for r in resolved:
         if r.state in ("shown", "file") or (
-            r.state == "not_run" and r.where.startswith("the study is ")
+            r.state in ("not_run", "unavailable") and r.where.startswith("the study is ")
         ):
             continue
         who = f"Experiment {r.output.letter.upper()}: " if r.output.letter else ""
@@ -9103,6 +9243,8 @@ def _verdict(sec: Section) -> str:
         return "No verdict: practice seeds, not a registered result"
     if NOT_DRAWN in sec.status.qualifiers:
         return "No verdict: this section could not be drawn"
+    if sec.held_out:
+        return f"No verdict: {sec.held_out}"
     if sec.status.state != "complete":
         return f"No verdict: {STATE_TEXT[sec.status.state].lower()}"
     if sec.verdict:
@@ -9407,18 +9549,27 @@ def _release_section(sections: Sequence[Section]) -> str:
     stay back and the sealed values reach readers only through this report."""
     f = next((s for s in sections if s.letter == "f"), None)
     pending = f is None or f.status.state == "not_run" or bool(f.sealed)
+    # A study whose held-out run left no row has no report of its own to release.
+    unrun = {s.letter for s in sections if s.held_out}
+    own = [
+        what
+        for x, what in (
+            ("c", "C's own report (runs/program/c/eval/report.md)"),
+            ("e", "E's own report (runs/program/e/eval/report.html)"),
+        )
+        if x not in unrun
+    ]
     intro = (
         "F's joint model lock is pending, so its values stay sealed. The raw files below, under "
         "runs/program, are not released until the lock, because each would reveal what it "
         "protects. Trained weights and console logs stay back in every state. Released now: "
-        "this report (runs/program/report.html), C's own report "
-        "(runs/program/c/eval/report.md), E's own report (runs/program/e/eval/report.html) and "
-        "the run records the protocol releases."
+        + ", ".join(["this report (runs/program/report.html)", *own])
+        + " and the run records the protocol releases."
         if pending
         else "F's values were unsealed under a verified model lock and are shown in this report. "
         "The raw files below, under runs/program, stay held back, each for the reason given."
     )
-    c = next((s for s in sections if s.letter == "c" and s.run_dir), None)
+    c = next((s for s in sections if s.letter == "c" and s.run_dir and not s.held_out), None)
     c_text = c_release_text(_json(Path(c.run_dir) / "analysis.json")) if c else ""
     # A list, not a table: a pattern and its reason stay readable side by side at any width.
     items = "".join(f"<li><code>{escape(p)}</code>: {escape(w)}</li>" for p, w in HELD_BACK)
