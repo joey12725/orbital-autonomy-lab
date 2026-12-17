@@ -8368,10 +8368,12 @@ def deviation_entries(root: Path = REPO) -> list[tuple[str, ...]]:
 
 
 def _entry_experiments(section: str) -> str:
-    nums = re.findall(r"\d+", section)
-    if "–" in section and len(nums) == 2:
-        nums = [str(n) for n in range(int(nums[0]), int(nums[1]) + 1)]
-    xs = sorted({_SECTION_EXPERIMENT[n] for n in nums if n in _SECTION_EXPERIMENT})
+    """The experiments an entry's section reference names. Only the top-level number counts:
+    "§1.3" is section 1 (every experiment's rules), not section 3."""
+    nums: set[int] = set()
+    for first, last in re.findall(r"(\d+)(?:\.\d+)*(?:\s*–\s*(\d+)(?:\.\d+)*)?", section):
+        nums.update(range(int(first), int(last or first) + 1))
+    xs = sorted({_SECTION_EXPERIMENT[str(n)] for n in nums if str(n) in _SECTION_EXPERIMENT})
     return ", ".join(xs) or "all"
 
 

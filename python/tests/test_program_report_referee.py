@@ -799,6 +799,9 @@ def test_the_deviation_log_shows_archived_hashes_and_every_entry(tmp_path):
     page = _text(rp._deviation_section(rp.DeviationLog("P"), {"decision_records_sha256": changed}))
     assert "but the file at the report's commit differs" in page
     assert rp._entry_experiments("§§4,7") == "C, F" and rp._entry_experiments("§§1–3") == "A, B"
+    # A subsection number is not a section: §1.3 is not section 3 (experiment B).
+    assert rp._entry_experiments("§§1.3,5") == "D" and rp._entry_experiments("§1.3") == "all"
+    assert rp._entry_experiments("§§1.2–8") == "A, B, C, D, E, F"
 
 
 def test_the_freeze_record_archives_the_decision_records():
