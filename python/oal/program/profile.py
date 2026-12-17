@@ -1211,7 +1211,7 @@ def recommend(
         "worker count is still set on its own command line.",
     }
     if not digests_ok:
-        return {**base, "workers": None, "reason": "no recommendation: an event digest differs"}
+        return {**base, "workers": None, "reason": "No recommendation: an event digest differs"}
     limit = physical or ((logical or 2) // 2) or 1
     by_w: dict[int, list[dict]] = {}
     for s in summary:
@@ -1231,7 +1231,7 @@ def recommend(
         return {
             **base,
             "workers": None,
-            "reason": "no recommendation: no worker count at or "
+            "reason": "No recommendation: no worker count at or "
             "below the physical cores was stable in every workload",
         }
     best = max(g for _, g in scored)
