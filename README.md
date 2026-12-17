@@ -7,7 +7,7 @@
 > This is a working research repository made public, not a release.
 >
 > - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
-> - **One registered run, simulated results.** The six experiments ran once, on 17 December 2026, and the [results](docs/results.md) are in. They describe synthetic scenarios in this simulator, and nobody outside the project has reviewed them. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
+> - **One registered run, simulated results.** The six experiments ran once, on 17 December 2026, and the [results](docs/results.md) are in. They describe synthetic scenarios in this simulator. They were recomputed within the project and have had no outside review. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
 > - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
 
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
@@ -18,23 +18,23 @@ Orbital Autonomy Lab is a research project building one headless Rust simulator 
 
 ## What the first registered run found
 
-Satellites that lose contact with ground can share work among themselves. In simulation, that was worth a lot: the best live rule delivered 18.7 points more of the offered value than satellites working alone. But a fixed plan made before the loss came within 3.4 points of it, and the protocol had asked for a gain of five over both.
+In simulated outages with a known return time and enough capacity to send results back, sharing jobs helped. A fixed assignment made in advance delivered 15.32 percentage points more of the offered value on time than keeping every job local. The best adaptive rule gained another 3.36 points, short of the registered five-point target.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/results-dark.svg">
-  <img alt="Chart of eight measured differences in points of split share. The best placement rule gains 18.68 points over local-only and 3.36 over static placement, below the five-point bar. The learned ranker gains 1.72 over its comparator. Three reinforcement-learning methods end 2.61 to 3.81 points below the frozen rule. A larger battery gains 0.31; going from 75% to 100% gains 13.75." src="docs/images/results-light.svg">
+  <img alt="Chart of eight simulated differences in split share, in points. The best adaptive placement rule gains 18.68 points over local-only and 3.36 over the fixed assignment, below the five-point target. The learned ranker gains 1.72 over its comparator. Three reinforcement-learning methods average 2.61 to 3.81 points below the frozen rule. After 24 scripted cycles, a battery of 125% differs from 100% by 0.31, and 100% from 75% by 13.75." src="docs/images/results-light.svg">
 </picture>
 
-| Experiment | Registered verdict |
+| Experiment | Registered outcome |
 |---|---|
-| **A** Placement rules during a split | Not supported: +3.36 points over static placement, and five were required |
-| **B** Recovery after a lost receipt | Not observed: asking for status first does not keep service at 95%, even with no communication gap |
-| **C** Learned ranker with stale messages | A five-point gain is excluded: the ranker gains +1.72 |
-| **D** Reinforcement-learning pilots | Nine of nine runs finished, below the frozen rule. No ranking is claimed |
-| **E** Battery storage in a 96-satellite fleet | No verdict: the fleet never reached periodic operation |
-| **F** Demonstration corpus for a small language model | Corpus complete and frozen. The GPU rental stays no-go |
+| **A** · Placement during a split | Not supported. The best adaptive rule gained 3.36 points over fixed placement; five were required |
+| **B** · Lost receipts | Hypothesis not observed. The design left the three policies compared almost no chance of reaching the target, which was recognized only after the run |
+| **C** · Learned ranker | Five-point gain excluded against the registered age-aware rule. The estimated gain was 1.72 points, and two other rules scored nearly as high as the ranker |
+| **D** · Reinforcement learning | All nine pilot runs finished below the frozen rule. No ranking of the methods |
+| **E** · Battery storage | Periodic operation was not demonstrated in development, so the storage comparisons were ineligible before evaluation |
+| **F** · Demonstration corpus | Corpus complete and frozen. Four rental checks were not attempted, and the GPU rental stays no-go |
 
-All numbers are simulated. [docs/results.md](docs/results.md) explains each result and its limits, and [docs/results/report.html](docs/results/report.html) is the full report (open it from a clone).
+Mission outcomes are simulated. [docs/results.md](docs/results.md) explains each result and its limits, including the design flaw in B, earlier use of some registered seeds and a broken thread limit. [docs/results/report.html](docs/results/report.html) is the full report; open it from a clone.
 
 ## Start with a decision
 
@@ -141,7 +141,7 @@ Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was
 | **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Registered run done: not observed | `experiments/program/run_b.sh dev` | Simulated |
 | **C** | Can a five-point gain of a learned ranker over a tuned age-aware rule be excluded when a peer's advertisement may be stale and misleading? | Registered run done: five-point gain excluded | `experiments/program/run_c.sh dev` | Simulated |
 | **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Registered pilot done: no ranking | `experiments/program/run_d.sh dev` | Simulated, pilot |
-| **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Registered run done: periodic operation not demonstrated, so no verdict | `experiments/program/run_e.sh dev --parents 1` | Simulated |
+| **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Registered run done: periodic operation not demonstrated in development, so no verdict | `experiments/program/run_e.sh dev --parents 1` | Simulated |
 | **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Registered run done: corpus complete, rental no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
 
 Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds and runs once from a clean committed tree. It ran on 17 December 2026 from commit `f2dc4e1`, tagged `oal-cpu-01-freeze`. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores. The committed products of runs are the two frozen rule files, `experiments/program/frozen/rstar.json` from A and `experiments/program/frozen/rstar_age.json` from C, and the report and headline numbers of the registered run under [`docs/results/`](docs/results.md).
@@ -188,7 +188,8 @@ Three more commands are built and, like the rest, under development:
 - **One run, one simulator.** The registered run is complete, and its [results](docs/results.md) are simulated. No outside party has repeated or reviewed them. Before the freeze some registered seeds had been used, as entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records: one test ran A's first held-out parent in a family outside A's matrix, another drew the parameters of B's held-out parents without running them, and early development pilots of C generated the first 4,096 parents of the demonstration stream, which F's production corpus therefore leaves out.
 - **The held-out seeds are spent, and the frozen rule files belong to one build.** A new evaluation needs a new registration with new seeds. `rstar.json` and `rstar_age.json` select R\* = `edf_pull` and R\*age = `edf_pull_age[b=0.5]`, and name the development rows and the `oal-judgment` program they were chosen with, which are those of the tag `oal-cpu-01-freeze`. Later changes to the engine or the programs make them stale, and the evaluation freeze then refuses them.
 - **Experiment C can only exclude.** Under ruling D its held-out run reads only "five-point gain excluded" or "five-point gain not excluded". It cannot support a claim that the ranker shows judgment or uses message age. Its comparator is the strongest rule of Experiment A, and in C's scenarios two other simple rules score higher than that comparator.
-- **Experiment E has no verdict.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. It did not, in development or in the registered run, so only finite-duration values are shown.
+- **Experiment B could not support its hypothesis.** The registered mix of lost and late messages and forecast errors left the policies compared almost no chance of the 95% target ([entry 188](docs/amendments-after-run.md)). A fair test needs a new design.
+- **Experiment E has no verdict.** The protocol counts the storage contrasts only in periodic operation. That was not demonstrated in development, so the comparisons were ineligible before the run, and only finite-duration values are shown. This shows neither instability nor that the fleet would never settle.
 - **The RL result is a pilot.** Three seeds per method and the checked-in default hyperparameters, with no tuning.
 - **No model has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. Two standalone tools have used a local GPU: the optional CUDA path of the visibility probe, which is a geometry benchmark, and the replay film's renderer, which draws an illustration. Neither is part of the engine or the experiment program.
 - **Scale.** The largest world run through the engine is a 96-satellite shell with its ground stations. Geometry-only contact screening, the hardware sampler and the visibility probe have been measured on larger populations, each as a separate component check. No fleet-scale mission has been run, and nothing here supports a claim about a million spacecraft.

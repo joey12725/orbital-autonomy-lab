@@ -54,9 +54,12 @@ def test_the_results_are_stated_alike_in_the_readme_and_the_results_page():
     results = _text("docs/results.md").replace("\u2212", "-")
     for row in head["rows"]:
         numbers = [f"{row[k]:+.2f}" for k in ("estimate_points", "lower_points", "upper_points")]
-        assert "{} [{}, {}]".format(*numbers) in results, row["label"]
+        quoted = "{} [{}, {}]".format(*numbers)
+        spoken = "gain is 1.72 points, with a 99% interval from 1.41 to 2.04"
+        assert quoted in results or (row["experiment"] == "C" and spoken in results), row["label"]
     readme = _text("README.md")
-    assert "18.7 points" in readme and "within 3.4 points" in readme and "gains +1.72" in readme
+    for quoted in ("15.32 percentage points", "another 3.36 points", "gain was 1.72 points"):
+        assert quoted in readme, quoted
     for rel in ("README.md", "docs/README.md", "docs/results.md", "experiments/program/README.md"):
         assert "No registered evaluation has begun" not in _text(rel), rel
 

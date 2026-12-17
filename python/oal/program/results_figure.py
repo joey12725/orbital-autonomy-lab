@@ -89,7 +89,7 @@ def collect(runs: Path) -> dict:
         rows.append(
             _row(
                 "A",
-                f"Best placement rule minus {name}",
+                f"Best adaptive rule minus {name}",
                 est,
                 ends[0],
                 ends[1],
@@ -180,7 +180,7 @@ def draw(head: dict, theme: str) -> str:
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
             f'width="{width}" height="{height}" role="img" aria-labelledby="t d" {font}>'
         ),
-        '<title id="t">Differences in split share measured by the registered run</title>',
+        '<title id="t">Simulated differences in split share from the registered run</title>',
         '<desc id="d">'
         + escape(
             "; ".join(
@@ -193,7 +193,7 @@ def draw(head: dict, theme: str) -> str:
         f'<rect width="{width}" height="{height}" fill="{t["surface"]}"/>',
         (
             f'<text x="20" y="30" font-size="16" font-weight="600" fill="{t["ink"]}">'
-            "What each comparison measured, in points of split share</text>"
+            "Simulated differences in split share, in points</text>"
         ),
     ]
     # legend
@@ -223,7 +223,7 @@ def draw(head: dict, theme: str) -> str:
     )
     out.append(
         f'<text x="{x(bar):.1f}" y="{top - 12}" font-size="12" text-anchor="middle" '
-        f'fill="{t["ink"]}">five-point bar (A and C)</text>'
+        f'fill="{t["ink"]}">five-point margin (A and C)</text>'
     )
     # rows
     previous = None
@@ -268,12 +268,12 @@ def draw(head: dict, theme: str) -> str:
     for j, note in enumerate(
         (
             (
-                "Simulated, held-out scenarios. Intervals: A 99.67% (adjusted for 15 comparisons), "
+                "Held-out synthetic scenarios. Intervals: A 99.67% (adjusted for 15 comparisons), "
                 "C 99%, D and E 95%."
             ),
             (
-                "Each experiment has its own scenarios and metric weights: compare within a letter, "
-                "not between letters. B and F do not fit this axis."
+                "D: mean of three training seeds. E: exploratory, after 24 scripted cycles. "
+                "Compare within a letter only: scenarios and weights differ."
             ),
         )
     ):

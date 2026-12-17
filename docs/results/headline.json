@@ -9,7 +9,7 @@
  "rows": [
   {
    "experiment": "A",
-   "label": "Best placement rule minus local-only",
+   "label": "Best adaptive rule minus local-only",
    "estimate_points": 18.6796,
    "lower_points": 17.2072,
    "upper_points": 20.1999,
@@ -19,7 +19,7 @@
   },
   {
    "experiment": "A",
-   "label": "Best placement rule minus static placement",
+   "label": "Best adaptive rule minus static placement",
    "estimate_points": 3.3557,
    "lower_points": 3.0027,
    "upper_points": 3.738,
