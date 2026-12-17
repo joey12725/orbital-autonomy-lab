@@ -693,7 +693,9 @@ def test_run_all_runs_the_registered_plan_in_order_uncapped(tmp_path):
     for x in "abfecd":
         s = by[x]
         assert s["status"] == "done" and s["exit"] == 0 and s["window_end_epoch"] is None
-        assert s["attempts"] and s["cpu_s"] is not None and s["peak_threads_sampled"]
+        assert s["attempts"] and s["cpu_s"] is not None
+        # A stand-in can end before the sampling loop starts: no sample, so the peak reads 0.
+        assert s["peak_threads_sampled"] or s["wall_s"] < len(s["attempts"]) * ln.SAMPLE_S
     t = json.loads((runs / "program/timings-dev.json").read_text())
     assert t["schema"] == "oal.program.timings/2" and t["contingency"] is None
     assert t["per_study"]["e"]["launches"] == 1 and t["per_study"]["e"]["restarts"] == 0
