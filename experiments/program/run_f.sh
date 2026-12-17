@@ -79,7 +79,10 @@ ROOT=$PROGRAM_ROOT
 cd "$ROOT"
 OUT=$PROGRAM_OUT
 THREADS=${OAL_THREADS:-3}
-export PYTHONPATH=$ROOT/python${PYTHONPATH:+:$PYTHONPATH}
+# The math and native pools run_all.sh gives F's worker processes (plan.pools: single-threaded),
+# also when this runner is called directly; the dry run sets its own torch threads (THREADS).
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1}
+export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1} RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-1}
 
 echo "== experiment F, $PROGRAM_SPLIT ($PROFILE profile${TIER[1]:+, tier ${TIER[1]}}), $PROGRAM_WORKERS workers, regeneration sample $SAMPLE" >&2
 echo "   output: $OUT; python: $PROGRAM_PY" >&2
@@ -90,11 +93,14 @@ fi
 program_require_clean
 program_rstar >/dev/null
 
-mkdir -p "$OUT"
-
 program_py -m oal.program.seeds --check >/dev/null
+# A refusal above leaves no output directory behind.
+mkdir -p "$OUT"
 program_build
 export OAL_BIN
+# After program_build: the native module a run built from this commit is first on PYTHONPATH,
+# where program_native finds it and builds nothing; this checkout's python/ comes before it.
+export PYTHONPATH=$ROOT/python${PYTHONPATH:+:$PYTHONPATH}
 program_freeze
 
 T0=$(date +%s)

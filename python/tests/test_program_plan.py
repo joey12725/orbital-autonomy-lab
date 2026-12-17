@@ -2655,3 +2655,102 @@ def test_a_stopped_attempts_cpu_time_is_a_marked_lower_bound(tmp_path):
     # A launch that ended by itself keeps wait4's measure, complete.
     row = ln.launch(["true"], steps=tmp_path / "two.jsonl", name="f", threads=1, tier="full")
     assert row["cpu_s_complete"] is True and "cpu_s_complete" not in row["attempts"][0]
+
+
+def test_run_f_uses_the_runs_native_build_caps_its_pools_and_leaves_nothing_on_refusal(tmp_path):
+    """A rehearsal found run_f.sh building the native wheel again inside F's held-out attempt
+    (it put python/ first on PYTHONPATH before program_build, so the run's build was not
+    found), running uncapped math pools when called directly, and leaving an empty f/dev
+    when the seed registry check refused it."""
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    (prog / "frozen").mkdir(parents=True)
+    for name in ("run_f.sh", "common.sh"):
+        shutil.copy(PROGRAM / name, prog / name)
+    (prog / "frozen/rstar.json").write_text(
+        json.dumps({"schema": "oal.program.a.rstar/1", "rstar": "edf_pull"})
+    )
+    (root / "crates").mkdir()
+    (root / "crates" / "lib.rs").write_text("// v1\n")
+    pools = tmp_path / "pools.json"
+    stub_f = (
+        "import json, os, sys\n"
+        "keys = ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'RAYON_NUM_THREADS')\n"
+        f"open({str(pools)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in keys}}))\n"
+    )
+    stub_seeds = "import os, sys\nsys.exit(int(os.environ.get('SEEDS_EXIT', '0')))\n"
+    _python_with(
+        root,
+        {
+            "freeze.py": _BIND_STUB,
+            "f_corpus.py": stub_f,
+            "seeds.py": stub_seeds,
+            "launch.py": "import sys\nsys.exit(0)\n",  # under-lock: run as a study of run_all
+        },
+    )
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    builds = tmp_path / "maturin.log"
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        'for b in oal oal-mission oal-judgment; do echo x > "$CARGO_TARGET_DIR/release/$b"; done\n'
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        f"open({str(builds)!r}, 'a').write('built\\n')\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    for p in fake.iterdir():
+        p.chmod(0o755)
+    runs = tmp_path / "out"
+    env = {
+        **{k: v for k, v in _HOST_ENV.items() if k not in ("PYTHONPATH", "OAL_BIN")},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "OAL_PYTHON": sys.executable,
+        "OAL_RUNS": str(runs),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    for k in (
+        "PROGRAM_NATIVE_SHA",
+        "PROGRAM_NATIVE_SOURCE",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+    ):
+        env.pop(k, None)
+    # run_all.sh builds, then launches run_f.sh eval: one build in all.
+    script = (
+        f'. "{prog}/common.sh"; PROGRAM_SPLIT=eval; PROGRAM_PY="{sys.executable}"; '
+        f'program_build; export OAL_BIN; bash "{prog}/run_f.sh" eval --workers 2 --skip-dryrun'
+    )
+    r = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, env=env, check=False, timeout=300
+    )
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert builds.read_text().splitlines() == ["built"]
+    # Called directly, F's worker processes get the single-threaded pools run_all.sh gives them.
+    r = subprocess.run(
+        ["bash", str(prog / "run_f.sh"), "dev", "--workers", "2", "--skip-dryrun"],
+        capture_output=True, text=True, env=env, check=False, timeout=300,
+    )  # fmt: skip
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert set(json.loads(pools.read_text()).values()) == {"1"}
+    # Refused by the registry check: no output directory is left behind.
+    shutil.rmtree(runs)
+    r = subprocess.run(
+        ["bash", str(prog / "run_f.sh"), "dev", "--workers", "2", "--skip-dryrun"],
+        capture_output=True, text=True, env={**env, "SEEDS_EXIT": "2"}, check=False,
+        timeout=300,
+    )  # fmt: skip
+    assert r.returncode == 2 and not (runs / "program" / "f" / "dev").exists()

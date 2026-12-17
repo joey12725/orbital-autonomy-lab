@@ -102,6 +102,7 @@ import subprocess
 import time
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -1671,6 +1672,22 @@ def hold_back(out: Path, from_f: bool) -> list[Path]:
     return paths
 
 
+@contextmanager
+def owner_only(from_f: bool):
+    """While C writes one of :data:`HELD_BACK_FILES` (the fitted models included) after its
+    rankers were fitted on F's corpus (``from_f``), every file and directory it creates is
+    owner-only from its creation (umask 077), as F's own held-back files are; :func:`hold_back`
+    then restricts what an earlier invocation left. C is single-threaded while it writes."""
+    if not from_f:
+        yield
+        return
+    old = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
 def withheld_text() -> str:
     """The sentence naming what C defers as protected F information, and what it releases."""
     return (
@@ -2627,6 +2644,17 @@ def run(args) -> dict:
             )
         )
 
+    if f_dir is not None:
+        # F's two exports are opened (verified) before anything is generated, R*age's rows
+        # included, so a refusal leaves nothing behind; c_corpus.load reads them in step 2.
+        from oal.program import f_export
+
+        for split in f_export.FIT_SPLITS:
+            try:
+                f_export.open_split(f_dir, split, production=args.split == "eval")
+            except f_export.ExportError as e:
+                raise Refused(f"Experiment F's exports: F's {split} export: {e}") from e
+
     # 1. R*age, and the development rows its learner check pairs.
     t0 = time.perf_counter()
     dev_parents = _split_parents("dev", None)
@@ -2738,14 +2766,15 @@ def run(args) -> dict:
                 "its evaluation (use a fresh output directory)"
             )
         t0 = time.perf_counter()
-        models, model_files, per_model = fit_rankers(
-            out,
-            splits["train"],
-            {"source": c_lock.sha(lock_source), "training": training["train"]},
-            cfg,
-            seeds_,
-            invocation=invocation,
-        )
+        with owner_only(f_dir is not None):
+            models, model_files, per_model = fit_rankers(
+                out,
+                splits["train"],
+                {"source": c_lock.sha(lock_source), "training": training["train"]},
+                cfg,
+                seeds_,
+                invocation=invocation,
+            )
         origins = sorted({str(m.get("invocation")) for m in per_model})
         fit_cost = {
             "training": {
@@ -2773,9 +2802,10 @@ def run(args) -> dict:
             "invocation": invocation,
         }
         if blocked:
-            (out / "blocked.json").write_text(
-                json.dumps({"blocked": blocked, "selection_tables": tables}, indent=1) + "\n"
-            )
+            with owner_only(f_dir is not None):
+                (out / "blocked.json").write_text(
+                    json.dumps({"blocked": blocked, "selection_tables": tables}, indent=1) + "\n"
+                )
             hold_back(out, f_dir is not None)
             raise Blocked("; ".join(f"{t}: {m}" for t, m in blocked.items()))
         t0 = time.perf_counter()
@@ -2784,7 +2814,8 @@ def run(args) -> dict:
             "stage_wall_s": time.perf_counter() - t0,
             "invocation": invocation,
         }
-        (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
+        with owner_only(f_dir is not None):
+            (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
         hold_back(out, f_dir is not None)
         if check["status"] != "pass":
             raise Blocked(
@@ -2817,7 +2848,8 @@ def run(args) -> dict:
             selection_rule=SELECTION_RULE,
             check8=check,
         )
-        c_lock.write(out, lock)
+        with owner_only(f_dir is not None):
+            c_lock.write(out, lock)
         hold_back(out, f_dir is not None)
         # From here on the run reads its choices as the lock holds them, exactly as a run
         # resumed from this lock does, so both write the same analysis bytes.
@@ -2927,7 +2959,8 @@ def run(args) -> dict:
         raise RuntimeError(f"study_status {a['study_status']} != {status}")
     a["timings_measured"]["analysis_wall_s"] = time.perf_counter() - t0
     a["projection"] = project_cost(a["timings_measured"])
-    (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
+    with owner_only(withholds_f_detail(corpus)):
+        (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(render(a))
     hold_back(out, withholds_f_detail(corpus))
     return a

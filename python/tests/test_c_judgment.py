@@ -1775,3 +1775,75 @@ def test_a_rerun_loads_the_rankers_it_already_trained(tmp_path):
     assert len(trained) == 12
     fit({**first, "training": {"decisions": 2}}, seeds=(2101, 2103))
     assert len(trained) == 15
+
+
+def test_a_refused_f_corpus_is_refused_before_r_star_age_rows_are_written(tmp_path, monkeypatch):
+    """A rehearsal found run_c.sh --f-corpus writing 13 MB of R*age rows before it refused F's
+    damaged train export. F's exports are opened before anything is generated."""
+    calls = []
+
+    def fake_rows(binary, items, salts, threads, out, **kw):
+        calls.append(out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text("")
+        return [], {}
+
+    monkeypatch.setattr(c, "binary_identity", lambda b, r: {"sha256": "a" * 64})
+    monkeypatch.setattr(c, "run_rows", fake_rows)
+    f = tmp_path / "f"
+    f.mkdir()
+    (f / "freeze.json").write_text(json.dumps({"schema": "oal.f.freeze/3"}))
+    args = c.argparse.Namespace(
+        out=str(tmp_path / "out"),
+        threads=1,
+        bin="oal-judgment",
+        split="dev",
+        scored=False,
+        parents=8,
+        freeze=None,
+        f_corpus=str(f),
+        demo_parents=None,
+        frozen_age=str(tmp_path / "age.json"),
+        train_seeds="2101",
+        epochs=1,
+    )
+    with pytest.raises(c.Refused, match="Experiment F's exports: F's train export: refused"):
+        c.run(args)
+    assert calls == [] and not (tmp_path / "out" / "rstar_age_rows.jsonl").exists()
+
+
+def test_cs_held_back_files_fitted_on_fs_corpus_are_owner_only_when_written(tmp_path):
+    """A rehearsal found C's learner lock, check 8 detail and model weights written 0644 and
+    restricted only afterwards. Fitted on F's corpus, every file C creates while it writes
+    them is owner-only from its creation; C's private development demonstrations are left as
+    written, and the process's umask is restored."""
+    from oal.ranker.model import RankerConfig
+
+    def save(path, ens, cfg, meta):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("w")
+
+    before = os.umask(0o022)
+    try:
+        for from_f, want_file, want_dir in ((True, 0o600, 0o700), (False, 0o644, 0o755)):
+            out = tmp_path / str(from_f)
+            out.mkdir()
+            with c.owner_only(from_f):
+                c.fit_rankers(
+                    out,
+                    None,
+                    {"source": "x"},
+                    RankerConfig(epochs=1),
+                    [2101],
+                    train_fn=lambda ds, cfg, s: (object(), None),
+                    save=save,
+                    load=lambda path: object(),
+                    dataset=lambda fs, t: [],
+                )
+                (out / "check8_learner.json").write_text("{}")
+            assert (out / "models").stat().st_mode & 0o777 == want_dir, from_f
+            for f in [*(out / "models").iterdir(), out / "check8_learner.json"]:
+                assert f.stat().st_mode & 0o777 == want_file, (from_f, f)
+        assert os.umask(0o022) == 0o022
+    finally:
+        os.umask(before)
