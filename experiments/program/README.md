@@ -696,9 +696,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
   releasable or held back and why; with `--runs runs/program` it classifies every file of a
   run and exits 3 for one the list does not name, and lists the releasable files that hold
-  the runs root or the home directory; `python -m oal.program.f_seal release --runs
-  runs/program --out NEW_DIR` writes the scrubbed copy to publish (step 14 of "From a clean
-  commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
+  this machine's paths and what of this machine would remain after the scrub; `python -m
+  oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the scrubbed copy to
+  publish, with `RELEASE_SCRUB.json` mapping each altered file's original SHA-256 (the one
+  the records state) to its published one (step 14 of "From a clean commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
 - **Exports** (`python/oal/program/f_export.py`, schema `oal.f.export/1`) are what Experiment C
   and the rental fit on. `RUN/exports/train/` and `RUN/exports/dev/` each hold:
   - `rows.jsonl`: the split's corpus rows in corpus order;
@@ -1254,7 +1255,8 @@ failed or a gate blocks.
    beside `thread_total` 20); every study must end `done`, and `git status --short` must still print
    nothing (C rewrites `frozen/rstar_age.json` with the same bytes). Each plan warns when a
    development cost was measured on a host loaded beyond its CPUs: rerun that study on a quiet
-   host before step 8 if the contingency may be needed.
+   host before step 8 if the contingency may be needed. The warnings for A and E describe their
+   last launch, which after steps 4 and 6 is a resume, not the run whose cost the plan freezes.
 7. **Attestations.** For each requirement no check observes, the operator who did the work, or
    verified it directly from inspectable records, writes `runs/program/checklist/<slot>.json`
    of this commit: a person, or an identified agent, whose record is then agent-recorded (an
@@ -1405,11 +1407,24 @@ failed or a gate blocks.
     ../runs/program` classifies every file as releasable or held back (exit 3 names a file the
     list does not cover; every record the report, the profile and the placement screen write is
     listed, and a test checks the files of a full run against the list) and lists, as
-    `releasable, holds a path`, every releasable file that holds the runs root or the home
-    directory: most of them do (the freeze, gates, plan, steps and timings records, every run
-    manifest and binding, the trace headers). Only releasable files are published, and only
-    as the scrubbed copy `py oal.program.f_seal release --runs ../runs/program --out
-    NEW_DIR` writes: every releasable file, at the same path, with the runs root replaced by
-    `<runs-root>` and the home directory by `<home>`; it refuses (exit 2, nothing written) a
-    directory that is not new, a file the list does not name and a releasable path that links
-    to a held-back file.
+    `releasable, holds a path`, every releasable file that holds this machine's paths: most of
+    them do (the freeze, gates, plan, steps and timings records, every run manifest and
+    binding, the trace headers). Only releasable files are published, and only as the
+    scrubbed copy `py oal.program.f_seal release --runs ../runs/program --out NEW_DIR` writes:
+    every releasable file, at the same path, with these paths replaced, most specific first,
+    as given and resolved: the runs root by `<runs-root>`, the checkout by `<checkout>`, the
+    interpreter's environment by `<python-env>`, the cargo target and the native module's
+    directory by `<target>` and `<native-module>`, the temporary directory by `<tmp>` and the
+    home directory by `<home>`. They are taken from this process and from the run's own
+    records (the gate, freeze and binding records, and paths that name a frozen file or a file
+    of this run), so a release from another shell finds them too, and replaced in plain,
+    JSON-escaped, URL-quoted and HTML-escaped form. The copy holds `RELEASE_SCRUB.json`: each
+    altered file with the SHA-256 of its original bytes and of its published bytes, and the
+    placeholders used. Every hash the report and the records state is of the original bytes;
+    that record maps them to the published files. Release refuses (exit 2, nothing written) a
+    directory that is not new, a file the list does not name, a releasable path that links to
+    a held-back file, and any file that after the scrub still holds the home directory, the
+    login name as a path component, the host name or a `<home>/` remainder, in any of those
+    forms or inside a compressed file, naming each file and path (holdback lists them as
+    `remains after the scrub`): an attestation or record naming such a path is rewritten
+    before release.

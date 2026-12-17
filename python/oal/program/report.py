@@ -9356,7 +9356,9 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     body += (
         "<section id=provenance><h2>Provenance</h2><p class=muted>What this report was built "
         "from: the report's commit, the freeze record and the machine, and which raw files are held "
-        "back from release.</p><dl>"
+        "back from release; every SHA-256 this report states is of the original bytes, and "
+        f"<code>{_f_seal.SCRUB_RECORD}</code> in the published copy gives each file whose "
+        "machine paths were replaced with its original and its published SHA-256.</p><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
         + "</dl>"
         + str(_said("The holdback list", lambda: _release_section(sections), _undrawn_p))

@@ -2,7 +2,7 @@
 
 [Orbital Autonomy Lab](../README.md) · [Pre-registration](preregistration.md) · [Experiment F rulings](amendments-experiment-f.md) · [Network split](network-split.md) · [Lost receipt](lost-receipt.md) · [Mission study](mission-study.md)
 
-**Status: exploratory, outside protocol OAL-CPU-01.** Every number on this page is simulated, from development parents only, and exploratory. Nothing here is a registered analysis, nothing was run on an evaluation, RL-evaluation or corpus parent, and no sentence should be read as a confirmatory claim. Code: `python/oal/explore/`. Engine, `oal` binary and the rest of the Python layer: commit `31d3dfd`. Row (d) was measured with a pre-release build of the judgment family; the released Experiment C build reproduces it (see row d). Row (f) quotes an earlier build. Both are described in their rows. Run on 14 December 2026.
+**Status: exploratory, outside protocol OAL-CPU-01.** Every number on this page is simulated, from development parents only, and exploratory. Nothing here is a registered analysis, nothing was run on an evaluation, RL-evaluation or corpus parent, and no sentence should be read as a confirmatory claim. Code: `python/oal/explore/`. Engine, `oal` binary and the rest of the Python layer: commit `0737a58`. Row (d) was measured with a pre-release build of the judgment family; the released Experiment C build reproduces it (see row d). Row (f) quotes an earlier build. Both are described in their rows. Run on 14 December 2026.
 
 ## Answer
 

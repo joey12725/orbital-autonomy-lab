@@ -2811,3 +2811,15 @@ def test_run_all_writes_its_pid_for_the_operators_stop_and_removes_it_on_exit(tm
     r = _run_all(root, runs, "dev")
     assert r.returncode == 0, r.stderr[-3000:]
     assert not pid_file.exists()
+
+
+def test_the_readme_says_the_load_warnings_for_a_and_e_describe_a_resume():
+    """R13C-6: the plan's loaded-host warning reads the last development launch. After steps 4
+    and 6 of the operator sequence A's and E's last launch is a short resume, so step 6 says
+    that their warnings describe that resume, not the run whose cost the plan freezes."""
+    said = re.sub(r"\s+", " ", (PROGRAM / "README.md").read_text())
+    step6 = said[said.index("6. **Relock E's mask.**") : said.index("7. **Attestations.**")]
+    assert (
+        "The warnings for A and E describe their last launch, which after steps 4 and 6 is a "
+        "resume, not the run whose cost the plan freezes." in step6
+    )

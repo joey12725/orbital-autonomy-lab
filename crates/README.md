@@ -337,7 +337,7 @@ Turning a constraint off is a scenario treatment, never a fidelity setting. The 
 
 Counts are deterministic. Times depend on the host.
 
-Measured on a shared 24-thread host under load, average 38 to 66. Figures are the minimum CPU of at least five runs except where marked. "Before" is commit f068172.
+Measured on a shared 24-thread host under load, average 38 to 66. Figures are the minimum CPU of at least five runs except where marked. "Before" is commit 68b2a14.
 
 | Workload | Before | After |
 |---|---|---|

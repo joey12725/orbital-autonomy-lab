@@ -680,3 +680,40 @@ def test_no_writer_records_the_host_or_the_login_name():
         if asks.search(line)
     ]
     assert found == []
+
+
+def test_the_report_says_its_hashes_are_of_the_original_bytes(tmp_path):
+    """R13C-3: the report's provenance says that the hashes it states refer to the original
+    bytes and points to the copy's record of the scrubbed files."""
+    import re
+
+    from oal.program import report
+
+    html = report.build_report(tmp_path / "program")[0]
+    prov = re.sub(r"<[^>]+>", "", html.split("<section id=provenance>")[1])
+    assert "every SHA-256 this report states is of the original bytes" in prov
+    assert f"{f_seal.SCRUB_RECORD} in the published copy" in prov
+
+
+def test_the_readmes_say_what_release_replaces_and_that_stated_hashes_are_original():
+    """R13C-2 and R13C-3, as the READMEs and entry 183 describe them: every placeholder, the
+    refusal while anything of this machine remains, and the record that maps each stated hash
+    (of the original bytes) to the published file."""
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    program = re.sub(r"\s+", " ", (root / "experiments/program/README.md").read_text())
+    for ph in f_seal.PLACEHOLDERS:
+        assert f"`{ph}`" in program, ph
+    assert f"`{f_seal.SCRUB_RECORD}`" in program
+    assert "Every hash the report and the records state is of the original bytes" in program
+    assert "`remains after the scrub`" in program
+    top = re.sub(r"\s+", " ", (root / "README.md").read_text())
+    assert f"`{f_seal.SCRUB_RECORD}`" in top
+    assert "the hashes the report and the records state are of the original bytes" in top
+    entry = next(
+        ln
+        for ln in (root / "docs/amendments-before-freeze.md").read_text().splitlines()
+        if ln.startswith("| 183 |")
+    )
+    assert f"`{f_seal.SCRUB_RECORD}`" in entry and "the host name" in entry
