@@ -293,6 +293,49 @@ def test_an_unmeasured_cost_is_never_sized(tmp_path):
     assert not c["fits"] or all(c["experiments"][x]["tier"] == "omit" for x in "fecd")
 
 
+def test_a_development_cost_carries_the_hosts_load_and_a_loaded_one_is_warned_of(tmp_path, capsys):
+    """A development cost measured while the host was loaded beyond its CPUs (C's projection
+    went from 2.7 to 27 minutes under contention) was frozen into the plan with no record of
+    the load. The launcher records the sampled load and the CPU count on each end row; the plan
+    carries them beside each cost and warns of a loaded one. It refuses nothing."""
+    runs, root = tmp_path / "runs", _root_with_runners(tmp_path)
+    row = ln.launch(["true"], steps=runs / "steps-dev.jsonl", name="d", threads=1, tier="t")
+    assert row["host_cpus"] == os.cpu_count() and "host_load_1m_max_sampled" in row
+    _dev_costs(runs)
+    for x, unit in (("c", 10.0), ("d", 1.0), ("f", 100.0)):
+        _cost_json(runs, x, unit)
+    rows = [
+        {"name": "c", "status": "done", "host_load_1m_max_sampled": 40.0, "host_cpus": 24},
+        {"name": "e@2-parents", "status": "done", "host_load_1m_max_sampled": 3.0, "host_cpus": 24},
+        {"name": "a", "status": "failed", "host_load_1m_max_sampled": 90.0, "host_cpus": 24},
+    ]
+    with (runs / "steps-dev.jsonl").open("a") as fh:
+        fh.writelines(json.dumps(r) + "\n" for r in rows)
+    plan = pl.make_plan(runs, "eval", 20, mem_gib=64, root=root)
+    exps = plan["experiments"]
+    assert exps["c"]["measured"]["host_load"] == {
+        "load_1m_max_sampled": 40.0,
+        "cpus": 24,
+        "loaded": True,
+    }
+    assert exps["e"]["measured"]["host_load"]["loaded"] is False
+    assert exps["d"]["measured"]["host_load"]["cpus"] == os.cpu_count()
+    # Only a done launch measured the cost: A's failed one is no record of its load.
+    assert exps["a"]["measured"]["host_load"] is None
+    assert len(plan["warnings"]) == 1 and plan["warnings"][0].startswith(
+        "C's development cost was measured at a 1-minute load of 40.0 on 24 CPUs"
+    )
+    # Warned, never refused: the plan is written and make exits 0.
+    capsys.readouterr()
+    args = ["make", "--mode", "dev", "--runs", str(runs), "--workers", "20"]
+    with mock.patch.object(pl, "mem_available_gib", return_value=64.0):
+        assert pl.main(args) == 0
+    assert (
+        "warning: C's development cost was measured at a 1-minute load" in capsys.readouterr().err
+    )
+    assert pl._json(pl.plan_path(runs, "dev"))["warnings"] == plan["warnings"]
+
+
 def test_the_contingency_uses_cs_own_projection(tmp_path):
     """Program review F4, kept under the contingency: C's demonstrations, R*age runs and serial
     training do not shrink with the tier, and training does not speed up with threads, so the

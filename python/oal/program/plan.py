@@ -426,6 +426,39 @@ def layout_problems(plan: Mapping) -> list[str]:
     return out
 
 
+def dev_host_load(runs: Path, letter: str) -> dict | None:
+    """The host's load while the development cost of ``letter`` was measured: the sampled
+    1-minute load average (its maximum over the attempt) and the CPU count the launcher
+    recorded on the last done development launch of the study (``steps-dev.jsonl``). A cost
+    measured on a host loaded beyond its CPUs is no estimate of an unloaded one: the plan
+    records it and warns, and refuses nothing. None when no load was recorded."""
+    found = None
+    try:
+        lines = (runs / "steps-dev.jsonl").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            isinstance(r, dict)
+            and str(r.get("name", "")).split("@")[0] == letter
+            and r.get("status") == "done"
+            and r.get("host_load_1m_max_sampled") is not None
+        ):
+            found = r
+    if found is None:
+        return None
+    load, cpus = float(found["host_load_1m_max_sampled"]), found.get("host_cpus")
+    return {
+        "load_1m_max_sampled": load,
+        "cpus": cpus,
+        "loaded": bool(cpus) and load > float(cpus),
+    }
+
+
 def make_plan(
     runs: Path,
     mode: str,
@@ -441,6 +474,7 @@ def make_plan(
         raise ValueError(f"--workers must be 1 to {THREAD_CEILING} (the thread ceiling)")
     mem = mem_available_gib() if mem_gib is None else mem_gib
     exps: dict[str, dict] = {}
+    warnings: list[str] = []
     for letter in ORDER:
         spec = SPECS[letter]
         threads = study_threads(letter, workers)
@@ -478,6 +512,14 @@ def make_plan(
             }
         if cost is not None:
             entry["measured"] = dict(cost)
+            host = dev_host_load(runs, letter)
+            entry["measured"]["host_load"] = host
+            if host and host["loaded"]:
+                warnings.append(
+                    f"{letter.upper()}'s development cost was measured at a 1-minute load of "
+                    f"{host['load_1m_max_sampled']:.1f} on {host['cpus']} CPUs: its projection "
+                    "may overstate an unloaded run"
+                )
             if letter == "e":
                 proj = e_tier_minutes(t, cost, threads)
             else:
@@ -511,6 +553,7 @@ def make_plan(
         "value read",
         "threads_counted": "every configured pool of a study, native and math, idle or busy, "
         "at or below workers (ruling G's 20-thread total ceiling read literally)",
+        "warnings": warnings,
     }
     bad = layout_problems(plan)
     if bad:
@@ -1028,6 +1071,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         if args.dry_run:
             _print_plan(plan, None, "would write", plan_path(args.runs, args.mode))
+            for w in plan["warnings"]:
+                print(f"   warning: {w}", file=sys.stderr)
             return 0
         # The plan is bound to the program freeze it was made under (the checklist and the
         # report read a plan only for this freeze); the evaluation plan needs one.
@@ -1046,7 +1091,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         except PlanError as e:
             print(f"plan refused: {e}", file=sys.stderr)
             return 2
-        _print_plan(json.loads(path.read_text()), None, how, path)
+        written = json.loads(path.read_text())
+        _print_plan(written, None, how, path)
+        for w in written.get("warnings") or ():
+            print(f"   warning: {w}", file=sys.stderr)
         return 0
     if args.cmd == "contingency":
         plan = _json(plan_path(args.runs, args.mode))
