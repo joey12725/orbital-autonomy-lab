@@ -186,4 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy, as every command line of the program does.
+    from oal.program import report_numbers as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())
