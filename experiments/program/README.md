@@ -970,8 +970,9 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    environment, one that left the session included (SIGTERM, then SIGKILL 60 s later; after a
    stop, SIGKILL 60 s after the signal), before it records the attempt, so nothing of it runs
    after its end line or beside a retry; only a process that both left the session and
-   cleared its environment would escape, and no study code does either. It appends a `started` line before the first attempt (a
-   study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
+   cleared its environment would escape, and no study code does either. It appends a
+   `started` line before the first attempt (a study counts as started from its launch) and,
+   at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
    a sampled process-tree peak), peak threads, the host's sampled 1-minute load and CPU count
    (`host_load_1m_max_sampled`, `host_cpus`), attempts, restarts and failures. Both lines
@@ -1063,7 +1064,8 @@ The new evaluation freeze record discloses it: `earlier_evaluation_freezes` list
 fingerprint, every earlier evaluation freeze of the same runs directory (its steps lines and
 the records set aside in `attic/`) with its revision, what its gates came to (`retries
 spent`, `verdict`, `incomplete` or `not run`), the studies it started (none here, or only
-launches that started nothing as above) and the kind of restart. A gates record with a verdict, pass or fail, is final for its freeze either way.
+launches that started nothing as above) and the kind of restart. A gates record with a
+verdict, pass or fail, is final for its freeze either way.
 
 **The run plan** (`oal.program.plan/3`, ruling G). One uncapped, sequential plan at full
 allocation: no outer timeout, no window, no trainer deadline. Ruling G's "20-thread total
