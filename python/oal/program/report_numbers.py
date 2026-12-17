@@ -1,4 +1,4 @@
-"""Every number of two builds of the report, compared part by part; and a report as text.
+"""Two builds of the report compared number by number, and a report as plain text.
 
     python -m oal.program.report_numbers compare OLD.html NEW.html
     python -m oal.program.report_numbers text REPORT.html
@@ -9,8 +9,9 @@ denominator and figure value of the report the frozen code wrote (docs/amendment
 commits) that one page has and the other lacks, each with how many more times it occurs: first
 over the whole page, then per part, splitting each page at its level-two headings. A number
 that only moved between parts cancels out over the whole page and is listed in the parts as
-removed from one and added to the other. Nothing listed means nothing changed. ``text`` prints the page as plain text: headings, paragraphs, list items
-and table rows on their own lines, figures by their captions.
+removed from one and added to the other. Nothing listed means nothing changed. ``text`` prints
+the page as plain text: headings, paragraphs, list items and table rows on their own lines,
+figures by their captions.
 """
 
 from __future__ import annotations
