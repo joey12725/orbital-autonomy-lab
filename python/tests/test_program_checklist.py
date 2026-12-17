@@ -86,7 +86,7 @@ def test_an_attestation_counts_only_for_this_commit_with_its_evidence(tmp_path):
     # An evidence string alone satisfies a parser only: refused.
     c = cl.attested(ctx, "b", "x")
     assert c.status == cl.MISSING and "attestation refused" in c.detail
-    (d / "b.json").write_text(json.dumps({**rec, **FULL, "git_revision": HEAD}))
+    (d / "b.json").write_text(json.dumps({**rec, **_full(ctx), "git_revision": HEAD}))
     c = cl.attested(ctx, "b", "x")
     assert c.status == cl.PASS and "attested" in c.detail and c.source.startswith("recorded")
 
@@ -100,7 +100,17 @@ FULL = {
     "limitations": "one machine; development parents only",
     "operator": "coding agent (identified in the run log)",
     "recorded_by": "agent",
+    "agent_id": "coding agent, model and run named in the run log",
 }
+
+
+def _full(ctx: cl.Context) -> dict:
+    """FULL with its artifact present here (an absent one is unverified)."""
+    art = ctx.root / FULL["artifacts"][0]["path"]
+    art.parent.mkdir(parents=True, exist_ok=True)
+    art.write_text("rows\n")
+    sha = hashlib.sha256(art.read_bytes()).hexdigest()
+    return {**FULL, "artifacts": [{"path": FULL["artifacts"][0]["path"], "sha256": sha}]}
 
 
 def test_an_attestation_lacking_its_provenance_fields_is_refused(tmp_path):
@@ -123,12 +133,12 @@ def test_an_attestation_lacking_its_provenance_fields_is_refused(tmp_path):
     ctx = _ctx(tmp_path)
     d = ctx.runs / "checklist"
     d.mkdir(parents=True)
-    rec = {"status": "pass", "git_revision": HEAD, **FULL}
+    rec = {"status": "pass", "git_revision": HEAD, **_full(ctx)}
     (d / "registry.json").write_text(json.dumps(rec))
     c = cl.attested(ctx, "registry", "x")
     assert c.status == cl.PASS and "agent-recorded" in c.detail and "operator coding" in c.detail
     for field in ("scope", "commands", "artifacts", "results", "limitations", "operator",
-                  "recorded_by"):  # fmt: skip
+                  "recorded_by", "agent_id"):  # fmt: skip
         (d / "registry.json").write_text(json.dumps({k: v for k, v in rec.items() if k != field}))
         c = cl.attested(ctx, "registry", "x")
         assert c.status == cl.MISSING and field in c.detail, field
@@ -139,6 +149,9 @@ def test_an_attestation_lacking_its_provenance_fields_is_refused(tmp_path):
         {"artifacts": [{"path": "rows.jsonl", "sha256": "not a hash"}]},
         {"recorded_by": "someone"},
         {"limitations": "  "},
+        {"agent_id": " "},
+        {"work_revisions": [{"revision": "abc"}]},  # no reason
+        {"custodian_records": [{"custodian": "archive keeper"}]},  # no record
     ):
         (d / "registry.json").write_text(json.dumps({**rec, **bad}))
         assert cl.attested(ctx, "registry", "x").status == cl.MISSING, bad
@@ -424,3 +437,89 @@ def test_the_decision_record_item_checks_the_hashes_the_freeze_binds(tmp_path):
     assert c.status == cl.FAIL and "differs from the bound hash" in c.detail
     hist = next(i for i in cl.evaluate(ctx, ["history"]) if i.id == "history")
     assert check(ctx).what in [x.what for x in hist.checks] and hist.status == cl.FAIL
+
+
+def test_an_attestation_over_a_failed_command_or_an_absent_artifact_is_no_pass(tmp_path):
+    """Review A1: a pass recorded over a command that exited nonzero, or naming an artifact that
+    is not here, was accepted. It fails unless the record states the failure as expected; an
+    absent artifact is unverified (missing)."""
+    ctx = _ctx(tmp_path)
+    d = ctx.runs / "checklist"
+    d.mkdir(parents=True)
+    rec = {"status": "pass", "git_revision": HEAD, **_full(ctx)}
+    failed = [*rec["commands"], {"command": "./check.sh", "exit_status": 1}]
+    (d / "gate.json").write_text(json.dumps({**rec, "commands": failed}))
+    c = cl.attested(ctx, "gate", "x")
+    assert c.status == cl.FAIL and "./check.sh (exit 1)" in c.detail
+    expected = [*rec["commands"], {"command": "refusal rehearsal", "exit_status": 2,
+                                   "expected_exit": 2}]  # fmt: skip
+    (d / "gate.json").write_text(json.dumps({**rec, "commands": expected}))
+    assert cl.attested(ctx, "gate", "x").status == cl.PASS
+    gone = [*rec["artifacts"], {"path": "/nonexistent/gate.log", "sha256": "0" * 64}]
+    (d / "gate.json").write_text(json.dumps({**rec, "artifacts": gone}))
+    c = cl.attested(ctx, "gate", "x")
+    assert c.status == cl.MISSING and "unverified: /nonexistent/gate.log" in c.detail
+
+
+def test_work_done_at_an_earlier_commit_is_attested_at_head_with_its_revisions(tmp_path):
+    """Review O1: the A and age evidence comes from the commits of steps 4 and 5, earlier than
+    the attested HEAD. The record names HEAD and the work revisions with the reason the result
+    still holds; each must be an ancestor of HEAD, and the check names the files changed
+    since."""
+    root = tmp_path / "root"
+    root.mkdir()
+
+    def git(*a: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(root), "-c", "user.email=t@example.org", "-c", "user.name=t", *a],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()  # fmt: skip
+
+    git("init", "-q")
+    (root / "code.py").write_text("x = 1\n")
+    git("add", ".")
+    git("commit", "-qm", "work")
+    work = git("rev-parse", "HEAD")
+    (root / "pin.json").write_text("{}\n")
+    git("add", ".")
+    git("commit", "-qm", "pin")
+    head = git("rev-parse", "HEAD")
+    ctx = cl.Context(root, tmp_path / "runs", head, run_tests=False)
+    d = ctx.runs / "checklist"
+    d.mkdir(parents=True)
+    rec = {"status": "pass", "git_revision": head, **_full(ctx)}
+    why = "only the rows hash in frozen/rstar.json changed since"
+    (d / "a.json").write_text(
+        json.dumps({**rec, "work_revisions": [{"revision": work, "reason": why}]})
+    )
+    c = cl.attested(ctx, "a", "x")
+    assert c.status == cl.PASS, c.detail
+    assert f"work at {work[:12]} (changed since: pin.json; why it holds: {why})" in c.detail
+    # The work revision recorded as the attested one is another commit's attestation.
+    (d / "a.json").write_text(json.dumps({**rec, "git_revision": work}))
+    assert cl.attested(ctx, "a", "x").status == cl.MISSING
+    # Not an ancestor of HEAD: fails; unknown here: missing.
+    git("checkout", "-q", "--orphan", "other")
+    git("commit", "-qm", "elsewhere")
+    other = git("rev-parse", "HEAD")
+    (d / "a.json").write_text(
+        json.dumps({**rec, "work_revisions": [{"revision": other, "reason": why}]})
+    )
+    assert cl.attested(ctx, "a", "x").status == cl.FAIL
+    (d / "a.json").write_text(
+        json.dumps({**rec, "work_revisions": [{"revision": "f" * 40, "reason": why}]})
+    )
+    assert cl.attested(ctx, "a", "x").status == cl.MISSING
+
+
+def test_the_attestation_template_names_every_slot(tmp_path, capsys):
+    """A rehearsal found the slots and the record's keys only by running the whole
+    checklist or reading the module."""
+    assert cl.main(["--attestations", "--runs", str(tmp_path / "runs")]) == 0
+    out = capsys.readouterr().out
+    for slot in (*cl.ATTESTATION_SLOTS, "after-ab", "after-f", "after-c"):
+        assert str(tmp_path / "runs" / "checklist" / f"{slot}.json") in out
+    template = json.loads(out[out.index("{") :])
+    assert set(cl.ATTESTATION_FIELDS) | {"status", cl.AGENT_FIELD, *cl.OPTIONAL_FIELDS} == set(
+        template
+    )

@@ -17,9 +17,14 @@ check reports ``pass``, ``fail`` or ``missing``:
   agent-recorded): ``{"status": "pass", "git_revision": HEAD, "scope": ..., "commands":
   [{"command": ..., "exit_status": N}, ...], "artifacts": [{"path": ..., "sha256": ...}, ...],
   "results": ..., "limitations": ..., "operator": ..., "recorded_by": "person" | "agent"}``
-  (:data:`ATTESTATION_FIELDS`). One that lacks any of these is refused (missing): a nonempty
-  evidence string alone satisfies a parser only. An artifact that exists here must still have
-  its recorded SHA-256. It is reported as recorded, never as observed.
+  (:data:`ATTESTATION_FIELDS`), with ``agent_id`` when an agent recorded it, and optionally
+  ``work_revisions`` (where the work was done when that commit is earlier than HEAD, each with
+  the reason the result still holds) and ``custodian_records``. One that lacks any of these is
+  refused (missing): a nonempty evidence string alone satisfies a parser only. Every artifact
+  must be present here with its recorded SHA-256 (absent: unverified, missing; another hash:
+  fail), and a pass over a command that failed fails unless the record states that failure as
+  expected (``expected_exit``). It is reported as recorded, never as observed.
+  ``--attestations`` prints the slots and a template.
 
 An item is ``fail`` if any check fails, else ``missing`` if any is missing, else ``pass``. The
 command exits 0 only when every item required before the freeze passes, and 3 otherwise; a
@@ -439,15 +444,24 @@ def tests(ctx: Context, what: str, *nodes: str) -> Check:
 # What an attestation must record (the provenance a checklist slot needs, whoever did the
 # work): field -> what it holds.
 ATTESTATION_FIELDS = {
-    "git_revision": "the exact revision attested (HEAD)",
+    "git_revision": "the revision attested: HEAD, the commit the checklist runs on",
     "scope": "what was done or verified, and what was not",
-    "commands": 'every command run, each {"command": ..., "exit_status": N}',
-    "artifacts": 'every artifact, each {"path": ..., "sha256": ...}',
+    "commands": 'every command run, each {"command": ..., "exit_status": N}; a command expected '
+    'to fail also states "expected_exit": N',
+    "artifacts": 'every artifact, each {"path": ..., "sha256": ...}, present here',
     "results": "the results observed",
     "limitations": "the limitations of this evidence",
     "operator": "the responsible operator",
     "recorded_by": '"person", or "agent" when an agent did or verified the work',
 }
+# Required when recorded_by is "agent": the agent's identity (model and run), never a person's.
+AGENT_FIELD = "agent_id"
+# Optional fields. work_revisions: where the work was done when that commit is earlier than
+# HEAD, each {"revision": ..., "reason": why the result still holds at HEAD, for example that
+# only a pin file changed since}; each must be an ancestor of HEAD, and the check names the
+# files changed since. custodian_records: for gaps outside the operator's own evidence, each
+# {"custodian": ..., "record": ...}.
+OPTIONAL_FIELDS = ("work_revisions", "custodian_records")
 # The nine attestation slots required before the freeze; after-ab, after-f and after-c later.
 ATTESTATION_SLOTS = ("history", "build", "gate", "repairs", "a", "b", "age", "cdf", "registry")
 
@@ -495,6 +509,25 @@ def attestation_problems(rec: dict, root: Path | None = None) -> tuple[list[str]
         arts = []
     if rec.get("recorded_by") not in ("person", "agent"):
         lacking.append('recorded_by ("person" or "agent")')
+    if rec.get("recorded_by") == "agent" and not (
+        isinstance(rec.get(AGENT_FIELD), str) and rec[AGENT_FIELD].strip()
+    ):
+        lacking.append(f"{AGENT_FIELD} (the agent's identity, for an agent-recorded attestation)")
+    for key, parts in (
+        ("work_revisions", ("revision", "reason")),
+        ("custodian_records", ("custodian", "record")),
+    ):
+        v = rec.get(key)
+        if v is not None and not (
+            isinstance(v, list)
+            and v
+            and all(
+                isinstance(x, dict)
+                and all(isinstance(x.get(k), str) and x[k].strip() for k in parts)
+                for x in v
+            )
+        ):
+            lacking.append(f"{key} (each {' and '.join(parts)})")
     changed = []
     for a in arts:
         f = Path(a["path"]) if Path(a["path"]).is_absolute() or root is None else root / a["path"]
@@ -503,10 +536,59 @@ def attestation_problems(rec: dict, root: Path | None = None) -> tuple[list[str]
     return lacking, changed
 
 
+def _unverified_artifacts(rec: dict, root: Path) -> list[str]:
+    """Recorded artifacts that are not present here to verify (absolute, or under ``root``)."""
+    out = []
+    for a in rec.get("artifacts") or []:
+        f = Path(a["path"]) if Path(a["path"]).is_absolute() else root / a["path"]
+        if not f.is_file():
+            out.append(a["path"])
+    return out
+
+
+def _failed_commands(rec: dict) -> list[str]:
+    """Commands recorded with a nonzero exit status that the record does not state as an
+    expected failure (``expected_exit`` equal to it)."""
+    return [
+        f"{c['command']} (exit {c['exit_status']})"
+        for c in rec.get("commands") or []
+        if c["exit_status"] != 0 and c.get("expected_exit") != c["exit_status"]
+    ]
+
+
+def _work_revisions(ctx: Context, rec: dict) -> tuple[str, list[str], list[str]]:
+    """``(status, notes, problems)`` of the record's ``work_revisions``: each an ancestor of
+    HEAD (fail when it is not, missing when git cannot tell), noted with the files changed
+    since it and the reason the record gives why the result still holds."""
+    notes, bad, unknown = [], [], []
+    for w in rec.get("work_revisions") or []:
+        rev = w["revision"]
+        code, _ = _git(ctx.root, "merge-base", "--is-ancestor", rev, ctx.head)
+        if code == 1:
+            bad.append(f"work revision {rev[:12]} is not an ancestor of HEAD")
+            continue
+        if code != 0:
+            unknown.append(f"work revision {rev[:12]} cannot be verified here")
+            continue
+        _, files = _git(ctx.root, "diff", "--name-only", rev, ctx.head)
+        changed = [x for x in files.splitlines() if x] or ["nothing"]
+        notes.append(
+            f"work at {rev[:12]} (changed since: {', '.join(changed[:6])}"
+            f"{', ...' if len(changed) > 6 else ''}; why it holds: {w['reason']})"
+        )
+    if bad:
+        return FAIL, notes, bad
+    if unknown:
+        return MISSING, notes, unknown
+    return PASS, notes, []
+
+
 def attested(ctx: Context, item: str, what: str) -> Check:
     """A requirement no check here observes: missing unless the operator who did the work, or
     verified it directly, recorded it for this commit with every field of
-    :data:`ATTESTATION_FIELDS`."""
+    :data:`ATTESTATION_FIELDS`. A pass recorded over a command that failed (a nonzero exit
+    status not stated as an expected failure) fails; an artifact not present here is
+    unverified (missing); work done at an earlier commit needs its ``work_revisions``."""
     path = ctx.runs / "checklist" / f"{item}.json"
     rec = _json(path)
     if rec is None:
@@ -533,14 +615,70 @@ def attested(ctx: Context, item: str, what: str) -> Check:
             f"attested artifacts changed since: {', '.join(changed)}",
             f"recorded: {path}",
         )
-    who = "agent-recorded" if rec["recorded_by"] == "agent" else "recorded by a person"
+    failed = _failed_commands(rec)
+    if failed:
+        return Check(
+            what,
+            FAIL,
+            "a pass attested over a failed command, not stated as an expected failure: "
+            + ", ".join(failed),
+            f"recorded: {path}",
+        )
+    gone = _unverified_artifacts(rec, ctx.root)
+    if gone:
+        return Check(
+            what,
+            MISSING,
+            f"attested artifacts not present here, unverified: {', '.join(gone)}",
+            f"recorded: {path}",
+        )
+    state, notes, problems = _work_revisions(ctx, rec)
+    if state != PASS:
+        return Check(what, state, "; ".join(problems), f"recorded: {path}")
+    who = (
+        f"agent-recorded by {rec[AGENT_FIELD]}"
+        if rec["recorded_by"] == "agent"
+        else "recorded by a person"
+    )
+    extra = "".join(f"; {n}" for n in notes)
+    custodians = rec.get("custodian_records") or []
+    if custodians:
+        extra += "; custodian records: " + ", ".join(
+            f"{c['custodian']} ({c['record']})" for c in custodians
+        )
     return Check(
         what,
         PASS,
         f"attested ({who}, operator {rec['operator']}): {rec['results']}; scope: {rec['scope']}; "
         f"limitations: {rec['limitations']}; {len(rec['commands'])} commands, "
-        f"{len(rec['artifacts'])} artifacts",
+        f"{len(rec['artifacts'])} artifacts{extra}",
         f"recorded: {path}",
+    )
+
+
+def attestation_template(runs: Path, head: str) -> str:
+    """The attestation slots, the file each goes in and a template of the record."""
+    slots = [
+        f"  {i:9} ({phase}) {title}: {runs / 'checklist' / (i + '.json')}"
+        for i, phase, title, fn in ITEMS
+        if i in ATTESTATION_SLOTS or i.startswith("after-") and i != "after-g6"
+    ]
+    template = {
+        "status": "pass",
+        "git_revision": head or "HEAD",
+        **{k: f"<{v}>" for k, v in ATTESTATION_FIELDS.items() if k != "git_revision"},
+        "commands": [{"command": "<command>", "exit_status": 0}],
+        "artifacts": [{"path": "<path present here>", "sha256": "<64 hex digits>"}],
+        "recorded_by": "person | agent",
+        AGENT_FIELD: "<the agent's identity (model and run); only when recorded_by is agent>",
+        "work_revisions": [
+            {"revision": "<an earlier commit where the work was done>", "reason": "<why it holds>"}
+        ],
+        "custodian_records": [{"custodian": "<who>", "record": "<their record>"}],
+    }
+    return (
+        "attestation slots (each file of this commit; work_revisions and custodian_records are "
+        "optional):\n" + "\n".join(slots) + "\n" + json.dumps(template, indent=1)
     )
 
 
@@ -775,8 +913,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ap.add_argument("--only", default="", help="comma-separated item ids")
     ap.add_argument("--json", type=Path, default=None)
+    ap.add_argument(
+        "--attestations",
+        action="store_true",
+        help="print the attestation slots, where each file goes and a template, and exit",
+    )
     args = ap.parse_args(argv)
     _, head = _git(args.root, "rev-parse", "HEAD")
+    if args.attestations:
+        print(attestation_template(args.runs, head.strip()))
+        return 0
     ctx = Context(args.root, args.runs, head.strip(), run_tests=not args.no_tests)
     if not args.no_build:
         built = this_tree_binaries(args.root)
