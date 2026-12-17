@@ -96,7 +96,8 @@ Environment variables, the same for every runner:
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
 seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
 (print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
-`--parents` run of A never freezes.
+`--parents` run of A never freezes, and needs at least two parents: with one, its tuning
+refuses after the sweep (exit 2), since the development sizing needs the spread of two.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
