@@ -7961,14 +7961,11 @@ def _release_section(sections: Sequence[Section]) -> str:
         else "F's values were unsealed under a verified model lock and are shown in this report. "
         "These raw files under runs/program stay held back:"
     )
-    rows = "".join(
-        f"<tr><td><code>{escape(p)}</code></td><td class=prose>{escape(w)}</td></tr>"
-        for p, w in HELD_BACK
-    )
+    # A list, not a table: a pattern and its reason stay readable side by side at any width.
+    items = "".join(f"<li><code>{escape(p)}</code>: {escape(w)}</li>" for p, w in HELD_BACK)
     return (
         f"<h3 id=holdback>Held back from release</h3><p>{escape(intro)}</p>"
-        "<div class=table-wrap><table><thead><tr><th scope=col>files</th>"
-        f"<th scope=col>why</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        f"<ul class=holdback>{items}</ul>"
     )
 
 

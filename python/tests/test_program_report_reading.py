@@ -686,6 +686,9 @@ def test_provenance_lists_the_raw_files_held_back_while_the_lock_is_pending(tmp_
     prov = html[html.index("<section id=provenance>") :]
     prov = prov[: prov.index("</section>")]
     assert "<h3 id=holdback>Held back from release</h3>" in prov
+    # A list, which wraps on a phone, not a table that scrolls sideways with its reasons cut.
+    held = prov[prov.index("id=holdback") :]
+    assert "<ul class=holdback>" in held and "<table" not in held
     pats = [p for p, _ in rp.HELD_BACK]
     for want in ("f/*/exports/**", "f/*/sealed/**", "f/*/model_lock.json", "f/*/scores/**"):
         assert want in pats
