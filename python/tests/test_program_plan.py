@@ -962,10 +962,11 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
     (runs / "timings-dev.json").write_text(json.dumps({"steps": [step, over]}))
     html, _ = rp.build_report(runs)
     assert "uncapped and sequential at full allocation" in html
-    # One row per launch: wall, CPU, peak memory, threads, exit, then restarts and failures.
+    # One row per launch: wall, CPU, peak memory, threads, the configured sum (none recorded
+    # here), the sampled peak, exit, then restarts and failures.
     row = re.search(r"<tr><td[^>]*>run_all development step a</td>(.*?)</tr>", html).group(1)
     cells = re.findall(r"<td[^>]*>(.*?)</td>", row)
-    assert cells[:6] == ["12.0", "80.5", "321", "7", "not sampled", "0"], cells
+    assert cells[:7] == ["12.0", "80.5", "321", "7", "not recorded", "not sampled", "0"], cells
     assert cells[-1] == "memory of one process only; 1 restart; 1 failure"
     row = re.search(r"<tr><td[^>]*>run_all development step c</td>(.*?)</tr>", html).group(1)
     note = re.findall(r"<td[^>]*>(.*?)</td>", row)[-1]
