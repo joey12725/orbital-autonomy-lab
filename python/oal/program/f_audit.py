@@ -1930,6 +1930,17 @@ def decision_problems(run_dir: Path, doc: dict) -> list[str]:
             doc.get("sealed") or {}
         ).get("commitment"):
             out.append(f"it is not the decision the program recorded ({DECISIONS})")
+        else:
+            # Every bit of the recorded line, against the line this record makes.
+            want = _decision_line(run_dir, doc, sha)
+            differ = sorted(
+                k for k in want if k not in ("corpus", "recorded_utc") and rec.get(k) != want[k]
+            )
+            if differ:
+                out.append(
+                    f"the program's record of the decision ({DECISIONS}) differs from it in "
+                    + ", ".join(differ)
+                )
     return out
 
 

@@ -2548,6 +2548,41 @@ def test_a_recorded_decision_stands_whatever_happens_to_the_corpus_directory(
     assert not (dev / f_audit.DECISIONS).exists()
 
 
+def test_every_bit_of_the_programs_decision_line_is_checked(corpus, tmp_path, monkeypatch):
+    """The program's record of F's decision was compared with freeze.json by its hash and its
+    commitment only: a failed decision's line edited to `passed: true` and leakage check 3
+    `pass` went unnoticed, and C's admission record republished it. Every bit of the line is
+    compared now (the pass bit, status, leakage, integrity, quotas): an edited one is named
+    and verify fails (exit 3)."""
+    from oal.program import f_audit
+
+    program = _eval_bound(monkeypatch, tmp_path)
+    d = _eval_generation(corpus, tmp_path / "f" / "eval")
+    failing = _evidence()
+    failing["checks"][2]["status"] = "fail"
+    _audit_fixture(monkeypatch, failing)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 3
+    doc = json.loads((d / "freeze.json").read_text())
+    log = program / f_audit.DECISIONS
+    text = log.read_text()
+    (first,) = _records(program)
+    assert first["passed"] is False and f_audit.decision_problems(d, doc) == []
+    for field, value in (
+        ("passed", True),
+        ("leakage", {**first["leakage"], "3": "pass"}),
+        ("status", "passed"),
+        ("integrity", {**(first["integrity"] or {}), "edited": True}),
+        ("quotas_met", not first["quotas_met"]),
+    ):
+        assert value != first[field]
+        log.write_text(json.dumps({**first, field: value}, sort_keys=True) + "\n")
+        problems = "; ".join(f_audit.decision_problems(d, doc))
+        assert f"differs from it in {field}" in problems, (field, problems)
+        assert F.main(["verify", str(d)]) == 3, field
+    log.write_text(text)
+    assert f_audit.decision_problems(d, doc) == []
+
+
 def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):
     """The sealed builder runs on a complete generation bound to its own configuration and
     program freeze only; anything else is refused (exit 2), as is a used corpus."""
