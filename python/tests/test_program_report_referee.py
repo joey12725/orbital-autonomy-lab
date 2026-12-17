@@ -352,7 +352,7 @@ def test_b_primary_reading_compares_each_comparator_and_gives_the_real_reason():
     regimes = [("light", "reserved"), ("heavy", "shared")]
     none = {(p, w, r): None for p in ("query_deadline", "trust", "query_first") for w, r in regimes}
     text = rp.b_primary_reading(none, regimes)
-    assert text.startswith("Not observed: deadline-aware querying, trust and ordinary querying")
+    assert text.startswith("Deadline-aware querying, trust and ordinary querying all fail")
     assert "at gap 0 in all 2 fixed-deadline regimes" in text
     g = dict(none) | {("query_deadline", "light", "reserved"): 30.0}
     g |= {("query_first", "light", "reserved"): 30.0}
@@ -677,10 +677,15 @@ def c_judgment_withheld() -> str:
 
 def test_c_diagnostics_table_and_the_withdrawn_claims_are_shown(tmp_path):
     html, cap = rp.c_diagnostic_table(_c_analysis())
-    assert "50.0% (25–75%)" in html and "defer 75%, offer:F 25%" in html
+    assert "50.0% (25–75%)" in html and "later 75%, offer to node F 25%" in html
     assert "disagreement 2" in html and "0.1250 / 0.0625" in html
-    assert "calibration.*.bins" not in cap and "analysis.json" not in cap
-    assert c_judgment_withheld() in cap  # F's corpus: the protected detail is deferred
+    assert "calibration.*.bins" not in cap
+    # The raw analysis is named only as a held-back file.
+    assert cap.count("analysis.json") == 1
+    assert "c/eval/analysis.json (see Held back from release)" in cap
+    # F's corpus: the protected detail is deferred, named under "Held back from release".
+    assert c_judgment_withheld() not in cap and "Held back from release" in cap
+    assert "c/eval/analysis.json" in rp.c_release_text(_c_analysis())
     sec = rp.Section("c", "C", "Q?", rp.Status("not_run"), "none", None, [], [], [], "LIM")
     page = _text(rp.render_section(sec, 3))
     assert rp.WITHDRAWN_C in page and "Ruling D adds" in page
@@ -814,8 +819,10 @@ def test_run_all_rows_show_tree_memory_and_sampled_threads_against_the_ceiling(t
     html, _ = rp.build_report(tmp_path)
     eng = _text(html.split("<section id=engineering>")[1].split("</section>")[0])
     # One row per launch with real columns; the thread note is stated once above the table.
-    assert "step gates 1.0 300 5 57 (above the 20-thread ceiling) 0 measured" in eng
-    assert eng.count("idle pool threads") == 1 and "The ruling G ceiling is 20 threads" in eng
+    assert "step gates 1.0 300 5 57* 0 measured" in eng
+    # What the ceiling counts is said once, as the footnote of the marked peaks (entry 123).
+    assert eng.count("The registered ceiling (entry 123) counts configured threads") == 1
+    assert "* The registered ceiling" in eng and "above the 20-thread ceiling" not in eng
     # A launch bound to another freeze, or started before this one, is labelled as earlier.
     fz = {"fingerprint": "f" * 64, "created_utc": "2026-01-02T00:00:00Z"}
     row = rp._launch_row(step | {"freeze_fingerprint": "e" * 64}, "eval", 20, fz)
@@ -1416,7 +1423,7 @@ def test_status_lines_are_one_sentence():
         "planned parents, 9 rows, 0 missing cells."
     )
     page = _text(rp.render_section(sec, 1))
-    assert "Development run, on separate parents: development parents only." in page
+    assert rp.DEV_LINE in page and "development parents only" not in page
     assert "Complete. " not in page and "Development only, " not in page
 
 
@@ -1500,7 +1507,7 @@ def test_a1_forest_puts_the_aggregate_first_and_fits_a_phone():
     assert (
         'class="chart fit"' in svg and "edf_pull Aggregate: +3.00 [+2.00, +4.00] (Bonferroni" in svg
     )
-    assert svg.count('<g class="ref">') == 3 and "edf_pull A1 2m:" in svg
+    assert svg.count('<g class="ref">') == 3 and "edf_pull compute surprise, 2 min:" in svg
 
 
 def test_a_uncut_comparison_is_a_table_from_the_analysis(a_eval_namespace, tmp_path):
@@ -1615,9 +1622,10 @@ def test_a_registered_output_absent_from_a_complete_study_is_missing_and_listed(
         "Experiment E: Broader pending-work score beside the split share (entry 44): MISSING"
         in (page)
     )
-    # The profile and the placement screen are listed as not run, with the reason.
-    assert "Execution profile (section 8): not run, no profile record" in page
-    assert "Placement screen (ruling J): not run, no placement-screen analysis" in page
+    # The profile and the placement screen are listed under "Not run", with the reason.
+    not_run = page[page.index("<h3>Not run</h3>") :]
+    assert "Execution profile (section 8): no profile record" in not_run
+    assert "Placement screen (ruling J): no placement-screen analysis" in not_run
     a = rp.Section("a", "T", "Q", rp.Status("not_run", {}, "no rows"), "none", None, [], [], [], "")
     resolved = rp.resolve_outputs([a], {})
     assert all(r.state == "not_run" for r in resolved if r.output.letter == "a")

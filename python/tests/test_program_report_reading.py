@@ -590,8 +590,17 @@ def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_
     assert (
         "Experiment A (held-out run) 2.00 ms worker time per scored row measured 5 threads" in eng
     )
-    assert "Experiment C (held-out run)" in eng and "projected 4 threads" in eng
-    assert "measured on this held-out run, projected to the full run" in eng
+    # A held-out run of the full allocation measured the full run's cost: no projection.
+    assert an["parents"] == rp.C_PLANNED_PARENTS["eval"]
+    assert "Experiment C (held-out run)" in eng and "measured 4 threads" in eng
+    assert "projected to the full run" not in eng
+    # A smaller held-out run is projected to the full allocation, and says so.
+    small = dict(an, parents=64)
+    (c / "analysis.json").write_text(json.dumps(small))
+    eng_small = _text(rp.build_report(runs)[0].split("<section id=engineering>")[1])
+    assert "projected 4 threads" in eng_small
+    assert "measured on this held-out run, projected to the full run" in eng_small
+    (c / "analysis.json").write_text(json.dumps(an))
     assert "? workers" not in eng and "6 workers" not in eng
     assert (
         eng.index("run_all step gates")

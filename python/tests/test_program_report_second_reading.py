@@ -143,7 +143,9 @@ def test_e_shows_the_development_counts_that_closed_its_comparisons(tmp_path):
     assert "runs/program/e/dev/analysis.json" in e4.caption
     e1 = next(f for f in tables if f.caption.startswith("Table E1"))
     assert "development columns of Table E4" in e1.caption
-    assert "counts the evaluation parents" in e1.caption
+    # The parents sentence explains a column; with the column dropped it goes too.
+    e1_head = re.findall(r"<th scope=col[^>]*>(.*?)</th>", e1.html)
+    assert ("counts the evaluation parents" in e1.caption) == ("parents" in e1_head)
     reason = rp.e_periodic_reason(
         rp.e_dev_criteria(ev, a),
         "storage_125_vs_100",
@@ -296,3 +298,316 @@ def test_b_primary_result_is_short_with_its_regimes_in_a_table():
     page = "".join(rp._claims_html([claim]))
     assert page.count("<tr>") == 1 + len(regimes)
     assert page.index("Result:") < page.index("<table>") < page.index("</div></div>")
+
+
+# ------------------------------------------------------------------------------- set-ups
+
+
+def _numbers(text: str) -> set[str]:
+    return set(re.findall(r"\d+(?:\.\d+)?", text))
+
+
+def _toml(rel: str) -> dict:
+    return tomllib.loads((rp.REPO / rel).read_text())
+
+
+def test_each_set_up_takes_its_figures_from_the_code():
+    """Every figure in a set-up paragraph (minutes, counts, cells, shares) is one the scenario
+    files and the experiment modules hold; the paragraphs name the families, the timeline and
+    the cells in plain words."""
+    from oal.program import a_families as af
+    from oal.program import a_rules as ar
+    from oal.program import b_gaps as bg
+    from oal.program import c_judgment as cj
+    from oal.program import e_mission as em
+
+    cuts = [m for m, _ in af.CUTS]
+    a_want = {str(x) for x in cuts + [af.batch_size(m) for m in cuts]}
+    a_want |= {"125", "50"} & {
+        str(int(m) // 10000) for _, v in af.RETURNS for m in re.findall(r"ppm = (\d+)", v)
+    }
+    a_want |= {str(len(af.FAMILIES)), str(len(ar.CONDITIONS)), str(len(ar.PRIMARY))}
+    a = rp.setup_a()
+    assert _numbers(a) == a_want, _numbers(a) ^ a_want
+    for _, desc, *_ in af.FAMILIES.values():
+        name = desc.split(": ")[0].split(" ", 1)[1]
+        assert name in a
+    assert not re.search(r"\bA[123]\b", a)
+
+    light = _toml("scenarios/families/prereg-b-light.toml")
+    heavy = _toml("scenarios/families/prereg-b-heavy.toml")
+    t, w = light["timeline"], light["workload"]
+    b_want = {str(x) for x in t["gaps_min"]} | {
+        str(t["return_min"]),
+        str(t["return_min"] // 60),
+        str(t["incident_min"]),
+        str(t["contact_s"]),
+        "42",
+        str(w["release_every_min"]),
+        str(w["last_release_min"]),
+        str(w["jobs_per_release"]),
+        str(heavy["workload"]["jobs_per_release"]),
+        str(w["fixed_deadline_min"]),
+        str(light["capacity"]["competing_ppm"] // 10000),
+        str(light["family"]["success_floor_ppm"] // 10000),
+        str(len(bg.REASONS)),
+        re.search(r"(\d+) min", bg.REASON_LABELS["recovery_unverified"]).group(1),
+        str(bg.PASS_SUCCESSES),
+        str(bg.PASS_TRIALS),
+    }
+    b = rp.setup_b()
+    assert _numbers(b) == b_want, _numbers(b) ^ b_want
+
+    c = _toml("scenarios/families/prereg-c-judgment.toml")
+    c_want = {str(c["timeline"]["cut_s"] // 60), str(len(cj.CELLS))}
+    c_want |= {str(x) for x in c["cells"]["ages_s"]} | {str(c["cells"]["busy_services"])}
+    c_want |= {str(c["cells"][k] // 10000) for k in ("fresh_accuracy_ppm", "stale_accuracy_ppm")}
+    c_want |= {f"{x:g}" for x in cj.WEIGHTS.values()}
+    text = rp.setup_c()
+    assert _numbers(text) == c_want, _numbers(text) ^ c_want
+    assert "node F" in text and "offer" in text
+
+    m = _toml("scenarios/mission-e.toml")["mission"]
+    fleet = _toml("experiments/fleet/mixed.toml")
+    cool = next(k["cooling_kw"] for k in fleet["types"] if k["name"] == "compute")
+    n = m["planes"] * m["per_plane"]
+    relays = sum(1 for g in range(n) if g % m["relay_modulus"] in m["relay_residues"])
+    e_want = {str(n), str(n - relays), str(relays), str(m["warm_cycles"])}
+    e_want |= {str(m["sunlit_s"] // 60), str((m["period_s"] - m["sunlit_s"]) // 60)}
+    e_want |= {str(round(f * 100)) for f in em.FACTORS} | {str(m["neighbourhood"])}
+    e_want |= {f"{cool:g}", f"{cool * m['tight_compute_cooling_factor']:g}"}
+    e_want |= {str(m["return_window_s"] // 60), "1", "2", "3"}  # E1 to E3 are arm names
+    e = rp.setup_e()
+    assert _numbers(e) == e_want, _numbers(e) ^ e_want
+    assert "nominal cooling" in e and "tight cooling" in e and "E1" in e
+
+
+def test_the_set_up_sits_after_the_question_and_before_the_decision():
+    sec = rp.Section(
+        "b", "T", "Q?", rp.Status("complete", {}, "r"), "eval", None, [], [], [], "", number=3
+    )
+    page = rp.render_section(sec, 2)
+    i = page.index("<h3>Set-up</h3>")
+    assert page.index("<h3>Question</h3>") < i < page.index("Pre-registered decision rule")
+    assert htmllib.escape(rp.setup_b()) in page
+    assert "<h3>Set-up</h3>" not in rp.render_section(_section(letter="d"), 4)
+
+
+def test_a_families_carry_plain_names_on_the_page():
+    """A's family codes look like table numbers: the forest bands and conditions use the plain
+    names (compute surprise, communication uncertainty, coupled resources)."""
+    assert rp.a_condition_name("A1 2m ample") == "compute surprise, 2 min, ample"
+    assert rp.a_condition_name("A3 30m") == "coupled resources, 30 min"
+    assert rp.a_condition_name("Aggregate") == "Aggregate"
+    rows = [
+        ("Aggregate", [("edf_pull", 3.0, 2.0, 4.0)]),
+        ("A1 2m", [("edf_pull", 1.0, 0.5, 1.5)]),
+        ("A2 10m", [("edf_pull", 1.0, 0.5, 1.5)]),
+    ]
+    svg = rp.a_forest_svg(rows, ["edf_pull"], "local_only")
+    shown = re.sub(r"<title>.*?</title>", "", svg)
+    assert not re.search(r"\bA[123]\b", shown)
+    for word in ("compute surprise", "communication uncertainty", "2 min", "10 min"):
+        assert word in shown
+    lines = " ".join(rp.CONDITIONS_ADDED["a"])
+    assert not re.search(r"\bA[123]\b", lines)
+    assert "node F" in " ".join(rp.CONDITIONS_ADDED["c"])
+
+
+# ------------------------------------------------------------------------- D's accounting
+
+
+def _cells(table: str) -> list[list[str]]:
+    body = table.split("<tbody>", 1)[1] if "<tbody>" in table else table
+    rows = re.findall(r"<tr>(.*?)</tr>", body, re.DOTALL)
+    return [[htmllib.unescape(c) for c in re.findall(r"<td[^>]*>(.*?)</td>", r)] for r in rows]
+
+
+def _int(cell: str) -> int:
+    return int(cell.split(" of ")[0].replace(",", ""))
+
+
+def test_d_choice_columns_add_up_and_the_evaluation_says_what_it_does_not_record():
+    """The mismatches split into nothing applied and another entry applied, which add up to
+    the mismatches in every training row; the evaluation records only the total."""
+    rep = {
+        "runs": [
+            {
+                "policy": "p1",
+                "decisions": 1000,
+                "train_applied_mismatch": 40,
+                "train_applied_none": 25,
+                "train_engine_fallbacks": 7,
+            },
+            {
+                "policy": "p2",
+                "decisions": 2000,
+                "train_applied_mismatch": 12,
+                "train_applied_none": 12,
+                "train_stale_choices": 3,
+            },
+        ],
+        "evaluation": [
+            {"policy": "p1", "checkpoint": "best", "decisions": 500, "applied_mismatch": 9}
+        ],
+    }
+    t = rp.d_choice_table(rep)
+    head = re.findall(r"<th scope=col[^>]*>(.*?)</th>", t)
+    i_mis = head.index("proposed ≠ applied")
+    i_none, i_other = (
+        head.index("of which nothing applied"),
+        head.index("of which another entry applied"),
+    )
+    rows = _cells(t)
+    train = [r for r in rows if r[1] == "training"]
+    assert len(train) == 2
+    for r in train:
+        assert _int(r[i_none]) + _int(r[i_other]) == _int(r[i_mis])
+    ev = next(r for r in rows if r[1].startswith("evaluation"))
+    assert _int(ev[i_mis]) == 9 and ev[i_none] == ev[i_other] == "not recorded"
+    assert rp.D_NOTHING_APPLIED.startswith("nothing applied: the engine applied no menu entry")
+
+
+def test_d_timing_shows_training_and_evaluation_beside_elapsed_and_marks_a_resumed_run():
+    rep = {
+        "runs": [
+            {
+                "policy": "p1",
+                "elapsed_s": 100.0,
+                "train_wall_s": 80.0,
+                "eval_wall_s": 20.0,
+                "decisions_per_s": 50.0,
+                "restarts": 0,
+            },
+            {
+                "policy": "p2",
+                "elapsed_s": 70.0,
+                "train_wall_s": 70.0,
+                "eval_wall_s": 0.0,
+                "decisions_per_s": 40.0,
+                "restarts": 1,
+            },
+        ]
+    }
+    t = rp.d_timing_table(rep)
+    head = re.findall(r"<th scope=col[^>]*>(.*?)</th>", t)
+    assert head[:5] == [
+        "run",
+        "elapsed (s)",
+        "training (s)",
+        "evaluation (s)",
+        "decisions per training second",
+    ]
+    rows = _cells(t)
+    assert rows[0][0] == "p1" and rows[1][0] == "p2 (resumed)"
+    for r in rows:
+        assert float(r[1].replace(",", "")) == float(r[2].replace(",", "")) + float(
+            r[3].replace(",", "")
+        )
+
+
+# ------------------------------------------------------------------------- not run, two lists
+
+
+def test_not_run_names_the_sealed_values_apart_and_gives_one_reason_per_item():
+    f = _section(
+        notes=[
+            rp.Outstanding("Contender X (Experiment F)", "pending: no rental authorized"),
+            rp.Limit("A limit, not an unrun item."),
+        ],
+        letter="f",
+    )
+    f.sealed = "sealed until the joint model lock"
+    page = htmllib.unescape(rp._not_run_section([f], {}))
+    assert page.count("<h3>Computed and sealed</h3>") == 1
+    sealed, unrun = page.split("<h3>Not run</h3>")
+    for x in rp.F_SEALED_EXTRA:
+        assert f"<li>{x}</li>" in sealed and x not in unrun
+    items = re.findall(r"<li>(.*?)</li>", unrun)
+    assert "Contender X (Experiment F): pending: no rental authorized." in items
+    assert "Freeze manifest: none (runs/program/freeze.json), so no scored run." in items
+    assert all(i.endswith(".") and ": " in i for i in items)
+    assert "A limit" not in page
+    # With nothing sealed there is no sealed list.
+    f.sealed = ""
+    assert "Computed and sealed" not in rp._not_run_section([f], {})
+
+
+# ------------------------------------------------------------------------- thread ceiling, G6
+
+
+def test_the_thread_note_says_only_what_entry_123_and_the_sampled_peaks_support():
+    within = rp.thread_note(20, "")
+    assert "(entry 123) counts configured threads" in within
+    assert "Every study's configured sum stayed within it." in within
+    assert "sampled separately over the whole process tree" in within
+    assert "exceeded" not in within
+    over = rp.thread_note(20, "exceeded by D with 21 configured threads")
+    assert "The configured sums exceeded it: D with 21 configured threads." in over
+    assert "stayed within" not in over and "therefore includes" not in over
+
+
+def test_g6_says_its_rehearsal_was_software_tests_and_no_real_launch():
+    assert "No real launch, termination or watchdog was exercised." in rp.G6_NOT_RENTAL
+    assert "Its passing is not the rental conditions of section 7 being met" in rp.G6_NOT_RENTAL
+    rows = rp.gate_rows({"gates": {"gates": {"G6": {"status": "passed"}}}}, "")
+    g6 = next(r for r in rows if r[0].startswith("G6"))
+    assert g6[2].endswith(f"; {rp.G6_REHEARSAL}, no real launch")
+    rows = rp.gate_rows({"gates": {"gates": {"G6": {"status": "failed"}}}}, "")
+    assert rp.G6_REHEARSAL not in next(r for r in rows if r[0].startswith("G6"))[2]
+
+
+# ------------------------------------------------------------------------- smaller items
+
+
+def test_a4_says_when_the_chosen_point_is_at_the_edge_of_its_grid():
+    grid = [
+        {"canonical": "e1", "energy_multiplier": 1.0, "thermal_multiplier": 1.0},
+        {"canonical": "e2", "energy_multiplier": 2.0, "thermal_multiplier": 1.0},
+        {"canonical": "e3", "energy_multiplier": 1.5, "thermal_multiplier": 0.5},
+    ]
+    assert "edge of the grid" in rp.a_grid_edge(grid, "e2")
+    assert rp.a_grid_edge(grid, "e3") == ""
+    assert rp.a_grid_edge(grid, "missing") == ""
+
+
+def test_c_heading_asks_what_the_study_can_answer_and_keeps_the_registered_title():
+    sec = _section(letter="c")
+    sec.title, sec.question, sec.number = "Registered title words", "The question.", 4
+    page = htmllib.unescape(rp.render_section(sec, 1))
+    h2 = re.search(r"<h2[^>]*>(.*?)</h2>", page).group(1)
+    assert rp.TITLE_ANSWERABLE["c"] in h2 and "Registered title words" not in h2
+    assert "Registered title:</strong> Registered title words" in page
+
+
+def test_print_keeps_headings_with_their_content_and_figures_narrow():
+    css = rp.EXTRA_CSS.split("@media print", 1)[1]
+    assert "h1,h2,h3,summary{break-after:avoid}" in css
+    assert ".claim,.limits,figcaption{break-inside:avoid}" in css
+    assert "figure .chart-box>svg{display:block;max-width:60%" in css
+
+
+def test_measured_evidence_names_what_is_measured_here():
+    assert rp.EVIDENCE_TEXT["measured"].endswith("pass or fail checks run here.")
+    assert rp.DEV_LINE.endswith("It sized the plan and supports no verdict.")
+
+
+def test_a1_writes_counts_with_separators_and_a_constant_parent_count_once(tmp_path):
+    an = tmp_path / "analysis"
+    an.mkdir()
+    head = "condition,policy,vs_static_pp,mean_split_share,hard_violations,parents\n"
+    rows = [
+        "PRIMARY,edf_pull,+1.00,0.5,12345,1024\n",
+        "PRIMARY,static,+0.00,0.4,7,1024\n",
+        "A1 2m ample,edf_pull,,0.5,3,1024\n",
+    ]
+    (an / "table_a1.csv").write_text(head + "".join(rows))
+    t = rp.AStudy("").tables(tmp_path)[0]
+    assert "parents" not in re.findall(r"<th scope=col[^>]*>(.*?)</th>", t.html)
+    assert "1,024 parents for every policy." in t.caption
+    assert "12,345" in t.html and ">12345<" not in t.html
+    # Different counts keep the column.
+    (an / "table_a1.csv").write_text(head + rows[0] + rows[1].replace(",1024", ",512") + rows[2])
+    t = rp.AStudy("").tables(tmp_path)[0]
+    assert "parents" in re.findall(r"<th scope=col[^>]*>(.*?)</th>", t.html)
+    assert "for every policy" not in t.caption

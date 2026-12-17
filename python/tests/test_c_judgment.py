@@ -993,9 +993,13 @@ def test_c_withholds_protected_f_detail_from_its_release_surfaces(tmp_path):
         assert protected not in html, protected
     assert "0.1281" in html and "0.0545" in html  # the required diagnostics stay
     assert "std_max=0.025" in md  # the locked triple is released
-    assert c.withheld_text() in md and any(c.withheld_text() in f.caption for f in frags)
+    # C's own report says what it defers; the program report names it under "Held back from
+    # release" (rp.c_release_text), and the table captions keep to their columns.
+    assert c.withheld_text() in md and not any("Deferred as" in f.caption for f in frags)
+    release = rp.c_release_text(doc)
     for what, _why in c.WITHHELD_F_DETAIL:
-        assert what in c.withheld_text()
+        assert what in c.withheld_text() and what in release
+    assert "c/eval/report.md" in release and c.RELEASED_C_DETAIL in release
     private = _synthetic_analysis("dev", None, prows)
     assert not c.withholds_f_detail(private["training_corpus"])
     assert "validation mean" in c.render(private) and c.withheld_text() not in c.render(private)
