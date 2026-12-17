@@ -795,16 +795,18 @@ def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
         "OAL_ALLOW_DIRTY": "1",
         "OAL_D_SEEDS": "3101,3102,3103",
     }
-    # As run_all.sh runs it: through the launcher, under the program lock run_all.sh holds.
+    # As run_all.sh runs it: through the launcher, under the program lock run_all.sh holds,
+    # counted under the program's freeze record (one per case: a done launch is final for it).
     lock = tmp_path / "runs" / "program" / "program.lock"
     lock.parent.mkdir(parents=True)
     fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
     fcntl.flock(fd, fcntl.LOCK_EX)
     launcher = [sys.executable, "-m", "oal.program.launch", "--steps",
                 str(lock.parent / "steps.jsonl"), "--name", "d", "--threads", "20", "--tier",
-                "full", "--"]  # fmt: skip
+                "full", "--freeze", str(lock.parent / "freeze.json"), "--"]  # fmt: skip
     for extra, want in (([], None), (["--cap-min", "12.5"], "12.5")):
         log.unlink(missing_ok=True)
+        (lock.parent / "freeze.json").write_text(json.dumps({"fingerprint": f"fp-{want}"}))
         r = subprocess.run(
             [*launcher, "bash", str(RUN_D), "eval", "--workers", "6", *extra],
             capture_output=True,

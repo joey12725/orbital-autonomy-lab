@@ -31,8 +31,10 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 
 - `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
   committed tree. `eval` runs only as a study of `run_all.sh eval`: under its launcher while
-  `run_all.sh` holds the program lock (`python -m oal.program.launch under-lock`); called by
-  hand, or by a launcher holding a lock of its own, it refuses (exit 2) before anything runs.
+  `run_all.sh` holds the program lock and counts the launch under the program's evaluation
+  freeze (`python -m oal.program.launch under-lock`: the launch's start line records the
+  fingerprint of `runs/program/freeze.json`); called by hand, by a launcher holding a lock of
+  its own or by one without `--freeze`, it refuses (exit 2) before anything runs.
   `--workers` defaults to 8. `--parents N` (development only) runs the first N
   development parents.
 - Exit status, the same for every runner, `run_all.sh` and the `oal.program` modules: 0 done;
@@ -964,9 +966,11 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    launch with its end line and spends no retry; a signal the command did not end by (it
    finished first) leaves the attempt's own outcome, with `operator_signal_received` beside
    it. When an attempt's command has ended, the launcher ends every other process of its
-   session (SIGTERM, then SIGKILL 60 s later; after a stop, SIGKILL 60 s after the signal)
-   before it records the attempt, so nothing of it runs after its end line or beside a
-   retry. It appends a `started` line before the first attempt (a
+   session and every live process carrying its launch id (`OAL_LAUNCH_ID`) in its
+   environment, one that left the session included (SIGTERM, then SIGKILL 60 s later; after a
+   stop, SIGKILL 60 s after the signal), before it records the attempt, so nothing of it runs
+   after its end line or beside a retry; only a process that both left the session and
+   cleared its environment would escape, and no study code does either. It appends a `started` line before the first attempt (a
    study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
    a sampled process-tree peak), peak threads, the host's sampled 1-minute load and CPU count
@@ -1047,15 +1051,19 @@ attempts under this freeze all failed is not run again for it: its `not run` lin
 new commit after a held-out study has started never restarts the program: the evaluation
 freeze refuses another fingerprint while a held-out directory is bound to it, and a new
 evaluation freeze is refused (exit 2) whenever the runs directory records a held-out study
-started, or a decision of F, under an earlier evaluation freeze (its `steps.jsonl` and
-`f-decisions.jsonl`, also when set aside under `attic/`), whatever was moved aside. The entry
+started, or a decision of F, under an earlier evaluation freeze (every `steps.jsonl` and
+`f-decisions.jsonl` anywhere under `runs/program`, `attic/` or any other place it was moved
+to included). A launch that ran no command (stopped before its first attempt, or `not run`)
+starts nothing, and neither does a launch whose attempts all ended refused (exit 2) while no
+freeze binding, row or decision of F for that study exists anywhere under `runs/program`,
+`attic/` included; every other launch makes its freeze final. The entry
 gates are the exception before any held-out row exists: when their retries are spent (three
 crashes, never a verdict), a new commit is allowed, and with it a new freeze, gates and plan.
 The new evaluation freeze record discloses it: `earlier_evaluation_freezes` lists, outside the
 fingerprint, every earlier evaluation freeze of the same runs directory (its steps lines and
 the records set aside in `attic/`) with its revision, what its gates came to (`retries
-spent`, `verdict`, `incomplete` or `not run`), the studies it started (none here) and the kind
-of restart. A gates record with a verdict, pass or fail, is final for its freeze either way.
+spent`, `verdict`, `incomplete` or `not run`), the studies it started (none here, or only
+launches that started nothing as above) and the kind of restart. A gates record with a verdict, pass or fail, is final for its freeze either way.
 
 **The run plan** (`oal.program.plan/3`, ruling G). One uncapped, sequential plan at full
 allocation: no outer timeout, no window, no trainer deadline. Ruling G's "20-thread total

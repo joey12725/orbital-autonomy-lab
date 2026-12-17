@@ -64,15 +64,17 @@ the steps file from before they read it until they end; the kernel releases it w
 process dies. A second launch or reconcile while one holds it refuses (exit 2) and appends
 nothing. ``run_all.sh`` takes the same lock for its whole run and hands it to its launches
 (``OAL_PROGRAM_LOCK_FD``), so a second ``run_all.sh`` refuses too. An evaluation runner
-refuses (exit 2) unless it runs as a study of ``run_all.sh`` under that lock (``under-lock``,
-``lock_problem``).
+refuses (exit 2) unless it runs as a study of ``run_all.sh`` under that lock, in a launch
+counted under the program's evaluation freeze (``under-lock``, ``lock_problem``).
 
 **An attempt's processes.** Each attempt's command leads a session of its own; its pid and
 start time are in the heartbeat and the launch id in its environment (``OAL_LAUNCH_ID``).
 When the command has ended, the launcher keeps it unreaped and ends the other processes of
-its session (SIGTERM, SIGKILL ``--kill-after`` seconds later; after an operator's stop,
-SIGKILL ``--kill-after`` seconds after the signal) before it records the attempt, so none
-outlives its record. A launch or ``reconcile`` first ends the attempt a dead launcher left
+its session and every live process carrying its launch id in its environment, one that left
+the session included (SIGTERM, SIGKILL ``--kill-after`` seconds later; after an operator's
+stop, SIGKILL ``--kill-after`` seconds after the signal) before it records the attempt, so
+none outlives its record (only one that both left the session and cleared its environment
+could). A launch or ``reconcile`` first ends the attempt a dead launcher left
 running (``end_orphans``: SIGTERM, SIGKILL after that launch's ``--kill-after``), and only
 then is its crash recorded or the work run again; processes of that session that cannot be
 shown to be the attempt's are never signalled, and the launch or reconcile refuses (exit 2).
@@ -344,13 +346,43 @@ def _note_signal(state: dict, signum: int) -> None:
         sigs.append(name)
 
 
-def end_session(sid: int, running: Mapping | None, kill_after: int) -> dict:
+def carrying(launch_id: str | None, stats: Mapping[int, list[str]] | None = None) -> list[int]:
+    """The live processes (zombies, this process and its own session excluded) whose
+    environment holds ``OAL_LAUNCH_ID=launch_id``: the attempt's, wherever they went (a
+    process that left the attempt's session with setsid, a daemon)."""
+    if not launch_id:
+        return []
+    stats = _stats() if stats is None else stats
+    own, me = os.getsid(0), os.getpid()
+    mark = f"{LAUNCH_ENV}={launch_id}".encode()
+    out = []
+    for pid, f in stats.items():
+        if pid == me or f[_STATE] == "Z" or int(f[_SESSION]) == own:
+            continue
+        try:
+            env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if mark in env:
+            out.append(pid)
+    return out
+
+
+def end_session(
+    sid: int, running: Mapping | None, kill_after: int, launch_id: str | None = None
+) -> dict:
     """After the command ``sid`` (the leader of its session, ended and not yet reaped, so its
-    pid, the session id, is still its own) has ended: end every other process of its session
-    before the attempt is recorded. On an operator's stop they are killed (SIGKILL) at
-    ``kill_after`` seconds after the signal; otherwise they are sent SIGTERM and killed
-    ``kill_after`` seconds later. Waits until none is left. Returns what was found."""
-    members = session_members(sid)
+    pid, the session id, is still its own) has ended: end every other process of its session,
+    and every live process carrying the attempt's ``launch_id`` in its environment (one that
+    left the session), before the attempt is recorded. On an operator's stop they are killed
+    (SIGKILL) at ``kill_after`` seconds after the signal; otherwise they are sent SIGTERM and
+    killed ``kill_after`` seconds later. Waits until none is left. Returns what was found."""
+
+    def left() -> list[int]:
+        stats = _stats()
+        return sorted({*session_members(sid, stats), *carrying(launch_id, stats)} - {sid})
+
+    members = left()
     if not members:
         return {}
     found = len(members)
@@ -368,7 +400,7 @@ def end_session(sid: int, running: Mapping | None, kill_after: int) -> dict:
             for pid in members:
                 _kill(pid, signal.SIGKILL)
         time.sleep(0.05)
-        members = session_members(sid)
+        members = left()
     out: dict = {"processes_left_at_end": found}
     if killed:
         out["left_killed_after_s"] = kill_after
@@ -463,7 +495,7 @@ def attempt(
                 }
             )
         time.sleep(SAMPLE_S)
-    left_over = end_session(p.pid, running, kill_after)
+    left_over = end_session(p.pid, running, kill_after, launch_id)
     _, status, ru = os.wait4(p.pid, 0)
     code = os.waitstatus_to_exitcode(status)
     p.returncode = code
@@ -775,8 +807,10 @@ def _ancestors(pid: int) -> list[int]:
 def lock_problem(steps: Path) -> str | None:
     """Why this process does not run as a study of ``run_all.sh`` under the program lock
     beside ``steps`` (None when it does): its environment names its launch
-    (``OAL_LAUNCH_ID``), whose ``started`` line no line closes, whose launcher is alive and
-    one of this process's ancestors and holds the lock ``run_all.sh`` took, which is held."""
+    (``OAL_LAUNCH_ID``), whose ``started`` line no line closes and records the fingerprint of
+    the evaluation freeze ``freeze.json`` beside ``steps`` (so the launch passed the plan's
+    check and is counted), whose launcher is alive and one of this process's ancestors and
+    holds the lock ``run_all.sh`` took, which is held."""
     lid = os.environ.get(LAUNCH_ENV)
     if not lid:
         return "it was not started by a launch of run_all.sh (no OAL_LAUNCH_ID)"
@@ -789,6 +823,12 @@ def lock_problem(steps: Path) -> str | None:
         return f"{steps} records no running launch {lid}"
     if start.get("program_lock") != "run_all.sh":
         return f"its launch {lid} does not run under the program lock run_all.sh holds"
+    fp = freeze_fingerprint(steps.parent / "freeze.json")
+    if not fp or start.get("freeze_fingerprint") != fp:
+        return (
+            f"its launch {lid} is not counted under the program's evaluation freeze "
+            f"{steps.parent / 'freeze.json'} (its launcher had no --freeze of that record)"
+        )
     pid = start.get("pid")
     if not _launcher_running(pid) or pid not in _ancestors(os.getpid()):
         return f"the launcher of launch {lid} (pid {pid}) is not running it"
@@ -1234,18 +1274,7 @@ def orphaned_session(info: Mapping | None, launch_id: str | None) -> tuple[list[
     info = info or {}
     stats = _stats()
     own = os.getsid(0)
-    sessions: set[int] = set()
-    if launch_id:
-        mark = f"{LAUNCH_ENV}={launch_id}".encode()
-        for pid, f in stats.items():
-            if f[_STATE] == "Z" or int(f[_SESSION]) == own:
-                continue
-            try:
-                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if mark in env:
-                sessions.add(int(f[_SESSION]))
+    sessions = {int(stats[pid][_SESSION]) for pid in carrying(launch_id, stats)}
     sid, lead = info.get("session"), info.get("session_leader_start")
     why = None
     if isinstance(sid, int) and sid != own and sid not in sessions:

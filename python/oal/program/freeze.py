@@ -23,7 +23,9 @@ the same runs directory (``earlier_evaluation_freezes``): a new commit after an 
 for example after the entry gates' retries were spent without a verdict, is disclosed with the
 run that replaced it. A new evaluation freeze is refused (exit 2) while the runs directory
 records a held-out study started, or a decision of F, under another evaluation freeze
-(``held_out_work``: its steps file and F's decision record, also those set aside in ``attic/``).
+(``held_out_work``: every steps file and F decision record anywhere under the runs directory,
+``attic/`` included; a launch that ran no command, or whose attempts were all refused while no
+binding, row or decision of that study exists anywhere there, started nothing).
 
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
 through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
@@ -46,6 +48,7 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 from oal.program import write_atomic
@@ -581,7 +584,12 @@ def earlier_evaluation_freezes(runs: Path, fingerprint: str) -> list[dict]:
         fz = kept.get(fp, {}).get("freeze")
         gz = kept.get(fp, {}).get("gates")
         if started:
-            disclosure = "a new freeze after held-out studies had started under this one"
+            # Written only while no held-out work is recorded (write_freeze): these launches
+            # ran no command, or were refused before they touched held-out work.
+            disclosure = (
+                "a new commit after launches of held-out studies that ran no command or were "
+                "refused before any held-out binding, row or decision"
+            )
         elif gates == "retries spent":
             disclosure = (
                 "a new commit after the entry gates' retries were spent without a verdict, "
@@ -615,27 +623,89 @@ def earlier_evaluation_freezes(runs: Path, fingerprint: str) -> list[dict]:
     return out
 
 
+# The notes of an attempt the launcher records without running its command (launch.py).
+_NO_COMMAND = ("interrupted before the attempt started", "the window had ended before the attempt")
+
+
+def _ran(end: Mapping) -> list[Mapping]:
+    """The attempts of a launch's end line that ran its command."""
+    return [
+        a
+        for a in end.get("attempts") or []
+        if not (isinstance(a, Mapping) and a.get("note") in _NO_COMMAND)
+    ]
+
+
+def study_traces(runs: Path, letter: str) -> list[str]:
+    """What anywhere under ``runs`` (``attic/`` and any other place included) shows held-out
+    work of study ``letter`` touched: an evaluation freeze binding of that study (or any
+    binding in one of its ``<letter>/eval`` directories), a non-empty JSON-lines file in such a
+    directory, or, for F, a line of a program decision record."""
+    from oal.program import f_audit
+
+    out = []
+    for p in sorted(runs.rglob("*")):
+        rel = p.relative_to(runs).parts
+        mine = any(a == letter and b == "eval" for a, b in pairwise(rel))
+        try:
+            if not p.is_file() or p.stat().st_size == 0:
+                continue
+            text = p.read_text(errors="replace") if p.name.startswith("freeze-binding") else ""
+        except OSError:
+            continue
+        if p.name.startswith("freeze-binding"):
+            try:
+                doc = json.loads(text)
+            except ValueError:
+                doc = None
+            ours = isinstance(doc, dict) and doc.get("experiment") == letter
+            if mine or (ours and doc.get("mode") == "eval"):
+                out.append(f"binding {'/'.join(rel)}")
+        elif mine and ".jsonl" in p.name:
+            out.append(f"rows {'/'.join(rel)}")
+        elif letter == "f" and p.name.startswith(f_audit.DECISIONS):
+            out.append(f"decision {'/'.join(rel)}")
+    return out
+
+
 def held_out_work(runs: Path, fingerprint: str) -> list[str]:
     """What this runs directory records of held-out work under evaluation freezes other than
     ``fingerprint``: every study (not the entry gates) a launch started in an evaluation steps
-    file, and every decision of F in a program decision record, in place or set aside under
-    ``attic/``. A new evaluation freeze is refused while any exists (``write_freeze``)."""
+    file, and every decision of F in a program decision record, anywhere under ``runs``
+    (``attic/`` or any other place a file was moved to). A new evaluation freeze is refused
+    while any exists (``write_freeze``). A start whose launch ran no command (stopped before
+    its first attempt, a window that had ended, a kill before the first attempt) is no held-out
+    work, and neither is one whose attempts all ended refused (exit 2) while nothing anywhere
+    under ``runs`` shows that study touched (``study_traces``): no binding, row or decision."""
     from oal.program import f_audit, launch
 
     out = []
-    for steps in [runs / "steps.jsonl", *sorted(runs.glob("attic/**/steps.jsonl"))]:
+    for steps in sorted(runs.rglob("steps.jsonl")):
         try:
             rows = launch._read_rows(steps)
         except ValueError as e:
             raise FreezeError(f"{steps} cannot be read for earlier held-out work: {e}") from e
+        ends = {
+            r["launch_id"]: r for r in rows if r.get("status") != "started" and r.get("launch_id")
+        }
         for r in rows:
             fp = r.get("freeze_fingerprint")
             name = str(r.get("name"))
-            if r.get("status") == "started" and name != GATES_STEP[0] and fp != fingerprint:
-                out.append(
-                    f"{name} started under freeze {str(fp)[:16]} ({steps.relative_to(runs)})"
+            if r.get("status") != "started" or name == GATES_STEP[0] or fp == fingerprint:
+                continue
+            end = ends.get(r.get("launch_id")) if r.get("launch_id") else None
+            if end is not None:
+                ran = _ran(end)
+                if not ran:
+                    continue
+                refused = all(
+                    a.get("classification") == "refused" and a.get("exit") == launch.REFUSED
+                    for a in ran
                 )
-    for log in [runs / f_audit.DECISIONS, *sorted(runs.glob(f"attic/**/{f_audit.DECISIONS}"))]:
+                if refused and not study_traces(runs, name.split("@")[0]):
+                    continue
+            out.append(f"{name} started under freeze {str(fp)[:16]} ({steps.relative_to(runs)})")
+    for log in sorted(runs.rglob(f_audit.DECISIONS)):
         try:
             lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:

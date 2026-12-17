@@ -198,6 +198,105 @@ def test_a_new_freeze_never_restarts_a_program_whose_held_out_work_began(tmp_pat
     assert fz.write_freeze(runs, first)[1] == "written"
 
 
+def _launch_lines(name: str, fp: str, lid: str, attempts: list, status: str = "failed") -> list:
+    start = {"name": name, "status": "started", "freeze_fingerprint": fp, "launch_id": lid}
+    end = {"name": name, "status": status, "freeze_fingerprint": fp, "launch_id": lid}
+    return [start, {**end, "attempts": attempts}]
+
+
+STOPPED = {
+    "exit": 130,
+    "classification": "interrupted",
+    "note": "interrupted before the attempt started",
+}
+WINDOW = {
+    "exit": 124,
+    "classification": "capped",
+    "note": "the window had ended before the attempt",
+}
+REFUSED = {"exit": 2, "classification": "refused", "peak_rss_mib_process": 1.0}
+INFRA = {"exit": 1, "classification": "infrastructure failure", "peak_rss_mib_process": 1.0}
+
+
+def test_a_launch_that_ran_nothing_or_was_refused_untouched_does_not_make_a_freeze_final(
+    tmp_path, native
+):
+    """A probe found: one launch under an evaluation freeze that ran no command (stopped before
+    its first attempt, or a window that had ended), or whose runner refused (exit 2) before it
+    bound anything, made every later evaluation freeze impossible, so a cause only a commit can
+    remove left the program stuck for ever. Such a launch is no held-out work; a refused launch
+    is, once a binding, a row or (for F) a decision of that study exists anywhere under the
+    runs directory, the attic and any other place included; and so is every launch that ran."""
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def work(lines: list) -> list[str]:
+        (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+        return fz.held_out_work(runs, "fp-new")
+
+    assert work(_launch_lines("a", "fp-old", "L1", [STOPPED], "interrupted")) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [WINDOW], "not run")) == []
+    crash = {"name": "a", "status": "crashed", "launch_id": "L1", "attempts": []}
+    assert work([_launch_lines("a", "fp-old", "L1", [])[0], crash]) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [REFUSED])) == []
+    assert work(_launch_lines("a", "fp-old", "L1", [INFRA, REFUSED])) != []
+    assert work(_launch_lines("a", "fp-old", "L1", [INFRA])) != []
+    # A start no line closes may still run: held-out work.
+    assert work(_launch_lines("a", "fp-old", "L1", [REFUSED])[:1]) != []
+    # A refused launch with a trace of the study anywhere under the runs directory is final.
+    lines = _launch_lines("a", "fp-old", "L1", [REFUSED]) + _launch_lines(
+        "f", "fp-old", "L2", [REFUSED]
+    )
+    assert work(lines) == []
+    traces = {
+        "attic/x/a/eval/freeze-binding.json": {"experiment": "a", "fingerprint": "fp-old"},
+        "old/binding.json/freeze-binding.2026.json": {"experiment": "a", "mode": "eval"},
+        "elsewhere/a/eval/rows.jsonl": {"seed": 1},
+        "somewhere/f-decisions.jsonl": {"program_freeze_fingerprint": "fp-old"},
+    }
+    for rel, doc in traces.items():
+        path = runs / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc) + "\n")
+        want = "f" if "decisions" in rel else "a"
+        assert any(w.startswith(f"{want} started") for w in work(lines)), rel
+        path.unlink()
+    # A development binding of the study is no trace of held-out work.
+    dev = runs / "a" / "dev" / fz.BINDING
+    dev.parent.mkdir(parents=True)
+    dev.write_text(json.dumps({"experiment": "a", "mode": "dev"}))
+    assert work(lines) == []
+    # End to end: the new commit's freeze is written and discloses the launches.
+    root = _repo(tmp_path)
+    first = fz.build_record("eval", root=root)
+    lines = _launch_lines("a", first["fingerprint"], "L1", [REFUSED])
+    lines += _launch_lines("b", first["fingerprint"], "L2", [STOPPED], "interrupted")
+    (runs / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    (root / "experiments/program/a_policies.toml").write_text("the fix\n")
+    _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "fix")
+    assert fz.write_freeze(runs, fz.build_record("eval", root=root))[1] == "written"
+    (earlier,) = json.loads((runs / "freeze.json").read_text())["earlier_evaluation_freezes"]
+    assert earlier["studies_started"] == ["a", "b"]
+    assert earlier["disclosure"].startswith("a new commit after launches of held-out studies")
+
+
+def test_held_out_work_moved_anywhere_under_the_runs_directory_still_counts(tmp_path, native):
+    """A probe found: steps.jsonl and f-decisions.jsonl moved to runs/program/old/ (not the
+    attic) let a new evaluation freeze be written, and F decide a second time. The whole runs
+    directory is scanned."""
+    runs = tmp_path / "runs"
+    old = runs / "old" / "deeper"
+    old.mkdir(parents=True)
+    lines = _launch_lines("f", "fp-old", "L1", [INFRA, {**INFRA, "exit": 0}], "done")
+    (old / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in lines))
+    rec = {"program_freeze_fingerprint": "fp-old", "passed": False}
+    (old / "f-decisions.jsonl").write_text(json.dumps(rec) + "\n")
+    assert fz.held_out_work(runs, "fp-new") == [
+        "f started under freeze fp-old (old/deeper/steps.jsonl)",
+        "F decided under freeze fp-old (old/deeper/f-decisions.jsonl)",
+    ]
+
+
 def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
     """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
     evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under

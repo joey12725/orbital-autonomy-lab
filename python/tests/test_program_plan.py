@@ -1976,13 +1976,24 @@ def test_an_evaluation_runner_runs_only_as_a_study_of_run_all(tmp_path):
         launcher, capture_output=True, text=True, env=env, cwd=REPO / "python", check=False
     )
     assert r.returncode == 2 and "program lock run_all.sh holds" in r.stderr, r.stderr
-    # Under the lock run_all.sh holds and hands to its launcher: it runs.
+    # Under the lock run_all.sh holds and hands to its launcher: it runs, counted under the
+    # program's evaluation freeze. A probe found the hand-made handoff without --freeze ran
+    # with any tier and retries, uncounted: refused.
     fd = os.open(lockfile, os.O_RDWR | os.O_CREAT, 0o644)
+    (lockfile.parent / "freeze.json").write_text(json.dumps({"fingerprint": "fp-x"}))
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         r = subprocess.run(
             launcher, capture_output=True, text=True, cwd=REPO / "python", check=False,
             env={**env, ln.LOCK_ENV: str(fd)}, pass_fds=(fd,),
+        )  # fmt: skip
+        assert r.returncode == 2 and "not counted under the program's evaluation freeze" in (
+            r.stderr
+        ), r.stderr
+        freeze = ["--freeze", str(lockfile.parent / "freeze.json")]
+        r = subprocess.run(
+            [*launcher[:3], *freeze, *launcher[3:]], capture_output=True, text=True,
+            cwd=REPO / "python", check=False, env={**env, ln.LOCK_ENV: str(fd)}, pass_fds=(fd,),
         )  # fmt: skip
         assert r.returncode == 0 and "ran" in r.stdout, r.stderr
         # Its launch id copied into a command it is not running: refused.
@@ -1994,7 +2005,8 @@ def test_an_evaluation_runner_runs_only_as_a_study_of_run_all(tmp_path):
         assert r.returncode == 2 and "only as a study of run_all.sh" in r.stderr
     finally:
         os.close(fd)
-    assert [x["status"] for x in _all_rows(steps)] == ["started", "failed", "started", "done"]
+    statuses = ["started", "failed"] * 2 + ["started", "done"]
+    assert [x["status"] for x in _all_rows(steps)] == statuses
 
 
 def test_a_kill_between_attempts_or_before_the_first_counts_no_attempt(tmp_path):
@@ -2282,6 +2294,23 @@ def test_no_process_of_an_attempt_outlives_its_end_line(tmp_path):
     kw = {"steps": tmp_path / "two.jsonl", "name": "f", "threads": 1, "tier": "full"}
     row = ln.launch(["sh", "-c", f"sleep {tag2} & exit 0"], **kw, kill_after=30)
     assert _live_sleeps(tag2) == [] and row["status"] == "done"
+    (a,) = row["attempts"]
+    assert a["processes_left_at_end"] == 1 and "left_killed_after_s" not in a
+
+
+def test_a_process_that_left_the_attempts_session_is_ended_with_the_attempt(tmp_path):
+    """A probe found: a process that leaves the attempt's session (setsid, a daemon) outlived
+    the end line, though it carries the attempt's launch id. The launcher ends the live
+    processes carrying that launch id too before it records the attempt."""
+    tag = f"{800 + time.time_ns() % 10**6 / 10**6:.6f}"
+    cmd = ["sh", "-c", f"setsid sleep {tag} & sleep 0.5; exit 0"]
+    kw = {"steps": tmp_path / "steps.jsonl", "name": "f", "threads": 1, "tier": "full"}
+    try:
+        row = ln.launch(cmd, **kw, kill_after=30)
+        assert _live_sleeps(tag) == [] and row["status"] == "done"
+    finally:
+        for pid in _live_sleeps(tag):  # this test's own sleep, should it have survived
+            os.kill(pid, signal.SIGKILL)
     (a,) = row["attempts"]
     assert a["processes_left_at_end"] == 1 and "left_killed_after_s" not in a
 
