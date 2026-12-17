@@ -35,7 +35,8 @@ end of the remaining window (``--budget-minutes`` from when it is recorded; a re
 resets it). It reads only the plan's frozen development costs and which studies have started
 (``steps.jsonl``, run directories with rows), never a result, and applies the drop order to
 **unstarted** work until the sequential projection (20% headroom) fits: E to six E1 arms, then
-the two nominal E1 arms; D to matched blocks 3101-3102, then 3101; C to the first 512, then
+the two nominal E1 arms; D to matched blocks of the first two registered trainer seeds, then the
+first; C to the first 512, then
 256 parents; F to half, then quarter quotas; otherwise the affected study is omitted (E, D, C,
 F in that order). A and B stay protected at full size: they may run to the end of the window
 and, if interrupted, archive complete consecutive 64-parent blocks. Reduced F blocks C's
@@ -49,7 +50,8 @@ arm. D's training cap is the window's remainder less three minutes for checkpoin
 analysis, and D does not start training without a positive remainder (``window``).
 
 ``archive`` keeps an interrupted protected run (A or B) as complete consecutive 64-parent
-blocks from the first held-out parent (100000 for A, 210000 for B), plus the residual rows
+blocks from the first held-out parent (the registry's ``split_eval`` start for A,
+``incident_eval`` for B), plus the residual rows
 and the missing parents, in ``archive.json`` and ``rows.archived.jsonl``. No verdict comes
 from an archived prefix.
 """
@@ -108,6 +110,23 @@ E_ARMS_TWO = "E1-nominal-1.00,E1-nominal-1.25"
 # Arms per parent of each E tier, warm (E1) and cold (E2, E3).
 E_TIER_ARMS = {"64x12": (6, 6), "64x6-E1": (6, 0), "64x2-nominal": (2, 0)}
 
+
+def _registered() -> tuple[tuple[int, ...], dict[str, int]]:
+    """The registered trainer seeds and the first parent of each namespace, from the seed
+    registry (experiments/program/seeds.toml): the one place they are declared."""
+    from . import seeds
+
+    reg = seeds.load()
+    trainers = next(
+        tuple(int(t) for t in e["trainer_seeds"])
+        for e in reg.get("stream", [])
+        if e["name"] == "rl_interactions"
+    )
+    return trainers, {e["name"]: int(e["start"]) for e in reg.get("namespace", [])}
+
+
+TRAINER_SEEDS, NAMESPACE_START = _registered()
+
 SPECS: dict[str, Spec] = {
     "a": Spec("a", "scored row", (Tier("full", 1024 * 216, {}),), protected=True),
     "b": Spec("b", "episode", (Tier("full", 640 * 192, {}),), protected=True),
@@ -140,10 +159,13 @@ SPECS: dict[str, Spec] = {
     "d": Spec(
         "d",
         "trainer decision",
-        (
-            Tier("3-blocks", 3 * 3 * 1_000_000, {"OAL_D_SEEDS": "3101,3102,3103"}),
-            Tier("2-blocks", 3 * 2 * 1_000_000, {"OAL_D_SEEDS": "3101,3102"}),
-            Tier("1-block", 3 * 1 * 1_000_000, {"OAL_D_SEEDS": "3101"}),
+        tuple(
+            Tier(
+                f"{n}-block{'s' if n > 1 else ''}",
+                3 * n * 1_000_000,
+                {"OAL_D_SEEDS": ",".join(str(t) for t in TRAINER_SEEDS[:n])},
+            )
+            for n in (3, 2, 1)
         ),
     ),
 }
@@ -894,7 +916,9 @@ def write_plan(runs: Path, plan: dict, *, replan: bool = False) -> tuple[Path, s
 
 # ----------------------------------------------------------------------------- archive
 
-ARCHIVE = {"a": (100000, 216), "b": (210000, 192)}
+# From the first held-out parent of each protected study's namespace (the seed registry), the
+# rows each parent holds.
+ARCHIVE = {"a": (NAMESPACE_START["split_eval"], 216), "b": (NAMESPACE_START["incident_eval"], 192)}
 BLOCK = 64
 
 

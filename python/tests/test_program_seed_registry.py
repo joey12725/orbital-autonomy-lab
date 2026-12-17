@@ -285,3 +285,36 @@ def test_the_report_can_check_a_runs_registry_against_the_pin(tmp_path):
     assert "cannot be read" in seeds.record_pin_problem(
         {"seed_registry_sha256": REVIEWED}, tmp_path / "absent.toml"
     )
+
+
+def test_the_plan_the_pilot_and_run_d_read_their_seeds_from_the_registry(monkeypatch):
+    """The trainer seeds of D's tiers and the first held-out parents of A's and B's archive
+    were copies of the registry in plan.py, pilot.py and run_d.sh: an edited registry would
+    have been followed by the streams but not by the tiers. They are read from it now."""
+    from oal.program import plan
+    from oal.rl import pilot
+
+    reg = tomllib.loads(REGISTRY.read_text())
+    assert plan.TRAINER_SEEDS == pilot.TIERS["full"] == (3101, 3102, 3103)
+    assert plan.ARCHIVE["a"][0] == NAMESPACES["split_eval"][0]
+    assert plan.ARCHIVE["b"][0] == NAMESPACES["incident_eval"][0]
+
+    for e in reg["stream"]:
+        if e["name"] == "rl_interactions":
+            e["trainer_seeds"] = [4201, 4202, 4203]
+    for e in reg["namespace"]:
+        if e["name"] == "split_eval":
+            e["start"] = 120_000
+    monkeypatch.setattr(seeds, "load", lambda path=None: reg)
+    trainers, starts = plan._registered()
+    assert trainers == (4201, 4202, 4203) and starts["split_eval"] == 120_000
+    assert pilot._tiers() == {
+        "full": (4201, 4202, 4203),
+        "3101-3102": (4201, 4202),
+        "3101": (4201,),
+    }
+    # run_d.sh maps OAL_D_SEEDS to a tier through pilot.TIERS, with no seed of its own.
+    run_d = (REPO / "experiments" / "program" / "run_d.sh").read_text()
+    assert "from oal.rl.pilot import TIERS" in run_d
+    code = [ln for ln in run_d.splitlines() if not ln.lstrip().startswith("#")]
+    assert not [ln for ln in code if any(f"{t}," in ln or f",{t}" in ln for t in (3101, 3102))]

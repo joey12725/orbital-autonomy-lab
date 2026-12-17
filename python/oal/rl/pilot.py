@@ -76,9 +76,6 @@ HARNESS_TRAINER_SEED = 3999
 # calibration and the harness check, and a disjoint tail for the harness evaluation.
 INTEGRATION_TRAIN = (1000, 1936)
 INTEGRATION_EVAL = (1936, 2000)
-# Reduced tiers of the drop order (rulings, run plan, drop order 3): matched three-method
-# blocks of these trainer seeds. Smaller tiers are incomplete pilots.
-TIERS = {"full": (3101, 3102, 3103), "3101-3102": (3101, 3102), "3101": (3101,)}
 CHECKPOINT_EVERY = 50  # waves
 # Threads stepping the per-parent engines of a wave (they release the GIL). The trainer's
 # torch threads idle while the engines step, so a trainer stays near two busy cores.
@@ -159,6 +156,18 @@ def registered_trainer_seeds(reg: dict | None = None) -> tuple[int, ...]:
         if e["name"] == "rl_interactions":
             return tuple(int(s) for s in e["trainer_seeds"])
     raise KeyError("no rl_interactions stream in the registry")
+
+
+def _tiers() -> dict[str, tuple[int, ...]]:
+    """Reduced tiers of the drop order (rulings, run plan, drop order 3): matched three-method
+    blocks of every registered trainer seed, of the first two and of the first, read from the
+    seed registry (never a copy of it); named after the registered design. Smaller tiers are
+    incomplete pilots."""
+    s = registered_trainer_seeds()
+    return {"full": s, "3101-3102": s[:2], "3101": s[:1]}
+
+
+TIERS = _tiers()
 
 
 def namespace(name: str, reg: dict | None = None) -> list[int]:

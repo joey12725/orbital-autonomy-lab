@@ -49,12 +49,17 @@ dev) mode=calibrate ;;
 eval)
     mode=pilot
     if [[ " ${PROGRAM_REST[*]-} " != *" --tier "* && -n ${OAL_D_SEEDS:-} ]]; then
-        case $OAL_D_SEEDS in
-        3101,3102,3103) PROGRAM_REST+=(--tier full) ;;
-        3101,3102) PROGRAM_REST+=(--tier 3101-3102) ;;
-        3101) PROGRAM_REST+=(--tier 3101) ;;
-        *) echo "OAL_D_SEEDS=$OAL_D_SEEDS is not a tier of the drop order" >&2; exit 2 ;;
-        esac
+        # The tier whose registered trainer seeds these are (oal.rl.pilot.TIERS, read from the
+        # seed registry).
+        tier=$(program_py -c 'import sys
+from oal.rl.pilot import TIERS
+print(next((k for k, v in TIERS.items() if ",".join(map(str, v)) == sys.argv[1]), ""))' \
+            "$OAL_D_SEEDS")
+        [[ -n $tier ]] || {
+            echo "OAL_D_SEEDS=$OAL_D_SEEDS is not a tier of the drop order" >&2
+            exit 2
+        }
+        PROGRAM_REST+=(--tier "$tier")
     fi
     ;;
 esac
