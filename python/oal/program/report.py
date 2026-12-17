@@ -1035,13 +1035,7 @@ class AStudy(_Base):
                         pairs,
                         numeric={1, 2},
                     ),
-                    f"The {_count_words(len(pairs)).lower()} registered pairwise comparisons "
-                    "that Table A1 does not show, so that all 15 are on the page: points of "
-                    "split share on the primary aggregate with Bonferroni-adjusted intervals "
-                    "over 15 comparisons, from "
-                    f"runs/program/a/{run_dir.name}/analysis/summary.json. They decide nothing "
-                    "here: the hypothesis compares each rule with the controls and with the "
-                    "best qualifying rule, and none qualified.",
+                    a_other_pairs_caption(len(pairs), run_dir.name, self._summary(run_dir) or {}),
                     "simulated",
                     st,
                 )
@@ -1358,6 +1352,26 @@ def a_other_pairs(s: Mapping) -> list[list[str]]:
             continue
         out.append([f"{a} − {b}", f"{est:+.2f} [{lo:+.2f}, {hi:+.2f}]", _num(e.get("parents"))])
     return out
+
+
+def a_other_pairs_caption(n: int, run_name: str, s: Mapping) -> str:
+    """Table A5's caption. It says that the pairs decide nothing only when the summary's
+    qualification records that no rule met conditions 1 to 3 (no highest-mean eligible rule)."""
+    q = s.get("qualification") or {}
+    idle = bool(q) and q.get("best_eligible") is None and not q.get("qualifying")
+    return (
+        f"The {_count_words(n).lower()} registered pairwise comparisons that Table A1 does not "
+        "show, so that all 15 are on the page: points of split share on the primary aggregate "
+        "with Bonferroni-adjusted intervals over 15 comparisons, from "
+        f"runs/program/a/{run_name}/analysis/summary.json."
+        + (
+            " They decide nothing here: the hypothesis compares each rule with the controls and "
+            "with the highest-mean eligible rule, and no rule met the first three conditions, so "
+            "none was eligible or qualified."
+            if idle
+            else ""
+        )
+    )
 
 
 def _a_adaptive(s: Mapping) -> list[tuple[str, Mapping]]:

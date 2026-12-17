@@ -312,6 +312,15 @@ def test_a_shows_the_registered_pairs_table_a1_leaves_out():
         ["greedy_pull − earliest_delivery", "+7.50 [+6.00, +9.00]", "64"],
         ["earliest_delivery − resource_aware(E4,T4)", "-2.00 [-2.50, -1.50]", "64"],
     ]
+    # The caption names the registered comparator, and says the pairs decide nothing only when
+    # no rule was eligible.
+    none = {"qualification": {"best_eligible": None, "qualifying": []}}
+    cap = rp.a_other_pairs_caption(3, "eval", none)
+    assert cap.startswith("The three registered pairwise comparisons")
+    assert "highest-mean eligible rule" in cap and "best qualifying" not in cap
+    some = {"qualification": {"best_eligible": "g", "qualifying": ["g"]}}
+    assert "decide nothing" not in rp.a_other_pairs_caption(3, "eval", some)
+    assert "decide nothing" not in rp.a_other_pairs_caption(3, "eval", {})
 
 
 def test_resource_evidence_marks_d_inference_measured_and_energy_unavailable(tmp_path):
