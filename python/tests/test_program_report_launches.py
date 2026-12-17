@@ -283,3 +283,157 @@ def test_no_page_or_record_line_has_stray_spaces(tmp_path):
     a = {"contrasts": {"c1_full_minus_rule_weighted": {"estimate": 1.0, "n": 4}}}
     assert rp.c_c1_reading(a, {}) == "no reading recorded"
     assert stray_spaces(f"<p>{rp.c_contrast_reading(a)}</p>") == []
+
+
+def _stopped(name: str, sig: str, code: int, cpu: float, lid: str) -> dict:
+    """An end line of a launch the operator stopped, as launch writes it."""
+    a = {"exit": code, "classification": "interrupted", "operator_signal": sig, "cpu_s": cpu}
+    return _end(
+        name,
+        status="interrupted",
+        classification="interrupted",
+        exit=code,
+        operator_signal=sig,
+        cpu_s=cpu,
+        attempts=[a | {"cpu_s_sampled_lower_bound": 300.0} if name == "a" else a],
+        launch_id=lid,
+        freeze_fingerprint=FP,
+    )
+
+
+def _start(name: str, lid: str, utc: str) -> dict:
+    return {
+        "name": name,
+        "status": "started",
+        "launch_id": lid,
+        "pid": 7,
+        "started_utc": utc,
+        "freeze_fingerprint": FP,
+    }
+
+
+def test_every_interrupted_launch_is_counted_and_said_to_be_a_stop_or_a_crash(tmp_path):
+    """The rehearsal's steps file: A stopped by SIGTERM, F crashed, E stopped by SIGINT, each
+    resumed to done. The report counts all three, says which were the operator's stops (with
+    the signal) and which crashed, gives a stopped launch's CPU time as a lower bound and never
+    says that no interrupted launch is logged, although E's killed oal-mission invocation
+    recorded no end."""
+    runs = tmp_path / "program"
+    _bind(runs, "a")
+    crashed = _end(
+        "f",
+        status="crashed",
+        exit=None,
+        classification="crashed",
+        cpu_s=None,
+        reason="the launch ended with no end record",
+        attempts=[{"exit": None, "classification": "crashed", "cpu_s": None}],
+        launch_id="f1",
+        freeze_fingerprint=FP,
+    )
+    rows = [
+        _end("gates", freeze_fingerprint=FP),
+        _start("a", "a1", "2026-12-20T01:00:00Z"),
+        _stopped("a", "SIGTERM", -15, 29.695, "a1"),
+        _start("a", "a2", "2026-12-20T01:10:00Z"),
+        _end("a", launch_id="a2", freeze_fingerprint=FP),
+        _start("f", "f1", "2026-12-20T02:00:00Z"),
+        crashed,
+        _start("f", "f2", "2026-12-20T02:10:00Z"),
+        _end("f", launch_id="f2", freeze_fingerprint=FP),
+        _start("e", "e1", "2026-12-20T03:00:00Z"),
+        _stopped("e", "SIGINT", -2, 420.72, "e1"),
+        _start("e", "e2", "2026-12-20T03:10:00Z"),
+        _end("e", launch_id="e2", freeze_fingerprint=FP),
+    ]
+    _write_steps(runs, rows)
+    inv = runs / "e" / "eval" / "invocations.jsonl"
+    inv.parent.mkdir(parents=True, exist_ok=True)
+    start = {"event": "start", "invocation": 1, "pid": 9, "arms_to_run": 768, "arms_done": 0}
+    inv.write_text(json.dumps(start | {"started_unix_s": 1.8e9}) + "\n")
+    gone = rp.interrupted_launches(rows)
+    assert [(g["name"], g["interruption"], g.get("signals")) for g in gone] == [
+        ("a", "stopped", ["SIGTERM"]),
+        ("f", "crashed", None),
+        ("e", "stopped", ["SIGINT"]),
+    ]
+    html, _ = rp.build_report(runs)
+    text = _text(html)
+    head = _text(html.split("</header>")[0])
+    said = (
+        "Three held-out launches (A, F and E) were interrupted (stopped by the operator: A by "
+        "SIGTERM and E by SIGINT; crashed: F) and resumed"
+    )
+    assert "Run integrity: " + said in head
+    assert "Interrupted launches " + said in text
+    assert "No interrupted launch is logged" not in text
+    eng = _text(html[html.index("<section id=engineering>") :].split("</section>")[0])
+    assert "pid 7: stopped by the operator (SIGTERM); the stop spent no retry" in eng
+    assert "stopped by the operator (SIGINT)" in eng and "crashed: the launch ended" in eng
+    # A's stopped attempt: the larger of its recorded and sampled CPU, as a lower bound.
+    assert "measured before it ended: 60.0 s wall; at least 300.0 s CPU" in eng
+    assert "at least 420.7 s CPU" in eng
+
+
+def test_a_development_study_whose_retries_are_spent_is_incomplete_with_the_reason(tmp_path):
+    """Without an evaluation freeze, three crashed development launches of E and the
+    launcher's not-run line make E incomplete (not "development only"), with how the attempts
+    ended, and the not-run line is listed with its reason."""
+    runs = tmp_path / "program"
+    runs.mkdir(parents=True)
+    rec = {"mode": "dev", "frozen": False, "fingerprint": FP, "created_utc": "2026-12-20"}
+    (runs / "freeze-dev.json").write_text(json.dumps(rec))
+    crash = {"exit": None, "classification": "crashed", "cpu_s": None}
+    why = (
+        "3 attempts under freeze ffff at tier 64x12 are recorded over 3 launches (3 crashed); "
+        "no further attempt starts, and e stays incomplete under this freeze"
+    )
+    rows = [
+        _end("e", status="crashed", exit=None, attempts=[crash], freeze_fingerprint=FP)
+        for _ in range(3)
+    ] + [
+        _end(
+            "e",
+            status="not run",
+            exit=2,
+            wall_s=0.0,
+            classification="refused",
+            retries_spent=3,
+            reason=why,
+            attempts=[],
+            freeze_fingerprint=FP,
+        )
+    ]
+    (runs / "steps-dev.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    html, e = _section(runs, "e")
+    assert e.status.state == "incomplete" and rp.RETRIES_SPENT in e.status.qualifiers
+    assert e.status.reason.startswith("its retries are spent: 3 attempts are recorded (3 crashed)")
+    unrun = _text(html[html.index("<section id=not-run>") :].split("</section>")[0])
+    assert f"run_all launch of Experiment E: not run: {why}." in unrun
+    sec = _text(html.split("<section id='exp-e'")[1].split("</section>")[0])
+    assert "its retries are spent" in sec and "Development only" not in sec
+
+
+def test_cut_lines_kept_beside_the_records_are_reported(tmp_path):
+    """The side records of lines a crash cut short (launch.keep_torn, oal-mission's
+    keep_torn) are named in the engineering section with their line counts; without one the
+    section says none is kept."""
+    from oal.program import launch
+
+    runs = tmp_path / "program"
+    _bind(runs, "a")
+    _write_steps(runs, [_end("gates", freeze_fingerprint=FP)])
+    eng = _text(rp.build_report(runs)[0].split("<section id=engineering>")[1])
+    assert "Cut lines kept None: no record holds a final line cut short by a crash." in eng
+    steps = runs / "steps.jsonl"
+    with steps.open("a") as fh:
+        fh.write('{"name": "a", "sta')  # a kill while the end line was written
+    launch.append_rows(steps, [_end("a", freeze_fingerprint=FP)])
+    inv = runs / "e" / "eval" / "invocations.jsonl.torn"
+    inv.parent.mkdir(parents=True)
+    inv.write_text('{"schema": "oal.program.torn/1"}\n{"schema": "oal.program.torn/1"}\n')
+    eng = _text(rp.build_report(runs)[0].split("<section id=engineering>")[1])
+    assert (
+        "They are kept for audit and read as no record: runs/program/steps.jsonl.torn, 1 line; "
+        "runs/program/e/eval/invocations.jsonl.torn, 2 lines." in eng
+    )

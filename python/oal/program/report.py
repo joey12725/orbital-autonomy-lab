@@ -5757,6 +5757,10 @@ def collect(
     secs = protocol_sections(protocol_text)
     reg_bad = registry_problem(freeze)
     eval_lines = launch_records(runs, "eval") if freeze else []
+    # Without an evaluation freeze the development run's lines under its own freeze decide
+    # whether a study's retries are spent, and which launches ran nothing.
+    freeze_dev = _json(runs / "freeze-dev.json")
+    dev_lines = [] if freeze else launch_records(runs, "dev")
     out = []
     for letter in LETTERS:
         study = (studies or {}).get(letter) or study_for(letter, protocol_text)
@@ -5840,6 +5844,19 @@ def collect(
             split, st, run_dir = "dev", dv, dev_dir
             if st.state != "development":
                 st = Status("development", st.counts, st.reason, st.qualifiers)
+            if spent := retries_spent(dev_lines, letter, freeze_dev):
+                st = Status(
+                    "incomplete",
+                    st.counts,
+                    f"{spent}; {st.reason}",
+                    (*st.qualifiers, RETRIES_SPENT),
+                )
+        elif spent := retries_spent(dev_lines, letter, freeze_dev):
+            split, st, run_dir = (
+                "none",
+                Status("incomplete", dv.counts, spent, (RETRIES_SPENT,)),
+                dev_dir,
+            )
         else:
             split, st, run_dir = "none", ev if ev.reason else dv, eval_dir
         if letter == "a" and isinstance(study, AStudy):
@@ -5902,9 +5919,9 @@ def collect(
             )
         )
     ctx = {
-        "launches": eval_lines,
+        "launches": eval_lines if freeze else dev_lines,
         "freeze": freeze,
-        "freeze_dev": _json(runs / "freeze-dev.json"),
+        "freeze_dev": freeze_dev,
         "plan": _json(runs / "plan.json") or _json(runs / "plan-dev.json"),
         "gates": gates or _json(runs / "gates-dev.json"),
         "timings": _json(runs / "timings.json") or _json(runs / "timings-dev.json"),
@@ -7020,11 +7037,32 @@ def _is_start(r: Mapping) -> bool:
     return "exit" not in r and "attempts" not in r and "status" not in r
 
 
+def operator_stop(r: Mapping) -> list[str] | None:
+    """The operator's signals that stopped the launch of end row ``r`` (``launch``: status or
+    classification ``interrupted``, with ``operator_signal`` and, when there were several,
+    ``operator_signals``, on the row or its attempts), or None when no stop ended it. An empty
+    list is a stop that recorded no signal (exit 130)."""
+    tries = [a for a in r.get("attempts") or [] if isinstance(a, Mapping)]
+    if not (
+        str(r.get("status", "")).lower() == "interrupted"
+        or r.get("classification") == "interrupted"
+        or any(a.get("classification") == "interrupted" for a in tries)
+    ):
+        return None
+    sigs: list[str] = []
+    for src in (r, *tries):
+        for s in [src.get("operator_signal"), *(src.get("operator_signals") or [])]:
+            if isinstance(s, str) and s and s not in sigs:
+                sigs.append(s)
+    return sigs
+
+
 def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
     """Launches that did not end normally: a row with status ``crashed`` (``python -m
-    oal.program.launch reconcile`` writes one for every start that a killed run left open), and a
-    start row that no later row of the same step closes (matched by launch id, else by pid,
-    when both record one)."""
+    oal.program.launch reconcile`` writes one for every start that a killed run left open), a
+    row the operator's stop ended (``interrupted``, :func:`operator_stop`; ``interruption``
+    ``stopped``, with ``signals``), and a start row that no later row of the same step closes
+    (matched by launch id, else by pid, when both record one)."""
     out: list[dict] = []
     open_: dict[str, list[Mapping]] = {}
     for r in rows:
@@ -7042,6 +7080,8 @@ def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
             starts.remove(start)
         if str(r.get("status", "")).lower() == "crashed":
             out.append({**start, **r, "interruption": "crashed"})
+        elif (sigs := operator_stop(r)) is not None:
+            out.append({**start, **r, "interruption": "stopped", "signals": sigs})
     for starts in open_.values():
         out += [{**s, "interruption": "no end recorded"} for s in starts]
     return out
@@ -7054,19 +7094,32 @@ def _interrupted_html(rows: Sequence[Mapping], mode: str, freeze: Mapping | None
         when = r.get("started_utc") or r.get("utc") or r.get("created_utc") or "?"
         pid = f", pid {r['pid']}" if r.get("pid") is not None else ""
         lb = r.get("cpu_s_sampled_lower_bound")
+        cpu = r.get("cpu_s")
+        stopped = r["interruption"] == "stopped"
         cost = [
             f"{r['wall_s']:,.1f} s wall" if isinstance(r.get("wall_s"), (int, float)) else "",
-            f"{r['cpu_s']:,.1f} s CPU" if isinstance(r.get("cpu_s"), (int, float)) else "",
+            # A stopped attempt's CPU time misses what its killed processes had not been
+            # reaped for: a lower bound (launch.attempt), however it was recorded.
+            f"at least {launch_cpu_s(r):,.1f} s CPU"
+            if stopped and launch_cpu_s(r) is not None
+            else (f"{cpu:,.1f} s CPU" if isinstance(cpu, (int, float)) else ""),
             (
                 "CPU time unknown"
                 + (f" (at least {lb:,.1f} s, sampled)" if isinstance(lb, (int, float)) else "")
             )
-            if r["interruption"] == "crashed" and not isinstance(r.get("cpu_s"), (int, float))
+            if r["interruption"] == "crashed" and not isinstance(cpu, (int, float))
             else "",
         ]
         cost_s = "; ".join(c for c in cost if c)
         if r["interruption"] == "crashed":
             why = f"crashed{': ' + str(r['reason']) if r.get('reason') else ''}"
+        elif stopped:
+            sigs = r.get("signals") or []
+            why = (
+                "stopped by the operator ("
+                + (", then ".join(sigs) if sigs else "no signal recorded")
+                + "); the stop spent no retry"
+            )
         else:
             why = (
                 "started, and no end was ever recorded: the launch was interrupted (power loss, "
@@ -7079,6 +7132,72 @@ def _interrupted_html(rows: Sequence[Mapping], mode: str, freeze: Mapping | None
             f"{'; measured before it ended: ' + escape(cost_s) if cost_s else ''}.</li>"
         )
     return "".join(items)
+
+
+def launch_cpu_s(r: Mapping) -> float | None:
+    """A launch's recorded CPU seconds, or for one an operator's stop ended (whose killed
+    processes' time is partly missing) the larger of that and every sampled lower bound its
+    row or attempts hold; None when neither is recorded."""
+    vals = [r.get("cpu_s")]
+    if operator_stop(r) is not None:
+        vals.append(r.get("cpu_s_sampled_lower_bound"))
+        tries = [a for a in r.get("attempts") or [] if isinstance(a, Mapping)]
+        if tries:
+            per = [
+                max(
+                    (
+                        v
+                        for v in (a.get("cpu_s"), a.get("cpu_s_sampled_lower_bound"))
+                        if isinstance(v, (int, float))
+                    ),
+                    default=None,
+                )
+                for a in tries
+            ]
+            if all(v is not None for v in per):
+                vals.append(sum(per))  # type: ignore[arg-type]
+    nums = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return max(nums) if nums else None
+
+
+# The releasable side records of lines a crash cut short (launch.keep_torn and oal-mission's
+# keep_torn; entry 144). F's unsealing log keeps its own, held back with the sealed files.
+TORN_RECORDS = (
+    "steps.jsonl.torn",
+    "steps-dev.jsonl.torn",
+    "e/eval/invocations.jsonl.torn",
+    "e/eval/batches.jsonl.torn",
+    "e/dev/invocations.jsonl.torn",
+    "e/dev/batches.jsonl.torn",
+)
+
+
+def torn_lines(runs: Path) -> list[tuple[str, int]]:
+    """Each side record of cut lines kept under ``runs`` with how many it holds."""
+    out = []
+    for rel in TORN_RECORDS:
+        path = runs / rel
+        if path.is_file():
+            n = sum(1 for x in path.read_bytes().splitlines() if x.strip())
+            out.append((rel, n))
+    return out
+
+
+def _torn_html(runs: Path) -> str:
+    kept = torn_lines(runs)
+    if not kept:
+        return (
+            "<h3>Cut lines kept</h3><p>None: no record holds a final line cut short by a crash.</p>"
+        )
+    return (
+        "<h3>Cut lines kept</h3><p>Final lines a crash cut short, each kept with the time and "
+        "its byte offset in an append-only side record before it was removed, so that no new "
+        "line was glued onto it (entry 144). They are kept for audit and read as no record: "
+        + "; ".join(
+            f"runs/program/{escape(rel)}, {n:,} line{'s' if n != 1 else ''}" for rel, n in kept
+        )
+        + ".</p>"
+    )
 
 
 def _plan_order(ctx: Mapping) -> list[str]:
@@ -7215,9 +7334,38 @@ def integrity_sentences(runs: Path) -> list[str]:
         )
         out.append(
             f"{_count_words(n)} {kind} launch{'es' if n != 1 else ''} ({_and(names)}) "
-            f"{'were' if n != 1 else 'was'} interrupted {what}".replace(" ;", ";")
+            f"{'were' if n != 1 else 'was'} interrupted ({_interruption_kinds(gone)}) "
+            f"{what}".replace(" ;", ";")
         )
     return out
+
+
+def _interruption_kinds(gone: Sequence[Mapping]) -> str:
+    """Which interrupted launches the operator stopped (with the signals), which crashed and
+    which have no end recorded, by step: "stopped by the operator: A by SIGTERM; crashed: F"."""
+
+    def times(labels: Sequence[str]) -> str:
+        counts = dict.fromkeys(labels, 0)
+        for x in labels:
+            counts[x] += 1
+        return _and([x if k == 1 else f"{x} {k} times" for x, k in counts.items()])
+
+    def label(g: Mapping) -> str:
+        return _step_label(str(g.get("name", "?")))
+
+    stops = [
+        f"{label(g)} by {' then '.join(g.get('signals') or []) or 'an unrecorded signal'}"
+        for g in gone
+        if g.get("interruption") == "stopped"
+    ]
+    parts = [f"stopped by the operator: {times(stops)}"] if stops else []
+    crashed = [label(g) for g in gone if g.get("interruption") == "crashed"]
+    if crashed:
+        parts.append(f"crashed: {times(crashed)}")
+    open_ = [label(g) for g in gone if g.get("interruption") not in ("stopped", "crashed")]
+    if open_:
+        parts.append(f"no end recorded: {times(open_)}")
+    return "; ".join(parts)
 
 
 def unlogged_resumes(runs: Path) -> list[str]:
@@ -7437,8 +7585,10 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     parts.append("<h3>Interrupted launches</h3>")
     if any(gone.values()):
         parts.append(
-            "<p>These launches did not end normally. Their cost is missing from, or only partly "
-            "in, the rows above, and the runs they belong to were resumed.</p><ul>"
+            "<p>These launches did not end normally: the operator stopped them, or they "
+            "crashed. A crashed launch's cost is missing from, or only partly in, the rows "
+            "above; a stopped launch's CPU time is a lower bound. The run-integrity line says "
+            "whether each step was resumed.</p><ul>"
             + "".join(
                 _interrupted_html(
                     gone[m],
@@ -7455,6 +7605,7 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             "before launches logged their start cannot show a launch that was killed outright.)"
             "</p>"
         )
+    parts.append(_torn_html(runs))
     notes = unlogged_resumes(runs)
     for note in notes:
         parts.append(f"<p><strong>{escape(note, quote=False)}.</strong></p>")
@@ -7591,11 +7742,33 @@ def retries_spent(rows: Sequence[Mapping], name: str, freeze: Mapping | None) ->
         and isinstance(spent, int)
         and spent > 2
     ):
+        kinds = _attempt_kinds(rows, name, freeze)
         return (
-            f"its retries are spent: {spent} attempts are recorded, the first and its two "
-            "retries (ruling G), so no further attempt starts under this freeze"
+            f"its retries are spent: {spent} attempts are recorded"
+            + (f" ({kinds})" if kinds else "")
+            + ", the first and its two retries (ruling G), so no further attempt starts under "
+            "this freeze"
         )
     return ""
+
+
+def _attempt_kinds(rows: Sequence[Mapping], name: str, freeze: Mapping | None) -> str:
+    """How the attempts of step ``name`` under this freeze ended that spent a retry: "3
+    crashed", "1 infrastructure failure and 2 crashed"."""
+    counts: dict[str, int] = {}
+    for r in this_freeze_lines(rows, freeze):
+        if r.get("name") != name:
+            continue
+        tries = [a for a in r.get("attempts") or [] if isinstance(a, Mapping)]
+        kinds = [str(a.get("classification")) for a in tries]
+        if "attempts" not in r and r.get("status") == "crashed":
+            kinds = ["crashed"]
+        for k in kinds:
+            if k in ("infrastructure failure", "crashed"):
+                counts[k] = counts.get(k, 0) + 1
+    if not counts:
+        return ""
+    return _and([f"{n} {k}{'s' if k != 'crashed' and n != 1 else ''}" for k, n in counts.items()])
 
 
 def not_started_launches(rows: Sequence[Mapping], freeze: Mapping | None) -> list[Mapping]:
@@ -7772,7 +7945,10 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
         f"run_all {'' if mode == 'eval' else 'development '}step {step.get('name')}",
         # reconcile records a launch killed before its first heartbeat with wall time None
         num(step.get("wall_s")) or "not recorded",
-        num(step.get("cpu_s")),
+        # A launch the operator stopped: its killed processes' CPU time is partly missing.
+        f"at least {launch_cpu_s(step):,.1f}"
+        if operator_stop(step) is not None and launch_cpu_s(step) is not None
+        else num(step.get("cpu_s")),
         num(max(mems), "{:,.0f}") if mems else "",
         num(step.get("threads"), "{:,}"),
         # The sum of the study's configured pools that entry 123 counts; the entry gates run
@@ -8745,7 +8921,9 @@ def _not_run_section(
         items.append(("Freeze manifest", "none (runs/program/freeze.json), so no scored run"))
     elif why := freeze_problem(ctx["freeze"]):
         items.append(("Freeze", f"{why}; no confirmatory verdict from any study"))
-    for r in not_started_launches(ctx.get("launches") or [], ctx.get("freeze")):
+    for r in not_started_launches(
+        ctx.get("launches") or [], ctx.get("freeze") or ctx.get("freeze_dev")
+    ):
         items.append(
             (
                 f"run_all launch of {_step_name(str(r.get('name', '?')))}",
@@ -9026,6 +9204,7 @@ PROGRAM_RECORDS = (
     "timings.json",
     "timings-dev.json",
     "f/eval/c_admission.json",
+    *TORN_RECORDS,
     "profile/profile.json",
     "placement/analysis.json",
 )

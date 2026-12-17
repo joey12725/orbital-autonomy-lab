@@ -550,8 +550,8 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
     text = _text(rp.build_report(tmp_path)[0])
     head = _text(rp.build_report(tmp_path)[0].split("</header>")[0])
     assert (
-        "Run integrity: Two held-out launches (E and C) were interrupted; 1 of them resumed; "
-        "details under Engineering measurements." in head
+        "Run integrity: Two held-out launches (E and C) were interrupted (crashed: E; no end "
+        "recorded: C); 1 of them resumed; details under Engineering measurements." in head
     )
     assert "Interrupted launches Two held-out launches (E and C) were interrupted" in text
     assert "held-out step e, started 2026-01-01T00:00:00Z, pid 41: crashed: no end" in text
