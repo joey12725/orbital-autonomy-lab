@@ -7,11 +7,19 @@ This is an index of the pages under `docs/`, in reading order. Most of the desig
 - **As built**: describes something that exists in this repository and is exercised by the gate.
 - **Design intent**: describes what the project is meant to do. Parts may exist; do not read "will" or "should" as "does". The as-built contracts are in [crates/README.md](../crates/README.md).
 - **Protocol**: the pre-registered experiment program and the rulings made on it.
+- **Results**: the outcome of the registered run.
 - **Background**: public sources, not a description of the software.
 - **Exploratory**: a measurement made outside the registered protocol, on development parents only. It is not a registered analysis and makes no confirmatory claim.
 - **Explainer**: a self-contained interactive HTML page. Open it from disk. Its numbers are illustrative unless the page says otherwise.
 
 Where a page and the code disagree, the code and its tests are right.
+
+## The results
+
+| Page | Kind | What it is |
+|---|---|---|
+| [results.md](results.md) | Results | What the one registered run of OAL-CPU-01 found on 17 December 2026, what each result does not show, and how far to trust it. Simulated. |
+| [results/report.html](results/report.html) | Results | The full report of that run: every registered table and figure, gates, costs and the deviation log. Open it from disk. |
 
 ## Start here
 
@@ -28,8 +36,8 @@ Where a page and the code disagree, the code and its tests are right.
 | Page | Kind | What it is |
 |---|---|---|
 | [environment.md](environment.md) | Design intent | One event loop from six spacecraft to a fleet: what defines a run, the shared event path, the decision boundary, slices. The kernel, the decision boundary, scripted and geometric contacts, power, heat and operations exist; [crates/README.md](../crates/README.md) states exactly what. Not built: refining one neighbourhood during a run, navigation, the external adapters and cross-checks it proposes, and anything at fleet scale. |
-| [mission-study.md](mission-study.md) | Design intent | How to follow a battery change through all six subsystems in a paired run. Experiment E is the registered version of this study; it has development runs only. |
-| [policy-comparison.md](policy-comparison.md) | Design intent | Which decision policies to compare and how to keep the comparison fair. The rules, the RL learners, the ranker, the language-model pipeline and the hosted-model client exist. No learned policy has been scored on held-out seeds, no model has been fine-tuned and no hosted model has been called. Its prices and model names are planning figures from 14 December 2026. |
+| [mission-study.md](mission-study.md) | Design intent | How to follow a battery change through all six subsystems in a paired run. Experiment E is the registered version of this study; it has [run](results.md) and gives no storage verdict, because the fleet did not reach periodic operation. |
+| [policy-comparison.md](policy-comparison.md) | Design intent | Which decision policies to compare and how to keep the comparison fair. The rules, the RL learners, the ranker, the language-model pipeline and the hosted-model client exist. The registered run scored the ranker and the RL pilots on held-out seeds ([results](results.md)); no language model has been fine-tuned and no hosted model has been called. Its prices and model names are planning figures from 14 December 2026. |
 | [scale-and-validation.md](scale-and-validation.md) | Design intent, with measured component checks | How scale, fidelity and policy quality are to be measured separately, what the standalone probes measured on one desktop, the validation still owed against independent references, and the compute budget. No external validation has been done. |
 | [presentation.md](presentation.md) | Design intent | Four views of one recorded mission and how capture stays passive. Mission control, incident reconstruction and a topology view exist in [`views/`](../views/README.md). The orbital globe and the results film do not. |
 | [battery.html](battery.html) | Explainer | Which sampled satellites reach battery reserve in a constant-load eclipse, from the standalone [fleet sampler](../experiments/fleet/README.md). |
@@ -73,7 +81,7 @@ Section 12 of the protocol, the deviation log, points to the three amendment pag
 | [crates/oal-orbit/README.md](../crates/oal-orbit/README.md) | The orbit, shadow, visibility and link model, and its limits. |
 | [crates/oal-contract/fixtures/README.md](../crates/oal-contract/fixtures/README.md) | Machine-readable fixtures of the policy contract for consumers outside Rust. |
 | [python/README.md](../python/README.md) | The Python environment boundary, the RL baselines, the ranker and the training entry points. |
-| [experiments/program/README.md](../experiments/program/README.md) | Every runner of the program, its inputs, outputs and tests, and the report; the section 8 profile (`run_profile.sh`), the holdback list (`f_seal holdback`) and how to stop and resume `run_all.sh`. Under development; no held-out result. |
+| [experiments/program/README.md](../experiments/program/README.md) | Every runner of the program, its inputs, outputs and tests, and the report; the section 8 profile (`run_profile.sh`), the holdback list (`f_seal holdback`) and how to stop and resume `run_all.sh`. Under development. The registered run's results are in [results.md](results.md). |
 | [jobs/README.md](../jobs/README.md) | The rented-GPU launch kit and the go/no-go checklist, currently no-go. |
 | [views/README.md](../views/README.md) | The trace viewer and the `oal.trace/1` format. |
 | [experiments/geometry/README.md](../experiments/geometry/README.md) | Measured cost of the geometric contact path. |

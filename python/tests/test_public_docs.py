@@ -3,6 +3,7 @@ docs/amendments-before-freeze.md decide."""
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -34,19 +35,30 @@ def _repository_table() -> dict[str, str]:
 
 
 def test_the_repository_table_matches_what_has_been_run():
-    """README's table "What is in the repository today": D's cost calibrations and harness
-    checks run on integration parents (`run_d.sh calibrate|harness`, run by `run_all.sh dev`),
-    C's development runs fit the ranker (`c_judgment.fit_rankers` with
-    `oal.ranker.model.train_ranker`), and no production F corpus exists, so no corpus has failed
-    or passed its rental gates; the rental is no-go by ruling."""
+    """README's table "What is in the repository today" after the registered run of 17 December
+    2026: A to F ran once, F's production corpus exists with its values sealed, the rental is
+    no-go, and the language-model kit has never run."""
     rows = _repository_table()
-    d = next(v for k, v in rows.items() if k.startswith("Experiment D"))
-    assert d.startswith("Development runs only") and "registered pilot has not been run" in d
-    ranker = rows["Numerical candidate ranker"]
-    assert ranker.startswith("Development runs only") and "C's development runs" in ranker
+    for exp in ("Experiments A, B and E", "Experiment C", "Experiment D", "Experiment F"):
+        state = next(v for k, v in rows.items() if k.startswith(exp))
+        assert state.startswith("Registered run done"), exp
     f = next(v for k, v in rows.items() if k.startswith("Experiment F"))
-    assert "fails its own go/no-go gate" not in f
-    assert "No production corpus exists" in f and "no-go" in f
+    assert "sealed" in f and "The rental is no-go" in f
+    assert next(v for k, v in rows.items() if k.startswith("Kit for")).startswith("Built, not run")
+
+
+def test_the_results_are_stated_alike_in_the_readme_and_the_results_page():
+    """The two pages quote the numbers of docs/results/headline.json, the copy of the run's own
+    analyses, and neither still says that no registered evaluation has begun."""
+    head = json.loads((REPO / "docs/results/headline.json").read_text())
+    results = _text("docs/results.md").replace("\u2212", "-")
+    for row in head["rows"]:
+        numbers = [f"{row[k]:+.2f}" for k in ("estimate_points", "lower_points", "upper_points")]
+        assert "{} [{}, {}]".format(*numbers) in results, row["label"]
+    readme = _text("README.md")
+    assert "18.7 points" in readme and "within 3.4 points" in readme and "gains +1.72" in readme
+    for rel in ("README.md", "docs/README.md", "docs/results.md", "experiments/program/README.md"):
+        assert "No registered evaluation has begun" not in _text(rel), rel
 
 
 def test_no_page_says_no_held_out_seed_was_used_and_each_points_to_entry_185():

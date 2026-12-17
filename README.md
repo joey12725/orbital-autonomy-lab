@@ -7,7 +7,7 @@
 > This is a working research repository made public, not a release.
 >
 > - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
-> - **No confirmatory results yet.** No registered evaluation has begun. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
+> - **One registered run, simulated results.** The six experiments ran once, on 17 December 2026, and the [results](docs/results.md) are in. They describe synthetic scenarios in this simulator, and nobody outside the project has reviewed them. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
 > - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
 
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
@@ -15,6 +15,26 @@
 Orbital Autonomy Lab is a research project building one headless Rust simulator for distributed spacecraft operations. The aim is to follow a decision from a single satellite's inbox to its effect on an entire fleet. A six-spacecraft incident and a fleet survey are meant to share the same rules for motion, communications, power, heat, compute and operations. Today the engine runs a six-spacecraft incident and a 96-satellite shell under those rules. Nothing larger has been run as a mission.
 
 [SpaceX's Starmind proposal](https://new.spacex.com/spacexai/starmind) motivates the orbital data center. [Terafab](docs/public-record.md#manufacturing-and-timing), a proposed chip fabrication project, motivates studying successive generations of hardware. The [public record](docs/public-record.md) explains which constraints come from public plans. Fleet layouts, mission rules, outages and example hardware are independent research choices.
+
+## What the first registered run found
+
+Satellites that lose contact with ground can share work among themselves. In simulation, that was worth a lot: the best live rule delivered 18.7 points more of the offered value than satellites working alone. But a fixed plan made before the loss came within 3.4 points of it, and the protocol had asked for a gain of five over both.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/results-dark.svg">
+  <img alt="Chart of eight measured differences in points of split share. The best placement rule gains 18.68 points over local-only and 3.36 over static placement, below the five-point bar. The learned ranker gains 1.72 over its comparator. Three reinforcement-learning methods end 2.61 to 3.81 points below the frozen rule. A larger battery gains 0.31; going from 75% to 100% gains 13.75." src="docs/images/results-light.svg">
+</picture>
+
+| Experiment | Registered verdict |
+|---|---|
+| **A** Placement rules during a split | Not supported: +3.36 points over static placement, and five were required |
+| **B** Recovery after a lost receipt | Not observed: asking for status first does not keep service at 95%, even with no communication gap |
+| **C** Learned ranker with stale messages | A five-point gain is excluded: the ranker gains +1.72 |
+| **D** Reinforcement-learning pilots | Nine of nine runs finished, below the frozen rule. No ranking is claimed |
+| **E** Battery storage in a 96-satellite fleet | No verdict: the fleet never reached periodic operation |
+| **F** Demonstration corpus for a small language model | Corpus complete and frozen. The GPU rental stays no-go |
+
+All numbers are simulated. [docs/results.md](docs/results.md) explains each result and its limits, and [docs/results/report.html](docs/results/report.html) is the full report (open it from a clone).
 
 ## Start with a decision
 
@@ -32,7 +52,7 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 
 ## What is in the repository today
 
-"Gated" means the repository's one check, [`check.sh`](check.sh), exercises it and passes. The states are: **works and gated**; **development runs only** (it runs, on development seeds, and no held-out result exists); **built, not run** (the code and its CPU checks exist, the real run has never happened); **planned**.
+"Gated" means the repository's one check, [`check.sh`](check.sh), exercises it and passes. The states are: **works and gated**; **registered run done** (it ran once on held-out seeds, and its result is in [docs/results.md](docs/results.md)); **built, not run** (the code and its CPU checks exist, the real run has never happened); **planned**.
 
 | Component | Where | State |
 |---|---|---|
@@ -44,11 +64,11 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 | Batch environment and its Python binding `oal_engine` | `crates/oal-batch`, `crates/oal-py` | Works and gated |
 | Trace viewer: mission control, incident reconstruction, topology | [`views/`](views/README.md) | Works and gated (data and controls; appearance is not checked) |
 | Statistics, experiment analyses, the evidence report builder | `python/oal/stats`, `python/oal/program`, `python/oal/report` | Works and gated |
-| Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Development runs only |
-| Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Development runs only. No production corpus exists; only a full production corpus can pass the rental gates, and the rental is no-go ([ruling](docs/amendments-experiment-f.md#gono-go-for-the-rental)) |
-| Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Development runs only: harness checks and cost calibrations on integration parents. The registered pilot has not been run |
-| Experiment C, the stale-message judgment test | `experiments/program/run_c.sh`, `python/oal/program/c_judgment.py`, `c_corpus.py`, `c_lock.py`, the `oal-judgment` binary | Development runs only. The held-out run waits for F's production corpus (see the limitations) |
-| Numerical candidate ranker | `python/oal/ranker` | Development runs only: C's development runs fit it, and F's teacher is here |
+| Experiments A, B and E | [`experiments/program/`](experiments/program/README.md) | Registered run done |
+| Experiment F, the demonstration corpus built by counterfactual forks | `experiments/program/run_f.sh`, `python/oal/program/f_*.py` | Registered run done: the production corpus is complete and frozen, and its outcome-dependent values are sealed. The rental is no-go ([ruling](docs/amendments-experiment-f.md#gono-go-for-the-rental)): four preparation checks were not attempted |
+| Experiment D, reinforcement-learning pilots (Double DQN, IPPO, recurrent IPPO) | `experiments/program/run_d.sh`, `python/oal/rl` | Registered run done: the nine-run pilot |
+| Experiment C, the stale-message judgment test | `experiments/program/run_c.sh`, `python/oal/program/c_judgment.py`, `c_corpus.py`, `c_lock.py`, the `oal-judgment` binary | Registered run done |
+| Numerical candidate ranker | `python/oal/ranker` | Registered run done as part of C, which fits it on F's corpus |
 | Kit for fine-tuning a small language model on rented GPU time | [`jobs/lambda/`](jobs/README.md), `python/oal/qwen` | Built, not run. CPU dry run and a rehearsal against a local imitation of the provider only |
 | Client for hosted reference models | `python/oal/hosted` | Built, not run. No paid API has been called |
 | Interactive explainers | `docs/*.html` | Illustrative pages; open them from disk |
@@ -117,24 +137,24 @@ Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was
 
 | | Question | Status today | Development command | Label on its numbers |
 |---|---|---|---|---|
-| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Development runs only. The strongest rule is frozen from development seeds on the current build | `experiments/program/run_a.sh dev` | Simulated |
-| **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Development runs only | `experiments/program/run_b.sh dev` | Simulated |
-| **C** | Can a five-point gain of a learned ranker over a tuned age-aware rule be excluded when a peer's advertisement may be stale and misleading? | Development runs only. The age-aware rule is frozen from development seeds on the current build. The only held-out readings are "five-point gain excluded" and "not excluded" | `experiments/program/run_c.sh dev` | Simulated, development |
-| **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Harness checks only. The registered pilot has not been run | `experiments/program/run_d.sh dev` | Simulated, pilot |
-| **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Development runs only, on part of the development set. Periodic operation is not yet demonstrated | `experiments/program/run_e.sh dev --parents 1` | Simulated |
-| **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Development tiers only. Go/no-go verdict: no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
+| **A** | Do adaptive local rules recover useful service after a surprise slowdown during a split, beyond local-only and static placement? | Registered run done: not supported | `experiments/program/run_a.sh dev` | Simulated |
+| **B** | Across communication gaps, which recovery rule keeps service, verification and authority without human action? | Registered run done: not observed | `experiments/program/run_b.sh dev` | Simulated |
+| **C** | Can a five-point gain of a learned ranker over a tuned age-aware rule be excluded when a peer's advertisement may be stale and misleading? | Registered run done: five-point gain excluded | `experiments/program/run_c.sh dev` | Simulated |
+| **D** | Can three conventional RL methods train against the native engine under equal interaction budgets? No ranking is claimed | Registered pilot done: no ranking | `experiments/program/run_d.sh dev` | Simulated, pilot |
+| **E** | Does more battery storage improve service after an outage in a periodically operated 96-node fleet, and does tighter cooling take the gain away? | Registered run done: periodic operation not demonstrated, so no verdict | `experiments/program/run_e.sh dev --parents 1` | Simulated |
+| **F** | Can one frozen, simulator-labelled demonstration corpus support a fair comparison of the ranker and a small language model within the rental budget? | Registered run done: corpus complete, rental no-go | `experiments/program/run_f.sh dev` | Simulated labels; no model result |
 
-Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds, runs once from a clean committed tree, and has not been run. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores. The only committed products of runs are the two frozen rule files: `experiments/program/frozen/rstar.json` from A and `experiments/program/frozen/rstar_age.json` from C.
+Every runner takes `dev` or `eval`. `dev` uses development seeds and can be rerun freely. `eval` uses the held-out seeds and runs once from a clean committed tree. It ran on 17 December 2026 from commit `f2dc4e1`, tagged `oal-cpu-01-freeze`. Cost figures in any run manifest are **measured** on the machine that ran it. Outputs go to `runs/program/`, which git ignores. The committed products of runs are the two frozen rule files, `experiments/program/frozen/rstar.json` from A and `experiments/program/frozen/rstar_age.json` from C, and the report and headline numbers of the registered run under [`docs/results/`](docs/results.md).
 
 Three of the commands need a note:
 
-- `run_a.sh dev` retunes the strongest rule and compares the result with the committed frozen file. If the selection or its development means differ, it stops with exit code 3; `run_a.sh dev --refreeze` replaces the file and finishes the analysis. `run_c.sh dev` always rewrites `rstar_age.json`; commit it if it changes. On this build both committed files pin earlier builds: refreezing them moves only `rstar.json`'s rows hash and `rstar_age.json`'s `oal-judgment` hash, and the evaluation freeze and the freeze checklist refuse them until that is done and committed (steps 2 to 5 of the [operator sequence](experiments/program/README.md#from-a-clean-commit-to-the-report)).
+- `run_a.sh dev` retunes the strongest rule and compares the result with the committed frozen file. If the selection or its development means differ, it stops with exit code 3; `run_a.sh dev --refreeze` replaces the file and finishes the analysis. `run_c.sh dev` always rewrites `rstar_age.json`; commit it if it changes. Both committed files belong to the build of the tag `oal-cpu-01-freeze`. Later commits change the programs, so a new evaluation freeze and its checklist refuse them until both are selected again and committed (steps 2 to 5 of the [operator sequence](experiments/program/README.md#from-a-clean-commit-to-the-report)).
 - `run_d.sh dev` is a cost calibration. Its weights are discarded.
 - `run_e.sh dev` without `--parents` runs every development parent. Each arm keeps only the ledger records its scores read: an E1 arm peaked at 118 MiB in a development run on this build (measured), against about 2.4 GiB with `oal-mission run --full-ledger`. The runner measures that peak first and admits only as many arms at once as the free memory, less 5 GiB for the host, allows.
 
 `experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. On this build, `run_all.sh dev --parents 2 --workers 20` ran all six experiments end to end in about three and a half minutes (209 s, measured once on a shared 24-thread desktop; `--parents` cuts only A, B and E, and E admits fewer arms at once when free memory is low) and built a report in which each of A to F is *development only* and C is also labelled pilot. A cap below 20 is refused while D is planned, because D's configured pools total 20 threads (ruling G's ceiling read literally, entry 123 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md)). [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
 
-Three more commands are built and, like the rest, under development; none has produced a committed result:
+Three more commands are built and, like the rest, under development:
 
 - `experiments/program/run_profile.sh [--dry-run]` runs the engineering profile of section 8 on the first 64 parents of the `integration` namespace at 1, 6, 12 and 24 workers and writes `runs/program/profile/profile.json`. Any other namespace is refused. A mismatch of event digests across worker counts, repetitions or capture settings ends it with exit 3.
 - `python -m oal.program.f_seal holdback [--runs runs/program]` prints the one list of what may leave the machine and what is held back, and with `--runs` classifies every file of a run, exiting 3 for a file the list does not name, and lists the releasable files that hold this machine's paths. `python -m oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the copy to publish: every releasable file with this machine's paths (runs root, checkout, interpreter environment, build target, temporary and home directories) replaced by fixed placeholders, and `RELEASE_SCRUB.json`, which gives each altered file's original and published SHA-256: the hashes the report and the records state are of the original bytes. It is refused, writing nothing, when a held-back file would be copied or when a file would still hold the home directory, the login name or the host name.
@@ -147,7 +167,7 @@ Three more commands are built and, like the rest, under development; none has pr
 - **Accounting.** One credit per job, when ground receives a valid result by the deadline. Every finished result is accounted for at every step: at ground, held, in flight, or dropped with a logged reason.
 - **Pre-registration.** Scenario families, seeds, contrasts, intervals and decision rules were fixed in the protocol before any scored run. Departures go in its deviation log with the reason, and are never edited into the sections above it.
 - **Labels.** Every number is *measured* (time, memory and throughput of the machine that ran it), *simulated* (engine episodes under declared synthetic scenarios), *illustrative* (arithmetic fixtures and planning figures) or carries *pilot* status. The program's report builder (`run_all.sh`, `python/oal/program/report.py`) refuses rows from the mock environment used in software tests.
-- **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds; entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records the earlier exceptions. The held-out namespaces are reserved for one run each from a frozen commit.
+- **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds; entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records the earlier exceptions. The held-out namespaces were reserved for one run each from a frozen commit, and that run has been made.
 
 ## Repository map
 
@@ -165,11 +185,11 @@ Three more commands are built and, like the rest, under development; none has pr
 
 ## What is not done, and known limitations
 
-- **No held-out result exists.** No registered evaluation has begun. Experiments A, B, C, E and F have been run on development seeds only, and Experiment D only as harness checks and cost calibrations, with the exceptions entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records: one test ran A's first held-out parent in a family outside A's matrix, another drew the parameters of B's held-out parents without running them, and early development pilots of C generated the first 4,096 parents of the demonstration stream, which F's production corpus therefore leaves out. The only committed run products are the frozen rule files from A and C. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
-- **The frozen rule files belong to one build.** `rstar.json` and `rstar_age.json` select R\* = `edf_pull` and R\*age = `edf_pull_age[b=0.5]`, and name the development rows and the `oal-judgment` program they were chosen with. Both were selected again on the public build on 17 December 2026; the choices did not change. Any change to the engine or the programs makes them stale. The evaluation freeze and the checklist then refuse them until both development selections are repeated.
-- **Experiment C waits for F's production corpus and can only exclude.** Its held-out run trains only on Experiment F's frozen production corpus, read through F's train and development exports, and locks its learners before any evaluation cell. No production F corpus exists yet, so C's held-out run cannot start today. Under ruling D a held-out run reads only "five-point gain excluded" or "five-point gain not excluded". Development runs rehearse that path on a development F corpus, or train on a private demonstration set and are labelled pilot.
-- **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
-- **The registered RL pilot has not been run.** The hyperparameters are the checked-in defaults.
+- **One run, one simulator.** The registered run is complete, and its [results](docs/results.md) are simulated. No outside party has repeated or reviewed them. Before the freeze some registered seeds had been used, as entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records: one test ran A's first held-out parent in a family outside A's matrix, another drew the parameters of B's held-out parents without running them, and early development pilots of C generated the first 4,096 parents of the demonstration stream, which F's production corpus therefore leaves out.
+- **The held-out seeds are spent, and the frozen rule files belong to one build.** A new evaluation needs a new registration with new seeds. `rstar.json` and `rstar_age.json` select R\* = `edf_pull` and R\*age = `edf_pull_age[b=0.5]`, and name the development rows and the `oal-judgment` program they were chosen with, which are those of the tag `oal-cpu-01-freeze`. Later changes to the engine or the programs make them stale, and the evaluation freeze then refuses them.
+- **Experiment C can only exclude.** Under ruling D its held-out run reads only "five-point gain excluded" or "five-point gain not excluded". It cannot support a claim that the ranker shows judgment or uses message age. Its comparator is the strongest rule of Experiment A, and in C's scenarios two other simple rules score higher than that comparator.
+- **Experiment E has no verdict.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. It did not, in development or in the registered run, so only finite-duration values are shown.
+- **The RL result is a pilot.** Three seeds per method and the checked-in default hyperparameters, with no tuning.
 - **No model has been trained or run on a GPU, no GPU has been rented and no paid model API has been called.** The model repository and revision in the rental configurations are unpinned placeholders. Two standalone tools have used a local GPU: the optional CUDA path of the visibility probe, which is a geometry benchmark, and the replay film's renderer, which draws an illustration. Neither is part of the engine or the experiment program.
 - **Scale.** The largest world run through the engine is a 96-satellite shell with its ground stations. Geometry-only contact screening, the hardware sampler and the visibility probe have been measured on larger populations, each as a separate component check. No fleet-scale mission has been run, and nothing here supports a claim about a million spacecraft.
 - **Physics is deliberately simple and synthetic.** Circular orbits with secular J2 drift, a mean Sun, a cylindrical shadow, one first-order heat store per node, scripted or geometric contacts. Hardware parameters, outages and workloads are declared assumptions. No orbit, link, thermal or power model has been validated against an independent reference or flight data. Results cannot establish real outage frequencies, flight reliability or onboard model feasibility.

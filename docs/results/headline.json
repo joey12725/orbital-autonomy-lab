@@ -1,0 +1,91 @@
+{
+ "schema": "oal.program.headline/1",
+ "protocol": "OAL-CPU-01",
+ "evidence": "simulated, held-out evaluation parents",
+ "commit": "f2dc4e1846eab4e963fa8e7054e484e063ef29e9",
+ "freeze_fingerprint": "871511ee282962317160ff08f63b3cca22939acc10063a85af8cc29743ff0cc8",
+ "unit": "points of split share (0.01 of the share of offered value credited on time)",
+ "registered_bar_points": 5.0,
+ "rows": [
+  {
+   "experiment": "A",
+   "label": "Best placement rule minus local-only",
+   "estimate_points": 18.6796,
+   "lower_points": 17.2072,
+   "upper_points": 20.1999,
+   "confidence": 0.996667,
+   "parents": 1024,
+   "decides_a_registered_question": true
+  },
+  {
+   "experiment": "A",
+   "label": "Best placement rule minus static placement",
+   "estimate_points": 3.3557,
+   "lower_points": 3.0027,
+   "upper_points": 3.738,
+   "confidence": 0.996667,
+   "parents": 1024,
+   "decides_a_registered_question": true
+  },
+  {
+   "experiment": "C",
+   "label": "Learned ranker minus age-aware rule",
+   "estimate_points": 1.7189,
+   "lower_points": 1.4149,
+   "upper_points": 2.0406,
+   "confidence": 0.99,
+   "parents": 1024,
+   "decides_a_registered_question": true
+  },
+  {
+   "experiment": "D",
+   "label": "Double DQN minus frozen rule",
+   "estimate_points": -2.6132,
+   "lower_points": -3.3366,
+   "upper_points": -1.9151,
+   "confidence": 0.95,
+   "parents": 256,
+   "decides_a_registered_question": false
+  },
+  {
+   "experiment": "D",
+   "label": "IPPO minus frozen rule",
+   "estimate_points": -3.8122,
+   "lower_points": -4.4813,
+   "upper_points": -3.1557,
+   "confidence": 0.95,
+   "parents": 256,
+   "decides_a_registered_question": false
+  },
+  {
+   "experiment": "D",
+   "label": "Recurrent IPPO minus frozen rule",
+   "estimate_points": -3.2643,
+   "lower_points": -3.9677,
+   "upper_points": -2.5734,
+   "confidence": 0.95,
+   "parents": 256,
+   "decides_a_registered_question": false
+  },
+  {
+   "experiment": "E",
+   "label": "Battery 125% minus 100%",
+   "estimate_points": 0.3125,
+   "lower_points": -0.7812,
+   "upper_points": 1.4062,
+   "confidence": 0.95,
+   "parents": 64,
+   "decides_a_registered_question": false
+  },
+  {
+   "experiment": "E",
+   "label": "Battery 100% minus 75%",
+   "estimate_points": 13.75,
+   "lower_points": 12.0312,
+   "upper_points": 15.5208,
+   "confidence": 0.95,
+   "parents": 64,
+   "decides_a_registered_question": false
+  }
+ ]
+}
