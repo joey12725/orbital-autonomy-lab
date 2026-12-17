@@ -4,6 +4,7 @@ document and its nonce commitment, the model lock and the logged unsealing. No e
 from __future__ import annotations
 
 import json
+import re
 import stat
 from pathlib import Path
 
@@ -603,7 +604,8 @@ def test_release_refuses_while_anything_of_this_machine_remains(
     elif data == b"gzip":
         blob = gzip.compress(f"{home}/x".encode())
     else:
-        blob = data.replace("HOME", str(home)).encode()
+        # HOME stands for the home directory; the shell's $HOME stays as written.
+        blob = re.sub(r"(?<!\$)HOME", str(home), data).encode()
     (runs / rel).parent.mkdir(parents=True, exist_ok=True)
     (runs / rel).write_bytes(blob)
     assert f_seal.main(["holdback", "--runs", str(runs)]) == 0
