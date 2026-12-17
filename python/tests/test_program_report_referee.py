@@ -1721,4 +1721,6 @@ def test_a_resources_and_the_entire_tuning_grid(tmp_path):
         )
     )
     html, cap = rp.a_tuning_grid(run)
-    assert html.count("<tr>") == 3 and html.count(">chosen<") == 2 and "The entire tuning grid" in cap
+    assert (
+        html.count("<tr>") == 3 and html.count(">chosen<") == 2 and "The entire tuning grid" in cap
+    )
