@@ -77,6 +77,17 @@ STATE_TEXT = {
     "incomplete": "Incomplete",
     "complete": "Complete",
 }
+# The qualifier of a section that could not be drawn (``_undrawn_section``): its state is
+# "incomplete", but every place that names the state says "Not drawn" (:func:`state_word`).
+NOT_DRAWN = "not drawn"
+
+
+def state_word(status: Status) -> str:
+    """The word for ``status`` on the page: "Not drawn" for a section that could not be drawn,
+    else its state's (:data:`STATE_TEXT`)."""
+    return "Not drawn" if NOT_DRAWN in status.qualifiers else STATE_TEXT[status.state]
+
+
 # Entry gates (protocol section 1.2) each experiment needs before evaluation.
 GATES = {
     "a": ("G0", "G1"),
@@ -427,7 +438,7 @@ MODULES = {
 
 
 def not_available(letter: str, status: Status, why: str | None = None) -> list[Claim]:
-    label = STATE_TEXT[status.state].lower()
+    label = state_word(status).lower()
     return [
         Claim(
             decision=d,
@@ -6178,9 +6189,6 @@ def checked_fragment(f: Fragment) -> Fragment:
     return f
 
 
-NOT_DRAWN = "not drawn"
-
-
 def _undrawn_section(
     letter: str, study: Study, sec: ProtocolSection | None, e: BaseException
 ) -> Section:
@@ -6401,14 +6409,16 @@ def _status_line(sec: Section) -> str:
     """The section's status in one sentence: its state, why, on which parents, and its
     counts."""
     st = sec.status
-    label = STATE_TEXT[st.state]
+    label = state_word(st)
     counts = _counts_words(st.counts)
     # Said once: a reason that opens with the state's own word, or a qualifier it already
     # names, is not repeated ("Complete: held-out matrix", not "Complete: complete ...").
     reason = st.reason
     if reason.lower().startswith(label.lower() + " "):
         reason = reason[len(label) + 1 :]
-    shown = [q for q in st.qualifiers if q.lower() not in reason.lower()]
+    shown = [
+        q for q in st.qualifiers if q.lower() not in reason.lower() and q.lower() != label.lower()
+    ]
     quals = f" ({', '.join(shown)})" if shown else ""
     where = {
         "eval": F_PARENTS if sec.letter == "f" else "on the held-out evaluation parents",
@@ -9004,7 +9014,7 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
 @dataclass(frozen=True)
 class OutputState:
     output: RegisteredOutput
-    state: str  # shown | file | not_run | unavailable (C) | sealed | missing
+    state: str  # shown | file | not_run | not_drawn | unavailable (C) | sealed | missing
     where: str  # the anchor or file when shown, the reason otherwise
     label: str = ""  # the link text when shown: the table or figure number, or the section
     also: tuple[tuple[str, str, str], ...] = ()  # (what, anchor, label) of further parts
@@ -9013,9 +9023,9 @@ class OutputState:
 def resolve_outputs(
     sections: Sequence[Section], ctx: Mapping, protocol_text: str = ""
 ) -> list[OutputState]:
-    """Where each registered output is: shown (its anchor), in a file, not run (why), sealed
-    (ruling C) or missing. Missing means the study is complete and its output is absent: a
-    defect of the report, never a reason."""
+    """Where each registered output is: shown (its anchor), in a file, not run (why), not drawn
+    (its section could not be drawn), sealed (ruling C) or missing. Missing means the study is
+    complete and its output is absent: a defect of the report, never a reason."""
     by = {s.letter: s for s in sections}
     numbered = {s.letter: numbered_fragments(s, protocol_text) for s in sections}
     out = []
@@ -9033,6 +9043,9 @@ def resolve_outputs(
         sec = by.get(o.letter)
         if sec is None:
             out.append(OutputState(o, "not_run", "the study is not in this report"))
+            continue
+        if NOT_DRAWN in sec.status.qualifiers:
+            out.append(OutputState(o, "not_drawn", "the study's section could not be drawn"))
             continue
         if sec.held_out and not o.development:
             # The held-out run left no row: a development table is never the registered output.
@@ -9091,6 +9104,7 @@ OUTPUT_STATE_TEXT = {
     "shown": "shown",
     "file": "in a file",
     "not_run": "not run",
+    "not_drawn": "not drawn",
     "unavailable": "unavailable",
     "sealed": "sealed",
     "missing": "missing",
@@ -9163,11 +9177,12 @@ def _not_run_section(
     items: list[tuple[str, str]] = []
     for s in sections:
         if s.status.state != "complete":
+            word = state_word(s.status).lower()
             items.append(
                 (
                     f"Experiment {s.letter.upper()}",
-                    f"{STATE_TEXT[s.status.state].lower()}: {s.status.reason}"
-                    + "".join(f" · {q}" for q in s.status.qualifiers),
+                    f"{word}: {s.status.reason}"
+                    + "".join(f" · {q}" for q in s.status.qualifiers if q != word),
                 )
             )
         for n in s.notes:
@@ -9200,7 +9215,7 @@ def _not_run_section(
         if st != "passed":
             items.append((f"Gate {g}", st or "not recorded"))
     for r in resolved:
-        if r.state in ("shown", "file") or (
+        if r.state in ("shown", "file", "not_drawn") or (
             r.state in ("not_run", "unavailable") and r.where.startswith("the study is ")
         ):
             continue
@@ -9625,7 +9640,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"report refused: {e}", file=sys.stderr)
         return 2
     for s in sections:
-        print(f"{s.letter.upper()}: {STATE_TEXT[s.status.state]} — {s.status.reason}")
+        print(f"{s.letter.upper()}: {state_word(s.status)} — {s.status.reason}")
     print(f"wrote {out}")
     return 0
 

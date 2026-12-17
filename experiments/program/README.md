@@ -1170,7 +1170,8 @@ drawn with a plain note under it and a line on stderr, and a table, figure, note
 section that cannot be drawn (an unexpected record, an empty or void cell, a missing
 interval) says in its place that it could not be drawn and which error was raised (the
 message itself goes to stderr only), while every other section is drawn; a section whose
-result could not be drawn shows no verdict. `--strict` (or `OAL_REPORT_STRICT=1`, as the test
+result could not be drawn shows no verdict, and its state reads **not drawn** in its status
+line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict` (or `OAL_REPORT_STRICT=1`, as the test
 suite and `check.sh` build it) fails on all of these instead.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
