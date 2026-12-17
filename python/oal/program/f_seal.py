@@ -754,8 +754,9 @@ def _views(data: bytes) -> list[bytes]:
 def remaining(data: bytes, rel: str, markers: Markers) -> list[str]:
     """What of this machine a (scrubbed) file still holds, in any form: the home directory,
     the login name as a path component, the host name, a ``<home>/`` remainder (a private
-    path under the home directory no other marker covers), also JSON-escaped, URL-quoted,
-    HTML-escaped and inside compressed files. Each item names the path or word found."""
+    path under the home directory no other marker covers), a path written from the home
+    directory (``~/``, ``$HOME/``), also JSON-escaped, URL-quoted, HTML-escaped and inside
+    compressed files. Each item names the path or word found."""
     found: list[str] = []
     rxs = []
     if markers.homes:
@@ -780,6 +781,14 @@ def remaining(data: bytes, rel: str, markers: Markers) -> list[str]:
             )
         )
     rxs.append(("a private path under the home directory", re.compile(re.escape(b"<home>/"))))
+    # The shell's spellings of the home directory, which no absolute marker matches.
+    short = b"|".join([rb"\$HOME", rb"\$\{HOME\}", *(b"~" + re.escape(n.encode()) for n in ("", *markers.logins))])  # fmt: skip
+    rxs.append(
+        (
+            "a path written from the home directory",
+            re.compile(rb"(?<![" + _PATH_CHAR + rb"/])(?:" + short + rb")/"),
+        )
+    )
     for name, blob in _inflated(data, rel):
         if blob == b"\x00unreadable":
             found.append(name)
@@ -848,8 +857,8 @@ def scrubbed_copy(runs: Path, out: Path) -> dict:
     inside ``runs``, when a file is not in the list, when a releasable path is a link to a
     held-back or outside file (a held-back file would be copied), and while anything of this
     machine remains after the scrub (:func:`remaining`: the home directory, the login name as a
-    path component, the host name or a ``<home>/`` remainder, in any form), naming each file
-    and what it holds."""
+    path component, the host name, a ``<home>/`` remainder or a path written from the home
+    directory, ``~/`` or ``$HOME/``, in any form), naming each file and what it holds."""
     runs, out = Path(runs), Path(out)
     if not runs.is_dir():
         raise ReleaseRefused(f"{runs} is not a directory")
@@ -1344,7 +1353,7 @@ def _holdback_main(runs: Path | None) -> int:
         print(f"not listed\t{rel}")
     # Releasable files that hold this machine's paths: publish the scrubbed copy (release).
     # What would remain after the scrub (the home directory, the login name, the host name, a
-    # <home>/ remainder) is listed: release refuses while any remains.
+    # <home>/ remainder, a ~/ or $HOME/ path) is listed: release refuses while any remains.
     plan, left = release_plan(runs) if not unlisted else ([], [])
     paths = [(rel, used) for rel, _sha, data, used in plan if data is not None]
     for rel, hit in paths:

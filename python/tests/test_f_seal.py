@@ -574,6 +574,10 @@ def test_release_replaces_the_checkout_interpreter_and_target_the_records_name(
         ("a/eval/x.json", '{"p": "/srv/someone/data"}', "/srv/someone/data"),
         # The host name, whatever its case.
         ("c/eval/report.md", '"host": "Box-Seventeen"', "Box-Seventeen"),
+        # The shell's spellings of the home directory, as a typed command holds them.
+        ("checklist/build.json", '{"command": "bash ~/notes/run.sh"}', "~/notes/run.sh"),
+        ("checklist/build.json", '{"command": "DIR=$HOME/notes run.sh"}', "$HOME/notes"),
+        ("checklist/build.json", '{"command": "ls ~someone/notes"}', "~someone/notes"),
         # Inside a compressed file: a zip member and a gzip stream.
         ("placement/t.npz", b"zip", "<home>/x"),
         ("a/eval/traces/t.json.gz", b"gzip", "<home>/x"),

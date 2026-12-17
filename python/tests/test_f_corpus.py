@@ -1190,7 +1190,9 @@ def test_rows_and_the_ledger_do_not_depend_on_the_checkout_path(corpus, tmp_path
         here = F.generate_manifest(Path(t["oal_bin"]), str(family_file), *args)
         monkeypatch.setenv("OAL_REPO", str(copy))
         there = F.generate_manifest(Path(t["oal_bin"]), str(moved), *args)
-        assert here != there and str(copy) in there and str(F.REPO) not in there
+        # The copy may itself lie inside this checkout (the gate's default temporary directory).
+        assert here != there and str(copy) in there
+        assert str(F.REPO) not in there.replace(str(copy), "")
         d_there = str(F.factory_for(there, t["rule"], 1)(1).physics_digest)
         monkeypatch.setenv("OAL_REPO", str(F.REPO))
         d_here = str(F.factory_for(here, t["rule"], 1)(1).physics_digest)
