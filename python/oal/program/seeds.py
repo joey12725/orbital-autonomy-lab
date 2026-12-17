@@ -11,8 +11,8 @@ RL training seeds both carry it, so they are compared by full expansion::
     python -m oal.program.seeds --list split_dev        # comma-separated, for oal sweep
 
 The registry is pinned: its SHA-256 must be :data:`REVIEWED_SHA256`, the reviewed registry's.
-``--check``, the evaluation freeze (``oal.program.freeze``) and the freeze checklist refuse any
-other file, so an edited or rehearsal registry is refused even when a run and its checkout
+``--check`` (exit 2, before it expands anything), the evaluation freeze (``oal.program.freeze``)
+and the freeze checklist refuse any other file, so an edited or rehearsal registry is refused even when a run and its checkout
 agree on it. The registered namespaces themselves (sections 1.3 and 5 of the registration)
 are written out as literals in ``python/tests/test_program_seed_registry.py``, independently.
 """
@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import sys
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,8 +42,15 @@ def sha256(path: Path = REGISTRY) -> str:
 
 def pin_problem(path: Path = REGISTRY, digest: str | None = None) -> str | None:
     """Why the registry at ``path`` (or the one whose SHA-256 is ``digest``) is not the
-    reviewed registry, or None when it is."""
-    got = digest if digest is not None else sha256(path)
+    reviewed registry, or None when it is. A registry that cannot be read is not it either.
+    To check a record that may lack its hash, use :func:`record_pin_problem`."""
+    if digest is None:
+        try:
+            got = sha256(path)
+        except OSError as e:
+            return f"the seed registry {path} cannot be read ({e.strerror or e})"
+    else:
+        got = digest
     if got == REVIEWED_SHA256:
         return None
     return (
@@ -50,6 +58,25 @@ def pin_problem(path: Path = REGISTRY, digest: str | None = None) -> str | None:
         f"{REVIEWED_SHA256[:16]}: an edited or rehearsal registry is refused, even when the run "
         "and the checkout agree on it"
     )
+
+
+def record_pin_problem(record: Mapping | None, path: Path = REGISTRY) -> str | None:
+    """For a reader of a run (the report): why the run whose freeze ``record`` this is, or
+    the checkout at ``path``, does not use the reviewed registry, or None when both do. A
+    record that holds no ``seed_registry_sha256`` is a problem, never a pass: the checkout's
+    registry is not taken in its place."""
+    problems = []
+    held = (record or {}).get("seed_registry_sha256")
+    if not isinstance(held, str):
+        problems.append("the freeze record holds no seed registry hash")
+    else:
+        why = pin_problem(digest=held)
+        if why:
+            problems.append(f"the run's {why}")
+    why = pin_problem(path)
+    if why:
+        problems.append(f"the checkout's {why}")
+    return "; ".join(problems) or None
 
 
 @dataclass(frozen=True)
@@ -158,14 +185,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.list:
         print(",".join(str(int(s)) for s in expand(reg, a.list)))
         return 0
+    # Not the reviewed registry: refused before anything runs (exit 2), not a failed check.
+    pin = pin_problem(a.registry)
+    if pin:
+        print(f"seed registry: {pin}", file=sys.stderr)
+        return 2
     try:
         sizes = check(reg)
     except ValueError as e:
         print(f"seed registry: {e}", file=sys.stderr)
-        return 3
-    pin = pin_problem(a.registry)
-    if pin:
-        print(f"seed registry: {pin}", file=sys.stderr)
         return 3
     total = sum(sizes.values())
     for n, k in sizes.items():

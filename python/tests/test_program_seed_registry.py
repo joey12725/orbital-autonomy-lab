@@ -172,7 +172,9 @@ def test_an_edited_registry_is_refused_even_when_run_and_checkout_agree(
     monkeypatch.setattr(seeds, "check", check)
     edited = _edited(tmp_path)
     assert seeds.check(seeds.load(edited))  # disjoint: the expansion alone accepts it
-    assert seeds.main(["--check", "--registry", str(edited)]) == 3
+    # A refusal before anything runs (exit 2), never the blocked code 3 a launcher would take
+    # for a final verdict (review R2).
+    assert seeds.main(["--check", "--registry", str(edited)]) == 2
     assert "not the reviewed registry's" in capsys.readouterr().err
     assert seeds.main(["--check"]) == 0
 
@@ -228,3 +230,58 @@ def test_an_edited_registry_is_refused_even_when_run_and_checkout_agree(
         dev = fz.build_record("dev", root=repo)
         assert dev["seed_registry_reviewed"] is False
         assert dev["seed_registry_sha256"] == edited_sha
+
+
+# Section 1.3's demonstration stream and section 5's RL training stream are keyed draws: the
+# keys live in python/oal/env.py, outside the registry file, so the registry's hash cannot
+# anchor them. Written out here: the key of each stream ("demo" and
+# "tran" as big-endian ASCII), the draw (splitmix64 chained from the SHA-256 initial word, as
+# reimplemented below, independently of oal.mock_env) and the top bit, plus expanded values.
+DEMO_KEY, TRAIN_KEY, TOP_BIT = 0x64656D6F, 0x7472616E, 1 << 63
+DEMO_LITERALS = {0: 0x989C19729FCA9CF7, 1: 0x89221383F6DEAB85, 99_999: 0xD780E2E56D95DE06}
+TRAIN_LITERALS = {
+    (3101, 0, 0): 0xDEAA179512EDE489,
+    (3101, 0, 1): 0xF7F4BFBA3E68F7D4,
+    (3103, 62_499, 15): 0xA7ACF1DF9894B485,
+}
+
+
+def _keyed(*parts: int) -> int:
+    m = (1 << 64) - 1
+    h = 0x6A09E667F3BCC909
+    for p in parts:
+        x = (h ^ (p & m)) + 0x9E3779B97F4A7C15 & m
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9 & m
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EB & m
+        h = x ^ (x >> 31)
+    return h
+
+
+def test_the_stream_keys_are_anchored_by_literals():
+    assert {i: _keyed(DEMO_KEY, i) | TOP_BIT for i in DEMO_LITERALS} == DEMO_LITERALS
+    assert {k: _keyed(TRAIN_KEY, *k) | TOP_BIT for k in TRAIN_LITERALS} == TRAIN_LITERALS
+    got = demo_seeds(list(DEMO_LITERALS))
+    assert [int(x) for x in got] == list(DEMO_LITERALS.values())
+    for (trainer, wave, slot), want in TRAIN_LITERALS.items():
+        assert int(derive_seeds(trainer, wave, slot + 1)[slot]) == want
+    # The registry's stream entries name exactly these functions and ranges.
+    reg = tomllib.loads(REGISTRY.read_text())
+    streams = {e["name"]: e for e in reg["stream"]}
+    assert sorted(e["function"] for e in streams.values()) == ["demo_seeds", "derive_seeds"]
+
+
+def test_the_report_can_check_a_runs_registry_against_the_pin(tmp_path):
+    """seeds.record_pin_problem: the run's registry (its freeze record's hash) and the
+    checkout's both have to be the reviewed one; a record without the hash is a problem, never
+    replaced by the checkout's."""
+    assert seeds.record_pin_problem({"seed_registry_sha256": REVIEWED}) is None
+    assert "holds no seed registry hash" in seeds.record_pin_problem({})
+    assert "holds no seed registry hash" in seeds.record_pin_problem(None)
+    why = seeds.record_pin_problem({"seed_registry_sha256": "0" * 64})
+    assert why.startswith("the run's") and "not the reviewed registry's" in why
+    edited = _edited(tmp_path)
+    why = seeds.record_pin_problem({"seed_registry_sha256": seeds.sha256(edited)}, edited)
+    assert "the run's" in why and "the checkout's" in why
+    assert "cannot be read" in seeds.record_pin_problem(
+        {"seed_registry_sha256": REVIEWED}, tmp_path / "absent.toml"
+    )
