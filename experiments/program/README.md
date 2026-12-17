@@ -1027,9 +1027,14 @@ minutes), Ctrl-C also reaches the step itself; `run_all.sh` then starts nothing 
 continues in the registered order A, B, F, E, C, D from the first study not yet done or
 blocked, and each runner resumes its own work. Never resume a study by running its runner
 with `eval` by hand: it refuses (exit 2) outside `run_all.sh`. A held-out run of many hours should be detached from the terminal so that closing it
-is not a stop: `setsid -f experiments/program/run_all.sh eval > run_all.log 2>&1`; stop it
-then with `kill -TERM <pid of run_all.sh>`. (A shell ignores SIGINT in a job it starts in the
-background from a script, and `nohup` ignores SIGHUP; SIGTERM always reaches it.)
+is not a stop: `setsid -f experiments/program/run_all.sh eval > run_all.log 2>&1`. While it
+holds the program lock, `run_all.sh` keeps its pid in `runs/program/run_all.pid` (removed when
+it exits); stop it with
+`flock -n runs/program/program.lock true || kill -TERM "$(cat runs/program/run_all.pid)"`,
+which signals nothing when no run holds the lock (a file a kill -9 left behind is stale). Never
+stop it by name (`pkill`, `killall`, `pgrep ... | xargs kill`): that can reach other processes.
+(A shell ignores SIGINT in a job it starts in the background from a script, and `nohup`
+ignores SIGHUP; SIGTERM always reaches it.)
 
 **When the retries are spent** (entry 153). A study whose three
 attempts under this freeze all failed is not run again for it: its `not run` line says so,
@@ -1302,9 +1307,11 @@ failed or a gate blocks.
     hours (`setsid -f ... > run_all.log 2>&1`): the same freeze (another fingerprint is
     refused), the final gates record and the kept plan, then A, B, F, E, C and D in order,
     uncapped, and the report `runs/program/report.html`. Only one `run_all.sh` runs at a time;
-    a second is refused (exit 2) and starts nothing. To stop, send SIGTERM to `run_all.sh`
-    (or Ctrl-C when it runs in the terminal; "Stopping and resuming", above): the running study is ended and recorded as interrupted,
-    with no retry spent, and nothing else starts.
+    a second is refused (exit 2) and starts nothing. To stop, send SIGTERM to the pid in
+    `runs/program/run_all.pid`: `flock -n runs/program/program.lock true || kill -TERM
+    "$(cat runs/program/run_all.pid)"` (or Ctrl-C when it runs in the terminal; "Stopping and
+    resuming", above): the running study is ended and recorded as interrupted, with no retry
+    spent, and nothing else starts.
 11. **Resume after an interruption.** Rerun `experiments/program/run_all.sh eval` with nothing
     added: steps done or blocked under this freeze are skipped, a refused or interrupted study
     is launched again, each runner resumes its own work against the same freeze, the gates are

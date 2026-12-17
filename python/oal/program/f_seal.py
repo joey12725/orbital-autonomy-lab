@@ -230,6 +230,8 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     ("steps*.jsonl", RELEASE, "the launcher's record of attempts, exits and costs"),
     ("steps*.jsonl.torn", RELEASE, "a steps line a crash cut short, kept with time and offset"),
     ("program.lock", RELEASE, "the empty file run_all.sh and the launcher lock (one writer)"),
+    ("run_all.pid", RELEASE, "run_all.sh's pid while it runs, for the operator's stop"),
+    ("run_all.pid.tmp", RELEASE, "run_all.sh's pid being written"),
     ("launches/*.json", RELEASE, "a launch's heartbeat: liveness and the attempts it ran"),
     ("launches/*.tmp", RELEASE, "a launch's heartbeat being written"),
     ("timings*.json", RELEASE, "measured costs"),

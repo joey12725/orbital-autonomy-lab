@@ -32,7 +32,8 @@
 # records no line. To resume, rerun the same command: it continues in the
 # registered order from the first study not yet done. For a long run detach it from the
 # terminal (setsid -f ... > log 2>&1) so a closed terminal is not a stop, and stop it with
-# SIGTERM (a job a script starts in the background ignores SIGINT).
+# SIGTERM (a job a script starts in the background ignores SIGINT) to the pid it writes, while
+# it holds the lock, to runs/program/run_all.pid (removed when it exits).
 #
 #   --workers N          the cap on each study's configured threads, every native and math
 #                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
@@ -258,6 +259,12 @@ if ! flock -n "$LOCK_FD"; then
     exit 2
 fi
 export OAL_PROGRAM_LOCK_FD=$LOCK_FD
+# The operator's handle for a stop: this script's pid in run_all.pid beside the lock, written
+# under it and removed when this script exits (a kill -9 leaves it, stale, and the lock free:
+# README, "Stopping and resuming").
+PID_FILE=$RUNS/run_all.pid
+echo "$$" >"$PID_FILE.tmp" && mv -f "$PID_FILE.tmp" "$PID_FILE"
+trap 'rm -f "$PID_FILE"' EXIT
 # A launch that started and never wrote its end (the whole run was killed: power loss, an
 # out-of-memory kill of its cgroup, an operator's kill) is recorded now, before any new launch,
 # as a crashed attempt that counts as a restart (python -m oal.program.launch reconcile).

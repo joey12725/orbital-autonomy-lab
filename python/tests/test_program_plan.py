@@ -2754,3 +2754,31 @@ def test_run_f_uses_the_runs_native_build_caps_its_pools_and_leaves_nothing_on_r
         timeout=300,
     )  # fmt: skip
     assert r.returncode == 2 and not (runs / "program" / "f" / "dev").exists()
+
+
+def test_run_all_writes_its_pid_for_the_operators_stop_and_removes_it_on_exit(tmp_path):
+    """A detached run_all (setsid -f) has no pid the operator can see, and stopping it by
+    name is the pattern that kills unrelated processes. run_all.sh writes its pid beside the
+    program lock while it holds it; SIGTERM to that pid stops the program, and the file is
+    gone once run_all ends, stopped or done."""
+    marker, once = tmp_path / "a-running", tmp_path / "a-once"
+    tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+    body = {"a": f'[ -e "{once}" ] || {{ touch "{once}" "{marker}"; sleep {tag}; }}'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    pid_file = runs / "program" / "run_all.pid"
+    p = _run_all_bg(root, runs, "dev")
+    try:
+        _wait_for(marker, p)
+        assert int(pid_file.read_text()) == p.pid
+        os.kill(int(pid_file.read_text()), signal.SIGTERM)
+        p.wait(timeout=120)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    assert p.returncode == 128 + signal.SIGTERM, p.err_path.read_text()[-3000:]
+    assert not pid_file.exists() and _live_sleeps(tag) == []
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert not pid_file.exists()
