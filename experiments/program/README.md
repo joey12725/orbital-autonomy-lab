@@ -100,7 +100,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 
 ```sh
 experiments/program/run_a.sh dev   --workers 8   # 30 development parents; tune; freeze R*
-experiments/program/run_a.sh eval  --workers 20  # 1,024 held-out parents, clean frozen commit
+experiments/program/run_a.sh eval  --workers 20  # 1,024 held-out parents, clean frozen commit (run by run_all.sh eval only)
 experiments/program/run_a.sh smoke --workers 8   # the eval pipeline on 8 integration seeds
 experiments/program/run_a.sh eval --dry-run      # print the plan, run nothing
 ```
