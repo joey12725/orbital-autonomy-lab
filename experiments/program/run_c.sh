@@ -82,11 +82,29 @@ program_build
 JUDGMENT_BIN=$(dirname "$OAL_BIN")/oal-judgment
 [[ -x $JUDGMENT_BIN ]] || { echo "no oal-judgment next to $OAL_BIN" >&2; exit 2; }
 mkdir -p "$PROGRAM_OUT"
+# A refusal changes nothing in the run directory: program_freeze binds it (a development run of
+# another build rebinds it, keeping the old binding beside), and when C then refuses (exit 2,
+# for example a learner lock of another build) the bindings are put back as they were.
+bindings=$(cd "$PROGRAM_OUT" && ls -1 freeze-binding*.json 2>/dev/null || true)
+binding_was=
+[[ -f $PROGRAM_OUT/freeze-binding.json ]] && binding_was=$(cat "$PROGRAM_OUT/freeze-binding.json")
 program_freeze
 if [[ $PROGRAM_SPLIT == eval ]]; then
     extra+=(--f-corpus "$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program/f/eval")
 fi
+rc=0
 program_py -m oal.program.c_judgment run --split "$PROGRAM_SPLIT" --out "$PROGRAM_OUT" \
     --bin "$JUDGMENT_BIN" --threads "$PROGRAM_WORKERS" --freeze "$PROGRAM_FREEZE_RECORD" \
-    "${extra[@]+"${extra[@]}"}"
+    "${extra[@]+"${extra[@]}"}" || rc=$?
+if [[ $rc == 2 ]]; then
+    for f in "$PROGRAM_OUT"/freeze-binding*.json; do
+        if [[ -e $f ]] && ! grep -qxF "$(basename "$f")" <<<"$bindings"; then rm -f "$f"; fi
+    done
+    if [[ -n $binding_was ]]; then
+        printf '%s\n' "$binding_was" >"$PROGRAM_OUT/freeze-binding.json.tmp"
+        mv -f "$PROGRAM_OUT/freeze-binding.json.tmp" "$PROGRAM_OUT/freeze-binding.json"
+    fi
+    echo "   (the run directory's freeze binding is as it was before this run)" >&2
+fi
+[[ $rc == 0 ]] || exit "$rc"
 echo "== done: $PROGRAM_OUT/report.md" >&2

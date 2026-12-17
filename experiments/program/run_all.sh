@@ -118,25 +118,90 @@ plan() { program_py -m oal.program.plan "$@"; }
 pget() { plan get --mode "$MODE" --runs "$RUNS" "$@"; }
 calc() { awk "BEGIN { print $* }"; }
 
-# record NAME EXIT STATUS REASON: a step that did not run a command.
+# record NAME EXIT STATUS REASON [DETAIL_JSON]: a step that did not run a command, with the
+# freeze it was decided under (appended whole, after a final line a crash cut short).
 record() {
-    mkdir -p "$RUNS"
-    program_py - "$STEPS" "$@" <<'PY'
-import sys
-from pathlib import Path
-from oal.program.launch import append_rows
-path, name, code, status, reason = sys.argv[1:6]
-row = {"name": name, "exit": int(code), "wall_s": 0.0, "threads": 0, "status": status,
-       "reason": reason, "evidence": "measured"}
-append_rows(Path(path), [row])  # after a final line a crash cut short, never glued onto it
-PY
+    program_py -m oal.program.launch record --steps "$STEPS" --name "$1" --exit "$2" \
+        --status "$3" --reason "$4" --freeze "$FREEZE_RECORD" ${5:+--detail "$5"}
 }
 
-done_before() {
-    [[ $FRESH == 1 || ! -f $STEPS ]] && return 1
-    # A last line with no newline after it was cut short by a kill: it is no result.
-    if [[ -z $(tail -c 1 "$STEPS") ]]; then cat "$STEPS"; else sed '$d' "$STEPS"; fi |
-        grep -E "\"name\": \"$1\", \"exit\": 0, .*\"status\": \"(done|passed)\"" >/dev/null
+# final_of NAME: prints done or blocked when the step's last launch under this freeze ended for
+# good (python -m oal.program.launch final, which says so on stderr), nothing otherwise
+# (--fresh: nothing). A line of another freeze (an earlier commit's development run) or one cut
+# short by a kill is never this freeze's result.
+final_of() {
+    [[ $FRESH == 1 || ! -f $STEPS ]] && return 0
+    program_py -m oal.program.launch final --steps "$STEPS" --name "$1" \
+        --freeze "$FREEZE_RECORD" || true
+}
+
+# ---- an operator's stop ------------------------------------------------------------------
+# SIGINT (Ctrl-C), SIGTERM or SIGHUP (a closed terminal), to this script, its process group or
+# the running launcher, stops the program: the launcher passes the signal on to its command's
+# tree (and kills the tree if it does not end), records one interrupted launch that spends no
+# retry, and this script then exits without starting anything else (128 + the signal). Rerun
+# the same command to continue: the order A, B, F, E, C, D resumes at the interrupted study.
+STOP=
+LAUNCHER=
+stopped() {
+    echo "== stopped by SIG$STOP: nothing else started; rerun the same command to continue" >&2 ||
+        true
+    exit $((128 + $(kill -l "$STOP")))
+}
+on_signal() {
+    STOP=${STOP:-$1}
+    # A launch: pass the signal on and let it record its end; run_launcher then stops.
+    if [[ -n $LAUNCHER ]]; then kill -s "$1" "$LAUNCHER" 2>/dev/null || true; else stopped; fi
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+
+# run_launcher ARGS...: python -m oal.program.launch ARGS, run in the background so that a
+# signal to this script reaches it at once (bash runs a trap only between foreground commands),
+# with SIGINT restored (bash starts a background command with SIGINT ignored). Sets
+# LAUNCH_CODE. Stops the program after a launch the operator stopped: a signal this script
+# received, a launch line holding operator_signal, or a launcher that itself ended by SIGHUP,
+# SIGINT or SIGTERM (a signal after its end line).
+run_launcher() {
+    local before name=$1
+    shift
+    before=$( (wc -l <"$STEPS") 2>/dev/null || echo 0)
+    (trap - INT && cd "$PROGRAM_ROOT/python" && exec "$PROGRAM_PY" -m oal.program.launch "$@") &
+    LAUNCHER=$!
+    while :; do
+        LAUNCH_CODE=0
+        wait "$LAUNCHER" || LAUNCH_CODE=$?
+        # A trap ended the wait while the launcher still runs: wait for it to end.
+        ((LAUNCH_CODE > 128)) && kill -0 "$LAUNCHER" 2>/dev/null && continue
+        break
+    done
+    LAUNCHER=
+    [[ -n $STOP ]] && stopped
+    # The end line of this launch among the lines it appended: its status (crashed when there is
+    # none: the launcher was killed before or while writing it, and the next run_all records the
+    # crash) and whether the operator stopped it. A line cut short is never read as a status.
+    read -r LAUNCH_STATUS stop_by < <(tail -n +"$((${before:-0} + 1))" "$STEPS" 2>/dev/null |
+        "$PROGRAM_PY" -c 'import json, sys
+name, code = sys.argv[1], int(sys.argv[2])
+end = {}
+for line in sys.stdin:
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(r, dict) and r.get("name") == name and r.get("status") != "started":
+        end = r
+e = end.get("exit")
+own = e if isinstance(e, int) and 0 <= e < 256 else 128 + abs(e) if isinstance(e, int) else None
+sig = end.get("operator_signal")
+if not sig and code in (129, 130, 143) and code != own:
+    sig = {129: "HUP", 130: "INT", 143: "TERM"}[code]
+print(end.get("status") or "crashed", str(sig or "-").removeprefix("SIG"))' "$name" "$LAUNCH_CODE")
+    if [[ $stop_by != - ]]; then
+        STOP=$stop_by
+        stopped
+    fi
 }
 
 # Ruling G's ceiling, read literally, before anything runs: every study's configured pools at or
@@ -161,6 +226,19 @@ if [[ $DRY == 1 ]]; then
         "then the report)" >&2
     exit 0
 fi
+# One run_all at a time, for its whole run (the build, the freeze, the gates, --prepare and every
+# study): an exclusive lock on program.lock beside the steps files. A second run_all (or a
+# launch or reconcile of the same runs started by hand) refuses, exit 2. The kernel releases the
+# lock when this script and the launches it hands it to (OAL_PROGRAM_LOCK_FD) have ended, also
+# after a kill; a study's command never holds it.
+mkdir -p "$RUNS"
+exec {LOCK_FD}>>"$RUNS/program.lock"
+if ! flock -n "$LOCK_FD"; then
+    echo "another run_all.sh, launch or reconcile of $RUNS is running (program.lock): one at a" \
+        "time; nothing was started" >&2
+    exit 2
+fi
+export OAL_PROGRAM_LOCK_FD=$LOCK_FD
 # A launch that started and never wrote its end (the whole run was killed: power loss, an
 # out-of-memory kill of its cgroup, an operator's kill) is recorded now, before any new launch,
 # as a crashed attempt that counts as a restart (python -m oal.program.launch reconcile).
@@ -191,10 +269,10 @@ if [[ $GATES == 1 ]]; then
     if gates_final && ! [[ $FRESH == 1 && $MODE == dev ]]; then
         echo "-- gates: the record of this freeze is complete and final ($GATES_RECORD)" >&2
     else
-        program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
+        run_launcher gates --steps "$STEPS" --name gates --threads "$WORKERS" \
             --tier "G0-G6" --reason "entry gates G0-G6" --freeze "$FREEZE_RECORD" \
             "${LFRESH[@]+"${LFRESH[@]}"}" -- \
-            "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
+            "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS"
     fi
 fi
 replan=()
@@ -253,11 +331,26 @@ dep_ok() {
     [[ $MODE == dev ]] && return 0
     local deps
     deps=$(pget "$1" depends_on | tr -d "[]',\"")
+    local adm code
     for dep in $deps; do
         [[ $(pget "$dep" tier) == full ]] || return 1
-        done_before "$dep" && continue
+        [[ $(final_of "$dep" 2>/dev/null) == done ]] && continue
         [[ $dep == f ]] || return 1
-        program_py -m oal.program.f_corpus c-admission "$RUNS/f/$MODE" || return 1
+        # The basis of C's admission (or refusal) is recorded for the report and the timings.
+        code=0
+        adm=$(program_py -m oal.program.f_corpus c-admission "$RUNS/f/$MODE" 2>&1 >/dev/null) ||
+            code=$?
+        echo "$adm" >&2
+        record c-admission "$code" "$([[ $code == 0 ]] && echo admitted || echo "not admitted")" \
+            "C's dependency on F read from F's production corpus (f_corpus c-admission): F did not end done under this freeze" \
+            "$(printf '%s' "$adm" | "$PROGRAM_PY" -c 'import json, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+try:
+    doc = json.loads(lines[-1])
+except (IndexError, ValueError):
+    doc = {"output": lines[-20:]}
+print(json.dumps({"admission": doc}))')"
+        [[ $code == 0 ]] || return 1
     done
     return 0
 }
@@ -351,21 +444,15 @@ launch() {
     d) [[ $MODE == eval ]] && report=(--tier-report "$RUNS/d/eval/pilot/plan.json") ||
         tier="calibration (development)" ;;
     esac
-    local code=0 status
-    program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
+    run_launcher "$(step_name "$x")" --steps "$STEPS" --name "$(step_name "$x")" \
         --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
         --freeze "$FREEZE_RECORD" "${report[@]}" ${until:+--until-epoch "$until"} \
-        "${LFRESH[@]+"${LFRESH[@]}"}" -- "${cmd[@]}" || code=$?
+        "${LFRESH[@]+"${LFRESH[@]}"}" -- "${cmd[@]}"
     # Exit 2: refused (by the runner, or by the launcher before it started anything: the work's
-    # retries are used or it ended for good); nothing was capped.
-    [[ $code == 2 ]] && return 0
-    # A launcher killed before or while writing its own end row has no result: it is a crash,
-    # which the next run_all records (reconcile), and the cut line is never read as a status.
-    status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys
-try: r = json.load(sys.stdin)
-except ValueError: r = {}
-print(r.get("status") if r.get("name") == sys.argv[1] else "crashed")' "$(step_name "$x")")
-    if [[ $status == capped && ($x == a || $x == b) ]]; then
+    # retries are used, recorded as not run); nothing was capped. A refusal is not final: the
+    # next run_all launches the study again, once the cause is removed.
+    [[ $LAUNCH_CODE == 2 ]] && return 0
+    if [[ $LAUNCH_STATUS == capped && ($x == a || $x == b) ]]; then
         plan archive --exp "$x" --run-dir "$RUNS/$x/$MODE" || true
         echo "-- $x: capped at the window's end; complete 64-parent blocks archived" >&2
     fi
@@ -374,15 +461,10 @@ print(r.get("status") if r.get("name") == sys.argv[1] else "crashed")' "$(step_n
 
 read -r -a ORDER <<<"$(pget order)" # the registered order: A, B, F, E, C, D
 for x in "${ORDER[@]}"; do
-    done_before "$(step_name "$x")" && { echo "-- $x: done in an earlier run" >&2; continue; }
-    # A study blocked under this freeze (exit 3: a registered check failed) is a genuine result
-    # and final, like a completed gates record: never launched again for this freeze
-    # (development --fresh reruns it).
-    if ! [[ $FRESH == 1 && $MODE == dev ]] &&
-        program_py -m oal.program.launch blocked --steps "$STEPS" --name "$(step_name "$x")" \
-            --freeze "$FREEZE_RECORD"; then
-        continue
-    fi
+    # Done, or blocked (exit 3: a registered check failed; a genuine result, final like a
+    # completed gates record), under this freeze: never launched again for this freeze
+    # (development --fresh reruns it). A refused, failed, interrupted or crashed study runs.
+    [[ -n $(final_of "$(step_name "$x")") ]] && continue
     launch "$x"
 done
 

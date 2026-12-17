@@ -1324,7 +1324,9 @@ def test_run_all_after_a_line_cut_short_by_a_crash_records_timings_and_the_repor
     steps.write_text("\n".join(lines[:e_end]) + "\n" + lines[e_end][:40])
     # The launcher removes its heartbeat only after the end line: the kill leaves it.
     start = json.loads(lines[e_end - 1])
-    beat = {"name": "e", "launch_id": start["launch_id"], "attempts_done": [], "running": None}
+    # The kill came after the attempt (in its end line): the heartbeat still shows it running.
+    running = {"attempt_started_epoch": start["started_epoch"] + 0.1}
+    beat = {"name": "e", "launch_id": start["launch_id"], "attempts_done": [], "running": running}
     beat |= {"alive_epoch": start["started_epoch"] + 1.0, "alive_utc": start["started_utc"]}
     ln._write_atomic(ln.heartbeat_path(steps, start["launch_id"]), beat)
     r = _run_all(root, runs, "dev")
@@ -1384,23 +1386,44 @@ def test_run_all_goes_on_when_a_launcher_dies_while_writing_its_end_row(tmp_path
 
 
 def test_done_before_takes_no_end_row_cut_by_a_kill_for_a_result(tmp_path):
-    """run_all's done_before reads the steps file with grep. An end row cut short after its
-    status (its launcher was killed while writing it) is no result: the study is not done."""
+    """run_all's final_of (what was done_before) reads the steps file through the launcher's
+    reader. An end row cut short after its status (its launcher was killed while writing it)
+    is no result: the study is not done. A done row counts only for the freeze it ran under
+    (rehearsal: after a new commit every development study was skipped as done), and only
+    done or blocked are final: a refused, failed or interrupted launch runs again."""
     text = (PROGRAM / "run_all.sh").read_text()
-    body = re.search(r"^done_before\(\) \{.*?^\}", text, re.MULTILINE | re.DOTALL).group(0)
+    body = re.search(r"^final_of\(\) \{.*?^\}", text, re.MULTILINE | re.DOTALL).group(0)
     steps = tmp_path / "steps.jsonl"
-    row = {"name": "f", "exit": 0, "wall_s": 1.0, "threads": 1, "status": "done"}
-    row = json.dumps(row | {"reason": "tier full", "schema": "x"})
+    freeze = _frozen(tmp_path)
+    base = {"name": "f", "exit": 0, "wall_s": 1.0, "threads": 1, "status": "done"}
+    base |= {"reason": "tier full", "schema": "x", "classification": "done"}
+    row = json.dumps(base | {"freeze_fingerprint": "fp-work"})
 
-    def done(content: str) -> bool:
+    def final(content: str) -> str:
         steps.write_text(content)
-        script = f"set -euo pipefail; FRESH=0; STEPS={steps}\n{body}\ndone_before f"
-        return subprocess.run(["bash", "-c", script], check=False).returncode == 0
+        script = (
+            f"set -euo pipefail; FRESH=0; STEPS={steps}; FREEZE_RECORD={freeze}\n"
+            f'program_py() {{ (cd "{REPO / "python"}" && "{sys.executable}" "$@"); }}\n'
+            f"{body}\nfinal_of f"
+        )
+        r = subprocess.run(["bash", "-c", script], check=True, capture_output=True, text=True)
+        return r.stdout.strip()
 
-    assert done(row + "\n")
-    assert not done(row[: row.index('"reason"')])
-    assert done(row + "\n" + row[:30])
-    assert not done("")
+    assert final(row + "\n") == "done"
+    assert final(row[: row.index('"reason"')]) == ""
+    assert final(row + "\n" + row[:30]) == "done"
+    assert final("") == ""
+    # Another freeze's row (an earlier commit) is not this freeze's result.
+    assert final(json.dumps(base | {"freeze_fingerprint": "fp-old"}) + "\n") == ""
+    blocked = base | {"exit": 3, "status": "failed", "classification": "blocked"}
+    assert final(json.dumps(blocked | {"freeze_fingerprint": "fp-work"}) + "\n") == "blocked"
+    for cls, status, code in (
+        ("refused", "failed", 2),
+        ("infrastructure failure", "failed", 1),
+        ("interrupted", "interrupted", 130),
+    ):
+        end = base | {"exit": code, "status": status, "classification": cls}
+        assert final(row + "\n" + json.dumps(end | {"freeze_fingerprint": "fp-work"}) + "\n") == ""
 
 
 def _frozen(tmp_path: Path, fingerprint: str = "fp-work") -> Path:
@@ -1457,12 +1480,16 @@ def test_retries_are_counted_over_every_launch_of_the_same_frozen_work(tmp_path,
     assert "2 infrastructure failure, 1 crashed" in str(e.value)
     assert "f stays incomplete under this freeze" in str(e.value)
     assert _calls(count) == 3  # the fourth attempt never started
-    assert len(_all_rows(steps)) == 1  # the refusal appends nothing
+    # The refusal appends one line that ran nothing, so the report can say why f is incomplete.
+    _, refused = _all_rows(steps)
+    assert (refused["status"], refused["exit"], refused["attempts"]) == ("not run", 2, [])
+    assert refused["classification"] == "refused" and "stays incomplete" in refused["reason"]
+    assert refused["freeze_fingerprint"] == "fp-work" and refused["retries_spent"] == 3
     # Reconciled (as run_all does before any launch): the same count, the same refusal.
     assert len(ln.reconcile(steps)) == 1
     with pytest.raises(ln.LaunchRefused, match="no further attempt starts"):
         ln.launch([str(script)], **kw)
-    _, crash = _all_rows(steps)
+    crash = _all_rows(steps)[2]
     assert crash["status"] == "crashed" and crash["freeze_fingerprint"] == "fp-work"
     assert [a["classification"] for a in crash["attempts"]] == [
         "infrastructure failure",
@@ -1473,7 +1500,8 @@ def test_retries_are_counted_over_every_launch_of_the_same_frozen_work(tmp_path,
     args = ["--steps", str(steps), "--name", "f", "--threads", "1", "--tier", "full"]
     assert ln.main([*args, "--freeze", str(freeze), "--", str(script)]) == 2
     assert "stays incomplete" in capsys.readouterr().err
-    assert _calls(count) == 3 and len(_all_rows(steps)) == 2
+    assert _calls(count) == 3 and len(_all_rows(steps)) == 5
+    assert [r["status"] for r in _all_rows(steps)][3:] == ["not run", "not run"]
     # Other frozen work has its own count: another freeze, or another tier.
     other = _frozen(tmp_path, "fp-other")
     sub = tmp_path / "x"
@@ -1525,7 +1553,8 @@ def test_an_operator_interruption_is_recorded_apart_and_consumes_no_retry(tmp_pa
         time.sleep(0.05)
     p.send_signal(signal.SIGTERM)
     p.communicate(timeout=120)
-    assert p.returncode == 128 + signal.SIGTERM
+    # It ends by that same signal, after its end line, so a shell running it stops too.
+    assert p.returncode == -signal.SIGTERM
     _, end = _all_rows(steps)
     assert end["status"] == "interrupted" and end["classification"] == "interrupted"
     (a,) = end["attempts"]
@@ -1541,8 +1570,8 @@ def test_an_operator_interruption_is_recorded_apart_and_consumes_no_retry(tmp_pa
     assert row["retries_spent"] == 1
 
 
-@pytest.mark.parametrize("code", [0, 2, 3])
-def test_a_refusal_or_a_final_verdict_of_frozen_work_is_never_run_again(tmp_path, code):
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_final_verdict_of_frozen_work_is_never_run_again(tmp_path, code):
     steps = tmp_path / "steps.jsonl"
     kw = {"steps": steps, "name": "c", "threads": 1, "tier": "t", "freeze": _frozen(tmp_path)}
     script, count = _counting_script(tmp_path, f"exit {code}")
@@ -1550,6 +1579,24 @@ def test_a_refusal_or_a_final_verdict_of_frozen_work_is_never_run_again(tmp_path
     with pytest.raises(ln.LaunchRefused, match="is never run again"):
         ln.launch([str(script)], **kw)
     assert _calls(count) == 1 and len(_all_rows(steps)) == 2
+
+
+def test_a_refusal_is_not_final_spends_no_attempt_and_stays_in_the_record(tmp_path):
+    """Decision 1 of the round-4 merge: a refusal (exit 2) did nothing. It is never retried
+    inside a launch and spends no attempt; it stays in the record; a later launch of the same
+    frozen work runs (once the operator has removed the cause), with all three attempts left."""
+    steps = tmp_path / "steps.jsonl"
+    kw = {"steps": steps, "name": "c", "threads": 1, "tier": "t", "freeze": _frozen(tmp_path)}
+    script, count = _counting_script(tmp_path, '[ "$n" -le 2 ] && exit 2\nexit 1')
+    for n in (1, 2):
+        row = ln.launch([str(script)], **kw)
+        assert row["classification"] == "refused" and len(row["attempts"]) == 1
+        assert row["retries_spent"] == 0 and _calls(count) == n
+    row = ln.launch([str(script)], **kw)
+    assert [a["classification"] for a in row["attempts"]] == ["infrastructure failure"] * 3
+    assert _calls(count) == 5
+    ends = [r for r in _all_rows(steps) if r["status"] != "started"]
+    assert [r["classification"] for r in ends] == ["refused", "refused", "infrastructure failure"]
 
 
 def test_run_all_never_starts_a_fourth_attempt_after_a_killed_third(tmp_path):
@@ -1573,8 +1620,11 @@ def test_run_all_never_starts_a_fourth_attempt_after_a_killed_third(tmp_path):
     assert _calls(count) == 3
     assert "no further attempt starts, and f stays incomplete under this freeze" in r.stderr
     f = [x for x in _all_rows(prog / "steps.jsonl") if x["name"] == "f"]
-    assert [x["status"] for x in f] == ["started", "crashed"]
+    assert [x["status"] for x in f] == ["started", "crashed", "not run"]
     assert len(f[1]["attempts"]) == 3
+    # The refusal is recorded (exit 2, no attempt), so the report can say why F is incomplete.
+    assert f[2]["classification"] == "refused" and f[2]["attempts"] == []
+    assert "stays incomplete" in f[2]["reason"]
     by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
     assert by["c"]["status"] == "not run"
 
@@ -1632,3 +1682,402 @@ def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, c_
     assert r.returncode == 0, r.stderr[-3000:]
     assert "run_c.sh" in (tmp_path / "done" / "calls.log").read_text()
     assert not (tmp_path / "admission.log").exists()
+
+
+# ----------------------------------------------------------------- one writer, operator's stop
+
+
+def _run_all_bg(root: Path, runs: Path, *args: str, env: dict | None = None):
+    """run_all.sh in a session of its own (so a test can signal its process group, as a
+    terminal's Ctrl-C or hangup does), its output to files."""
+    out = open(root.parent / f"run_all-{time.time_ns()}.err", "w")  # noqa: SIM115
+    p = subprocess.Popen(
+        ["bash", str(root / "experiments/program/run_all.sh"), *args],
+        stdout=subprocess.DEVNULL,
+        stderr=out,
+        start_new_session=True,
+        env={
+            **{k: v for k, v in _HOST_ENV.items() if k != "PYTHONPATH"},
+            "HOME": str(root.parent),
+            "PATH": f"{root / 'fakebin'}:{os.environ['PATH']}",
+            "CARGO_TARGET_DIR": str(root.parent / "target"),
+            "OAL_PYTHON": sys.executable,
+            "OAL_RUNS": str(runs),
+            **(env or {}),
+        },
+    )
+    p.err_path = Path(out.name)  # type: ignore[attr-defined]
+    out.close()
+    return p
+
+
+def _wait_for(path: Path, p: subprocess.Popen, limit: float = 120) -> None:
+    t0 = time.time()
+    while not path.exists():
+        assert p.poll() is None, f"exited {p.returncode} before {path.name}"
+        assert time.time() - t0 < limit, f"no {path.name}"
+        time.sleep(0.05)
+
+
+def _calls_of(tmp_path: Path) -> list[str]:
+    log = tmp_path / "calls.log"
+    return [c.split()[0] for c in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_one_run_all_at_a_time_and_one_writer_of_the_steps_file(tmp_path):
+    """Two run_all.sh at once: the second refuses (exit 2) before it builds, freezes, runs a
+    gate or appends a line; so does a launch or a reconcile started by hand. The lock is the
+    kernel's: once the first run_all has ended, the next runs."""
+    marker, release = tmp_path / "a-running", tmp_path / "a-release"
+    body = {"a": f'touch "{marker}"; while [ ! -e "{release}" ]; do sleep 0.1; done'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    first = _run_all_bg(root, runs, "dev")
+    try:
+        _wait_for(marker, first)
+        steps = runs / "program/steps-dev.jsonl"
+        before = steps.read_text()
+        r = _run_all(root, runs, "dev")
+        assert r.returncode == 2, r.stderr[-2000:]
+        assert "one at a time; nothing was started" in r.stderr
+        r = _run_all(root, runs, "dev", "--prepare")
+        assert r.returncode == 2
+        assert ln.main(["reconcile", "--steps", str(steps)]) == 2
+        args = ["--steps", str(steps), "--name", "a", "--threads", "1", "--tier", "t"]
+        assert ln.main([*args, "--", "true"]) == 2
+        assert steps.read_text() == before and _calls_of(tmp_path) == ["run_a.sh"]
+    finally:
+        release.touch()
+        first.wait(timeout=300)
+    assert first.returncode == 0, first.err_path.read_text()[-3000:]
+    assert _calls_of(tmp_path) == [f"run_{x}.sh" for x in "abfecd"]
+    r = _run_all(root, runs, "dev", "--fresh")
+    assert r.returncode == 0, r.stderr[-2000:]
+
+
+def test_two_concurrent_launches_of_the_same_work_make_three_attempts_in_all(tmp_path):
+    """two launchers of the same frozen work each saw the other's start as a live
+    launcher and made three attempts each (six in all). Now the second refuses and appends
+    nothing; one crash is recorded once."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    marker = tmp_path / "running"
+    script, count = _counting_script(tmp_path, f'touch "{marker}"; sleep 1; exit 1')
+    first = _launcher(steps, freeze, str(script))
+    _wait_for(marker, first)
+    second = _launcher(steps, freeze, str(script))
+    _, err = second.communicate(timeout=120)
+    assert second.returncode == 2 and "one writer at a time" in err
+    first.communicate(timeout=120)
+    assert first.returncode == 1 and _calls(count) == 3
+    rows = _all_rows(steps)
+    assert [r["status"] for r in rows] == ["started", "failed"]
+    assert rows[1]["retries_spent"] == 3
+
+
+def test_fresh_is_refused_under_an_evaluation_freeze(tmp_path):
+    """--fresh would start the retry count of evaluation work again."""
+    steps = tmp_path / "steps.jsonl"
+    for rec in ({"fingerprint": "fp", "mode": "eval"}, {"fingerprint": "fp", "frozen": True}):
+        freeze = tmp_path / "freeze.json"
+        freeze.write_text(json.dumps(rec))
+        with pytest.raises(ln.LaunchRefused, match="development only"):
+            ln.launch(
+                ["true"], steps=steps, name="a", threads=1, tier="t", freeze=freeze, fresh=True
+            )
+        assert not steps.exists()
+    freeze.write_text(json.dumps({"fingerprint": "fp", "mode": "dev", "frozen": False}))
+    row = ln.launch(["true"], steps=steps, name="a", threads=1, tier="t", freeze=freeze, fresh=True)
+    assert row["status"] == "done"
+
+
+def test_a_kill_between_attempts_or_before_the_first_counts_no_attempt(tmp_path):
+    """a whole-run kill while no attempt runs (the heartbeat says so) adds a crashed
+    launch but no crashed attempt; without a heartbeat an attempt is assumed to have run. A
+    kill inside an attempt, however early, is a crashed attempt: the heartbeat says it runs
+    from its start."""
+    steps = tmp_path / "steps.jsonl"
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    infra = {"exit": 1, "classification": "infrastructure failure", "wall_s": 1.0, "cpu_s": 1.0}
+    start = {"name": "f", "exit": None, "status": "started", "tier": "full", "pid": dead.pid}
+    start |= {"launch_id": "L", "started_epoch": 1.0e9, "freeze_fingerprint": "fp-work"}
+    steps.write_text(json.dumps(start) + "\n")
+    beat = {"launch_id": "L", "alive_epoch": 1.0e9 + 3, "attempts_done": [infra, infra]}
+    ln._write_atomic(ln.heartbeat_path(steps, "L"), {**beat, "running": None})
+    rec = ln.work_record(steps, "f", "fp-work", "full")
+    assert rec["spent"] == 2 and rec["spending"] == ["infrastructure failure"] * 2
+    (crash,) = ln.reconcile(steps)
+    assert crash["status"] == "crashed" and crash["between_attempts"] is True
+    assert [a["classification"] for a in crash["attempts"]] == ["infrastructure failure"] * 2
+    # The third attempt may still run.
+    row = ln.launch(
+        ["true"], steps=steps, name="f", threads=1, tier="full", freeze=_frozen(tmp_path)
+    )
+    assert row["status"] == "done" and row["retries_spent"] == 2
+    # Killed at once inside its first attempt: a crashed attempt.
+    steps2 = tmp_path / "two" / "steps.jsonl"
+    steps2.parent.mkdir()
+    p = _launcher(steps2, _frozen(tmp_path), "sh", "-c", "kill -9 $PPID; sleep 1")
+    p.communicate(timeout=60)
+    (crash,) = ln.reconcile(steps2)
+    assert [a["classification"] for a in crash["attempts"]] == ["crashed"]
+    assert crash["between_attempts"] is False
+
+
+def test_rows_carry_their_freeze_and_a_done_row_counts_for_its_freeze_only(tmp_path):
+    """A rehearsal found: after a new commit (another development freeze) run_all
+    skipped every study as done in an earlier run, and gates and record rows carried no freeze.
+    A done line counts for the freeze it ran under only, and every line, the not-run and C's
+    admission lines included, names its freeze."""
+    root = _tree(tmp_path, body={"f": "exit 3"})
+    runs = tmp_path / "out"
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert _calls_of(tmp_path) == [f"run_{x}.sh" for x in "abfecd"]
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0 and _calls_of(tmp_path) == [f"run_{x}.sh" for x in "abfecd"]
+    assert "done in an earlier run under this freeze" in r.stderr
+    fz = root / "experiments" / "program" / "freeze.sh"
+    fz.write_text(
+        fz.read_text().replace(json.dumps(FREEZE), json.dumps({**FREEZE, "fingerprint": "fp-new"}))
+    )
+    r = _run_all(root, runs, "dev")
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert _calls_of(tmp_path) == [f"run_{x}.sh" for x in "abfecd"] * 2
+    # eval: gates, a blocked F, C's admission refused and C not run, each under the freeze.
+    prog = runs / "program"
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates, freeze_fingerprint="fp-new")
+    py = _admission_python(tmp_path)
+    r = _run_all(root, runs, "eval", env={"OAL_PYTHON": str(py), "ADMISSION_EXIT": "3"})
+    assert r.returncode == 0, r.stderr[-3000:]
+    rows = _all_rows(prog / "steps.jsonl")
+    assert rows and all(x.get("freeze_fingerprint") == "fp-new" for x in rows), rows
+    by = {x["name"]: x for x in rows if x["status"] != "started"}
+    assert by["c-admission"]["status"] == "not admitted" and by["c-admission"]["exit"] == 3
+    assert by["c"]["status"] == "not run"
+
+
+def test_run_all_launches_a_refused_study_again(tmp_path):
+    """Decision 1: a refusal is not final. F refused (exit 2) is launched by the next run_all,
+    which then completes it; the refusal spent nothing and stays recorded."""
+    count = tmp_path / "f-count"
+    body = {"f": f'echo x >> "{count}"; [ "$(wc -l < "{count}")" -eq 1 ] && exit 2; exit 0'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates)
+    for _ in range(2):
+        r = _run_all(root, runs, "eval")
+        assert r.returncode == 0, r.stderr[-3000:]
+    f = [x for x in _steps(prog / "steps.jsonl") if x["name"] == "f"]
+    assert [(x["classification"], x["retries_spent"]) for x in f] == [("refused", 0), ("done", 0)]
+    assert _calls(count) == 2
+
+
+def _live_sleeps(tag: str) -> list[int]:
+    """Processes running ``sleep <tag>`` (observed only, never signalled)."""
+    out = []
+    for d in Path("/proc").iterdir():
+        try:
+            if d.name.isdigit() and (d / "cmdline").read_bytes() == f"sleep\0{tag}\0".encode():
+                out.append(int(d.name))
+        except OSError:
+            continue
+    return out
+
+
+@pytest.mark.parametrize(
+    ("target", "sig", "window"),
+    [
+        ("group", signal.SIGINT, False),  # Ctrl-C at the terminal
+        ("group", signal.SIGHUP, False),  # the terminal closed
+        ("run_all", signal.SIGTERM, False),
+        ("launcher", signal.SIGTERM, False),
+        ("launcher", signal.SIGINT, False),
+        ("group", signal.SIGINT, True),  # under a contingency window's own `timeout`
+    ],
+)
+def test_an_operators_stop_ends_the_study_and_stops_run_all_until_rerun(
+    tmp_path, target, sig, window
+):
+    """the operator's SIGINT, SIGTERM or SIGHUP, to run_all's process
+    group, to run_all or to the launcher alone, while A runs. The study's whole tree ends, A
+    is recorded once as interrupted with that signal and spends no retry, and run_all starts
+    nothing else (before, it went on to B, F, E, C and D, and A resumed after D). Rerun, it
+    continues from A in the registered order."""
+    marker, once = tmp_path / "a-running", tmp_path / "a-once"
+    tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+    body = {"a": f'[ -e "{once}" ] || {{ touch "{once}" "{marker}"; sleep {tag}; }}'}
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    args, env = ["dev"], None
+    if window:
+        _dev_costs(runs / "program", a_s=0.00025, b_s=0.00025)
+        args += ["--budget-minutes", "600", "--constraint", "synthetic: host reclaimed later"]
+        env = {pl.MEM_OVERRIDE: "64"}
+    p = _run_all_bg(root, runs, *args, env=env)
+    try:
+        _wait_for(marker, p)
+        steps = runs / "program/steps-dev.jsonl"
+        (start,) = [r for r in _all_rows(steps) if r["status"] == "started"]
+        if target == "group":
+            os.killpg(p.pid, sig)
+        elif target == "run_all":
+            os.kill(p.pid, sig)
+        else:
+            os.kill(start["pid"], sig)
+        p.wait(timeout=120)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    err = p.err_path.read_text()
+    assert p.returncode == 128 + sig, err[-3000:]
+    assert "nothing else started; rerun the same command to continue" in err
+    assert _calls_of(tmp_path) == ["run_a.sh"]
+    assert _live_sleeps(tag) == []  # the study's tree ended
+    rows = _all_rows(steps)
+    assert [(r["name"], r["status"]) for r in rows] == [("a", "started"), ("a", "interrupted")]
+    end = rows[1]
+    assert end["operator_signal"] == sig.name and end["retries_spent"] == 0
+    (a,) = end["attempts"]
+    assert a["classification"] == "interrupted" and a["operator_signal"] == sig.name
+    # Rerun: A first, then the rest in order; the interruption spent nothing.
+    r = _run_all(root, runs, *args, env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    letters = "abe" if window else "abfecd"  # the window omits the unmeasured F, C, D
+    assert _calls_of(tmp_path) == ["run_a.sh"] + [f"run_{x}.sh" for x in letters]
+    a_rows = [x for x in _all_rows(steps) if x["name"] == "a"]
+    assert [x["status"] for x in a_rows] == ["started", "interrupted", "started", "done"]
+    assert a_rows[-1]["retries_spent"] == 0
+
+
+def test_an_operator_signal_ends_no_failure_as_an_interruption(tmp_path):
+    """a signal the command did not end by leaves the attempt's own classification
+    (an infrastructure failure still counts), with the signal beside it; no retry starts and
+    the launch ends interrupted. A command that ignores the signal is killed after
+    --kill-after seconds: the operator ended it, so it is interrupted."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    marker = tmp_path / "running"
+    # Ignores SIGINT and fails on its own a moment later.
+    script, count = _counting_script(tmp_path, f"trap '' INT; touch \"{marker}\"; sleep 2; exit 1")
+    p = _launcher(steps, freeze, str(script))
+    _wait_for(marker, p)
+    p.send_signal(signal.SIGINT)
+    p.communicate(timeout=120)
+    assert p.returncode == -signal.SIGINT and _calls(count) == 1
+    end = _all_rows(steps)[-1]
+    first, stop = end["attempts"]
+    assert first["classification"] == "infrastructure failure"
+    assert first["operator_signal_received"] == "SIGINT" and "operator_signal" not in first
+    assert stop["classification"] == "interrupted" and stop["operator_signal"] == "SIGINT"
+    assert end["status"] == "interrupted" and end["retries_spent"] == 1
+    # Ignored for good: killed after --kill-after, an interruption that spends nothing.
+    steps2 = tmp_path / "two" / "steps.jsonl"
+    marker.unlink()
+    cmd = ["sh", "-c", f"trap '' INT TERM; touch \"{marker}\"; sleep 600 & wait; sleep 600"]
+    p = subprocess.Popen(
+        [sys.executable, "-m", "oal.program.launch", "--steps", str(steps2), "--name", "f",
+         "--threads", "1", "--tier", "full", "--freeze", str(freeze), "--kill-after", "2",
+         "--", *cmd],
+        cwd=REPO / "python", stderr=subprocess.PIPE, text=True,
+    )  # fmt: skip
+    _wait_for(marker, p)
+    t0 = time.time()
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=120)
+    assert p.returncode == -signal.SIGTERM and time.time() - t0 < 60
+    (a,) = _all_rows(steps2)[-1]["attempts"]
+    assert a["classification"] == "interrupted" and a["operator_signal"] == "SIGTERM"
+    assert a["exit"] == -signal.SIGKILL and a["killed_after_s"] == 2
+
+
+def test_a_signal_before_the_first_attempt_is_one_interrupted_launch(tmp_path, monkeypatch):
+    """a signal from before the start line (here one the launcher's own early
+    handler caught) records one interrupted launch with no attempt and no retry spent; three
+    terminal closes never lock the work out."""
+    steps = tmp_path / "steps.jsonl"
+    kw = {"steps": steps, "name": "f", "threads": 1, "tier": "full", "freeze": _frozen(tmp_path)}
+    for _ in range(3):
+        monkeypatch.setattr(ln, "_EARLY", {"signal": "SIGHUP", "signal_epoch": time.time()})
+        row = ln.launch(["false"], **kw)
+        assert row["classification"] == "interrupted" and row["retries_spent"] == 0
+        assert row["attempts"][0]["note"] == "interrupted before the attempt started"
+    row = ln.launch(["true"], **kw)
+    assert row["status"] == "done" and row["retries_spent"] == 0
+
+
+_BIND_STUB = """
+import json, sys
+from pathlib import Path
+a = sys.argv[1:]
+d = Path(a[a.index("--run-dir") + 1])
+d.mkdir(parents=True, exist_ok=True)
+b = d / "freeze-binding.json"
+if b.exists():  # a development run of another build rebinds, keeping the old binding beside
+    b.rename(d / "freeze-binding.old-build.json")
+b.write_text(json.dumps({"fingerprint": "fp-new", "invocations": [1]}, indent=2) + "\\n")
+runs = Path(a[a.index("--runs") + 1])
+(runs / "freeze-dev.json").write_text(json.dumps({"fingerprint": "fp-new"}))
+"""
+
+
+def test_run_c_refusing_a_lock_leaves_the_run_directory_as_it_was(tmp_path):
+    """A rehearsal found: run_c.sh dev refused an old learner lock with "nothing in it was
+    changed" after program_freeze had rebound the directory. The binding is put back."""
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    (prog / "frozen").mkdir(parents=True)
+    for name in ("run_c.sh", "common.sh"):
+        shutil.copy(PROGRAM / name, prog / name)
+    (prog / "frozen/rstar.json").write_text(
+        json.dumps({"schema": "oal.program.a.rstar/1", "rstar": "edf_pull"})
+    )
+    stub_c = "import sys\nprint('c_judgment refused: nothing in it was changed', file=sys.stderr)\n"
+    _python_with(root, {"freeze.py": _BIND_STUB, "c_judgment.py": stub_c + "sys.exit(2)\n"})
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    fake = root / "fakebin"
+    fake.mkdir()
+    (fake / "cargo").write_text(
+        '#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\n'
+        "for b in oal oal-mission oal-judgment; do\n"
+        '    echo x > "$CARGO_TARGET_DIR/release/$b"; chmod +x "$CARGO_TARGET_DIR/release/$b"\n'
+        "done\n"
+    )
+    (fake / "maturin").write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys, zipfile\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('-o') + 1])\n"
+        "out.mkdir(parents=True, exist_ok=True)\n"
+        "with zipfile.ZipFile(out / 'oal_py-0-cp311-abi3-linux_x86_64.whl', 'w') as z:\n"
+        "    z.writestr('oal_engine/__init__.py', 'x = 1\\n')\n"
+    )
+    for p in fake.iterdir():
+        p.chmod(0o755)
+    runs = tmp_path / "out"
+    out = runs / "program/c/dev"
+    out.mkdir(parents=True)
+    old = json.dumps({"fingerprint": "fp-old", "invocations": [0]}, indent=2) + "\n"
+    (out / "freeze-binding.json").write_text(old)
+    (out / "learner_lock.json").write_text("{}")
+    env = {
+        **{k: v for k, v in _HOST_ENV.items() if k != "PYTHONPATH"},
+        "HOME": str(tmp_path),
+        "PATH": f"{fake}:{os.environ['PATH']}",
+        "CARGO_TARGET_DIR": str(tmp_path / "target"),
+        "OAL_PYTHON": sys.executable,
+        "OAL_RUNS": str(runs),
+    }
+    r = subprocess.run(
+        ["bash", str(prog / "run_c.sh"), "dev", "--workers", "2"],
+        capture_output=True, text=True, env=env, check=False, timeout=300,
+    )  # fmt: skip
+    assert r.returncode == 2, r.stderr[-3000:]
+    assert "nothing in it was changed" in r.stderr
+    assert sorted(p.name for p in out.iterdir()) == ["freeze-binding.json", "learner_lock.json"]
+    assert (out / "freeze-binding.json").read_text() == old
