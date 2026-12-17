@@ -1,7 +1,9 @@
 # Every file under runs/program after a full development run (run_all.sh dev --workers 20, all
 # six studies done) and after an evaluation rehearsal on practice seeds (eval prepare, all six
 # studies, model lock, unsealing and answers), relative to runs/program; runs of three or more
-# digits written as N. Read by test_f_seal.py: every path must be in f_seal.RELEASE_LIST.
+# digits written as N. Then the records the report reads beside the six studies: the section 8
+# profile (run_profile.sh writes profile/) and the placement screen's files (placement/).
+# Read by test_f_seal.py: every path must be in f_seal.RELEASE_LIST.
 a/dev/analysis/a_report.html
 a/dev/analysis/fig_a1_vs_local.svg
 a/dev/analysis/fig_a1_vs_static.svg
@@ -619,3 +621,13 @@ steps-dev.jsonl
 steps.jsonl
 timings-dev.json
 timings.json
+profile/profile.json
+profile/profile.md
+profile/work/logs/a-wN-rN.log
+placement/.lock
+placement/analysis.json
+placement/plan.json
+placement/rows.jsonl
+placement/cue/A.json
+placement/cue/B.json
+placement/trajectories/d2_A/prereg_a1-c02-N.npz

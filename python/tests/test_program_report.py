@@ -382,6 +382,7 @@ def _record(frozen: bool = True, fingerprint: str = FP, mode: str = "eval") -> d
     """A program freeze record as oal.program.freeze.build_record writes it (the hashes of
     the build are fixtures; the analysis code digest is this tree's own)."""
     from oal.program import freeze as fz
+    from oal.program import seeds
 
     return {
         "schema": fz.SCHEMA,
@@ -395,6 +396,7 @@ def _record(frozen: bool = True, fingerprint: str = FP, mode: str = "eval") -> d
         "fingerprint": fingerprint,
         "analysis_code_digest": fz.analysis_code_digest(),
         "frozen_files": _a_eval_family_hashes(),
+        "seed_registry_sha256": seeds.REVIEWED_SHA256,
         "machine": {"platform": FIXTURE},
         "created_utc": "2026-12-14T19:30:00Z",
         "resumes": [],

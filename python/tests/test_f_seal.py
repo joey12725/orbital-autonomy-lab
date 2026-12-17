@@ -368,6 +368,27 @@ def test_the_release_list_names_every_file_of_a_full_run():
         assert f_seal.release_status(p.as_posix())[0] == f_seal.RELEASE, p
     assert f_seal.release_status("f/eval/unknown.json") is None
     assert f_seal.release_status("c/eval/unknown.json") is None
+    # The records the report reads beside the studies, the profile's and the placement screen's
+    # included, are in the list and releasable.
+    from oal.program import report
+
+    for p in report.PROGRAM_RECORDS:
+        assert f_seal.release_status(p) is not None, p
+        assert f_seal.release_status(p)[0] == f_seal.RELEASE, p
+    for p in ("profile/profile.json", "profile/profile.md", "placement/analysis.json"):
+        assert p in paths, p
+
+
+def test_the_report_holds_back_exactly_what_the_release_list_holds_back():
+    """One list: the report's held-back patterns are F's release list's, read from it, in its
+    order, with its reasons."""
+    from oal.program import report
+
+    held = [(p, w) for p, s, w in f_seal.RELEASE_LIST if s == f_seal.HOLD]
+    assert list(report.HELD_BACK) == held
+    page = report._release_section([])
+    for p, w in held:
+        assert f"<li><code>{p}</code>: {w.replace(chr(39), '&#x27;')}</li>" in page, p
 
 
 def test_the_holdback_command_prints_the_list_and_flags_an_unlisted_file(tmp_path, capsys):

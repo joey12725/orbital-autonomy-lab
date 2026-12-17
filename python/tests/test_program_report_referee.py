@@ -96,7 +96,47 @@ def test_a_freeze_whose_seed_registry_is_not_the_registered_one_is_flagged(
     (runs / "freeze.json").write_text(json.dumps(fz | {"seed_registry_sha256": "0" * 64}))
     html, a = _section(runs, "a")
     assert a.status.state == "incomplete" and rp.NOT_REGISTERED in a.status.qualifiers
-    assert "is not the registered experiments/program/seeds.toml" in _text(html)
+    assert "the run's seed registry's SHA-256 is 0000000000000000, not the reviewed" in (
+        _text(html)
+    )
+
+
+def test_a_freeze_that_records_no_seed_registry_is_not_registered(tmp_path, a_eval_namespace):
+    """A freeze record without the registry's hash is a problem, never a pass: the checkout's
+    registry is not taken in its place."""
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    fz = json.loads((runs / "freeze.json").read_text())
+    del fz["seed_registry_sha256"]
+    (runs / "freeze.json").write_text(json.dumps(fz))
+    html, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and rp.NOT_REGISTERED in a.status.qualifiers
+    assert "the freeze record holds no seed registry hash" in _text(html)
+    assert "Rehearsal on practice seeds: not a registered result" in _text(html)
+
+
+def test_an_edited_registry_that_the_run_and_the_checkout_share_is_not_registered(
+    tmp_path, a_eval_namespace, monkeypatch
+):
+    """The report compares the run's registry and the checkout's with the reviewed pin, never
+    with each other: a rehearsal registry the freeze recorded and the checkout holds agrees with
+    itself and is still refused (seeds.record_pin_problem)."""
+    from oal.program import seeds
+
+    runs = tmp_path / "program"
+    _a_analyse(_bind(runs, "a"), a_eval_namespace)
+    edited = tmp_path / "seeds.toml"
+    edited.write_text(seeds.REGISTRY.read_text() + "# a rehearsal edit\n")
+    monkeypatch.setattr(seeds, "REGISTRY", edited)
+    fz = json.loads((runs / "freeze.json").read_text())
+    held = {"seed_registry_sha256": seeds.sha256(edited)}
+    (runs / "freeze.json").write_text(json.dumps(fz | held))
+    html, a = _section(runs, "a")
+    assert a.status.state == "incomplete" and rp.NOT_REGISTERED in a.status.qualifiers
+    text = _text(html)
+    print("XXX", text[text.find("registry") - 300 : text.find("registry") + 600])
+    assert "the run's seed registry's SHA-256" in text
+    assert "the checkout's seed registry's SHA-256" in text
 
 
 # ------------------------------------------------------------------------------ the opening

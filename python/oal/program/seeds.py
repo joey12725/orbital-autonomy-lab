@@ -72,10 +72,10 @@ def record_pin_problem(record: Mapping | None, path: Path = REGISTRY) -> str | N
     else:
         why = pin_problem(digest=held)
         if why:
-            problems.append(f"the run's {why}")
+            problems.append(f"the run's {why.removeprefix('the ')}")
     why = pin_problem(path)
     if why:
-        problems.append(f"the checkout's {why}")
+        problems.append(f"the checkout's {why.removeprefix('the ')}")
     return "; ".join(problems) or None
 
 

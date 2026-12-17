@@ -18,8 +18,13 @@ DRYRUN_TEXT = "weighted 20 versus fresh-process 10+10 exact resume on the frozen
 DATASET = "a" * 64
 
 
+# Inline tags join their text as a reader sees it; every other tag separates words.
+INLINE = r"</?(?:strong|em|code|span|a|abbr|sup|sub|b|i|small)\b[^>]*>"
+
+
 def _text(html: str) -> str:
     t = re.sub(r"<svg.*?</svg>|<style>.*?</style>", " ", html, flags=re.DOTALL)
+    t = re.sub(INLINE, "", t)
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", t))
 
 
@@ -549,9 +554,9 @@ def test_interrupted_launches_are_listed_from_the_step_records(tmp_path):
         "details under Engineering measurements." in head
     )
     assert "Interrupted launches Two held-out launches (E and C) were interrupted" in text
-    assert "held-out step e , started 2026-01-01T00:00:00Z, pid 41: crashed: no end" in text
+    assert "held-out step e, started 2026-01-01T00:00:00Z, pid 41: crashed: no end" in text
     assert "measured before it ended: 9.5 s wall" in text
-    assert "step c , started 2026-01-01T02:00:00Z, pid 88: started, and no end" in text
+    assert "step c, started 2026-01-01T02:00:00Z, pid 88: started, and no end" in text
     assert "run_all step e" in text and "run_all step c" not in text  # a start is no step row
     (tmp_path / "steps.jsonl").write_text(json.dumps(_step("gates")) + "\n")
     text = _text(rp.build_report(tmp_path)[0])
@@ -581,7 +586,7 @@ def test_a_launch_crashed_before_its_first_heartbeat_is_reported_with_no_wall_ti
     assert cells[0] == "not recorded"  # wall time
     assert "None" not in cells  # threads the crashed record never held are blank, not "None"
     assert "crashed (no exit recorded)" in cells and "run_all step c" not in eng
-    assert "held-out step e , started 2026-01-01T00:00:00Z, pid 41: crashed" in eng
+    assert "held-out step e, started 2026-01-01T00:00:00Z, pid 41: crashed" in eng
 
 
 def test_engineering_rows_take_threads_from_the_records_carry_labels_and_follow_the_plan(tmp_path):

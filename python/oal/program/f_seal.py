@@ -239,6 +239,10 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     ("attic/*/gates*.json", RELEASE, "superseded gate verdicts"),
     ("attic/*/plan*.json", RELEASE, "a superseded plan"),
     ("contenders.json", HOLD, "the operator's contenders for the model lock: " + _C_INTERNAL),
+    # Records the report reads beside the six studies (report.PROGRAM_RECORDS): the section 8
+    # profile (run_profile.sh) and ruling J's placement screen, on development parents only.
+    ("profile/**", RELEASE, "the section 8 execution profile on the integration namespace"),
+    ("placement/**", RELEASE, "ruling J's placement screen on development parents (exploratory)"),
     # Experiments A, B and E: rows, analyses, traces and reports hold no sealed F value and no
     # withheld C detail.
     ("a/**", RELEASE, "Experiment A's rows, analysis, sweeps and traces"),

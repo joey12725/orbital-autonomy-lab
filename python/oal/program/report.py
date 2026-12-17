@@ -48,6 +48,7 @@ from typing import Self
 
 from ..report.html import CSS
 from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
+from . import f_seal as _f_seal
 from . import freeze as _freeze_mod
 
 REPO = Path(__file__).resolve().parents[3]
@@ -3301,7 +3302,7 @@ def c_c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
             f"void ({'; '.join(why['1'])}; n = {con.get('n')}): no endpoint or containment is "
             "described"
         )
-    return str((a.get("exclusion_rule") or {}).get("c1_reading", ""))
+    return str((a.get("exclusion_rule") or {}).get("c1_reading") or "no reading recorded")
 
 
 def c_contrast_reading(a: Mapping) -> str:
@@ -5635,6 +5636,7 @@ PARENT_FIELD = {
     "e": ("rows.jsonl", "seed"),
 }
 NOT_REGISTERED = "not registered"
+RETRIES_SPENT = "retries spent"
 
 
 def run_parents(letter: str, run_dir: Path) -> set[int]:
@@ -5705,20 +5707,17 @@ def seed_problem(letter: str, run_dir: Path) -> str | None:
 
 
 def registry_problem(freeze: Mapping | None) -> str | None:
-    """Why the freeze's seed registry is not the registered one: its recorded SHA-256 differs from
-    experiments/program/seeds.toml at the report's commit. None when it matches or is absent."""
+    """Why a run of this freeze is not on the reviewed seed registry: the registry hash the
+    freeze recorded, or the checkout's experiments/program/seeds.toml, is not the reviewed pin
+    (``seeds.record_pin_problem``, which compares each with ``seeds.REVIEWED_SHA256``). The run is
+    never compared with the checkout: an edited registry that both hold would agree with itself.
+    A freeze that records no registry hash is a problem. None when both are the reviewed
+    registry, or when there is no freeze record (no run is then called registered)."""
     from . import seeds as seedreg
 
-    got = (freeze or {}).get("seed_registry_sha256")
-    if not got or not seedreg.REGISTRY.exists():
+    if freeze is None:
         return None
-    want = sha256_file(seedreg.REGISTRY)
-    if got == want:
-        return None
-    return (
-        f"the freeze's seed registry (SHA-256 {got}) is not the registered "
-        f"experiments/program/seeds.toml (SHA-256 {want})"
-    )
+    return seedreg.record_pin_problem(freeze, seedreg.REGISTRY)
 
 
 def collect(
@@ -5729,6 +5728,7 @@ def collect(
     gates = _json(runs / "gates.json")
     secs = protocol_sections(protocol_text)
     reg_bad = registry_problem(freeze)
+    eval_lines = launch_records(runs, "eval") if freeze else []
     out = []
     for letter in LETTERS:
         study = (studies or {}).get(letter) or study_for(letter, protocol_text)
@@ -5792,7 +5792,22 @@ def collect(
                     f"not a registered result: {unregistered}",
                     (*st.qualifiers, NOT_REGISTERED),
                 )
+            spent = retries_spent(eval_lines, letter, freeze)
+            if spent and st.state != "complete":
+                st = Status(
+                    "incomplete",
+                    st.counts,
+                    f"{spent}; {st.reason}",
+                    (*st.qualifiers, RETRIES_SPENT),
+                )
             st = Status(st.state, st.counts, st.reason, tuple(dict.fromkeys(st.qualifiers)))
+        elif spent := retries_spent(eval_lines, letter, freeze):
+            # No held-out row, and no further attempt may start: the study is incomplete.
+            split, st, run_dir = (
+                "none",
+                Status("incomplete", ev.counts, spent, (RETRIES_SPENT,)),
+                eval_dir,
+            )
         elif dv.state != "not_run":
             split, st, run_dir = "dev", dv, dev_dir
             if st.state != "development":
@@ -5859,6 +5874,7 @@ def collect(
             )
         )
     ctx = {
+        "launches": eval_lines,
         "freeze": freeze,
         "freeze_dev": _json(runs / "freeze-dev.json"),
         "plan": _json(runs / "plan.json") or _json(runs / "plan-dev.json"),
@@ -5866,8 +5882,7 @@ def collect(
         "timings": _json(runs / "timings.json") or _json(runs / "timings-dev.json"),
         "studies": {letter: (studies or {}).get(letter) for letter in LETTERS},
         "profile": _json(runs / "profile" / "profile.json"),
-        "placement": _json(runs / "placement" / "analysis.json")
-        or _json(runs.parent / "placement-screen" / "analysis.json"),
+        "placement": _json(runs / "placement" / "analysis.json"),
     }
     return out, ctx
 
@@ -6900,9 +6915,10 @@ def interrupted_launches(rows: Sequence[Mapping]) -> list[dict]:
     return out
 
 
-def _interrupted_html(rows: Sequence[Mapping], mode: str) -> str:
+def _interrupted_html(rows: Sequence[Mapping], mode: str, freeze: Mapping | None = None) -> str:
     items = []
     for r in rows:
+        earlier = launch_freeze_note(r, freeze or {})
         when = r.get("started_utc") or r.get("utc") or r.get("created_utc") or "?"
         pid = f", pid {r['pid']}" if r.get("pid") is not None else ""
         lb = r.get("cpu_s_sampled_lower_bound")
@@ -6926,7 +6942,8 @@ def _interrupted_html(rows: Sequence[Mapping], mode: str) -> str:
             )
         items.append(
             f"<li>{escape(mode)} step <strong>{escape(str(r.get('name', '?')))}</strong>, "
-            f"started {escape(str(when))}{escape(pid)}: {escape(why)}"
+            f"started {escape(str(when))}{escape(pid)}"
+            f"{' (' + escape(earlier) + ')' if earlier else ''}: {escape(why)}"
             f"{'; measured before it ended: ' + escape(cost_s) if cost_s else ''}.</li>"
         )
     return "".join(items)
@@ -7217,7 +7234,8 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         ends.sort(key=lambda r: order.get(str(r.get("name", "")).split("@")[0], len(order)))
         freeze = (ctx.get("freeze") if mode == "eval" else ctx.get("freeze_dev")) or {}
         for step in ends:
-            launches.append(_launch_row(step, mode, ceiling, freeze))
+            if step.get("name") != ADMISSION_STEP:
+                launches.append(_launch_row(step, mode, ceiling, freeze))
     parts = ["<section id=engineering><h2>Engineering measurements</h2>"]
     parts.append(
         "<p>On this machine, at the commits named in each run's own record. Each row carries "
@@ -7289,7 +7307,11 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             "<p>These launches did not end normally. Their cost is missing from, or only partly "
             "in, the rows above, and the runs they belong to were resumed.</p><ul>"
             + "".join(
-                _interrupted_html(gone[m], "held-out" if m == "eval" else "development")
+                _interrupted_html(
+                    gone[m],
+                    "held-out" if m == "eval" else "development",
+                    (ctx.get("freeze") if m == "eval" else ctx.get("freeze_dev")) or {},
+                )
                 for m in SPLITS
             )
             + "</ul>"
@@ -7325,8 +7347,11 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
     if plan:
         pmode = "eval" if plan.get("mode") == "eval" else "dev"
         measured_min: dict[str, float] = {}
+        pfreeze = (ctx.get("freeze") if pmode == "eval" else ctx.get("freeze_dev")) or {}
         for r in steps[pmode]:
             name = str(r.get("name", "")).split("@")[0]
+            if launch_freeze_note(r, pfreeze):
+                continue  # a launch of an earlier freeze is not this plan's cost
             if not _is_start(r) and isinstance(r.get("wall_s"), (int, float)):
                 measured_min[name] = measured_min.get(name, 0.0) + r["wall_s"] / 60
         prow = [
@@ -7348,14 +7373,23 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
         plan_note = _plan_outcome(plan, measured_min)
         parts.append(
             "<h3>Run plan</h3>"
-            f"<p class=notes>{escape(str(plan.get('mode', '')))} plan written "
-            f"{escape(str(plan.get('created_utc', '')))}, "
+            "<p class=notes>"
+            + (f"{escape(str(plan['mode']))} plan" if plan.get("mode") else "Plan")
+            + " written"
+            + (f" {escape(str(plan['created_utc']))}" if plan.get("created_utc") else "")
+            + ", "
             + (
                 "uncapped and sequential at full allocation (ruling G), "
                 if plan.get("uncapped")
-                else f"budget {escape(str(plan.get('budget_minutes') or 'none'))} minutes, "
+                else f"budget {escape(str(plan['budget_minutes']))} minutes, "
+                if plan.get("budget_minutes")
+                else "no budget, "
             )
-            + f"{escape(str(plan.get('workers', '')))} threads"
+            + (
+                f"{escape(str(plan['workers']))} threads"
+                if plan.get("workers")
+                else "threads not recorded"
+            )
             + (f" ({escape(_thread_exceptions(plan))})" if _thread_exceptions(plan) else "")
             + ". Written before any held-out row; projections ("
             + _ev("projected")
@@ -7393,6 +7427,178 @@ def launch_freeze_note(step: Mapping, freeze: Mapping) -> str:
     return ""
 
 
+ADMISSION_STEP = "c-admission"  # run_all.sh's line for C's admission on F's corpus (dep_ok)
+NOT_STARTED = ("not run", "skipped")  # a launch line for a step that ran no command
+
+
+def this_freeze_lines(rows: Sequence[Mapping], freeze: Mapping | None) -> list[Mapping]:
+    """The ended lines of the step records that belong to ``freeze``: every line of an earlier
+    freeze (:func:`launch_freeze_note`) and every start row left out."""
+    return [r for r in rows if not _is_start(r) and not launch_freeze_note(r, freeze or {})]
+
+
+def _last_by_step(rows: Sequence[Mapping]) -> dict[str, Mapping]:
+    last: dict[str, Mapping] = {}
+    for r in rows:
+        last[str(r.get("name", "?"))] = r
+    return last
+
+
+def retries_spent(rows: Sequence[Mapping], name: str, freeze: Mapping | None) -> str:
+    """Why the frozen work of step ``name`` stays incomplete because its retries are spent: the
+    launcher's "not run" line under this freeze (``launch.refusal``: the first attempt and its
+    two retries are used, so no further attempt starts), or "" when there is none, or when a
+    later line of the same step under this freeze ended otherwise."""
+    mine = [r for r in this_freeze_lines(rows, freeze) if r.get("name") == name]
+    last = mine[-1] if mine else {}
+    spent = last.get("retries_spent")
+    if (
+        last.get("status") == "not run"
+        and last.get("classification") == "refused"
+        and isinstance(spent, int)
+        and spent > 2
+    ):
+        return (
+            f"its retries are spent: {spent} attempts are recorded, the first and its two "
+            "retries (ruling G), so no further attempt starts under this freeze"
+        )
+    return ""
+
+
+def not_started_launches(rows: Sequence[Mapping], freeze: Mapping | None) -> list[Mapping]:
+    """Each step whose last line under this freeze ran no command (not run or skipped), with
+    the reason the line gives; C's admission line has its own table."""
+    last = _last_by_step(this_freeze_lines(rows, freeze))
+    return [
+        r
+        for n, r in last.items()
+        if n != ADMISSION_STEP and str(r.get("status", "")) in NOT_STARTED
+    ]
+
+
+def _step_name(name: str) -> str:
+    base = name.split("@")[0]
+    return f"Experiment {base.upper()}" if base in LETTERS else f"the {base} step"
+
+
+def c_admission_rows(runs: Path, rows: Sequence[Mapping], freeze: Mapping | None) -> list[list]:
+    """run_all.sh's C admission lines (``dep_ok``: F did not end done, so F's own record
+    f/<mode>/c_admission.json decided whether its corpus admits C) as table cells: when, the
+    decision, F's audit, the failing properties by name, the rental's state and the record's
+    SHA-256, with whether the record on disk is still the one the line recorded. A line of an
+    earlier freeze is labelled with its fingerprint."""
+    out = []
+    for r in rows:
+        if _is_start(r) or r.get("name") != ADMISSION_STEP:
+            continue
+        doc = r.get("admission") if isinstance(r.get("admission"), Mapping) else {}
+        rental = doc.get("rental") if isinstance(doc.get("rental"), Mapping) else {}
+        problems = [str(x) for x in doc.get("problems") or []]
+        want = r.get("admission_record_sha256")
+        path = r.get("admission_record")
+        on_disk = ""
+        if isinstance(want, str):
+            rel = Path(str(path or "")).name
+            mode = "eval" if "/eval/" in str(path or "") else "dev"
+            got = runs / "f" / mode / rel
+            on_disk = (
+                "the record on disk is the one recorded"
+                if got.is_file() and sha256_file(got) == want
+                else "the record on disk differs from the one recorded, or is gone"
+            )
+        notes = [
+            launch_freeze_note(r, freeze or {}),
+            str(r.get("admission_problem") or ""),
+            on_disk,
+        ]
+        out.append(
+            [
+                str(r.get("utc") or "not recorded"),
+                "admitted" if r.get("status") == "admitted" else "not admitted",
+                "not recorded"
+                if doc.get("audit_passed") is None
+                else ("passed" if doc.get("audit_passed") else "failed"),
+                "; ".join(problems) if problems else ("none" if doc else "not recorded"),
+                (
+                    f"{rental.get('decision', 'not recorded')}; exact-resume dry run "
+                    f"{rental.get('dryrun') or 'not recorded'}"
+                )
+                if rental
+                else "not recorded",
+                str(want)[:16] if isinstance(want, str) else "no record",
+                "; ".join(x for x in notes if x),
+            ]
+        )
+    return out
+
+
+def c_admission_html(runs: Path, ctx: Mapping) -> str:
+    """C's admission on F's corpus (ruling C: a failed rental gate alone leaves a valid full
+    corpus usable for C): every admission line of the held-out step records, else what F's
+    own record f/eval/c_admission.json says, else that no check is recorded."""
+    rows = c_admission_rows(runs, launch_records(runs, "eval"), ctx.get("freeze"))
+    intro = (
+        "<h3>C's admission on F's corpus</h3><p class=notes>When Experiment F does not end "
+        "done under this freeze, run_all.sh asks F's production corpus whether it admits "
+        "Experiment C (python -m oal.program.f_corpus c-admission). The decision rests on F's "
+        "audit, its corpus checks and the two exports C reads; a failed check of the language-"
+        "model rental alone leaves the rental no-go and C admitted. Properties are named, "
+        "never a value. The record is runs/program/f/eval/c_admission.json.</p>"
+    )
+    if rows:
+        return (
+            intro
+            + "<div class=table-wrap>"
+            + _table(
+                (
+                    "checked (UTC)",
+                    "C",
+                    "F's audit",
+                    "failing properties",
+                    "rental",
+                    "record SHA-256",
+                    "notes",
+                ),
+                rows,
+            )
+            + "</div>"
+        )
+    doc = _json(runs / "f" / "eval" / "c_admission.json")
+    if isinstance(doc, Mapping) and doc.get("schema") == "oal.f.c_admission/1":
+        problems = "; ".join(str(x) for x in doc.get("problems") or []) or "none"
+        return intro + (
+            f"<p>F's record says C is {'admitted' if doc.get('c_admitted') else 'not admitted'} "
+            f"(failing properties: {escape(problems)}), but no admission line of run_all.sh "
+            "records it.</p>"
+        )
+    return intro + (
+        "<p>No admission check is recorded: run_all.sh checks F's corpus only when F did not "
+        "end done under this freeze.</p>"
+    )
+
+
+def earlier_freezes_text(freeze: Mapping | None) -> list[str]:
+    """The earlier evaluation freezes this freeze record lists
+    (``freeze.earlier_evaluation_freezes``), one sentence each: fingerprint, commit, what its
+    entry gates came to, the studies it started and the kind of restart."""
+    out = []
+    for e in (freeze or {}).get("earlier_evaluation_freezes") or []:
+        if not isinstance(e, Mapping):
+            continue
+        rev = str(e.get("git_revision") or "")
+        started = [
+            str(x).upper() if x in LETTERS else str(x) for x in e.get("studies_started") or []
+        ]
+        out.append(
+            f"Earlier evaluation freeze {str(e.get('fingerprint') or '?')[:16]}"
+            + (f" (commit {rev[:12]})" if rev else "")
+            + f": entry gates {e.get('gates') or 'not recorded'}"
+            + (f"; studies started {', '.join(started)}" if started else "; no study started")
+            + f"; this run is {e.get('disclosure') or 'a new freeze of the same runs directory'}"
+        )
+    return out
+
+
 def _plural(n: object, what: str) -> str:
     return f"{n} {what}{'s' if n != 1 else ''}" if isinstance(n, int) and n else ""
 
@@ -7417,7 +7623,7 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
         "memory of one process only" if tree is None and proc is not None else "",
         _plural(step.get("restarts"), "restart"),
         _plural(len(step.get("failures") or []), "failure"),
-        str(step.get("status") or "")
+        str(step.get("status") or "") + (f": {step['reason']}" if step.get("reason") else "")
         if step.get("status") not in (None, "done", "crashed")
         else "",
         f"ran tier {step['tier']}, planned {step['tier_planned']}"
@@ -7734,6 +7940,9 @@ def gate_rows(ctx: Mapping, protocol_text: str) -> list[list[str]]:
             and rec.get("freeze_fingerprint") == freeze.get("fingerprint")
         )
         on = f" on {'the frozen build' if frozen else 'commit ' + (rev[:12] or '?')}"
+        fp = rec.get("freeze_fingerprint")
+        if freeze and fp and fp != freeze.get("fingerprint"):
+            on += f", under an earlier freeze (fingerprint {str(fp)[:12]}), not this run"
         if rec.get("mode") and rec.get("mode") != "eval":
             on += f" ({rec.get('mode')} record)"
     proto = protocol_gates(protocol_text)
@@ -8304,8 +8513,9 @@ def _outputs_section(resolved: Sequence[OutputState]) -> str:
     )
 
 
-def _gates_section(ctx: Mapping, protocol_text: str) -> str:
+def _gates_section(ctx: Mapping, protocol_text: str, runs: Path | None = None) -> str:
     rows = gate_rows(ctx, protocol_text)
+    admission = c_admission_html(runs, ctx) if runs is not None else ""
     return (
         "<section id=gates><h2>Entry gates</h2><p class=notes>Section 1.2's checks on the "
         "frozen build. An experiment is scored only after the gates it depends on pass; G0 "
@@ -8313,7 +8523,7 @@ def _gates_section(ctx: Mapping, protocol_text: str) -> str:
         + _table(
             ("gate", "what it checks (section 1.2)", "result", "experiments that need it"), rows
         )
-        + f"</div><p class=notes>{escape(G6_NOT_RENTAL)}</p></section>"
+        + f"</div><p class=notes>{escape(G6_NOT_RENTAL)}</p>{admission}</section>"
     )
 
 
@@ -8364,6 +8574,13 @@ def _not_run_section(
         items.append(("Freeze manifest", "none (runs/program/freeze.json), so no scored run"))
     elif why := freeze_problem(ctx["freeze"]):
         items.append(("Freeze", f"{why}; no confirmatory verdict from any study"))
+    for r in not_started_launches(ctx.get("launches") or [], ctx.get("freeze")):
+        items.append(
+            (
+                f"run_all launch of {_step_name(str(r.get('name', '?')))}",
+                f"{r.get('status')}: {r.get('reason') or 'no reason recorded'}",
+            )
+        )
     gates = (ctx.get("gates") or {}).get("gates") or {}
     for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6"):
         st = (gates.get(g) or {}).get("status")
@@ -8520,6 +8737,17 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             "; ".join(integrity_sentences(runs) + resumes)
             or "none logged, and no unexplained resume",
         ),
+        (
+            "Earlier evaluation freezes",
+            "; ".join(earlier_freezes_text(freeze))
+            or (
+                "none listed by the freeze record"
+                if freeze and "earlier_evaluation_freezes" in freeze
+                else "not recorded by the freeze record"
+                if freeze
+                else "no freeze record"
+            ),
+        ),
     ]
     lines = integrity_sentences(runs)
     said = (["; ".join(lines)] if lines else []) + [r[:1].upper() + r[1:] for r in resumes]
@@ -8538,6 +8766,13 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "; details under Engineering measurements" if lines or peaks else ""
     )
     integrity = integrity or "No launch was interrupted"
+    earlier = earlier_freezes_text(freeze)
+    if earlier:
+        integrity += (
+            f". This freeze follows {_count_words(len(earlier)).lower()} earlier evaluation "
+            f"freeze{'s' if len(earlier) != 1 else ''} of the same runs directory, listed by its "
+            "record; see Provenance"
+        )
     toc = "".join(
         f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "
         f"{escape(_verdict(s))}</li>"
@@ -8571,7 +8806,7 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
     )
     resolved = resolve_outputs(sections, ctx, protocol_text)
-    body += _gates_section(ctx, protocol_text)
+    body += _gates_section(ctx, protocol_text, runs)
     body += _engineering(sections, ctx, runs)
     body += _profile_section(ctx)
     body += _placement_section(ctx)
@@ -8597,51 +8832,31 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
 
 
 # Raw files under runs/program that a releaser holds back (ruling C; the adviser's release
-# conditions): each pattern, relative to runs/program, with why. Until F's joint model lock and a
-# logged unsealing they would let a reader rebuild sealed F values or withheld C detail; the
-# trained weights and console logs stay back in every state. The released surfaces are this
-# report, C's report.md and E's own report.html, which show none of it. The same patterns are
-# held back by F's release list (oal.program.f_seal), which names every file.
-HELD_BACK: tuple[tuple[str, str], ...] = (
-    (
-        "f/*/exports/**",
-        (
-            "F's training, development and rental exports, the Qwen bundle included: "
-            "every label, tie and rule action"
-        ),
-    ),
-    ("f/*/parents.json", "training and development memberships"),
-    ("f/*/dryrun/**", "the dry run's work: predictions with development targets"),
-    (
-        "f/*/dryrun.json",
-        "the dry run's result with its exact match (this report shows its pass bit only)",
-    ),
-    ("f/*/rows.jsonl", "F's corpus rows with every label"),
-    ("f/*/ledger.jsonl", "the per-parent and per-decision ledger"),
-    ("f/*/tensors.npz", "F's corpus tensors"),
-    ("f/*/run_sealed.json", "sealed generation detail"),
-    ("f/*/assembly-*/**", "assembled splits with labels"),
-    ("f/*/audit/**", "detailed audit logs"),
-    ("f/*/sealed/**", "the sealed document, the private nonce and the unsealing log"),
-    ("f/*/model_lock.json", "the joint model lock"),
-    ("f/*/answers/**", "a contender's answers on sealed test examples"),
-    ("f/*/scores/**", "scores on sealed test examples (this report shows them once verified)"),
-    (
-        "c/*/analysis.json",
-        (
-            "C's raw analysis: calibration bins, threshold tables and per-seed "
-            "selection detail on F's development split"
-        ),
-    ),
-    ("c/*/learner_lock.json", "the learner lock's example ids, keys and split statistics"),
-    ("c/*/check8_learner.json", "check 8 detail of the fitted rankers"),
-    ("c/*/blocked.json", "the selection tables of a blocked threshold choice"),
-    ("c/*/models/**", "fitted ranker weights"),
-    ("d/**/checkpoints/**", "trained weights and optimiser state"),
-    ("d/**/*.pt", "trained weights"),
-    ("contenders.json", "the operator's contenders for the model lock"),
-    ("**/*.log", "console logs, which may print withheld detail"),
-    ("**/*.out", "console output, which may print withheld detail"),
+# conditions): F's release list (oal.program.f_seal.RELEASE_LIST), which names every path under
+# runs/program, read here, never copied. Until F's joint model lock and a logged unsealing they
+# would let a reader rebuild sealed F values or withheld C detail; the trained weights and
+# console logs stay back in every state. The released surfaces are this report, C's report.md
+# and E's own report.html, which show none of it.
+HELD_BACK: tuple[tuple[str, str], ...] = tuple(
+    (pattern, why) for pattern, status, why in _f_seal.RELEASE_LIST if status == _f_seal.HOLD
+)
+# The program records this report reads beside the study directories, relative to
+# runs/program, and what it writes there: every one is in F's release list (test_f_seal).
+PROGRAM_RECORDS = (
+    "report.html",
+    "freeze.json",
+    "freeze-dev.json",
+    "gates.json",
+    "gates-dev.json",
+    "plan.json",
+    "plan-dev.json",
+    "steps.jsonl",
+    "steps-dev.jsonl",
+    "timings.json",
+    "timings-dev.json",
+    "f/eval/c_admission.json",
+    "profile/profile.json",
+    "placement/analysis.json",
 )
 
 
