@@ -7,7 +7,7 @@
 > This is a working research repository made public, not a release.
 >
 > - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
-> - **No confirmatory results yet.** Every experiment output so far comes from development seeds. No held-out (evaluation) seed has been run.
+> - **No confirmatory results yet.** No registered evaluation has begun. Two tests and some early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
 > - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
 
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
@@ -32,7 +32,7 @@ The same incident runs in the engine. The [quick start](#quick-start) replays it
 
 ## What is in the repository today
 
-"Gated" means the repository's one check, [`check.sh`](check.sh), exercises it and passes. The states are: **works and gated**; **development runs only** (it runs, on development seeds, and nothing held-out exists); **built, not run** (the code and its CPU checks exist, the real run has never happened); **planned**.
+"Gated" means the repository's one check, [`check.sh`](check.sh), exercises it and passes. The states are: **works and gated**; **development runs only** (it runs, on development seeds, and no held-out result exists); **built, not run** (the code and its CPU checks exist, the real run has never happened); **planned**.
 
 | Component | Where | State |
 |---|---|---|
@@ -113,7 +113,7 @@ cargo run --locked --release -p oal-cli --bin oal -- trace bundle runs/job42-lat
 
 ## The experiment program in one screen
 
-Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was written before the runners existed. It fixes six CPU-only experiments, their seeds, their analyses and their decision rules. Rulings made after a review of the first integrated build, before any held-out run, are in [docs/amendments.md](docs/amendments.md), [docs/amendments-experiment-f.md](docs/amendments-experiment-f.md) and [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md), which also records the program as built.
+Protocol **OAL-CPU-01** ([docs/preregistration.md](docs/preregistration.md)) was written before the runners existed. It fixes six CPU-only experiments, their seeds, their analyses and their decision rules. Rulings made after a review of the first integrated build, before any registered evaluation, are in [docs/amendments.md](docs/amendments.md), [docs/amendments-experiment-f.md](docs/amendments-experiment-f.md) and [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md), which also records the program as built.
 
 | | Question | Status today | Development command | Label on its numbers |
 |---|---|---|---|---|
@@ -147,7 +147,7 @@ Three more commands are built and, like the rest, under development; none has pr
 - **Accounting.** One credit per job, when ground receives a valid result by the deadline. Every finished result is accounted for at every step: at ground, held, in flight, or dropped with a logged reason.
 - **Pre-registration.** Scenario families, seeds, contrasts, intervals and decision rules were fixed in the protocol before any scored run. Departures go in its deviation log with the reason, and are never edited into the sections above it.
 - **Labels.** Every number is *measured* (time, memory and throughput of the machine that ran it), *simulated* (engine episodes under declared synthetic scenarios), *illustrative* (arithmetic fixtures and planning figures) or carries *pilot* status. The program's report builder (`run_all.sh`, `python/oal/program/report.py`) refuses rows from the mock environment used in software tests.
-- **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds only. The held-out namespaces are reserved for one run each from a frozen commit.
+- **Development versus held-out seeds.** Seed namespaces are disjoint and listed in one registry, [`experiments/program/seeds.toml`](experiments/program/seeds.toml). Tuning and debugging use development seeds; entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records the earlier exceptions. The held-out namespaces are reserved for one run each from a frozen commit.
 
 ## Repository map
 
@@ -165,7 +165,7 @@ Three more commands are built and, like the rest, under development; none has pr
 
 ## What is not done, and known limitations
 
-- **No held-out result exists.** No held-out seed has been run. Experiments A, B, C, E and F have been run on development seeds only, and Experiment D only as harness checks and cost calibrations. The only committed run products are the frozen rule files from A and C. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
+- **No held-out result exists.** No registered evaluation has begun. Experiments A, B, C, E and F have been run on development seeds only, and Experiment D only as harness checks and cost calibrations, with the exceptions entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records: one test ran A's first held-out parent in a family outside A's matrix, another drew the parameters of B's held-out parents without running them, and early development pilots of C generated the first 4,096 parents of the demonstration stream, which F's production corpus therefore leaves out. The only committed run products are the frozen rule files from A and C. Development numbers are for tuning and debugging; the tuned rules' development means are in-sample and optimistic.
 - **The frozen rule files must be refrozen before a held-out run.** `rstar.json` and `rstar_age.json` select R\* = `edf_pull` and R\*age = `edf_pull_age[b=0.5]`, but they pin an earlier build's rows and `oal-judgment`. On this build a refreeze selects the same rules and moves only those two hashes (a development rehearsal, 16 December 2026); until it is committed, the evaluation freeze and the checklist refuse the stale pins. Any change to the engine or the binaries means repeating both development selections before a held-out run.
 - **Experiment C waits for F's production corpus and can only exclude.** Its held-out run trains only on Experiment F's frozen production corpus, read through F's train and development exports, and locks its learners before any evaluation cell. No production F corpus exists yet, so C's held-out run cannot start today. Under ruling D a held-out run reads only "five-point gain excluded" or "five-point gain not excluded". Development runs rehearse that path on a development F corpus, or train on a private demonstration set and are labelled pilot.
 - **Experiment E may be reduced.** The protocol requires the fleet to settle into periodic operation before the storage contrasts count. Development runs have not demonstrated that. If they cannot, the rulings keep only a finite-duration diagnostic.
