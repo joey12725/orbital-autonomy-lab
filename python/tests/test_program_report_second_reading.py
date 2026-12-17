@@ -409,6 +409,9 @@ def test_a_families_carry_plain_names_on_the_page():
     assert not re.search(r"\bA[123]\b", shown)
     for word in ("compute surprise", "communication uncertainty", "2 min", "10 min"):
         assert word in shown
+    # A family heading crosses the reference lines: it carries a halo in the page colour.
+    assert '<text class="cat fam"' in svg and ">compute surprise</text>" in svg
+    assert "svg.chart text.fam{paint-order:stroke;stroke:var(--surface)" in rp.EXTRA_CSS
     lines = " ".join(rp.CONDITIONS_ADDED["a"])
     assert not re.search(r"\bA[123]\b", lines)
     assert "node F" in " ".join(rp.CONDITIONS_ADDED["c"])
@@ -611,3 +614,49 @@ def test_a1_writes_counts_with_separators_and_a_constant_parent_count_once(tmp_p
     t = rp.AStudy("").tables(tmp_path)[0]
     assert "parents" in re.findall(r"<th scope=col[^>]*>(.*?)</th>", t.html)
     assert "for every policy" not in t.caption
+
+
+def test_the_run_integrity_line_points_to_its_details_once(tmp_path):
+    """An interrupted launch and sampled peaks above the ceiling: one sentence each, one
+    pointer to the engineering section after both."""
+    done = {"exit": 0, "wall_s": 1.0, "threads": 5, "status": "done", "attempts": [{"exit": 0}]}
+    rows = [
+        {"name": "gates", **done, "peak_threads_sampled": 57},
+        {"name": "e", "status": "started", "pid": 41, "started_utc": "2026-01-01T00:00:00Z"},
+        {"name": "e", "status": "crashed", "pid": 41, "reason": "no end", "wall_s": 9.5},
+    ]
+    (tmp_path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    plan = {"mode": "eval", "workers": 5, "thread_ceiling": 20, "experiments": {}}
+    (tmp_path / "plan.json").write_text(json.dumps(plan))
+    head = htmllib.unescape(rp.build_report(tmp_path)[0].split("</header>")[0])
+    line = re.search(r"<strong>Run integrity:</strong> (.*?)</p>", head).group(1)
+    assert line.lower().count("details under engineering measurements") == 1
+    assert line.endswith("; details under Engineering measurements.")
+    assert "Sampled thread peaks went above 20 in 1 launch step;" in line
+    assert "interrupted" in line
+
+
+def test_a_marked_peak_is_explained_by_the_footnote_alone():
+    """A peak above the ceiling carries the mark; the row does not repeat it in its notes. A
+    peak above a study's own plan but within the ceiling keeps its note."""
+    step = {"name": "c", "exit": 0, "wall_s": 1.0, "threads": 12, "attempts": [{"exit": 0}]}
+    over = "sampled peak 36 exceeds the plan's 12 configured threads"
+    row = rp._launch_row(
+        step | {"peak_threads_sampled": 36, "threads_over_plan": over}, "eval", 20, {}
+    )
+    assert row[5] == "36*" and "configured threads" not in row[-1]
+    over = "sampled peak 15 exceeds the plan's 12 configured threads"
+    row = rp._launch_row(
+        step | {"peak_threads_sampled": 15, "threads_over_plan": over}, "eval", 20, {}
+    )
+    assert row[5] == "15" and row[-1] == "peak above the plan's 12 configured threads"
+
+
+def test_a_status_line_says_its_state_and_qualifiers_once():
+    sec = _section()
+    sec.status = rp.Status("complete", {}, "complete held-out matrix")
+    line = htmllib.unescape(rp._status_line(sec))
+    assert "Complete:</span> held-out matrix" in line
+    sec.status = rp.Status("incomplete", {}, "full nine-run pilot", ("pilot", "archival prefix"))
+    line = htmllib.unescape(rp._status_line(sec))
+    assert "full nine-run pilot (archival prefix)" in line and "(pilot" not in line

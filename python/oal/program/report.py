@@ -649,7 +649,7 @@ def a_forest_svg(
         fam, _, cut = plain.rpartition(", ")
         if fam and fam != family:
             family = fam
-            ch.text(left + 4, b + 15, fam, anchor="start", cls="cat")
+            ch.text(left + 4, b + 15, fam, anchor="start", cls="cat fam")
         ch.text(left - 6, bars + step * k / 2 + 4, cut if fam else cond, anchor="end", cls="cat")
         if i == 1:
             ch.layers.append(
@@ -5917,6 +5917,7 @@ EXTRA_CSS = """
 .claim{border-left:3px solid var(--axis);padding:4px 10px;margin:6px 0}
 .limits{border-top:1px solid var(--grid);margin-top:12px;padding-top:8px}
 figure .chart-box{overflow-x:auto}figure svg{max-width:100%;height:auto}
+svg.chart text.fam{paint-order:stroke;stroke:var(--surface);stroke-width:4px;stroke-linejoin:round}
 nav ol{margin:4px 0;padding-left:20px}
 details summary{cursor:pointer;color:var(--ink2)}
 td:first-child{white-space:normal;overflow-wrap:normal;min-width:7em}
@@ -6063,7 +6064,13 @@ def _status_line(sec: Section) -> str:
     st = sec.status
     label = STATE_TEXT[st.state]
     counts = _counts_words(st.counts)
-    quals = f" ({', '.join(st.qualifiers)})" if st.qualifiers else ""
+    # Said once: a reason that opens with the state's own word, or a qualifier it already
+    # names, is not repeated ("Complete: held-out matrix", not "Complete: complete ...").
+    reason = st.reason
+    if reason.lower().startswith(label.lower() + " "):
+        reason = reason[len(label) + 1 :]
+    shown = [q for q in st.qualifiers if q.lower() not in reason.lower()]
+    quals = f" ({', '.join(shown)})" if shown else ""
     where = {
         "eval": "on the held-out evaluation parents",
         "dev": "on development seeds",
@@ -6074,7 +6081,7 @@ def _status_line(sec: Section) -> str:
     tail = ", ".join(x for x in (where, counts) if x)
     return (
         f"<p class=first><span class='state state-{st.state}'>{escape(label)}:</span> "
-        f"{escape(st.reason)}{escape(quals)}{'; ' + escape(tail) if tail else ''}.</p>"
+        f"{escape(reason)}{escape(quals)}{'; ' + escape(tail) if tail else ''}.</p>"
     )
 
 
@@ -7404,6 +7411,7 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
     proc = step.get("peak_rss_mib_process")
     mems = [x for x in (tree, proc) if isinstance(x, (int, float))]
     peak = step.get("peak_threads_sampled")
+    marked = isinstance(peak, int) and peak > ceiling  # the footnote under the table explains it
     notes = [
         launch_freeze_note(step, freeze),
         "memory of one process only" if tree is None and proc is not None else "",
@@ -7415,7 +7423,7 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
         f"ran tier {step['tier']}, planned {step['tier_planned']}"
         if step.get("tier_planned") not in (None, step.get("tier"))
         else "",
-        _over_plan(str(step.get("threads_over_plan") or "")),
+        "" if marked else _over_plan(str(step.get("threads_over_plan") or "")),
     ]
 
     def num(v: object, fmt: str = "{:,.1f}") -> str:
@@ -7427,11 +7435,7 @@ def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list
         num(step.get("cpu_s")),
         num(max(mems), "{:,.0f}") if mems else "",
         str(step.get("threads", "")),
-        (
-            f"{peak}*"
-            if isinstance(peak, int) and peak > ceiling
-            else (str(peak) if isinstance(peak, int) else "not sampled")
-        ),
+        f"{peak}*" if marked else (str(peak) if isinstance(peak, int) else "not sampled"),
         "crashed (no exit recorded)"
         if step.get("status") == "crashed"
         else str(step.get("exit", "")),
@@ -8517,24 +8521,22 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         ),
     ]
     lines = integrity_sentences(runs)
-    integrity = (
-        ". ".join(
-            (["; ".join(lines) + "; details under Engineering measurements"] if lines else [])
-            + [r[:1].upper() + r[1:] for r in resumes]
-        )
-        or "No launch was interrupted"
-    )
+    said = (["; ".join(lines)] if lines else []) + [r[:1].upper() + r[1:] for r in resumes]
     if peaks:
-        integrity += (
-            f". Sampled thread peaks went above {_thread_ceiling(plan)} in {len(peaks)} launch "
-            "steps; "
+        said.append(
+            f"Sampled thread peaks went above {_thread_ceiling(plan)} in {len(peaks)} launch "
+            + ("step; " if len(peaks) == 1 else "steps; ")
             + (
                 "every study's configured threads stayed within the registered ceiling (entry 123)"
                 if not over
                 else f"the configured threads were {over}"
             )
-            + ". Details under Engineering measurements"
         )
+    # One pointer to the details, after everything that has them.
+    integrity = ". ".join(said) + (
+        "; details under Engineering measurements" if lines or peaks else ""
+    )
+    integrity = integrity or "No launch was interrupted"
     toc = "".join(
         f"<li><a href='#exp-{s.letter}'>Experiment {s.letter.upper()}</a> — "
         f"{escape(_verdict(s))}</li>"

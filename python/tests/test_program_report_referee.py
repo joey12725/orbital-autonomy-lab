@@ -1419,7 +1419,7 @@ def test_status_lines_are_one_sentence():
     )
     line = _text(rp._status_line(sec)).strip()
     assert line == (
-        "Complete: complete held-out matrix; on the held-out evaluation parents, 1,024 of 1,024 "
+        "Complete: held-out matrix; on the held-out evaluation parents, 1,024 of 1,024 "
         "planned parents, 9 rows, 0 missing cells."
     )
     page = _text(rp.render_section(sec, 1))
