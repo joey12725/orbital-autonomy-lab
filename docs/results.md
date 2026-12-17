@@ -57,14 +57,14 @@ A satellite hands a job to a neighbour, and no receipt comes back. The job, the 
 
 **Hypothesis not observed, and the design is the reason.** After the run we found that the registered design left deadline-aware querying almost no chance of meeting the target. Even with no added communication gap, a late status reply together with a return forecast that is ten minutes late makes the retry too late. That limits expected success to about eight episodes in nine. The test needed 627 of 640.
 
-| Recovery rule | Successes with no added gap, light load, fixed deadlines | Why the others fail |
+| Recovery rule | Successes with no added gap, light load, fixed deadlines | When it fails |
 |---|---:|---|
-| Wait and trust the first transfer | 204 of 640 | fails whenever the job itself was lost, about two in three |
-| Ask for status, then copy | 438 of 640 | the copy usually starts too late when the reply is late, about one in three |
-| Ask, but copy at a computed deadline | 565 of 640 | the deadline is too late when the reply is late and the forecast is ten minutes late, about one in nine |
-| Copy at once | 640 of 640 | |
+| Wait and trust the first transfer | 204 of 640 | the job itself was lost, about two in three |
+| Ask for status, then copy | 438 of 640 | most of the time when the reply is late, about one in three |
+| Ask, but copy at a computed deadline | 565 of 640 | mostly when the reply is late and the forecast is ten minutes late, about one in nine |
+| Copy at once | 640 of 640 | never in this setting |
 
-@@B2@@
+The raw rows show the cause. In 82 of the 640 scenarios the reply was late and the forecast ten minutes late. Deadline-aware querying failed in 75 of those, and in no other; a fast neighbour saved the remaining seven.
 
 With fixed deadlines, only copying at once passed the test: at the tested gaps of 0, 10 and 30 minutes, under light load. It cost 22.5 duplicate worker-minutes per episode. Under heavy load it failed too, with no gap at all.
 
@@ -144,7 +144,7 @@ A separate, exploratory study used 30 development scenarios. A planner that coul
 
 - **Registered in advance.** The [protocol](preregistration.md) was written before the runners were finished. 186 numbered decisions and disclosures were added before the run, and a [separate supplement](amendments-after-run.md) records what was found afterwards.
 - **Run once.** All six experiments completed their planned size in about 24 minutes on a desktop computer with 24 logical processors, with no restart. Entry checks took extra time.
-- **One resource rule was broken.** @@T@@
+- **One resource rule was broken.** The protocol allows each experiment 20 configured threads. Counted that way, F came to about 60, C to 36 and D to 31, because the plan left out pools that libraries open themselves. From the code, at most about 20 computed at once. Tests show that A, B, E and F do not depend on the number of workers; no test covers C or D. We found this after the run ([entry 187](amendments-after-run.md)).
 - **Recomputed.** Separate programs reproduced the main estimates, intervals and decisions of A to E from the recorded simulation rows, and checked F's public integrity records and its sealed commitment. They do not validate the simulator's physics, and they did not recompute every diagnostic and timing.
 - **Some registered seeds had been touched before the freeze.** A test simulated one parent of A outside A's study matrix. Another drew the parameters of all 640 parents of B without running them. Early pilots of C used demonstration parents that F then left out. [Entry 185](amendments-before-freeze.md) records the known uses and what was changed.
 - **One simulator.** Its orbits, links, power and heat have not been checked against flight measurements or another simulator. The results apply to these policies in these synthetic scenarios.
@@ -154,7 +154,7 @@ A separate, exploratory study used 30 development scenarios. A planner that coul
 None of this is registered yet.
 
 1. **Placement when the return time is uncertain.** Compare the fixed assignment with the adaptive rules under wrong or missing forecasts and tight return capacity, and register poor-case performance beside the average. That is where adapting could pay.
-2. **Recovery with a target that can be met.** Keep the 95% target, but give the deadline-aware rule a retry time that allows for the earliest plausible return. Show on development scenarios first that the target is attainable.
+2. **Recovery with a target that can be met.** Keep the 95% target, but give the deadline-aware rule a retry time that allows for the earliest plausible return, and let it copy at once when that time has already passed. An exploratory check on 640 development scenarios suggests that a wider safety margin alone is not enough: it saves the cases lost here and loses others. Show first, on development scenarios, that the target is attainable.
 3. **Storage over a fixed operating history.** Ask a finite question: several set warm-up lengths, several moments for the outage, and the starting energy stated.
 
 Another comparison of learned policies should wait until a development study shows enough room for improvement with the information a satellite has.
