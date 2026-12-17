@@ -647,7 +647,11 @@ fn drop_partial_tail(path: &Path, keep: bool) -> Result<bool, String> {
         "{}: removed a final line cut short by an interrupted write ({} bytes{})",
         path.display(),
         bytes.len() - keep_at,
-        if keep { ", kept in its .torn record" } else { "" }
+        if keep {
+            ", kept in its .torn record"
+        } else {
+            ""
+        }
     );
     Ok(true)
 }
