@@ -298,6 +298,15 @@ def load(
         moved = [k[0] for k in fs.keys if F.assign(cfg, str(k[0]), acache).split != split]
         if moved:
             problems.append(f"{split}: parents {moved[:5]} are not F's {split} assignment")
+        if production:
+            # By parent seed: no parent outside F's eligible production source (entry 185
+            # excludes the stream's prefix) and no descendant of one.
+            outside = F.outside_source(cfg, "production", (k[0] for k in fs.keys))
+            if outside:
+                problems.append(
+                    f"{split}: {len(outside)} parents ({', '.join(outside[:5])}) are not in "
+                    "F's production source"
+                )
         ids = np.asarray(sorted({k[0] for k in fs.keys}), np.uint64)
         for ns in eval_namespaces:
             hit = int(np.isin(ids, registry.expand(reg, ns)).sum())

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -246,6 +247,48 @@ def test_c_opens_only_fs_train_and_dev_exports_and_checks_counts_strata_and_name
     monkeypatch.setattr(f_export, "open_split", refuse)
     with pytest.raises(c_corpus.CorpusRefused, match="check 8"):
         c_corpus.load(tmp_path, RULES, production=True)
+
+
+def test_a_production_load_refuses_parents_outside_fs_eligible_source(monkeypatch, tmp_path):
+    """C's production fitting parents must be F's eligible production source, joined by parent
+    seed: a row of a demonstration parent below index 4,096 (the prefix entry 185 excludes) is
+    refused whatever split, stratum or index it claims. The parents here are ids only: no
+    parent is generated."""
+    from oal.env import demo_seeds
+    from oal.program import c_corpus, f_export
+    from oal.program import f_corpus as F
+
+    cfg = F.load_config()
+    strata = sorted(s["name"] for s in F.ordinary(cfg))
+    excluded, first = (int(s) for s in demo_seeds([4_095, 4_096]))
+
+    def fit_split(ex, rules):
+        keys = [(p, 0, 0) for p in ex]
+        return c_corpus.FitSplit(
+            split="x",
+            ids=[str(k) for k in keys],
+            keys=keys,
+            strata=strata,
+            views={},
+            fallback={},
+            forked=np.zeros(0),
+            targets={},
+            violation=np.zeros(0),
+            source={"rows_by_stratum": dict.fromkeys(strata, 1), "parents": len(keys)},
+        )
+
+    monkeypatch.setattr(f_export, "open_split", lambda run_dir, split, **k: [excluded, first])
+    monkeypatch.setattr(c_corpus, "from_export", fit_split)
+    with pytest.raises(c_corpus.CorpusRefused, match="not in F's production source") as e:
+        c_corpus.load(tmp_path, RULES, production=True)
+    named = re.findall(
+        r"(\w+): (\d+) parents \(([\d, ]+)\) are not in F's production", str(e.value)
+    )
+    assert named == [("train", "1", str(excluded)), ("dev", "1", str(excluded))]
+    monkeypatch.setattr(f_export, "open_split", lambda run_dir, split, **k: [first])
+    with pytest.raises(c_corpus.CorpusRefused) as e:
+        c_corpus.load(tmp_path, RULES, production=True)
+    assert "production source" not in str(e.value)  # refused only for its counts and splits
 
 
 # ----- the learner lock ---------------------------------------------------------------------

@@ -6804,7 +6804,7 @@ def setup_f() -> str:
         "choices, in an episode run by R*. Every valid choice is replayed under the same "
         f"{salts} simulated futures, with R* deciding everything else, and the label is the "
         "choice with the best outcome, ties broken by fixed rules. Parents come from F's own demonstration stream "
-        f"(the first {int(prod['stop']) - int(prod['start']):,} indices), with at most "
+        f"(indices {int(prod['start']):,} to {int(prod['stop']) - 1:,}, in order), with at most "
         f"{cfg['max_decisions_per_parent']} decisions from any parent. The corpus is split "
         f"into training, development, test and hardware holdout ({full['train']:,}, "
         f"{full['dev']:,}, {full['test']:,} and {full['holdout']:,} decisions). It is meant to "
@@ -7172,8 +7172,8 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
         parts.append(
             f"<h3>Question</h3><p class=muted>{escape(QUESTION_SHORT.get(sec.letter, ''))}</p>"
             f"<blockquote class=quote><p class=quote-src>Registered question and hypotheses, "
-            f"quoted from {where} of the protocol (written before any run; its instructions are "
-            f"to the experimenters):</p>{retitled}{q}</blockquote>"
+            f"quoted from {where} of the protocol (written before any registered evaluation; its "
+            f"instructions are to the experimenters):</p>{retitled}{q}</blockquote>"
         )
     if sec.letter == "c":
         parts.append(f"<p class=withdrawn><strong>{escape(WITHDRAWN_C)}</strong></p>")

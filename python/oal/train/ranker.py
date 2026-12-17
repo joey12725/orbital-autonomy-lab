@@ -1,14 +1,16 @@
 """Generate forked demonstrations, train the numerical ranker, check calibration
 and evaluate it against the rule on a fixed seed list.
 
-    python -m oal.train.ranker --manifest PATH --demo-episodes 0:200 --seed S --out DIR \
+    python -m oal.train.ranker --manifest PATH --demo-episodes 100000:100200 --seed S --out DIR \
         [--k 4] [--sample-prob 0.25] [--behaviour rule|random] [--val-fraction 0.2] \
         [--dataset demos.npz] [--epochs 60] [--std-max 0.05] [--margin-min 0.0] \
         [--trouble-max 1.0] [--eval-seeds 0:64] [--threads 2] [--backend auto|native|mock]
 
 Seeds: --demo-episodes are demonstration indices, mapped by `oal.env.demo_seeds`
 to episode seeds in the training namespace (top bit set), like RL training
-seeds. --eval-seeds are literal held-out seeds; the default 0:64 is the set the
+seeds. The default starts past the registered demonstration stream (indices
+0-99,999, experiments/program/seeds.toml), so no run touches a registered
+demonstration parent. --eval-seeds are literal held-out seeds; the default 0:64 is the set the
 RL CLI evaluates on, so the families pair seed by seed. A run refuses to start
 when a demonstration seed, generated or loaded with --dataset, is an evaluation
 seed.
@@ -74,7 +76,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--manifest", default=None)
     ap.add_argument(
         "--demo-episodes",
-        default="0:200",
+        default="100000:100200",
         help="demonstration indices; seeds come from oal.env.demo_seeds (training namespace)",
     )
     ap.add_argument("--dataset", default=None, help="reuse an existing demos.npz")

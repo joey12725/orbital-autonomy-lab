@@ -14,7 +14,10 @@ ruling, entries 58 to 75).
 **Status: under development.** This page describes the commands as they are built on this
 commit, including the section 8 profile (`run_profile.sh`), the holdback list (`python -m
 oal.program.f_seal holdback`) and stopping and resuming `run_all.sh`. They change without
-notice. No held-out seed has been run, and nothing here reports a result.
+notice. No registered evaluation has begun, and nothing here reports a result. Two tests and
+some of C's early development pilots used registered seeds before the freeze; entry 185 of
+[`docs/amendments-before-freeze.md`](../../docs/amendments-before-freeze.md) records each use
+and what changed in consequence.
 
 ## The runners
 
@@ -101,7 +104,7 @@ seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), 
 | `run_b.sh` | `incident_dev`, `incident_eval` | `rows.jsonl`, `rows.jsonl.run.json`, `report/` (Table B1, Figures B1-B3), `COMMIT` |
 | `run_c.sh` | `judgment_dev`, `judgment_eval`; fitting inputs from F's exports (eval, dev `--f-corpus`) or private `integration` demonstrations (dev pilot) | `rstar_age_rows.jsonl`, `demo_rows.jsonl` (dev pilot), `models/`, `check8_learner.json`, `learner_lock.json`, `fit_cost.json`, `eval_rows.jsonl`, `policy_rows.jsonl`, `manifest.json`, `analysis.json`, `report.md` |
 | `run_e.sh` | `mission_dev`, `mission_eval` | `rows.jsonl`, `run.json`, `invocations.jsonl`, trajectories and timing, `analysis.json`, `report.html` |
-| `run_f.sh` | `integration` (dev), `demonstrations` (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json`, `c_admission.json`; under an evaluation freeze one line of `runs/program/f-decisions.jsonl` |
+| `run_f.sh` | `integration` (dev), `demonstrations` indices 4,096 to 99,999 (eval) | `rows.jsonl`, `ledger.jsonl`, `run.json`, `run_sealed.json`, `assembly-a/`, `exports/`, `parents.json`, `sealed/`, `freeze.json`, `dryrun.json`, `wall.json`, `c_admission.json`; under an evaluation freeze one line of `runs/program/f-decisions.jsonl` |
 
 ## Experiment A (rule policies during a split)
 
@@ -299,8 +302,13 @@ out of the inference.
    - jobs released in three batches at 0, 1/3 and 2/3 of the cut, with keyed per-job
      assignment
 10. **Decision delay.** A simulated 10 ms for every policy, with no cost.
-11. **Resource-aware point (0, 0).** It keeps the rule's fixed exclusion of local work at or
-    below the reserve or hot limit.
+11. **Resource-aware point (0, 0).** It has no fixed exclusion (entry 22 removed it): with
+    both penalties at zero, local work at or below the reserve or at or above the hot limit is
+    not forbidden, and the point decides exactly as `earliest_delivery`. A positive penalty
+    still forbids local work past its own limit (`local_penalty` in
+    `crates/oal-policy/src/rules.rs`; tests
+    `zero_penalties_decide_as_earliest_delivery_even_at_either_limit` there and
+    `prereg_a::both_zero_penalties_reproduce_earliest_delivery_events_at_either_limit`).
 12. **Regime probabilities.** In the family files these are generator weights. The
     analysis applies its own 1/9 weights to the ample conditions.
 
@@ -480,7 +488,12 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   `development`. The freeze records the build (`binaries_sha256` of `oal`, `oal-mission` and
   `oal-judgment`) and the program freeze record it was bound to; a production corpus is frozen
   only under an evaluation program freeze that holds this build. `eval` uses the `demonstrations` namespace and the production profile, from a
-  clean tree only. The production corpus is generated once.
+  clean tree only: indices 4,096 to 99,999 of the stream, in index order. Earlier C development
+  pilots generated judgment outcomes for indices 0 to 4,095, so that whole prefix is excluded
+  from every split (entry 185); a configuration with any other start, or another stop than the
+  registered index cap, is refused, and the audit refuses a ledger entry below the start, past
+  the last index, renumbered or after a skipped eligible parent, and any parent (or row) not
+  in the eligible source, joined by parent seed. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
   `run.json` and `freeze.json`. Only `full` can pass the rental gates.
@@ -830,7 +843,11 @@ three-method block per trainer seed. A restart check that is not equivalent bloc
 and the restart check carry the build (commit, native module, `oal` binary, families) and are
 reused only from the same build, recomputed otherwise. Each run checkpoints every 50 waves and
 resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,000,000
-decisions and refuses any other budget. The pilot is uncapped by default (ruling G: no
+decisions and refuses any other budget. A resumed run continues exactly as an uninterrupted
+one: the trainer's random draws come only from its seeded NumPy generator, which each
+checkpoint saves, and its networks are initialized from a private Torch stream; the global
+Torch generator is saved and restored but never drawn from, so its saved state, seeded afresh
+by each process, is the one checkpoint value a resume changes. The pilot is uncapped by default (ruling G: no
 trainer deadline); only a contingency passes a positive `--cap-min`, and no block starts past
 it. A retry with the same cap (the launcher's, after a crash) keeps the first launch's deadline
 from `plan.json` instead of counting the cap again. A run still training at such a cap is checkpointed,

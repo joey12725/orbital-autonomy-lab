@@ -55,11 +55,14 @@ oversize_stop_rate = 0.05
 stratum_loss_stop_rate = 0.10
 
 # Parent sources and the tiers each profile may run. `production` is the protocol's shared
-# demonstration stream (100,000-index cap); `development` is the integration namespace, used
-# to prove the pipeline without touching any production parent.
+# demonstration stream, indices 4,096 to 99,999 in index order (100,000-index cap); `development`
+# is the integration namespace, used to prove the pipeline without touching any production
+# parent.
 [profiles.production]
 stream = "demonstrations"
-start = 0
+# Not 0: earlier C development pilots generated judgment outcomes for indices 0-4,095, so the
+# whole prefix is excluded from every split (deviation entry 185).
+start = 4096
 stop = 100000
 tiers = ["full", "half", "quarter"]
 default_tier = "full"
