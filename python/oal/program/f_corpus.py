@@ -1486,6 +1486,9 @@ def run(
         "salts": list(cfg["salts"]),
         "tier": tier,
         "tier_quotas": cfg["tiers"][tier],
+        # The profile's first eligible index (production: PRODUCTION_START, entry 185) and its
+        # index cap. A run.json written before index_start was recorded lacks it.
+        "index_start": int(cfg["profiles"][profile]["start"]),
         "index_cap": int(cfg["profiles"][profile]["stop"]),
         "quotas": {f"{k[0]}/{k[1]}": v for k, v in quota.items()},
         "quotas_met": quotas_met,

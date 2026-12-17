@@ -496,7 +496,9 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   in the eligible source, joined by parent seed. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
-  `run.json` and `freeze.json`. Only `full` can pass the rental gates.
+  `run.json` and `freeze.json`, with the profile's first eligible index (`index_start`, 4,096
+  in production; absent from records written before it was added) and its index cap
+  (`index_cap`). Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
 - **The exact-resume dry run** (`oal.qwen.dryrun` on `RUN/exports/qwen`) runs after the freeze.
