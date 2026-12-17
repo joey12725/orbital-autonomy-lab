@@ -77,6 +77,9 @@ def test_no_page_says_no_held_out_seed_was_used_and_each_points_to_entry_185():
         entry
     )
     assert "4,096 to 99,999" in entry and entry.endswith("| A† · Before · 2026-12-17 |")
+    # The refusals f_corpus.stream_range_problem and f_audit.ledger_replay make.
+    assert "stops anywhere but the 100,000-index cap, is refused" in entry
+    assert "renumbered or after a skipped eligible parent" in entry
     assert log.count("tests and development pilots had used some registered seeds earlier") == 5
     assert next(ln for ln in log.splitlines() if ln.startswith("| 186 |")).count("62,500") >= 3
 
