@@ -1433,7 +1433,7 @@ failed or a gate blocks.
     that record maps them to the published files. Release refuses (exit 2, nothing written) a
     directory that is not new, a file the list does not name, a releasable path that links to
     a held-back file, and any file that after the scrub still holds the home directory, the
-    login name as a path component, the host name or a `<home>/` remainder, in any of those
-    forms or inside a compressed file, naming each file and path (holdback lists them as
-    `remains after the scrub`): an attestation or record naming such a path is rewritten
-    before release.
+    login name as a path component, the host name, a `<home>/` remainder or a path written
+    from the home directory (`~/`, `$HOME/`), in any of those forms or inside a compressed
+    file, naming each file and path (holdback lists them as `remains after the scrub`): an
+    attestation or record naming such a path is rewritten before release.
