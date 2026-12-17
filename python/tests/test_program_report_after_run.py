@@ -116,9 +116,24 @@ def test_the_changed_section_names_both_commits_the_original_hash_and_every_chan
     assert f"<dt>Reporting commit</dt><dd>{LATER}</dd>" in page
     assert "No estimate, interval, count, denominator, figure value, decision or verdict" in text
     assert "entry 187" in text and "entry 188" in text
-    for line in rp.CHANGES_AFTER_RUN:
+    for line in rp.changes_after_run():
         assert f"<li>{line}</li>" in text
     assert "Three report hashes" in text and f_seal.SCRUB_RECORD in text
+
+
+def test_a_rebuilt_report_without_the_post_run_record_cites_no_post_run_entry(
+    tmp_path, monkeypatch
+):
+    # Missing record: no section After the run, no citation of 187 or 188, and no refusal.
+    monkeypatch.setattr(rp, "after_run_entries", lambda root=rp.REPO: [])
+    monkeypatch.setattr(rp, "after_run_rebuild", lambda freeze, rev: True)
+    (tmp_path / "freeze.json").write_text(json.dumps(_finished_freeze()))
+    text = rp.PROTOCOL.read_text(encoding="utf-8")
+    html = rp.render([_section("a")], {"freeze": _finished_freeze()}, tmp_path, text)
+    assert "<section id=changed>" in html and "id=after-run" not in html
+    assert not {187, 188} & set(rp.cited_entries(html))
+    rp.check_citations(html, rp.log_entries())
+    assert not {187, 188} & set(rp.cited_entries(" ".join(rp.changes_after_run())))
 
 
 def test_the_changed_section_follows_the_opening_and_precedes_every_study(tmp_path, monkeypatch):

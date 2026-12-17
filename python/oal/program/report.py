@@ -10001,89 +10001,97 @@ def _thread_cap(
 # in a working copy (:func:`original_report`).
 REPORT_HISTORY = "docs/results/report-history.json"
 REPORT_HISTORY_SCHEMA = "oal.program.report-history/1"
+
+
 # Every correction a report built after the run makes to the report the frozen code wrote, one
 # line each (shown under "Changed after the run" only: :func:`after_run_rebuild`). None of them
 # changes an estimate, interval, count, denominator, figure value, decision or verdict;
-# `python -m oal.program.report_numbers compare` lists every number that differs.
-CHANGES_AFTER_RUN: tuple[str, ...] = (
-    (
-        "This section, and a dated section After the run that gives the entries written after the "
-        "run separately from the deviation log; the frozen entries and the hash checks of the "
-        "decision records are unchanged."
-    ),
-    (
-        "Experiment B: the design limitation found after the run (entry 188) stands beside the "
-        "primary verdict, in the opening table's main limit and in a note at Table B2; the verdict "
-        "is unchanged."
-    ),
-    (
-        "Experiment B: the report's own summaries of the hypothesis say longer than both trust and "
-        "ordinary querying in the same fixed-deadline regime (entry 128); the protocol's words are "
-        "quoted unchanged."
-    ),
-    (
-        "Experiment B: merged relay rows of Table B2 and the opening are described as having "
-        "identical fixed-deadline counts; their return-aligned counts can differ."
-    ),
-    (
-        "Experiment B: the registered outputs say that B keeps no traces, that section 3 asks for "
-        "none and that no row of B records a hard violation or an invariant failure."
-    ),
-    (
-        "Threads: the run-integrity line, the launch table's footnote and the provenance no longer "
-        "say that every study stayed within the 20-thread ceiling; they give each study's "
-        "configured sum as entry 187 counts it, and the sampled peaks as before."
-    ),
-    (
-        "Experiment A: a new table gives the three registered pairwise comparisons that Table A1 "
-        "does not show, from A's analysis summary."
-    ),
-    (
-        "Experiment A: the name edf_pull is explained: the rule keeps the engine's job order and "
-        "does not reorder by deadline (entry 23)."
-    ),
-    (
-        "Engineering measurements: the peak memory of a launch is described as the larger of "
-        "the largest single process's peak and the peak sampled over its process tree."
-    ),
-    (
-        "Engineering measurements: a new table gives the resource evidence section 1.4 asks for: "
-        "CPU inference time per decision where it was measured, and energy as unavailable."
-    ),
-    (
-        "Experiment C: the set-up says that R*age is R* of A's development run with an age "
-        "penalty, and the note under Table C2 says how much contrast 1 shrinks at equal job "
-        "values."
-    ),
-    "Experiment D: Figure D1 carries the mandatory caption of section 5.",
-    (
-        "Experiment F: the set-up states the label's tie order and that R*age makes the judgment "
-        "stratum's focal choice."
-    ),
-    (
-        "Experiment F: Table F1 names the regeneration check a nominal 1% parent-cluster "
-        "regeneration (entry 130) and says that the freeze record predates the dry run; the C "
-        "ranker's lock is named by its content digest."
-    ),
-    (
-        "Experiment F: the opening separates the four unattempted rental checks with semicolons "
-        "and says that G6's pass is the software gate only."
-    ),
-    "Everything not run: every sealed or held-back output of F is named.",
-    (
-        "Deviation log: the exp column is described as derived from the section references, and "
-        "entry 183's spellings of a home-directory path are given in words."
-    ),
-    (
-        "Placement screen: its analysis was not in the registered run directory; the screen ran "
-        "separately as an exploratory study."
-    ),
-    (
-        "Provenance and release: the original report's hash, this report's hash before path "
-        "removal and the published hash are told apart; development runs and rehearsals set aside "
-        "before the freeze are held back from release."
-    ),
-)
+# `python -m oal.program.report_numbers compare` lists every number that differs. A post-run
+# entry is cited only while the post-run record holds it (:func:`changes_after_run`).
+def changes_after_run() -> tuple[str, ...]:
+    """The corrections, one line each, citing entries 187 and 188 only while
+    :data:`AFTER_RUN_RECORD` holds them: a page that cites an entry no log holds is refused."""
+    b188 = _after_cite(B_DESIGN_ENTRY)
+    t187 = _after_cite(THREAD_SUMS_ENTRY)
+    return (
+        (
+            "This section, and a dated section After the run that gives the entries written after the "
+            "run separately from the deviation log; the frozen entries and the hash checks of the "
+            "decision records are unchanged."
+        ),
+        (
+            f"Experiment B: the design limitation found after the run{b188} stands beside the "
+            "primary verdict, in the opening table's main limit and in a note at Table B2; the verdict "
+            "is unchanged."
+        ),
+        (
+            "Experiment B: the report's own summaries of the hypothesis say longer than both trust and "
+            "ordinary querying in the same fixed-deadline regime (entry 128); the protocol's words are "
+            "quoted unchanged."
+        ),
+        (
+            "Experiment B: merged relay rows of Table B2 and the opening are described as having "
+            "identical fixed-deadline counts; their return-aligned counts can differ."
+        ),
+        (
+            "Experiment B: the registered outputs say that B keeps no traces, that section 3 asks for "
+            "none and that no row of B records a hard violation or an invariant failure."
+        ),
+        (
+            "Threads: the run-integrity line, the launch table's footnote and the provenance no longer "
+            "say that every study stayed within the 20-thread ceiling; they give each study's "
+            f"configured sum counted as entry 123 registers it{t187}, and the sampled peaks as before."
+        ),
+        (
+            "Experiment A: a new table gives the three registered pairwise comparisons that Table A1 "
+            "does not show, from A's analysis summary."
+        ),
+        (
+            "Experiment A: the name edf_pull is explained: the rule keeps the engine's job order and "
+            "does not reorder by deadline (entry 23)."
+        ),
+        (
+            "Engineering measurements: the peak memory of a launch is described as the larger of "
+            "the largest single process's peak and the peak sampled over its process tree."
+        ),
+        (
+            "Engineering measurements: a new table gives the resource evidence section 1.4 asks for: "
+            "CPU inference time per decision where it was measured, and energy as unavailable."
+        ),
+        (
+            "Experiment C: the set-up says that R*age is R* of A's development run with an age "
+            "penalty, and the note under Table C2 says how much contrast 1 shrinks at equal job "
+            "values."
+        ),
+        "Experiment D: Figure D1 carries the mandatory caption of section 5.",
+        (
+            "Experiment F: the set-up states the label's tie order and that R*age makes the judgment "
+            "stratum's focal choice."
+        ),
+        (
+            "Experiment F: Table F1 names the regeneration check a nominal 1% parent-cluster "
+            "regeneration (entry 130) and says that the freeze record predates the dry run; the C "
+            "ranker's lock is named by its content digest."
+        ),
+        (
+            "Experiment F: the opening separates the four unattempted rental checks with semicolons "
+            "and says that G6's pass is the software gate only."
+        ),
+        "Everything not run: every sealed or held-back output of F is named.",
+        (
+            "Deviation log: the exp column is described as derived from the section references, and "
+            "entry 183's spellings of a home-directory path are given in words."
+        ),
+        (
+            "Placement screen: its analysis was not in the registered run directory; the screen ran "
+            "separately as an exploratory study."
+        ),
+        (
+            "Provenance and release: the original report's hash, this report's hash before path "
+            "removal and the published hash are told apart; development runs and rehearsals set aside "
+            "before the freeze are held back from release."
+        ),
+    )
 
 
 def report_history(root: Path = REPO) -> dict | None:
@@ -10151,7 +10159,7 @@ def after_run_rebuild(freeze: Mapping | None, rev: str) -> bool:
 
 def _changed_section(runs: Path, freeze: Mapping, rev: str, dirty: bool | None) -> str:
     """ "Changed after the run": the frozen and the reporting commit, the original report's
-    hash, the entries written after the run and every correction (:data:`CHANGES_AFTER_RUN`).
+    hash, the entries written after the run and every correction (:func:`changes_after_run`).
     Shown only for :func:`after_run_rebuild`."""
     sha, where = original_report(runs, freeze)
     entries = after_run_entries()
@@ -10201,7 +10209,7 @@ def _changed_section(runs: Path, freeze: Mapping, rev: str, dirty: bool | None) 
         "come from the run's existing records and are post-run diagnostics.</p><dl>"
         + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
         + "</dl><h3>What changed</h3><ul class=changes>"
-        + "".join(f"<li>{escape(x)}</li>" for x in CHANGES_AFTER_RUN)
+        + "".join(f"<li>{escape(x)}</li>" for x in changes_after_run())
         + "</ul><p class=notes>python -m oal.program.report_numbers compare ORIGINAL NEW lists "
         "every number, interval, figure coordinate and identifier one build has and the other "
         "lacks, over the whole page and section by section.</p></section>"
