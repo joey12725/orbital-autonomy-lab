@@ -228,6 +228,7 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     ("gates*.json", RELEASE, "entry gate verdicts"),
     ("plan*.json", RELEASE, "the plan (immutable once frozen)"),
     ("steps*.jsonl", RELEASE, "the launcher's record of attempts, exits and costs"),
+    ("steps*.jsonl.torn", RELEASE, "a steps line a crash cut short, kept with time and offset"),
     ("program.lock", RELEASE, "the empty file run_all.sh and the launcher lock (one writer)"),
     ("launches/*.json", RELEASE, "a launch's heartbeat: liveness and the attempts it ran"),
     ("launches/*.tmp", RELEASE, "a launch's heartbeat being written"),
@@ -243,6 +244,7 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     # withheld C detail.
     ("a/**", RELEASE, "Experiment A's rows, analysis, sweeps and traces"),
     ("b/**", RELEASE, "Experiment B's rows and report"),
+    ("e/**/*.jsonl.torn", RELEASE, "an invocation or batch line a crash cut short, kept"),
     ("e/**", RELEASE, "Experiment E's rows, trajectories, analysis and report"),
     # Experiment D: results releasable, trained weights held back.
     ("d/**/checkpoints/**", HOLD, "checkpoint internals: trained weights and optimiser state"),
@@ -279,6 +281,7 @@ RELEASE_LIST: tuple[tuple[str, str, str], ...] = (
     ("f/*/exports/**", HOLD, "the train, dev and rental exports: every label, tie and rule action"),
     ("f/*/dryrun/**", HOLD, "the dry run's work: predictions with dev targets, checkpoints"),
     ("f/*/dryrun.json", HOLD, "the dry run's result with dev exact match (report: pass bit)"),
+    ("f/*/sealed/unsealed.jsonl.torn", HOLD, "an unsealing line a crash cut short, kept"),
     ("f/*/sealed/**", HOLD, "the sealed document, the private nonce and the unsealing log"),
     ("f/*/model_lock.json", HOLD, "the joint model lock: " + _C_INTERNAL),
     ("f/*/answers/**", HOLD, "a contender's answers on sealed test examples"),
@@ -623,7 +626,7 @@ def unseal(
     event is logged, with the configuration's hash, before anything is returned. Returns
     (sealed document, lock). For `score`, `model` must be a locked contender."""
     from oal.program import f_audit
-    from oal.program.launch import append_rows
+    from oal.program.launch import append_rows, torn_path
 
     run_dir = Path(run_dir)
     freeze_path = run_dir / "freeze.json"
@@ -673,7 +676,7 @@ def unseal(
     }
     log = run_dir / UNSEAL_LOG
     append_rows(log, [entry], sort_keys=True)
-    restrict(log)
+    restrict(log, torn_path(log))  # a line a kill cut short is kept beside it, held back too
     return doc, lock
 
 

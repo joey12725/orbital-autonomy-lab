@@ -20,7 +20,7 @@
 # Output: $OAL_RUNS/program/<letter>/<split>/ for experiment <letter> (a to f).
 #
 # The held-out (eval) split refuses a dirty work tree in every runner, so the scored commit is
-# the one recorded. Every runner checks the one program freeze record (program_freeze) before it
+# the one recorded, and runs only as a study of run_all.sh (program_require_clean). Every runner checks the one program freeze record (program_freeze) before it
 # writes a row.
 
 PROGRAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -135,8 +135,15 @@ program_default_python() {
 }
 
 # Refuses a held-out run from a dirty work tree (OAL_ALLOW_DIRTY=1 overrides; the run is then
-# recorded as not frozen). Call before running anything.
+# recorded as not frozen), and a held-out run that is not a study of run_all.sh: it runs only
+# under its launcher while run_all.sh holds the program lock (python -m oal.program.launch
+# under-lock), so every held-out attempt is counted and one writer runs at a time. Call before
+# running anything.
 program_require_clean() {
+    if [[ $PROGRAM_SPLIT == eval ]]; then
+        program_py -m oal.program.launch under-lock \
+            --steps "$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program/steps.jsonl" || exit 2
+    fi
     PROGRAM_DIRTY=$(git -C "$PROGRAM_ROOT" status --porcelain | wc -l)
     if [[ $PROGRAM_SPLIT == eval && $PROGRAM_DIRTY -ne 0 && ${OAL_ALLOW_DIRTY:-0} != 1 ]]; then
         echo "eval runs on a frozen commit; the work tree has uncommitted changes" >&2

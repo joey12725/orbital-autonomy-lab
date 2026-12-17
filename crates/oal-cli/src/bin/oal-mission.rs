@@ -33,7 +33,8 @@
 //! per line, no timing), after its trajectory (`DIR/trajectories.jsonl`) and measured cost
 //! (`DIR/timing.jsonl`), so a row is written only once everything it refers to is. Each line is
 //! written with one write. A resume removes a final line cut short by an interrupted write from
-//! each of the three files and from the invocation and batch logs (as the sweep does), and keeps one trajectory and one timing line per
+//! each of the three files and from the invocation and batch logs (as the sweep does; a cut log
+//! line is first kept in `<log>.torn` with the time and its offset), and keeps one trajectory and one timing line per
 //! finished row, so an arm interrupted before its row is run again without a duplicate. Every row
 //! carries the run's fingerprint: git revision and dirty flag, SHA-256 of this binary (the
 //! build identity the program freeze record holds, `crates/oal-cli/src/provenance.rs`), the
@@ -622,26 +623,81 @@ fn append(path: &Path, v: &Value) -> Result<(), String> {
 
 /// Removes a final line cut short by an interrupted write (text after the last newline), as
 /// the sweep does (`crates/oal-cli/src/sweep.rs`, `existing`). Returns whether it removed one.
-fn drop_partial_tail(path: &Path) -> Result<bool, String> {
+/// With `keep` (the invocation and batch logs) the cut text is first appended, with the time
+/// and its byte offset, to the side record `<path>.torn`, which is never cut, so the fragment
+/// stays for audit; a fragment already kept at that offset is not kept twice.
+fn drop_partial_tail(path: &Path, keep: bool) -> Result<bool, String> {
     let Ok(bytes) = std::fs::read(path) else {
         return Ok(false);
     };
     if bytes.is_empty() || bytes.ends_with(b"\n") {
         return Ok(false);
     }
-    let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let keep_at = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if keep {
+        keep_torn(path, keep_at, &bytes[keep_at..])?;
+    }
     let f = std::fs::OpenOptions::new()
         .write(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    f.set_len(keep as u64)
+    f.set_len(keep_at as u64)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!(
-        "{}: removed a final line cut short by an interrupted write ({} bytes)",
+        "{}: removed a final line cut short by an interrupted write ({} bytes{})",
         path.display(),
-        bytes.len() - keep
+        bytes.len() - keep_at,
+        if keep { ", kept in its .torn record" } else { "" }
     );
     Ok(true)
+}
+
+/// Appends the cut `fragment` of `path` (from byte `offset`) to `<path>.torn` as one JSON line
+/// (`oal.program.torn/1`: file, offset, the text or, when it is not UTF-8, its bytes in hex,
+/// the length and the time), flushed to disk. A side line itself cut short stays on a line of
+/// its own.
+fn keep_torn(path: &Path, offset: usize, fragment: &[u8]) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let side = path.with_file_name(format!("{name}.torn"));
+    let mut entry = json!({"schema": "oal.program.torn/1", "file": name, "offset": offset});
+    match std::str::from_utf8(fragment) {
+        Ok(t) => entry["fragment"] = json!(t),
+        Err(_) => {
+            let hex: String = fragment.iter().map(|b| format!("{b:02x}")).collect();
+            entry["fragment_hex"] = json!(hex);
+        }
+    }
+    let old = std::fs::read(&side).unwrap_or_default();
+    let already = String::from_utf8_lossy(&old).lines().any(|l| {
+        serde_json::from_str::<Value>(l).is_ok_and(|v| {
+            entry
+                .as_object()
+                .is_some_and(|m| m.iter().all(|(k, x)| v.get(k) == Some(x)))
+        })
+    });
+    if already {
+        return Ok(());
+    }
+    entry["bytes"] = json!(fragment.len());
+    entry["cut_utc"] = json!(provenance::utc_now());
+    let mut line = if old.is_empty() || old.ends_with(b"\n") {
+        String::new()
+    } else {
+        "\n".to_string()
+    };
+    line.push_str(&serde_json::to_string(&entry).map_err(|e| e.to_string())?);
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&side)
+        .map_err(|e| format!("{}: {e}", side.display()))?;
+    f.write_all(line.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", side.display()))
 }
 
 /// Rewrites `path` (rows, trajectories or timing) with its lines in canonical (seed, arm) order,
@@ -887,16 +943,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         .collect();
     let rows = o.out.join("rows.jsonl");
     // An interrupted append leaves at most a final line cut short in each file; the arm it
-    // belonged to has no finished row and runs again. The invocation and batch logs lose only
-    // the cut line, so this invocation's lines are never glued onto it.
-    for name in [
-        "rows.jsonl",
-        "trajectories.jsonl",
-        "timing.jsonl",
-        "invocations.jsonl",
-        "batches.jsonl",
+    // belonged to has no finished row and runs again. The invocation and batch logs lose the
+    // cut line, kept beside them in `<log>.torn`, so this invocation's lines are never glued
+    // onto it.
+    for (name, keep) in [
+        ("rows.jsonl", false),
+        ("trajectories.jsonl", false),
+        ("timing.jsonl", false),
+        ("invocations.jsonl", true),
+        ("batches.jsonl", true),
     ] {
-        drop_partial_tail(&o.out.join(name))?;
+        drop_partial_tail(&o.out.join(name), keep)?;
     }
     let done = finished(&rows, &fp, &cfg, &parents, &selected)?;
     for name in ["trajectories.jsonl", "timing.jsonl"] {

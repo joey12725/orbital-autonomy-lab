@@ -27,7 +27,9 @@
 # To stop: Ctrl-C, or SIGTERM or SIGHUP to run_all (or to its process group, or to the
 # launcher). The running study's whole process tree is ended (killed after 60 s), the launch
 # is recorded as one interrupted attempt that spends no retry, and run_all starts nothing else
-# and exits 128 + the signal. To resume, rerun the same command: it continues in the
+# and exits 128 + the signal. A stop while no launch runs (the build, the freeze, reconcile,
+# the plan, C's admission check, the timings, the report) takes effect when that step ends and
+# records no line. To resume, rerun the same command: it continues in the
 # registered order from the first study not yet done. For a long run detach it from the
 # terminal (setsid -f ... > log 2>&1) so a closed terminal is not a stop, and stop it with
 # SIGTERM (a job a script starts in the background ignores SIGINT).
@@ -246,7 +248,8 @@ fi
 # study): an exclusive lock on program.lock beside the steps files. A second run_all (or a
 # launch or reconcile of the same runs started by hand) refuses, exit 2. The kernel releases the
 # lock when this script and the launches it hands it to (OAL_PROGRAM_LOCK_FD) have ended, also
-# after a kill; a study's command never holds it.
+# after a kill; a study's command never holds it. A study's command killed with neither (it
+# runs in a session of its own) is ended by the reconcile below before its crash is recorded.
 mkdir -p "$RUNS"
 exec {LOCK_FD}>>"$RUNS/program.lock"
 if ! flock -n "$LOCK_FD"; then

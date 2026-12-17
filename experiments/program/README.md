@@ -25,7 +25,10 @@ experiments/program/run_f.sh dev|eval [--workers N] [--parents N] [--tier T]   #
 ```
 
 - `dev` runs the development namespace, `eval` the held-out namespace, once, from a clean
-  committed tree. `--workers` defaults to 8. `--parents N` (development only) runs the first N
+  committed tree. `eval` runs only as a study of `run_all.sh eval`: under its launcher while
+  `run_all.sh` holds the program lock (`python -m oal.program.launch under-lock`); called by
+  hand, or by a launcher holding a lock of its own, it refuses (exit 2) before anything runs.
+  `--workers` defaults to 8. `--parents N` (development only) runs the first N
   development parents.
 - Exit status, the same for every runner, `run_all.sh` and the `oal.program` modules: 0 done;
   2 refused before doing anything (a bad argument, a missing or stale input, a dirty tree for
@@ -885,8 +888,11 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    missing program) at most twice with identical inputs, never a refusal (exit 2), a blocked
    check (exit 3) or a policy result. The two retries are counted over every launch of the
    same frozen work (the gates or a study: the same step name, freeze fingerprint and planned
-   tier), crashed attempts of a run killed whole included, so at most three attempts are ever
-   made; a crash inside the first attempt leaves two. A launch after the third starts nothing:
+   tier), crashed attempts of a run killed whole included, so at most three attempts that are
+   not operator interruptions are made; a crash inside the first attempt leaves two. Under an
+   evaluation freeze the launcher takes the tier and the retries from the plan (the gates at
+   `G0-G6`, a study at its tier in `plan.json`, E at its locked tier, two retries) and refuses
+   others (exit 2). A launch after the third starts nothing:
    it appends a `not run` line (exit 2, `classification: refused`, the retries spent and the
    reason) and exits 2, and the work stays **incomplete** under that freeze (see "When the
    retries are spent" below). Only `done` and `blocked` (exit 3) are final: every line records
@@ -897,10 +903,15 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    never retried inside its launch, but its line stays in the record and the next
    `run_all.sh` launches the study again once the operator has removed the cause. An
    operator's SIGINT, SIGTERM or SIGHUP ends the running command's whole process tree (it
-   runs in a session of its own; the tree is killed after 60 s), is recorded on the attempt
-   as `operator_signal`, ends the launch with its end line and spends no retry; a signal the
-   command did not end by (it finished first) leaves the attempt's own outcome, with
-   `operator_signal_received` beside it. It appends a `started` line before the first attempt (a
+   runs in a session of its own; the tree is killed after 60 s). An attempt ended by any of
+   the operator's signals (a second stop after a first the command ignored included) is
+   recorded with the first as `operator_signal` (all of them in `operator_signals`), ends the
+   launch with its end line and spends no retry; a signal the command did not end by (it
+   finished first) leaves the attempt's own outcome, with `operator_signal_received` beside
+   it. When an attempt's command has ended, the launcher ends every other process of its
+   session (SIGTERM, then SIGKILL 60 s later; after a stop, SIGKILL 60 s after the signal)
+   before it records the attempt, so nothing of it runs after its end line or beside a
+   retry. It appends a `started` line before the first attempt (a
    study counts as started from its launch) and, at the end, to `steps[-dev].jsonl`
    (`oal.program.step/2`) its tier, threads, wall and CPU seconds, peak RSS (the process's and
    a sampled process-tree peak), peak threads, the host's sampled 1-minute load and CPU count
@@ -909,14 +920,25 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    heartbeat, `launches/<launch id>.json`, before the start line, at each attempt's start and
    every ten seconds, saying whether an attempt is running. A run killed whole (power loss, an
    out-of-memory kill of its cgroup, an operator's kill) leaves a start with no end: the next
-   `run_all.sh` records it, before launching anything, as a `crashed` line (`python -m
-   oal.program.launch reconcile`): a crashed attempt with the wall time from its start to its
+   `run_all.sh`, before launching anything, first ends the attempt if it still runs (a kill
+   of `run_all.sh`'s process group does not reach the study's own session; the heartbeat
+   names the session and its leader's start time, and the attempt's processes carry the
+   launch id, so no other process is ever signalled: SIGTERM, then SIGKILL after 60 s;
+   processes of that session that cannot be shown to be the attempt's are left alone and the
+   reconciliation refuses, exit 2), then records it as a `crashed` line (`python -m
+   oal.program.launch reconcile`; a launch started by hand ends such an attempt the same way
+   before its own): a crashed attempt with the wall time from its start to its
    last heartbeat (unknown without one), its CPU time unknown (a sampled lower bound kept apart
    as `cpu_s_sampled_lower_bound`), and the attempts its heartbeat had recorded; it counts as a
    restart. Killed between attempts or before the first (the heartbeat says none was
    running), it adds no crashed attempt (`between_attempts`). The report lists every crashed
    launch with that cost. C's admission after F did not end done (`f_corpus c-admission`) is
-   recorded as its own `c-admission` line with its JSON. The tier is
+   recorded as its own `c-admission` line with its JSON. A final line cut short by a crash
+   is removed before the next append, after it is kept, with the time and its byte offset,
+   in an append-only side record beside the file (`steps[-dev].jsonl.torn`; likewise
+   `invocations.jsonl.torn` and `batches.jsonl.torn` of `oal-mission` and
+   `sealed/unsealed.jsonl.torn` of F's unsealing log), once however often it is reconciled.
+   The tier is
    the one the runner states it ran when it says so (F's `freeze.json`, which every audit
    rewrites, so a launch that resumed F's generation still states its tier; C's
    `manifest.json`; D's `plan.json`; `tier_source`), beside the plan's (`tier_planned`): development F runs its
@@ -945,9 +967,14 @@ to `run_all.sh` (or to its process group, or to the launcher). The running study
 process tree is ended (SIGKILL after 60 s if it does not exit), its launch is recorded as one
 interrupted attempt that spends no retry, and `run_all.sh` starts nothing else and exits
 128 + the signal ("stopped by SIGINT: nothing else started; rerun the same command to
-continue"). To resume, run the same command again: it continues in the registered order A,
-B, F, E, C, D from the first study not yet done or blocked, and each runner resumes its own
-work. A held-out run of many hours should be detached from the terminal so that closing it
+continue"). A stop that comes while no launch runs (during the build, the freeze, the
+reconciliation, the plan, C's admission check, the timings or the report) takes effect when
+that step ends: SIGTERM or SIGHUP to `run_all.sh` alone waits for it (a build can take
+minutes), Ctrl-C also reaches the step itself; `run_all.sh` then starts nothing else, exits
+128 + the signal and records no line for the stop. To resume, run the same command again: it
+continues in the registered order A, B, F, E, C, D from the first study not yet done or
+blocked, and each runner resumes its own work. Never resume a study by running its runner
+with `eval` by hand: it refuses (exit 2) outside `run_all.sh`. A held-out run of many hours should be detached from the terminal so that closing it
 is not a stop: `setsid -f experiments/program/run_all.sh eval > run_all.log 2>&1`; stop it
 then with `kill -TERM <pid of run_all.sh>`. (A shell ignores SIGINT in a job it starts in the
 background from a script, and `nohup` ignores SIGHUP; SIGTERM always reaches it.)
@@ -955,8 +982,11 @@ background from a script, and `nohup` ignores SIGHUP; SIGTERM always reaches it.
 **When the retries are spent** (entry 153). A study whose three
 attempts under this freeze all failed is not run again for it: its `not run` line says so,
 `run_all.sh` goes on with the next study, and the report shows that study **incomplete**. A
-new commit after a held-out study has started never restarts the program (the evaluation
-freeze refuses another fingerprint while a held-out directory is bound to it). The entry
+new commit after a held-out study has started never restarts the program: the evaluation
+freeze refuses another fingerprint while a held-out directory is bound to it, and a new
+evaluation freeze is refused (exit 2) whenever the runs directory records a held-out study
+started, or a decision of F, under an earlier evaluation freeze (its `steps.jsonl` and
+`f-decisions.jsonl`, also when set aside under `attic/`), whatever was moved aside. The entry
 gates are the exception before any held-out row exists: when their retries are spent (three
 crashes, never a verdict), a new commit is allowed, and with it a new freeze, gates and plan.
 The new evaluation freeze record discloses it: `earlier_evaluation_freezes` lists, outside the
@@ -1221,8 +1251,9 @@ failed or a gate blocks.
     added: steps done or blocked under this freeze are skipped, a refused or interrupted study
     is launched again, each runner resumes its own work against the same freeze, the gates are
     not rerun, the plan is kept (its thread count decides) and a started study keeps its tier.
-    No `--fresh`, no new commit, no moved or edited `eval` directory. A study whose retries
-    are spent stays incomplete under this freeze and is reported so.
+    No `--fresh`, no new commit, no moved or edited `eval` directory, and no runner run by
+    hand (`run_x.sh eval` refuses outside `run_all.sh`). A study whose retries are spent stays
+    incomplete under this freeze and is reported so.
     Only a documented loss of resources independent of outcomes adds `--budget-minutes M
     --constraint TEXT`, recorded once.
 

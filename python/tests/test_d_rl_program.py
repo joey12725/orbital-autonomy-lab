@@ -728,9 +728,11 @@ def test_a_contingency_cap_must_be_positive_and_no_block_starts_past_it(
 
 def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
     """The uncapped invocation end to end through the real run_d.sh: `run_d.sh eval` (what
-    run_all.sh runs for the registered plan) calls the pilot with the plan's tier and no
-    --cap-min. Nothing is built or trained: cargo and maturin are stand-ins, and the
-    interpreter records the pilot's arguments instead of running it."""
+    run_all.sh runs for the registered plan, under its launcher and program lock) calls the
+    pilot with the plan's tier and no --cap-min. Nothing is built or trained: cargo and
+    maturin are stand-ins, and the interpreter records the pilot's arguments instead of
+    running it."""
+    import fcntl
     import os
     import sys
 
@@ -761,7 +763,11 @@ def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
     for f in fake.iterdir():
         f.chmod(0o755)
     env = {
-        **{k: v for k, v in os.environ.items() if k not in ("OAL_BIN", "PYTHONPATH")},
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("OAL_BIN", "PYTHONPATH", "OAL_LAUNCH_ID", "OAL_PROGRAM_LOCK_FD")
+        },
         "HOME": str(tmp_path),
         "PATH": f"{fake}:{os.environ['PATH']}",
         "CARGO_TARGET_DIR": str(tmp_path / "target"),
@@ -770,13 +776,23 @@ def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
         "OAL_ALLOW_DIRTY": "1",
         "OAL_D_SEEDS": "3101,3102,3103",
     }
+    # As run_all.sh runs it: through the launcher, under the program lock run_all.sh holds.
+    lock = tmp_path / "runs" / "program" / "program.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    launcher = [sys.executable, "-m", "oal.program.launch", "--steps",
+                str(lock.parent / "steps.jsonl"), "--name", "d", "--threads", "20", "--tier",
+                "full", "--"]  # fmt: skip
     for extra, want in (([], None), (["--cap-min", "12.5"], "12.5")):
         log.unlink(missing_ok=True)
         r = subprocess.run(
-            ["bash", str(RUN_D), "eval", "--workers", "6", *extra],
+            [*launcher, "bash", str(RUN_D), "eval", "--workers", "6", *extra],
             capture_output=True,
             text=True,
-            env=env,
+            env={**env, "OAL_PROGRAM_LOCK_FD": str(fd)},
+            pass_fds=(fd,),
+            cwd=REPO / "python",
             check=False,
         )
         assert r.returncode == 0, r.stderr[-2000:]
@@ -789,6 +805,7 @@ def test_run_d_passes_no_cap_to_the_pilot_unless_given_one(tmp_path):
             assert parsed.cap_min is None
         else:
             assert args[args.index("--cap-min") + 1] == want
+    os.close(fd)
 
 
 # ---------------------------------------------------------------------------------------------
