@@ -11,12 +11,26 @@
 # report (runs/program/report.html). Each study needs its own entry gates; C's evaluation also
 # needs F's full production run (the F-to-C dependency). A runner that is absent is skipped
 # and the reason recorded. Every step resumes: rerun the same command after an interruption;
-# finished steps are skipped (--fresh reruns them; the runners themselves skip work already
-# written). An infrastructure failure is retried at most twice with identical inputs, counted
-# over every launch of the same frozen work (the gates or a study, under the same freeze
-# fingerprint and tier), crashed attempts of a killed run included; a refusal or a blocked
-# check is not retried (python -m oal.program.launch), and a study blocked under this freeze is
-# never launched again (development --fresh reruns it and starts the count again).
+# a step done or blocked under this freeze is final and skipped (development --fresh reruns
+# it; the runners themselves skip work already written). A refusal is not final: a refused
+# study is launched again by the next run. An infrastructure failure is retried at most twice
+# with identical inputs, counted over every launch of the same frozen work (the gates or a
+# study, under the same freeze fingerprint and tier), crashed attempts of a killed run
+# included; a refusal or a blocked check is not retried (python -m oal.program.launch). Once
+# the retries are spent the launch appends a "not run" line saying so and the work stays
+# incomplete under that freeze.
+#
+# One run_all at a time: it holds runs/program/program.lock (flock) from before the build to
+# its end, gates and --prepare included, and a second one is refused (exit 2) before it does
+# anything. The kernel releases the lock when the holder dies, however it dies.
+#
+# To stop: Ctrl-C, or SIGTERM or SIGHUP to run_all (or to its process group, or to the
+# launcher). The running study's whole process tree is ended (killed after 60 s), the launch
+# is recorded as one interrupted attempt that spends no retry, and run_all starts nothing else
+# and exits 128 + the signal. To resume, rerun the same command: it continues in the
+# registered order from the first study not yet done. For a long run detach it from the
+# terminal (setsid -f ... > log 2>&1) so a closed terminal is not a stop, and stop it with
+# SIGTERM (a job a script starts in the background ignores SIGINT).
 #
 #   --workers N          the cap on each study's configured threads, every native and math
 #                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
@@ -52,7 +66,8 @@
 # The build and the native module are always this tree's (program_build, program_native), so
 # the freeze record, the gates and every study load the same binaries and oal_engine.
 # Exit status: 0 done (a study that did not run is recorded, not an error), 2 refused before
-# anything ran. The operator sequence from a clean commit to the report is in
+# anything ran (another run_all holds the lock, a bad argument, a stale input), 128 + n when
+# stopped by signal n. The operator sequence from a clean commit to the report is in
 # experiments/program/README.md ("From a clean commit to the report").
 # Environment: see experiments/program/common.sh.
 set -euo pipefail
