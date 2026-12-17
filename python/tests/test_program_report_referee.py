@@ -158,15 +158,15 @@ def test_opening_verdicts_are_short_balanced_and_never_cut_from_a_sentence():
     """A verdict in the opening is written for it: at most 60 characters, brackets balanced,
     and never the first piece of a longer reason split at a semicolon."""
     long_reason = (
-        "None of the 16 development runs (2 arms × 8 parents) settled into a repeating cycle by "
-        "cycle 24: the charge and temperature criteria failed in every one (criteria per arm in "
+        "None of the 16 development runs (2 arms × 8 parents) met the convergence rule at cycles "
+        "22–24: the charge and temperature criteria failed in every one (criteria per arm in "
         "Table E4; per parent in Table E4b)."
     )
     na = rp.Claim("Primary", "rule", rp.NOT_AVAILABLE, "simulated", "complete", long_reason)
     long_ok = rp.Claim("Primary", "rule", "x" * 80, "simulated", "complete", "")
     cases = [
         _opening_section("e", [na]),
-        _opening_section("e", [na], verdict="No verdict: no arm reached a repeating state"),
+        _opening_section("e", [na], verdict="No verdict: no arm met the convergence rule"),
         _opening_section("a", [long_ok]),
         _opening_section("b", state="development"),
     ]
@@ -174,11 +174,11 @@ def test_opening_verdicts_are_short_balanced_and_never_cut_from_a_sentence():
         v = rp._verdict(sec)
         assert len(v) <= rp.VERDICT_MAX and _balanced(v), v
         assert "None of the 16" not in v and "Table E4" not in v
-    assert rp._verdict(cases[1]) == "No verdict: no arm reached a repeating state"
+    assert rp._verdict(cases[1]) == "No verdict: no arm met the convergence rule"
     a = {"convergence_criteria": {"E1-nominal-1.00": {"converged": 0}}, "periodic": {}}
     e = rp.EStudy("")
     e._analysis = lambda _d: a  # type: ignore[method-assign]
-    assert e.short_verdict(Path("unused")) == "No verdict: no arm reached a repeating state"
+    assert e.short_verdict(Path("unused")) == "No verdict: no arm met the convergence rule"
 
 
 def test_every_opening_verdict_of_a_rendered_report_is_short_and_balanced(
@@ -289,8 +289,9 @@ def test_e_opening_headline_is_the_exploratory_estimate_labelled_as_no_verdict()
     e._analysis = lambda _d: a  # type: ignore[method-assign]
     head = e.headline(Path("unused"))
     assert head == (
-        "Exploratory, after 24 cycles (no arm converged): battery 125% minus 100%, nominal "
-        "cooling, +0.50 points [-0.25, +1.25] (95%, descriptive), n = 64 parents. Not a verdict."
+        "Exploratory, E1 after 24 scripted cycles (no arm met the convergence rule): battery "
+        "125% minus 100%, nominal cooling, +0.50 points [-0.25, +1.25] (95%, descriptive), "
+        "n = 64 parents. Not a verdict."
     )
 
 
@@ -426,6 +427,28 @@ def test_b_states_its_four_regimes_the_empty_prefix_convention_and_immediate_ret
     none = {k: None for k in g}
     assert rp.b_primary_outcome(none, regimes) == "not observed"
     assert "immediate retry no demonstrated range" in rp.b_primary_reading(none, regimes)
+
+
+def test_b_marks_every_result_the_empty_prefix_convention_decides():
+    """The convention is cited by one constant naming the deviation-log entry (numbered when the
+    log is merged), and a range against no demonstrated range is marked wherever it decides a
+    result, not only coverage of zero."""
+    regimes = [("heavy", "shared"), ("light", "reserved")]
+    g = {
+        (p, w, r): None
+        for p in ("query_deadline", "trust", "query_first", "retry_immediately")
+        for w, r in regimes
+    }
+    g |= {("query_deadline", "heavy", "shared"): 10.0, ("query_first", "heavy", "shared"): 5.0}
+    mark = "against no demonstrated range: no numerical difference"
+    assert rp.b_primary_outcome(g, regimes) == f"longer demonstrated range in heavy/shared ({mark})"
+    text = rp.b_primary_reading(g, regimes)
+    assert f"longer than trust (no demonstrated range, {mark})" in text
+    assert "longer than ordinary querying (0 to 5 minutes)" in text  # a real range: no mark
+    g[("trust", "heavy", "shared")] = 2.0
+    assert rp.b_primary_outcome(g, regimes) == "longer demonstrated range in heavy/shared"
+    assert re.search(r"entry \d", rp.B_EMPTY_PREFIX) is None
+    assert rp.B_CONVENTION_ENTRY in rp.B_EMPTY_PREFIX
 
 
 def test_b_design_notes_name_identical_relays_and_a_floor_set_by_the_deadline():
@@ -819,14 +842,12 @@ def test_every_short_question_and_limit_exists(letter):
 def test_e_arms_and_exploratory_rows_are_named_in_plain_words():
     assert rp.e_arm_label("E1-tight-0.75") == "75% battery, tight cooling"
     assert rp.e_arm_label("E3-nominal-1.25") == "E3 cold start, 125% battery"
-    label = rp.e_finite_label(
-        "storage_125_vs_100", "Nominal periodic 1.25 minus 1.00 (primary)", True
-    )
-    assert label == "After 24 cycles, not converged: battery 125% minus 100%, nominal cooling"
+    label = rp.e_finite_label("storage_125_vs_100", "Nominal periodic 1.25 minus 1.00 (primary)")
+    assert label == "E1 after 24 scripted cycles: battery 125% minus 100%, nominal cooling"
     assert "periodic" not in label and "primary" not in label
-    assert rp.e_finite_label("interaction", "x", False).startswith("After 24 cycles: tight")
+    assert rp.e_finite_label("interaction", "x").startswith("E1 after 24 scripted cycles: tight")
     assert (
-        rp.e_finite_label("e3_125_vs_100", "E3 cold start 1.25 minus 1.00", True)
+        rp.e_finite_label("e3_125_vs_100", "E3 cold start 1.25 minus 1.00")
         == "E3 cold start: battery 125% minus 100%"
     )
 
@@ -848,7 +869,12 @@ def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywher
         "arms did not converge (E1-nominal-1.25@1 (charge); E1-nominal-1.25@2 (charge); ...)"
     )
     out = rp.e_periodic_reason({"development_run": str(dev)}, "storage_125_vs_100", reason)
-    assert out.startswith("None of the 16 development runs (2 arms × 8 parents) settled")
+    assert out.startswith(
+        "None of the 16 development runs (2 arms × 8 parents) met the convergence rule at "
+        "cycles 22–24"
+    )
+    for word in ("settle", "repeating", "steady", "stationar"):
+        assert word not in out
     assert "the charge and temperature criteria failed in every one" in out
     assert "locked mask" not in out and "@" not in out and "Table E4" in out
     assert rp.e_periodic_reason({}, "storage_125_vs_100", "other reason") == "other reason"
@@ -1216,6 +1242,22 @@ def test_f_shows_a_scored_contender_beside_the_baselines_with_seeds_rule_and_ver
     )
     assert "Not met: lower bound <= 0." in claim.detail
     assert s.not_scored(d) == []
+    # The opening states the same registered result the section shows.
+    assert s.headline(d).endswith(
+        f" Contender {name} (simulated): not better than the rule on decisive offline test "
+        "choices: +1.2 points [-3.8, +6.2] (95%), n = 1,234 decisive test rows."
+    )
+
+
+def test_f_opening_names_no_contender_whose_score_does_not_verify(tmp_path):
+    d = tmp_path / "f" / "eval"
+    name, path = _f_scored(d, better=True)
+    s = rp.FStudy("")
+    assert f"Contender {name} (simulated): better than the rule" in s.headline(d)
+    doc = json.loads(path.read_text())
+    doc["binding"]["lock_sha256"] = "0" * 64
+    path.write_text(json.dumps(doc))
+    assert "Contender" not in s.headline(d)
 
 
 def test_f_a_logged_scoring_without_a_matching_score_file_is_said_in_the_cell_and_not_run(
@@ -1376,6 +1418,16 @@ def test_a2_panels_state_shared_definitions_once_and_the_pooling_against_table_a
         assert f.caption.endswith("Weighting and stages as in the first Figure A2.")
     assert "Staged only." in out[1].caption and "On time only." in out[2].caption
     assert "not comparable with the shares of Table A1" in rp.A2_POOLED
+    # A figure that states its pooling against Table A1 in its own description (as a_rules
+    # draws it) carries that statement once, not a second time from the report.
+    own = (
+        "1024 parents; pooled by job value over the nine family-cut conditions of each return "
+        "regime, so long cuts count more: not comparable with the equal-weight shares of Table "
+        "A1. Stages are linked by attempt."
+    )
+    figs = [fig("Figure A2: finished.", own), fig("Figure A2: staged.", own)]
+    first = rp._with_desc(rp.a2_shared_once(figs)[0]).caption
+    assert rp.A2_POOLED not in first and first.count("not comparable with") == 1
 
 
 def test_f1_names_checks_in_plain_words_with_the_recorded_name_apart(tmp_path):
@@ -1615,6 +1667,17 @@ def test_profile_and_placement_records_are_shown_with_their_labels():
     assert "<section id=profile>" in page and "ev-measured" in page
     assert "10.0 (9.0 to 11.0)" in page and "7.50" in page
     assert "Advisory worker count: 12." in page and "not quiet" in page
+    # The record's own reason and its memory caveat are shown with the count.
+    why = "12 workers: within 5% of the fastest stable count at or below the 12 physical cores."
+    floor = "Every run is forked from a small launcher, so no run reports less than the floor."
+    rec = dict(prof["recommendation"], reason=why)
+    page = rp._profile_section({"profile": dict(prof, recommendation=rec, peak_rss_note=floor)})
+    assert f"Advisory worker count: 12. {why} Smallest stable count" in page
+    assert floor in page
+    none = {"workers": None, "reason": "No recommendation: an event digest differs"}
+    page = rp._profile_section({"profile": dict(prof, recommendation=none)})
+    assert "No worker count recommended: an event digest differs." in page
+    assert "Not run" in rp._profile_section({}) and "run_profile.sh" in rp.profile_problem(None)
     assert "Not run" in rp._profile_section({}) and "Not run" in rp._profile_section(
         {"profile": dict(prof, schema="other/1")}
     )

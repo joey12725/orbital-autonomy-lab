@@ -1643,6 +1643,31 @@ def withholds_f_detail(corpus: Mapping | None) -> bool:
     return (corpus or {}).get("source") != PRIVATE_SOURCE
 
 
+# C's files that hold :data:`WITHHELD_F_DETAIL` (or fitted weights) when its rankers were fitted
+# on F's corpus: owner-only, as F's own held-back files are, so that a releaser who copies the
+# run directory holds them back (the report's provenance section lists them).
+HELD_BACK_FILES = (
+    "analysis.json",
+    "learner_lock.json",
+    "check8_learner.json",
+    "blocked.json",
+    "models",
+)
+
+
+def hold_back(out: Path, from_f: bool) -> list[Path]:
+    """Make C's held-back files under ``out`` owner-only when the rankers were fitted on F's
+    corpus (``from_f``); C's private development demonstrations carry no F detail. Returns the
+    paths restricted."""
+    if not from_f:
+        return []
+    from oal.program import f_seal
+
+    paths = [Path(out) / n for n in HELD_BACK_FILES if (Path(out) / n).exists()]
+    f_seal.restrict(*paths)
+    return paths
+
+
 def withheld_text() -> str:
     """The sentence naming what C defers as protected F information, and what it releases."""
     return (
@@ -1655,7 +1680,13 @@ def withheld_text() -> str:
 
 DECOMPOSITION_LABEL = (
     "descriptive, after the fact, at salt zero on these evaluation rows: no bound on any "
-    "population, no change to any verdict"
+    "population, no change to any verdict and no subgroup reading"
+)
+# The two terms of the decomposition a reader meets nowhere else, in one clause each.
+DECOMPOSITION_TERMS = (
+    "Salt zero is the parent's own future disturbances, never re-drawn; under the common "
+    "continuation every focal choice is followed by the same fixed policies and that same "
+    "future."
 )
 # H - U must reproduce the unrounded contrast 1 to numerical precision (points).
 IDENTITY_TOLERANCE = 1e-9
@@ -1669,6 +1700,8 @@ def decomposition(
     c1_void: bool,
     rule: str = "rstar_age",
     seeds: Sequence[int] = TRAIN_SEEDS,
+    *,
+    unavailable: Sequence[str] = (),
 ) -> dict:
     """The descriptive decomposition of contrast 1 from the salt-zero evaluation and policy rows,
     on every parent-cell: R is R*age's share, L the full ranker's share averaged over the locked
@@ -1683,8 +1716,10 @@ def decomposition(
     A fork is invalid when it is missing, has no single salt-zero run, errored, has a hard
     violation or a share outside [0, 1]. The reading (H, U and the fraction) is withheld, with
     the coverage and the reasons, when any registered parent is not covered, a fork is invalid,
-    a choice does not verify, contrast 1 is void or unavailable, or the identity fails.
-    Descriptive and after the fact: it bounds no population and changes no verdict."""
+    a choice does not verify, contrast 1 is void or unavailable, the comparison is unavailable
+    (``unavailable``: the exclusion rule's reasons, :func:`exclusion`, such as an unmet
+    requirement), or the identity fails. Descriptive and after the fact: it bounds no
+    population, changes no verdict and licenses no subgroup reading."""
     registered = sorted({int(p) for p in parents})
     by_row = {(int(r["parent"]), r["cell"]): r for r in rows}
     want_seeds = sorted(int(s) for s in seeds)
@@ -1788,6 +1823,13 @@ def decomposition(
         reasons.append("contrast 1 is unavailable")
     elif c1_void:
         reasons.append("contrast 1 is void")
+    # The exclusion rule's own reasons (an unmet requirement): contrast 1 is not read, so its
+    # decomposition is not read either. Its void or missing state is named above already.
+    reasons.extend(
+        f"the comparison is unavailable: {u}"
+        for u in unavailable
+        if not str(u).startswith("contrast 1 is")
+    )
     h_mean = float(np.mean([h_par[p] for p in covered])) if covered else None
     u_mean = float(np.mean([u_par[p] for p in covered])) if covered else None
     identity = None
@@ -1824,13 +1866,18 @@ DECOMPOSITION_READING = (
 )
 
 
-def decomposition_text(d: Mapping | None) -> str:
+def decomposition_text(d: Mapping | None, unavailable: Sequence[str] = ()) -> str:
     """The report's plain account of :func:`decomposition`: H and U side by side, the identity,
-    the concentration and how to read them, or the coverage and why the reading is withheld."""
+    the concentration and how to read them, or the coverage and why the reading is withheld.
+    ``unavailable`` (the exclusion rule's reasons) withholds the reading too, also for a record
+    written before the decomposition took them."""
     if not d:
         return "The descriptive decomposition of contrast 1 was not computed for this run."
+    label = str(d.get("label") or DECOMPOSITION_LABEL)
+    if "subgroup" not in label:
+        label += " and no subgroup reading"
     head = (
-        f"Decomposition of contrast 1 ({d.get('label', DECOMPOSITION_LABEL)}). "
+        f"Decomposition of contrast 1 ({label}). {DECOMPOSITION_TERMS} "
         "On every parent-cell M is the largest realized share among the focal choices under the "
         "common continuation, R is R*age's share and L the full ranker's averaged over the "
         "locked training seeds; H = 100 (M − R) and U = 100 (M − L), cells weighted .225 "
@@ -1839,9 +1886,16 @@ def decomposition_text(d: Mapping | None) -> str:
     cov = f"{d.get('covered_parents', 0)} of {d.get('registered_parents', 0)} registered parents"
     st = d.get("study_status")
     tag = f" Every value here is {st}." if st and st != "scored" else ""
-    if d.get("withheld"):
+    reasons = list(d.get("reasons") or [])
+    reasons += [
+        r
+        for u in unavailable
+        if not str(u).startswith("contrast 1 is")
+        and (r := f"the comparison is unavailable: {u}") not in reasons
+    ]
+    if d.get("withheld") or reasons:
         return (
-            head + f"Reading withheld ({'; '.join(d.get('reasons') or ['incomplete'])}); "
+            head + f"Reading withheld ({'; '.join(reasons or ['incomplete'])}); "
             f"coverage {cov}." + tag
         )
     return (
@@ -2058,7 +2112,16 @@ def analyse(
     )
     void = {k: bool(v) for k, v in void_reasons.items()}
     ex = exclusion(ci, requirements, void, void_reasons)
-    decomp = decomposition(all_rows, prows, parents, ci.get(C1), void[C1], rule_name, seeds)
+    decomp = decomposition(
+        all_rows,
+        prows,
+        parents,
+        ci.get(C1),
+        void[C1],
+        rule_name,
+        seeds,
+        unavailable=ex["unavailable_reasons"],
+    )
     # Every published interval carries its contrast's void flag, reasons and n.
     for tab_ci, owner in ((ci, None), (eq_ci, None), (uni_ci, UNIFORM_OF)):
         for k, v in tab_ci.items():
@@ -2252,6 +2315,9 @@ def render(a: Mapping) -> str:
         eqv = a["contrasts_equal_value"].get(k)
         within = ex["within_two_points"].get(k)
         void = "yes: " + "; ".join(reasons.get(k) or ["void"]) if ex["void"].get(k) else "no"
+        if k == C1 and void == "no" and ex.get("unmet"):
+            # An unmet requirement leaves contrast 1 unread: named here as its void reasons are.
+            void = "no; unavailable: requirements not met: " + ", ".join(ex["unmet"])
         lines.append(
             f"| {k} | {v['n'] if v else 0} of {a['parents']} | {_ci(v) if v else 'not computed'} "
             f"| {_ci(eqv) if eqv else '-'} | {_ci(u) if u else '-'} "
@@ -2262,7 +2328,7 @@ def render(a: Mapping) -> str:
         "",
         f"Contrast 1: {reading}.",
         "",
-        decomposition_text(a.get("decomposition")),
+        decomposition_text(a.get("decomposition"), ex.get("unavailable_reasons") or ()),
         "",
         (
             "A void contrast (an invalid simulation, an invalid ablation, a rejected or errored "
@@ -2704,6 +2770,7 @@ def run(args) -> dict:
             (out / "blocked.json").write_text(
                 json.dumps({"blocked": blocked, "selection_tables": tables}, indent=1) + "\n"
             )
+            hold_back(out, f_dir is not None)
             raise Blocked("; ".join(f"{t}: {m}" for t, m in blocked.items()))
         t0 = time.perf_counter()
         check = c_lock.learner_check8(models, thresholds, pair_rows, rstar_age)
@@ -2712,6 +2779,7 @@ def run(args) -> dict:
             "invocation": invocation,
         }
         (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
+        hold_back(out, f_dir is not None)
         if check["status"] != "pass":
             raise Blocked(
                 f"the learner pass of check 8 failed ({check['discrepancy_count']} "
@@ -2744,6 +2812,7 @@ def run(args) -> dict:
             check8=check,
         )
         c_lock.write(out, lock)
+        hold_back(out, f_dir is not None)
         # From here on the run reads its choices as the lock holds them, exactly as a run
         # resumed from this lock does, so both write the same analysis bytes.
         lock = c_lock.read(out)
@@ -2854,6 +2923,7 @@ def run(args) -> dict:
     a["projection"] = project_cost(a["timings_measured"])
     (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(render(a))
+    hold_back(out, withholds_f_detail(corpus))
     return a
 
 

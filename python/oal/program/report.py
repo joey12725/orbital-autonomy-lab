@@ -43,6 +43,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from html import escape, unescape
 from pathlib import Path
+from typing import Self
 
 from ..report.html import CSS
 from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
@@ -631,7 +632,10 @@ def a2_shared_once(figs: Sequence[Fragment]) -> list[Fragment]:
         return figs
     sents = [_sentences(_svg_desc(f.html)) for f in figs]
     common = [x for x in sents[0] if any(x in s for s in sents[1:])]
-    out = [replace(figs[0], caption=f"{figs[0].caption.rstrip()} {A2_POOLED}")]
+    # A figure drawn by this checkout says it pools by job value in its own description, which
+    # joins the caption; the note is added only for a figure that does not say it.
+    pooled = "pooled by job value" in _svg_desc(figs[0].html)
+    out = [replace(figs[0], caption=figs[0].caption.rstrip() + ("" if pooled else f" {A2_POOLED}"))]
     for f, own in zip(figs[1:], sents[1:], strict=True):
         keep = " ".join(x for x in own if x not in common)
         keep = (keep + " " if keep else "") + "Weighting and stages as in the first Figure A2."
@@ -1025,7 +1029,7 @@ class AStudy(_Base):
                 out.append(f)
         f = _svg_fragment(
             d / "fig_a2_on_time.svg",
-            "Figure A2: all on-time credit, wherever and whenever computed; not a funnel stage.",
+            "Figure A2: on-time credit outside the funnel.",
             "simulated",
             st,
         )
@@ -1173,17 +1177,32 @@ def a_reading(s: Mapping) -> str:
 
 def _b_longer(a, b) -> bool:
     """A demonstrated range ``a`` is longer than ``b`` (None: no demonstrated range). The
-    convention disclosed before opening (entry 128, :data:`B_EMPTY_PREFIX`): an empty
-    demonstrated prefix ranks below any nonempty one, including zero alone."""
+    convention disclosed before opening (:data:`B_CONVENTION_ENTRY`, :data:`B_EMPTY_PREFIX`):
+    an empty demonstrated prefix ranks below any nonempty one, including zero alone."""
     return a is not None and (b is None or a > b)
 
 
+# The deviation-log entry that discloses the empty-prefix convention, cited by the one sentence
+# that states it (B_EMPTY_PREFIX). The entry is numbered when the log is merged.
+B_CONVENTION_ENTRY = "the entry on the empty-prefix convention"
 B_EMPTY_PREFIX = (
-    "Convention (entry 128, disclosed before opening): a policy with no demonstrated range ranks "
-    "below any policy with one, including a range of 0 minutes only. Such a comparison is "
-    "coverage of zero versus no demonstrated range: it supplies no positive blackout duration "
-    "and no numerical difference from an undefined endpoint."
+    f"Convention ({B_CONVENTION_ENTRY}, disclosed before opening): a policy with no "
+    "demonstrated range ranks below any policy with one, including a range of 0 minutes only. "
+    "Such a comparison is coverage of zero, or of a range, versus no demonstrated range: it "
+    "supplies no positive blackout duration and no numerical difference from an undefined "
+    "endpoint. Every result this convention decides is marked where it is stated."
 )
+
+
+def b_convention_note(qd: object, comp: object) -> str:
+    """How a comparison the empty-prefix convention decides is marked (:data:`B_EMPTY_PREFIX`):
+    deadline-aware querying has a range (``qd``) and the comparator none. "" for any other
+    comparison."""
+    if qd is None or comp is not None:
+        return ""
+    if float(qd) == 0:
+        return "coverage of zero versus no demonstrated range"
+    return "against no demonstrated range: no numerical difference"
 
 
 def _b_range(v: object) -> str:
@@ -1204,11 +1223,8 @@ def b_regime_comparisons(g: Mapping[tuple[str, str, str], object], regimes) -> s
         parts = []
         for comp, label in (("trust", "trust"), ("query_first", "ordinary querying")):
             c = g.get((comp, w, r))
-            edge = (
-                ", coverage of zero versus no demonstrated range"
-                if qd is not None and float(qd) == 0 and c is None
-                else ""
-            )
+            note = b_convention_note(qd, c)
+            edge = f", {note}" if note else ""
             parts.append(
                 f"{'longer' if _b_longer(qd, c) else 'not longer'} than {label} "
                 f"({_b_range(c)}{edge})"
@@ -1244,20 +1260,22 @@ def b_primary_regimes(g: Mapping[tuple[str, str, str], object], regimes) -> list
 
 def b_primary_outcome(g: Mapping[tuple[str, str, str], object], regimes) -> str:
     """B's primary result: the regimes where deadline-aware querying is longer than both
-    comparators, a regime decided by the empty-prefix convention named as coverage of zero
-    versus no demonstrated range; "not observed" when there is none."""
+    comparators. A regime where either comparison is decided by the empty-prefix convention
+    (a comparator with no demonstrated range) carries the convention's mark
+    (:func:`b_convention_note`); "not observed" when there is none."""
     hits = b_primary_regimes(g, regimes)
     if not hits:
         return "not observed"
-    return "longer demonstrated range in " + ", ".join(
-        h
-        + (
-            " (coverage of zero versus no demonstrated range)"
-            if (v := g.get(("query_deadline", *h.split("/")))) is not None and float(v) == 0
-            else ""
+
+    def mark(h: str) -> str:
+        w, r = h.split("/")
+        qd = g.get(("query_deadline", w, r))
+        notes = dict.fromkeys(
+            n for c in ("trust", "query_first") if (n := b_convention_note(qd, g.get((c, w, r))))
         )
-        for h in hits
-    )
+        return f" ({'; '.join(notes)})" if notes else ""
+
+    return "longer demonstrated range in " + ", ".join(h + mark(h) for h in hits)
 
 
 def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
@@ -1699,11 +1717,6 @@ E_CRITERIA = {
     "backlog_growth": ("backlog growth", "the unresolved transaction backlog grew"),
     "bus_violation": ("bus violation", "a bus violation persisted"),
 }
-E_FINITE_LABEL = {
-    "storage_125_vs_100": "battery 125% minus 100%, nominal cooling",
-    "storage_100_vs_075": "battery 100% minus 75%, nominal cooling",
-    "interaction": "tight minus nominal cooling, of (battery 125% minus 100%)",
-}
 
 
 def e_arm_label(arm: str) -> str:
@@ -1723,16 +1736,12 @@ def e_none_converged(a: Mapping) -> bool:
     return bool(e1) and all(int(v.get("converged") or 0) == 0 for v in e1)
 
 
-def e_finite_label(name: str, label: str, none_converged: bool) -> str:
-    """The exploratory 24-cycle rows never carry the registered names ('periodic', 'primary')."""
-    plain = E_FINITE_LABEL.get(name)
-    if plain is None:  # a cold-start sensitivity: 'E2 cold start 1.25 minus 1.00'
-        m = re.match(r"(E\d) cold start ([\d.]+) minus ([\d.]+)$", label)
-        if not m:
-            return label
-        hi, lo = (round(float(x) * 100) for x in m.group(2, 3))
-        return f"{m.group(1)} cold start: battery {hi}% minus {lo}%"
-    return ("After 24 cycles, not converged: " if none_converged else "After 24 cycles: ") + plain
+def e_finite_label(name: str, label: str) -> str:
+    """The exploratory 24-cycle rows never carry the registered names ('periodic', 'primary'):
+    the names E's own report gives them (:func:`oal.program.e_mission.after_24_label`)."""
+    from . import e_mission as em
+
+    return em.after_24_label(em.Contrast(name, label, (), "positive"))
 
 
 def _e_dev_criteria(a: Mapping) -> Mapping:
@@ -1749,7 +1758,9 @@ def _e_dev_criteria(a: Mapping) -> Mapping:
 
 def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
     """The registered reason a periodic contrast is unavailable, in one sentence: how many
-    development runs settled, which criteria failed in every one, and where the full list is.
+    development runs met the convergence rule at cycles 22 to 24, which criteria failed in
+    every one, and where the full list is. Failing the rule shows no instability and no
+    stationarity (e_mission.ONE_HISTORY), so the sentence says only which rule was not met.
     Any other reason is returned unchanged."""
     m = re.search(r"(\d+) of (\d+) development arms did not converge", reason)
     if not reason.startswith("locked mask") or not m:
@@ -1765,15 +1776,13 @@ def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
         for k in E_CRITERIA
         if rows and all(int((r.get("failing") or {}).get(k, 0)) == int(r["parents"]) for r in rows)
     ]
-    who = (
-        f"None of the {total} development runs"
+    shape = f"({len(arms)} arms × {total // max(1, len(arms))} parents)"
+    s = (
+        f"None of the {total} development runs {shape} met the convergence rule at cycles 22–24"
         if failed == total
-        else f"{failed} of the {total} development runs"
+        else f"{failed} of the {total} development runs {shape} did not meet the convergence "
+        "rule at cycles 22–24"
     )
-    s = f"{who} ({len(arms)} arms × {total // max(1, len(arms))} parents) settled"
-    s = s.replace(" settled", " settled into a repeating cycle by cycle 24", 1)
-    if failed != total:
-        s = s.replace("settled into", "failed to settle into", 1)
     if always:
         s += f": the {' and '.join(always)} criteria failed in every one"
     return s + " (criteria per arm in Table E4; every run listed in analysis.json)."
@@ -2282,7 +2291,7 @@ class EStudy(_Base):
                 "unconditional",
                 em.CONFIRMATORY,
                 "Table E2: exploratory. No verdict. "
-                + ("No arm reached a repeating state (Table E4). " if none else "")
+                + ("No arm met the convergence rule at cycles 22–24 (Table E4). " if none else "")
                 + f"{label[0].upper()}{label[1:]}. The 95% intervals are descriptive paired-parent "
                 "bootstrap intervals over every assigned parent with both arms complete (the "
                 f"parents column). {warning[0].upper()}{warning[1:]}. {se}",
@@ -2309,7 +2318,7 @@ class EStudy(_Base):
             rows = []
             for c in contrasts:
                 e = (a.get(key) or {}).get(c.name)
-                name = e_finite_label(c.name, c.label, none)
+                name = e_finite_label(c.name, c.label)
                 kwh = ""
                 if key == "sensitivity" and all(x in usable for x in c.arms):
                     kwh = " / ".join(f"{usable[x]:,.1f}" for x in c.arms)
@@ -2487,10 +2496,10 @@ class EStudy(_Base):
         p = (a.get("periodic") or {}).get("storage_125_vs_100") or {}
         if p.get("status") == "verdict":
             return ""
+        if em.mask_all_false(a):  # the adviser's lead, as E's own report opens
+            return em.PERIODIC_SHORT
         if e_none_converged(a):
-            return "No verdict: no arm reached a repeating state"
-        if em.mask_all_false(a):
-            return "No verdict: periodic comparisons not eligible"
+            return "No verdict: no arm met the convergence rule"
         return "No verdict: periodic comparison not available"
 
     def headline(self, run_dir: Path) -> str:
@@ -2509,9 +2518,14 @@ class EStudy(_Base):
         if not isinstance(u.get("estimate"), (int, float)) or not u.get("nominal"):
             return ""
         lo, hi = u["nominal"]
-        state = "no arm converged" if e_none_converged(a) else "not all arms converged"
+        state = (
+            "no arm met the convergence rule"
+            if e_none_converged(a)
+            else "not every arm met the convergence rule"
+        )
         return (
-            f"Exploratory, after 24 cycles ({state}): battery 125% minus 100%, nominal cooling, "
+            f"Exploratory, E1 after 24 scripted cycles ({state}): battery 125% minus 100%, "
+            "nominal cooling, "
             f"{u['estimate']:+.2f} points [{lo:+.2f}, {hi:+.2f}] (95%, descriptive), "
             f"n = {u.get('parents')} parents. Not a verdict."
         )
@@ -2975,6 +2989,22 @@ def c_void_reasons(a: Mapping) -> dict[str, list[str]]:
     return out
 
 
+def c_unavailable(a: Mapping) -> list[str]:
+    """Why the exclusion comparison is unavailable although contrast 1 itself is not void, from
+    the exclusion rule (ruling D): an unmet requirement such as an invalid ablation, inexact
+    coverage or an unverified learner lock. Contrast 1 is then not read anywhere: no endpoint,
+    no side of zero, no decomposition."""
+    ex = a.get("exclusion_rule") or {}
+    out = [
+        str(u)
+        for u in ex.get("unavailable_reasons") or []
+        if not str(u).startswith("contrast 1 is")
+    ]
+    if not out and ex.get("unmet"):  # a record written before the reasons were kept
+        out = ["requirements not met: " + ", ".join(str(u) for u in ex["unmet"])]
+    return out
+
+
 def c_c1_reading(a: Mapping, why: Mapping[str, list[str]]) -> str:
     """Contrast 1's endpoint sentence only for a valid contrast on the registered parents;
     otherwise its reasons and n."""
@@ -2995,7 +3025,8 @@ def c_contrast_reading(a: Mapping) -> str:
     w = _by_number(a.get("contrasts"))
     eq = _by_number(a.get("contrasts_equal_value"))
     why = c_void_reasons(a)
-    valid = [k for k in sorted(w) if k in eq and not why.get(k)]
+    unread = {"1"} if c_unavailable(a) else set()
+    valid = [k for k in sorted(w) if k in eq and not why.get(k) and k not in unread]
     agree = [k for k in valid if _side(w[k]) == _side(eq[k])]
     differ = [k for k in valid if _side(w[k]) != _side(eq[k])]
     sent = ""
@@ -3027,7 +3058,16 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
     eq = _by_number(a.get("contrasts_equal_value"))
     un = _by_number(a.get("contrasts_uniform_cells"))
     why = c_void_reasons(a)
+    unavailable = c_unavailable(a)
     parents = a.get("parents")
+
+    def state(k: str) -> str:
+        if why.get(k):
+            return "yes: " + "; ".join(why[k])
+        if k == "1" and unavailable:
+            return "no; unavailable: " + "; ".join(unavailable)
+        return "no"
+
     rows = [
         [
             C_CONTRASTS.get(k, k),
@@ -3035,7 +3075,7 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
             _ci3(eq.get(k)),
             _ci3(un.get(k)),
             f"{w[k].get('n', '')} of {parents}",
-            ("yes: " + "; ".join(why[k])) if why.get(k) else "no",
+            state(k),
         ]
         for k in sorted(w)
     ]
@@ -3045,6 +3085,8 @@ def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
         if void
         else ""
     )
+    if "1" in w and not why.get("1") and unavailable:
+        sent += " Unavailable and not read: contrast 1, because the comparison is incomplete."
     return Fragment(
         "table",
         _table(
@@ -3079,6 +3121,12 @@ def c_decision_line(a: Mapping) -> str:
     why = c_void_reasons(a).get("1")
     if why:
         return f"Full ranker minus R*age is void ({'; '.join(why)}) and is not read (ruling D)."
+    unavailable = c_unavailable(a)
+    if unavailable:
+        return (
+            f"Full ranker minus R*age is unavailable ({'; '.join(unavailable)}) and is not read "
+            "(ruling D)."
+        )
     n = c1.get("n")
     hi = c1.get("upper")
     side = (
@@ -3236,7 +3284,8 @@ class CStudy(_Base):
         if not a:
             return []
         reading = c_contrast_reading(a) if a.get("contrasts") else ""
-        return [x for x in (reading, c_judgment.decomposition_text(a.get("decomposition"))) if x]
+        decomp = c_judgment.decomposition_text(a.get("decomposition"), c_unavailable(a))
+        return [Note(x, self._evidence(a)) for x in (reading, decomp) if x]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
@@ -3920,16 +3969,35 @@ def f_pending_statement(run_dir: Path, freeze: Mapping) -> str | None:
     adviser's section 3), every field filled only from what this report verifies: the audit
     status and quotas the freeze record releases, the commitment checked against the sealed
     files (verification only, nothing shown or logged), C's own learner lock and whether it was
-    fitted on this freeze, and each planned contender's state in the model lock. Nothing
+    fitted on this freeze, and that every other planned contender is pending. A contender's
+    state is read from a model lock only once that lock verifies (F_LOCKED, F_UNSEALED), which
+    never happens here: a refused lock (another freeze, a partial lock, a revocable withdrawal)
+    withdraws nothing, and the statement says it exists and does not verify. An unsealing
+    logged without a verified lock, or sealed files that fail the commitment, mean the sealing
+    can no longer be relied on, and the statement says so in place of "remain sealed". Nothing
     protected is shown. None once a complete lock bound to this freeze exists."""
     from . import c_lock, f_seal
 
     disc = f_disclosure(run_dir, freeze)
     if disc.state in (F_LOCKED, F_UNSEALED):
         return None
+    commit = (freeze.get("sealed") or {}).get("commitment")
+    seal_problem = ""
+    if commit:
+        try:
+            f_seal.read_sealed(run_dir, dict(freeze))
+        except (f_seal.SealError, ValueError) as e:
+            seal_problem = str(e)
+    log = run_dir / f_seal.UNSEAL_LOG
+    unsealed = log.exists() and any(x.strip() for x in log.read_text().splitlines())
     status, profile = freeze.get("status"), freeze.get("profile")
     if profile != "production":
         audit = f"not run: this is a {profile or 'unknown'}-profile corpus (status {status})"
+    elif status == "frozen" and seal_problem:
+        audit = (
+            "recorded as complete, but the sealed files do not verify against the released "
+            "commitment"
+        )
     elif status == "frozen":
         audit = "complete: the production corpus is frozen"
     else:
@@ -3947,15 +4015,12 @@ def f_pending_statement(run_dir: Path, freeze: Mapping) -> str | None:
             "The released quotas are not the registered 3,584 training, 768 development, 768 "
             f"ordinary test and 512 hardware holdout decisions ({quotas or 'none released'})."
         )
-    commit = (freeze.get("sealed") or {}).get("commitment")
     if not commit:
         out.append("No commitment is released.")
+    elif seal_problem:
+        out.append(f"The released commitment {commit} does not verify: {seal_problem}.")
     else:
-        try:
-            f_seal.read_sealed(run_dir, dict(freeze))
-            out.append(f"The commitment is {commit}, verified against the sealed files.")
-        except (f_seal.SealError, ValueError) as e:
-            out.append(f"The released commitment {commit} does not verify: {e}.")
+        out.append(f"The commitment is {commit}, verified against the sealed files.")
     out.append("Outcome-dependent checks are shown as pass or fail only.")
     c_dir = run_dir.parent.parent / "c" / run_dir.name
     try:
@@ -3983,41 +4048,44 @@ def f_pending_statement(run_dir: Path, freeze: Mapping) -> str | None:
     except f_seal.SealError as e:
         planned = []
         out.append(f"The planned contenders cannot be read: {e}.")
-    lock = disc.lock if isinstance(disc.lock, Mapping) else {}
-    entries = lock.get("contenders") if isinstance(lock.get("contenders"), Mapping) else {}
-    others = [n for n in planned if n != f_seal.C_CONTENDER]
-    pending = [n for n in others if not isinstance(entries.get(n), Mapping)]
-    withdrawn = [
-        n
-        for n in others
-        if isinstance(entries.get(n), Mapping) and entries[n].get("status") == "withdrawn"
-    ]
+    # Only a verified lock can withdraw a contender, and none verifies on this path: every
+    # planned contender other than C's ranker stays pending.
+    pending = [n for n in planned if n != f_seal.C_CONTENDER]
     if pending:
         out.append(
             f"{_contender_names(pending)} remain{'s' if len(pending) == 1 else ''} pending "
             "because no GPU rental has been authorized."
         )
+    out.append("None has been withdrawn.")
+    if disc.state == F_REFUSED:
+        out.append(
+            f"A model lock ({f_seal.LOCK_FILE}) exists but does not verify ({disc.detail}); "
+            "it locks and withdraws nothing."
+        )
     out.append(
-        "None has been withdrawn."
-        if not withdrawn
-        else f"Withdrawn: {_contender_names(withdrawn)}."
-    )
-    log = run_dir / f_seal.UNSEAL_LOG
-    unsealed = log.exists() and any(x.strip() for x in log.read_text().splitlines())
-    lock_text = (
         "The joint lock is incomplete"
-        if disc.state == F_SEALED or pending
-        else f"The joint lock is refused ({disc.detail})"
-    )
-    out.append(
-        lock_text
         + (" and no unsealing has occurred." if not unsealed else "; an unsealing is logged.")
     )
     rental = (freeze.get("rental") or {}).get("decision", "no-go")
-    out.append(
+    withheld = (
         "Gate values, label statistics, four baselines, test and hardware results, ranker "
-        f"offline score and offline calibration remain sealed. Rental is {rental}. C's native "
-        "result concerns separate judgment parents and the prespecified five-point margin only."
+        "offline score and offline calibration"
+    )
+    if unsealed or seal_problem:
+        why = (
+            "an unsealing is logged without a complete, verified model lock"
+            if unsealed
+            else "the sealed files do not verify against the commitment"
+        )
+        out.append(
+            f"This is outside the protocol: {why}, so the sealing can no longer be relied on. "
+            f"{withheld} are not shown here."
+        )
+    else:
+        out.append(f"{withheld} remain sealed.")
+    out.append(
+        f"Rental is {rental}. C's native result concerns separate judgment parents and the "
+        "prespecified five-point margin only."
     )
     return " ".join(out)
 
@@ -4875,7 +4943,32 @@ class FStudy(_Base):
             )
         if k["decision"] == "no-go" and (k["rental_unverified"] or k["rental_failed"] or bad):
             out += ". Each check not passed is a no-go under G6"
-        return out + "."
+        return out + "." + self._contender_headline(run_dir)
+
+    def _contender_headline(self, run_dir: Path) -> str:
+        """Each verified contender score after the logged unsealing, as the section's own
+        decision reads it: the opening states every registered result the page shows."""
+        f = self._freeze(run_dir)
+        if not f:
+            return ""
+        out = ""
+        for name, (doc, _, _) in f_scores(run_dir, f, f_disclosure(run_dir, f)).items():
+            if not doc:
+                continue
+            better = doc.get("better_than_rule_on_decisive_offline_test_choices") is True
+            adv = doc.get("decisive_test_advantage") or {}
+            pt, lo, hi = adv.get("point"), adv.get("lower"), adv.get("upper")
+            est = (
+                f": {100 * pt:+.1f} points [{100 * lo:+.1f}, {100 * hi:+.1f}] (95%), n = "
+                f"{adv.get('decisive_rows', '?'):,} decisive test rows"
+                if all(isinstance(x, (int, float)) for x in (pt, lo, hi))
+                else ""
+            )
+            out += (
+                f" Contender {name} (simulated): {'better' if better else 'not better'} than "
+                f"the rule on decisive offline test choices{est}."
+            )
+        return out
 
     def cost(self, run_dir: Path) -> dict | None:
         """F's measured development cost in the plan's unit, a planned corpus decision
@@ -5310,7 +5403,10 @@ def collect(
         if letter == "f" and isinstance(study, FStudy) and split != "none":
             notes.extend(study.not_scored(run_dir))
         if letter in "bcd" and isinstance(study, (BStudy, CStudy, DStudy)) and split != "none":
-            notes.extend(study.notes(run_dir))
+            notes.extend(
+                n if isinstance(n, Note) else Note(n, EVIDENCE_OF[letter])
+                for n in study.notes(run_dir)
+            )
         opening: list[str] = []
         if letter == "e" and isinstance(study, EStudy) and split != "none":
             opening = study.opening(run_dir)
@@ -5449,8 +5545,8 @@ position:static;background:none}
 #findings+.table-wrap td:first-child::before{content:"Experiment "}
 #findings+.table-wrap td:nth-child(n+2)::before{display:block;font-size:.75rem;color:var(--ink2);
 text-transform:uppercase;letter-spacing:.04em}
-#findings+.table-wrap td:nth-child(2)::before{content:"Question"}
-#findings+.table-wrap td:nth-child(3)::before{content:"Verdict"}
+#findings+.table-wrap td:nth-child(2)::before{content:"Verdict"}
+#findings+.table-wrap td:nth-child(3)::before{content:"Question"}
 #findings+.table-wrap td:nth-child(4)::before{content:"Headline"}
 #findings+.table-wrap td:nth-child(5)::before{content:"Main limit"}}
 @media print{:root{color-scheme:light;--surface:#fff;--page:#fff;--ink:#191919;--ink2:#555;
@@ -5468,6 +5564,18 @@ figure .chart-box{overflow:visible}.chart-box,.panels,figure svg{break-inside:av
 
 def _ev(label: str) -> str:
     return f"<span class='ev ev-{escape(label)}'>{escape(label)}</span>"
+
+
+class Note(str):
+    """A sentence beside a section's result that carries numbers: it is shown with its evidence
+    label, as every table and figure is. A plain ``str`` note carries none."""
+
+    evidence: str
+
+    def __new__(cls, text: str, evidence: str) -> Self:
+        obj = super().__new__(cls, text)
+        obj.evidence = evidence
+        return obj
 
 
 def _counts_words(counts: Mapping[str, object]) -> str:
@@ -5692,8 +5800,8 @@ QUESTION_SHORT = {
     "c": "Can a five-point gain of the learned ranker over the age-aware rule R*age be excluded?",
     "d": "Can three reinforcement-learning methods train against the native simulator within "
     "one million decisions each?",
-    "e": "Does more battery storage improve split service in repeating (periodic) operation, and "
-    "less so under tighter cooling?",
+    "e": "Does more battery storage improve split service in periodic operation, and less so "
+    "under tighter cooling?",
     "f": "Is the offline imitation corpus fit to justify a GPU rental (go or no-go)?",
 }
 LIMIT_SHORT = {
@@ -5704,8 +5812,8 @@ LIMIT_SHORT = {
     "c": "Exclusion only: neither useful judgment nor a freshness mechanism can be supported "
     "(ruling D).",
     "d": "Pilot evidence only: three seeds, no tuning, no ranking of methods.",
-    "e": "A verdict needs every arm in a repeating state; illumination is scripted and one relay "
-    "exit is forced.",
+    "e": "A verdict needs every arm to meet the convergence rule; illumination is scripted and "
+    "one relay exit is forced.",
     "f": "No GPU or paid API is used; a go would permit consideration of a rental, nothing more.",
 }
 # Binding conditions added before evaluation by the rulings and deviation entries
@@ -6000,9 +6108,17 @@ def numbered_fragments(sec: Section, protocol_text: str = "") -> list[tuple[str,
     )
     out = []
     for kind, frags in (("table", sec.tables), ("figure", sec.figures)):
-        for (num, cap), f in zip(number_fragments(sec.letter, kind, frags, mentions), frags):
-            out.append((num, cap, f))
+        numbered = list(zip(number_fragments(sec.letter, kind, frags, mentions), frags))
+        # Shown in number order (Table A2 before Table A3), whatever order the study built them.
+        numbered.sort(key=lambda x: _number_key(x[0][0]))
+        out.extend((num, cap, f) for (num, cap), f in numbered)
     return out
+
+
+def _number_key(num: str) -> tuple[int, str]:
+    """'Table A4b' -> (4, 'b'): the order of numbered tables and figures."""
+    m = re.search(r"(\d+)([a-z]*)$", num)
+    return (int(m.group(1)), m.group(2)) if m else (10**6, num)
 
 
 def fragment_anchor(num: str) -> str:
@@ -6070,7 +6186,8 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
             + "</div>"
         )
     for n in sec.notes:
-        answer.append(f"<p class=notes>{escape(n)}</p>")
+        ev = getattr(n, "evidence", "")
+        answer.append(f"<p class=notes>{_ev(ev) + ' ' if ev else ''}{escape(n)}</p>")
     evidence = []
     if sec.tables or sec.figures:
         lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
@@ -6996,7 +7113,10 @@ def _band_text(b: object, fmt: str = "{:,.1f}") -> str:
 def profile_problem(doc: Mapping | None) -> str:
     """Why an execution profile record cannot be shown, "" when it can."""
     if not doc:
-        return "no profile record (runs/program/profile/profile.json)"
+        return (
+            "no profile record yet (runs/program/profile/profile.json); the tool is ready: "
+            "experiments/program/run_profile.sh"
+        )
     if doc.get("schema") != PROFILE_SCHEMA:
         return f"profile.json has schema {doc.get('schema')!r}, not {PROFILE_SCHEMA}"
     if not doc.get("summary"):
@@ -7072,12 +7192,24 @@ def profile_html(doc: Mapping) -> str:
             "worker count is recommended."
         ),
         (
-            f"Advisory worker count: {rec['workers']}. {rec.get('rule', '')} It changes no frozen "
-            "or registered setting."
+            " ".join(
+                x
+                for x in (
+                    f"Advisory worker count: {rec['workers']}.",
+                    str(rec.get("reason") or ""),
+                    str(rec.get("rule") or ""),
+                    "It changes no frozen or registered setting.",
+                )
+                if x
+            )
             if rec.get("workers") is not None
-            else f"No worker count recommended: {rec.get('reason', 'not recorded')}."
+            else "No worker count recommended: "
+            + str(rec.get("reason") or "not recorded").removeprefix("No recommendation: ")
+            + "."
         ),
     ]
+    if doc.get("peak_rss_note"):
+        lines.append(str(doc["peak_rss_note"]))
     return (
         "<figure id=profile-table><figcaption>"
         + _ev("measured")
@@ -7744,9 +7876,12 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     body += _not_run_section(sections, ctx, resolved)
     body += (
         "<section id=provenance><h2>Provenance</h2><p class=muted>What this report was built "
-        "from: the report's commit, the freeze record and the machine.</p><dl>"
+        "from: the report's commit, the freeze record and the machine, and which raw files are held "
+        "back from release.</p><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
-        + "</dl></section>"
+        + "</dl>"
+        + _release_section(sections)
+        + "</section>"
     )
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
@@ -7754,6 +7889,81 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         '<meta name="color-scheme" content="light dark">'
         f"<title>OAL-CPU-01 evidence package</title><style>{CSS}{EXTRA_CSS}</style></head>"
         f"<body><main>{body}</main></body></html>\n"
+    )
+
+
+# Raw files under runs/program that a releaser holds back (ruling C; the adviser's release
+# conditions): each pattern, relative to runs/program, with why. Until F's joint model lock and a
+# logged unsealing they would let a reader rebuild sealed F values or withheld C detail; the
+# trained weights and console logs stay back in every state. The released surfaces are this
+# report, C's report.md and E's own report.html, which show none of it. The same patterns are
+# held back by F's release list (oal.program.f_seal), which names every file.
+HELD_BACK: tuple[tuple[str, str], ...] = (
+    (
+        "f/*/exports/**",
+        (
+            "F's training, development and rental exports, the Qwen bundle included: "
+            "every label, tie and rule action"
+        ),
+    ),
+    ("f/*/parents.json", "training and development memberships"),
+    ("f/*/dryrun/**", "the dry run's work: predictions with development targets"),
+    (
+        "f/*/dryrun.json",
+        "the dry run's result with its exact match (this report shows its pass bit only)",
+    ),
+    ("f/*/rows.jsonl", "F's corpus rows with every label"),
+    ("f/*/ledger.jsonl", "the per-parent and per-decision ledger"),
+    ("f/*/tensors.npz", "F's corpus tensors"),
+    ("f/*/run_sealed.json", "sealed generation detail"),
+    ("f/*/assembly-*/**", "assembled splits with labels"),
+    ("f/*/audit/**", "detailed audit logs"),
+    ("f/*/sealed/**", "the sealed document, the private nonce and the unsealing log"),
+    ("f/*/model_lock.json", "the joint model lock"),
+    ("f/*/answers/**", "a contender's answers on sealed test examples"),
+    ("f/*/scores/**", "scores on sealed test examples (this report shows them once verified)"),
+    (
+        "c/*/analysis.json",
+        (
+            "C's raw analysis: calibration bins, threshold tables and per-seed "
+            "selection detail on F's development split"
+        ),
+    ),
+    ("c/*/learner_lock.json", "the learner lock's example ids, keys and split statistics"),
+    ("c/*/check8_learner.json", "check 8 detail of the fitted rankers"),
+    ("c/*/blocked.json", "the selection tables of a blocked threshold choice"),
+    ("c/*/models/**", "fitted ranker weights"),
+    ("d/**/checkpoints/**", "trained weights and optimiser state"),
+    ("d/**/*.pt", "trained weights"),
+    ("contenders.json", "the operator's contenders for the model lock"),
+    ("**/*.log", "console logs, which may print withheld detail"),
+    ("**/*.out", "console output, which may print withheld detail"),
+)
+
+
+def _release_section(sections: Sequence[Section]) -> str:
+    """Which raw files a releaser holds back (:data:`HELD_BACK`): while F's joint model lock is
+    pending, every one of them; after a logged unsealing under a verified lock, the same files
+    stay back and the sealed values reach readers only through this report."""
+    f = next((s for s in sections if s.letter == "f"), None)
+    pending = f is None or f.status.state == "not_run" or bool(f.sealed)
+    intro = (
+        "F's joint model lock is pending, so its values stay sealed. Release only this report "
+        "(report.html), C's own report (c/eval/report.md), E's own report (e/eval/report.html) "
+        "and the run records the protocol releases. Hold back these raw files under "
+        "runs/program:"
+        if pending
+        else "F's values were unsealed under a verified model lock and are shown in this report. "
+        "These raw files under runs/program stay held back:"
+    )
+    rows = "".join(
+        f"<tr><td><code>{escape(p)}</code></td><td class=prose>{escape(w)}</td></tr>"
+        for p, w in HELD_BACK
+    )
+    return (
+        f"<h3 id=holdback>Held back from release</h3><p>{escape(intro)}</p>"
+        "<div class=table-wrap><table><thead><tr><th scope=col>files</th>"
+        f"<th scope=col>why</th></tr></thead><tbody>{rows}</tbody></table></div>"
     )
 
 

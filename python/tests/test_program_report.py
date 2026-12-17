@@ -680,6 +680,9 @@ def test_e_opens_with_periodic_operation_not_demonstrated_and_shows_the_full_mat
     assert "cycle 22, 23 and 24" in matrix.caption and "C charge" in matrix.caption
     own = (ev / "report.html").read_text()
     assert lead in own and em.ONE_HISTORY in own
+    # The opening's verdict for E is the adviser's lead, the same words E's own report opens with.
+    assert rp.EStudy("").short_verdict(ev) == em.PERIODIC_SHORT
+    assert own.index(em.PERIODIC_SHORT) < own.index("</header>")
     # An eligible contrast: no such opening.
     _write(dev, _parents(DEV, {}), _run("dev", DEV))
     (dev / em.MASK_FILE).unlink()

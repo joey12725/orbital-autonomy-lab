@@ -398,13 +398,14 @@ def test_the_findings_table_stacks_as_cards_on_a_phone(tmp_path):
     phone = phone[: phone.index("@media print")]
     assert "#findings+.table-wrap thead{" in phone
     assert "#findings+.table-wrap td{display:block;width:auto}" in phone
-    for n, label in ((2, "Question"), (3, "Verdict"), (4, "Headline"), (5, "Main limit")):
+    # Each card's labels follow the columns as the page writes them (the verdict second).
+    for n, label in ((2, "Verdict"), (3, "Question"), (4, "Headline"), (5, "Main limit")):
         assert f'#findings+.table-wrap td:nth-child({n})::before{{content:"{label}"}}' in phone
     assert "min-width:0" in phone  # no 7em first column pushing the verdict off screen
     header = re.search(r"<h2 id=findings>.*?</thead>", html, re.DOTALL).group(0)
     assert [h for h in re.findall(r"<th scope=col>(.*?)</th>", header)][1:] == [
-        "question",
         "verdict",
+        "question",
         "headline (estimate, interval, n)",
         "main limit",
     ]

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -825,6 +826,116 @@ def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_a
     wording = rp.DECISIONS["c"][0][1]
     assert "invalid or incomplete comparison is unavailable" in wording
     assert "Plain R* is reported separately" in wording
+
+
+def _write_c_run(run: Path, a: dict) -> dict:
+    from oal.program import report as rp
+
+    run.mkdir(parents=True)
+    (run / "eval_rows.jsonl").write_text("{}\n")
+    doc = json.loads(json.dumps(a, default=c._json_default))
+    doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+    (run / "analysis.json").write_text(json.dumps(doc))
+    return doc
+
+
+def test_an_unmet_requirement_leaves_contrast_1_unread_on_every_surface(tmp_path):
+    """Ruling D: with a requirement unmet (here an unverified learner lock) and contrast 1 not
+    void, the comparison is unavailable everywhere. The decomposition is withheld with that
+    reason, also when a record written before carries a reading. Table C2 labels contrast 1's
+    row unavailable and its caption says it is not read. The side-of-zero sentence leaves
+    contrast 1 out of the valid contrasts. The decision line gives no endpoint."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows, lock_verified=False)
+    ex = a["exclusion_rule"]
+    assert not ex["void"][c.C1] and ex["unmet"] == ["learner_lock_verified"]
+    d = a["decomposition"]
+    assert d["withheld"] and d["h_points"] is None and d["h_minus_u_points"] is None
+    assert any("requirements not met: learner_lock_verified" in w for w in d["reasons"])
+    text = c.decomposition_text(d)
+    assert "Reading withheld" in text and "reproduces the unrounded contrast 1" not in text
+    # report.md: contrast 1's row is labelled unavailable, like a void row with its reasons.
+    md = c.render(a)
+    row = next(ln for ln in md.splitlines() if ln.startswith(f"| {c.C1} |"))
+    assert "unavailable: requirements not met: learner_lock_verified" in row
+    assert "reproduces the unrounded contrast 1" not in md
+    # The program report: Table C2, its reading, the decision line and the decomposition.
+    doc = _write_c_run(tmp_path / "unmet" / "eval", a)
+    run = tmp_path / "unmet" / "eval"
+    study = rp.CStudy("")
+    c2 = study.tables(run)[1]
+    first = re.search(r"<tr><td[^>]*>1\. full ranker − R\*age</td>.*?</tr>", c2.html).group(0)
+    assert "unavailable: requirements not met: learner_lock_verified" in first
+    assert "Unavailable and not read: contrast 1" in c2.caption
+    reading = rp.c_contrast_reading(doc)
+    assert "of 4 valid contrasts" in reading and "contrasts 1," not in reading
+    assert not re.search(r"contrasts? 1\b(?!:)", reading.split("Contrast 1:")[0])
+    line = rp.c_decision_line(doc)
+    assert line.startswith("Full ranker minus R*age is unavailable (requirements not met")
+    assert "[" not in line and "below +5" not in line
+    notes = study.notes(run)
+    assert "Reading withheld" in notes[-1] and "points and U =" not in notes[-1]
+    # A record written before the decomposition took the exclusion's reasons still withholds.
+    old = dict(doc)
+    old["decomposition"] = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)[
+        "decomposition"
+    ]
+    assert not old["decomposition"]["withheld"]
+    (run / "analysis.json").write_text(json.dumps(old, default=c._json_default))
+    notes = study.notes(run)
+    assert "Reading withheld" in notes[-1] and "learner_lock_verified" in notes[-1]
+    assert "reproduces the unrounded contrast 1" not in notes[-1]
+
+
+def test_the_decomposition_carries_its_label_terms_and_no_subgroup_reading(tmp_path):
+    """The decomposition's numbers carry the section's evidence label on the page. Its text
+    says it licenses no subgroup reading and defines salt zero and the common continuation in
+    one clause each."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)
+    text = c.decomposition_text(a["decomposition"])
+    assert "no subgroup reading" in text and "no subgroup reading" in a["decomposition"]["label"]
+    assert "Salt zero is the parent's own future disturbances" in text
+    assert "under the common continuation every focal choice is followed by the same" in text
+    run = tmp_path / "eval"
+    doc = _write_c_run(run, a)
+    ev = rp.CStudy._evidence(doc)  # this 12-parent fixture is a pilot
+    assert ev == "pilot"
+    notes = rp.CStudy("").notes(run)
+    assert notes and all(getattr(n, "evidence", "") == ev for n in notes)
+    sec = rp.Section(
+        "c", "T", "", rp.Status("complete", {}, "r"), "eval", None, [], [], [], "", notes=notes
+    )
+    page = rp.render_section(sec, 1)
+    assert f"<p class=notes><span class='ev ev-{ev}'>{ev}</span> Decomposition" in page
+
+
+def test_c_holds_back_its_f_derived_files_owner_only(tmp_path):
+    """Fitted on F's corpus, C's raw analysis, learner lock, check 8 detail, blocked selection
+    tables and model weights are owner-only, as F's held-back files are; C's private
+    development demonstrations carry no F detail and are left as written."""
+    for name in c.HELD_BACK_FILES:
+        p = tmp_path / name
+        if name == "models":
+            p.mkdir()
+            (p / "ranker_full_s2101.pt").write_text("w")
+        else:
+            p.write_text("{}")
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
+    (tmp_path / "report.md").write_text("# C")
+    os.chmod(tmp_path / "report.md", 0o644)
+    assert c.hold_back(tmp_path, from_f=False) == []
+    assert (tmp_path / "analysis.json").stat().st_mode & 0o777 == 0o644
+    held = c.hold_back(tmp_path, from_f=True)
+    assert {p.name for p in held} == set(c.HELD_BACK_FILES)
+    for name in c.HELD_BACK_FILES:
+        assert (tmp_path / name).stat().st_mode & 0o077 == 0, name
+    assert (tmp_path / "models" / "ranker_full_s2101.pt").stat().st_mode & 0o077 == 0
+    assert (tmp_path / "report.md").stat().st_mode & 0o777 == 0o644  # a release surface
 
 
 def test_c_withholds_protected_f_detail_from_its_release_surfaces(tmp_path):

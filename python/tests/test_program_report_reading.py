@@ -199,6 +199,63 @@ def test_f_states_the_pending_lock_with_verified_fields_only(tmp_path):
     assert not any("remain pending" in n for n in s.not_scored(d))
 
 
+def test_f_statement_withdraws_nothing_on_a_lock_that_does_not_verify(tmp_path):
+    """Only a verified model lock withdraws a contender. A lock bound to another freeze, one
+    with a revocable withdrawal and a partial one all leave every language-model contender
+    pending, and the statement says the lock exists and does not verify."""
+    from oal.program import f_seal
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    s = rp.FStudy("")
+    f_seal.write_lock(d, _contenders())
+    good = json.loads((d / f_seal.LOCK_FILE).read_text())
+    withdrawn = [n for n, c in good["contenders"].items() if c["status"] == "withdrawn"]
+    other_freeze = json.loads(json.dumps(good))
+    other_freeze["corpus"]["freeze_sha256"] = "b" * 64
+    revocable = json.loads(json.dumps(good))
+    revocable["contenders"][withdrawn[-1]]["irrevocable"] = False
+    partial = json.loads(json.dumps(good))
+    del partial["contenders"][next(n for n in good["contenders"] if n not in withdrawn)]
+    for lock in (other_freeze, revocable, partial):
+        (d / f_seal.LOCK_FILE).write_text(json.dumps(lock))
+        assert rp.f_disclosure(d, json.loads((d / "freeze.json").read_text())).state == (
+            rp.F_REFUSED
+        )
+        text = s.not_scored(d)[0]
+        assert "None has been withdrawn." in text and "Withdrawn:" not in text, text
+        assert "model_lock.json) exists but does not verify" in text, text
+        assert "locks and withdraws nothing" in text
+        assert "remain pending because no GPU rental has been authorized" in text
+
+
+def test_f_statement_never_calls_a_broken_seal_sealed(tmp_path):
+    """An unsealing logged without a verified lock, or sealed files that fail the released
+    commitment, mean the sealing can no longer be relied on: the statement says so in place of
+    "remain sealed", and an audit whose sealed files fail is not called complete."""
+    from oal.program import f_corpus, f_seal
+
+    d = tmp_path / "f" / "eval"
+    _f_run(d)
+    s = rp.FStudy("")
+    f_seal.write_lock(d, _contenders())
+    f_seal.unseal(d, f_corpus.load_config(), command="baselines")
+    (d / f_seal.LOCK_FILE).unlink()  # the log stays; no lock verifies it
+    text = s.not_scored(d)[0]
+    assert "an unsealing is logged" in text and "no unsealing has occurred" not in text
+    assert "can no longer be relied on" in text and "remain sealed" not in text
+    assert "4321" not in text and "777" not in text
+    (d / f_seal.UNSEAL_LOG).unlink()
+    assert "remain sealed" in s.not_scored(d)[0]
+    sealed = d / f_seal.SEALED_FILE
+    sealed.write_bytes(sealed.read_bytes().replace(b"4321", b"4322"))
+    text = s.not_scored(d)[0]
+    assert "complete: the production corpus is frozen" not in text
+    assert "recorded as complete, but the sealed files do not verify" in text
+    assert "can no longer be relied on" in text and "remain sealed" not in text
+    assert "4322" not in text
+
+
 def test_f_reads_the_dry_run_and_keeps_the_scope_apart_from_the_decision(tmp_path):
     d = tmp_path / "f" / "eval"
     _f_run(d)
@@ -381,6 +438,30 @@ def test_every_a_figure_has_a_legend_of_the_policies_it_draws(tmp_path):
     assert legend_swatch(2) in legend and "greedy_pull" in legend and "edf_pull" in legend
     assert "local_only" not in legend  # only the series drawn
     assert rp._with_desc(f).caption.endswith("Intervals are 95%.")
+
+
+def test_the_on_time_panel_says_once_that_it_is_not_a_funnel_stage(tmp_path):
+    """Figure A2's on-time panel: the figure's own description defines it, and the caption
+    names the panel without repeating that definition."""
+    d = tmp_path / "a" / "eval" / "analysis"
+    d.mkdir(parents=True)
+    pols = [{"name": n} for n in ("local_only", "greedy_pull")]
+    funnel = {"nested_by_cut_end": True, "rows_checked": 9}
+    (d / "summary.json").write_text(json.dumps({"policies": pols, "funnel_check": funnel}))
+    desc = (
+        "All on-time credit of J wherever and whenever computed. Not a funnel stage: it "
+        "includes work done after the cut."
+    )
+    svg = (
+        f'<svg class="chart"><title>Figure A2: on time</title><desc>{desc}</desc>'
+        '<g class="mark s3"><title>greedy_pull: +1</title></g></svg>'
+    )
+    (d / "fig_a2_on_time.svg").write_text(svg)
+    (f,) = [f for f in rp.AStudy("").figures(d.parent) if "on time" in f.html]
+    cap = rp._with_desc(f).caption
+    assert desc in cap
+    assert cap.lower().count("not a funnel stage") == 1, cap
+    assert cap.lower().count("wherever and whenever") == 1, cap
 
 
 def _section(claims, tables=(), figures=()) -> rp.Section:
@@ -589,3 +670,53 @@ def test_print_is_light_and_scales_every_font_together():
     css = rp.EXTRA_CSS[rp.EXTRA_CSS.index("@media print") :]
     assert "color-scheme:light" in css and "--ink:#191919" in css and "--surface:#fff" in css
     assert "html,body{font-size:11px}" in css
+
+
+def _f_section(state: str, sealed: str) -> rp.Section:
+    return rp.Section(
+        "f", "F", "", rp.Status(state, {}, "ok"), "eval", None, [], [], [], "", sealed=sealed
+    )
+
+
+def test_provenance_lists_the_raw_files_held_back_while_the_lock_is_pending(tmp_path):
+    """The report says which raw files a releaser holds back: every F file that could rebuild a
+    sealed value, C's F-derived detail and trained weights, while the lock is pending and after
+    a verified unsealing alike; only the sentence before the list changes."""
+    html, _ = rp.build_report(tmp_path / "program")
+    prov = html[html.index("<section id=provenance>") :]
+    prov = prov[: prov.index("</section>")]
+    assert "<h3 id=holdback>Held back from release</h3>" in prov
+    pats = [p for p, _ in rp.HELD_BACK]
+    for want in ("f/*/exports/**", "f/*/sealed/**", "f/*/model_lock.json", "f/*/scores/**"):
+        assert want in pats
+    for want in ("c/*/analysis.json", "c/*/learner_lock.json", "c/*/models/**", "d/**/*.pt"):
+        assert want in pats
+    for p in pats:
+        assert f"<code>{p}</code>" in prov, p
+    assert "joint model lock is pending" in _text(prov)
+    pending = rp._release_section([_f_section("complete", "sealed until the model lock")])
+    unsealed = rp._release_section([_f_section("complete", "")])
+    assert "joint model lock is pending" in pending
+    assert "joint model lock is pending" not in unsealed and "stay held back" in unsealed
+    for p in pats:
+        assert f"<code>{p}</code>" in pending and f"<code>{p}</code>" in unsealed
+
+
+def test_tables_and_figures_are_shown_in_number_order():
+    """A study may build its tables in any order; the page shows Table B2 before Table B3."""
+    tab = [
+        rp.Fragment(
+            "table", f"<table><tr><td>{n}</td></tr></table>", f"Table B{n}: t{n}.", "simulated"
+        )
+        for n in (1, 3, 4, 2)
+    ]
+    fig = [
+        rp.Fragment("figure", f"<svg><desc>f{n}</desc></svg>", f"Figure B{n}: f{n}.", "simulated")
+        for n in (2, 1)
+    ]
+    sec = _section([], tab, fig)
+    nums = [n for n, _, _ in rp.numbered_fragments(sec)]
+    assert nums == ["Table B1", "Table B2", "Table B3", "Table B4", "Figure B1", "Figure B2"]
+    page = rp.render_section(sec, 1)
+    at = [page.index(f"<td>{n}</td>") for n in (1, 2, 3, 4)]
+    assert at == sorted(at)
