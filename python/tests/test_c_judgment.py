@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -185,12 +186,21 @@ def _f_corpus(**over):
     return d | over
 
 
+def _unavailable(reading, *why):
+    """An invalid or incomplete comparison reads "unavailable" with its reasons: neither
+    "five-point gain excluded" nor "five-point gain not excluded"."""
+    assert reading not in c.VERDICTS and reading.startswith(f"{c.UNAVAILABLE} ("), reading
+    for w in why:
+        assert w in reading, (w, reading)
+    return True
+
+
 def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requirement():
-    """The only verdicts are "five-point gain excluded" and "five-point gain not excluded". The
-    gain is excluded only when the upper endpoint of weighted full minus R*age is strictly
-    below +5 with every requirement met and contrast 1 not void; a large positive estimate, an
-    upper endpoint at exactly +5, any unmet requirement or a void contrast 1 read "not
-    excluded"."""
+    """A valid comparison reads "five-point gain excluded" or "five-point gain not excluded".
+    The gain is excluded only when the upper endpoint of weighted full minus R*age is strictly
+    below +5 with every requirement met and contrast 1 not void; a large positive estimate or
+    an upper endpoint at exactly +5 reads "not excluded"; any unmet requirement, a void or a
+    missing contrast 1 reads "unavailable" with its reasons."""
     others = {k: _ci(0.5, -1.0, 2.0) for k in c.CONTRAST_POLICIES if k != c.C1}
     assert c.VERDICTS == ("five-point gain excluded", "five-point gain not excluded")
     ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.99), **others}, ALL_MET, NO_VOID)
@@ -199,9 +209,9 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
         assert c.exclusion({c.C1: ci1, **others}, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED
     for k in ALL_MET:
         ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET | {k: False}, NO_VOID)
-        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"] == [k], k
+        assert _unavailable(ex["reading"], "requirements not met: " + k) and ex["unmet"] == [k]
     ex = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID | {c.C1: True})
-    assert ex["reading"] == c.NOT_EXCLUDED
+    assert _unavailable(ex["reading"], "contrast 1 is void")
     # A void contrast other than 1 is published as void but does not decide the reading.
     ex = c.exclusion(
         {c.C1: _ci(1.0, -2.0, 4.0), **others},
@@ -209,7 +219,11 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
         NO_VOID | {"c2_full_minus_no_fresh_weighted": True},
     )
     assert ex["reading"] == c.EXCLUDED and ex["void"]["c2_full_minus_no_fresh_weighted"]
-    assert c.exclusion(others, ALL_MET, NO_VOID)["reading"] == c.NOT_EXCLUDED  # no contrast 1
+    assert _unavailable(c.exclusion(others, ALL_MET, NO_VOID)["reading"], "not computed")
+    # A void contrast 1 without an interval (a rejected or errored cell) names why it is void.
+    ex = c.exclusion(others, ALL_MET, NO_VOID | {c.C1: True}, {c.C1: ["rejected: test"]})
+    assert _unavailable(ex["reading"], "contrast 1 is void: rejected: test")
+    assert "not computed" not in ex["reading"]
     # The verdict: development and pilot runs have none; a scored run has one of the two.
     ok = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID)
     assert c.verdict("dev", 1024, ok, _f_corpus()).startswith("no verdict")
@@ -231,7 +245,9 @@ def test_ruling_d_excludes_only_strictly_below_five_points_with_every_requiremen
     assert c.verdict("eval", 1024, ok, _f_corpus()) == c.EXCLUDED
     bad = c.exclusion({c.C1: _ci(1.0, -2.0, 6.0), **others}, ALL_MET, NO_VOID)
     assert c.verdict("eval", 1024, bad, _f_corpus()) == c.NOT_EXCLUDED
-    assert c.verdict("eval", 1024, {"reading": "anything else"}, _f_corpus()) == c.NOT_EXCLUDED
+    assert _unavailable(c.verdict("eval", 1024, {"reading": "anything else"}, _f_corpus()))
+    gone = c.exclusion({c.C1: _ci(1.0, -2.0, 4.0), **others}, ALL_MET, NO_VOID | {c.C1: True})
+    assert c.verdict("eval", 1024, gone, _f_corpus()) == gone["reading"]
     for split, n in (("dev", 128), ("eval", 1024), ("eval", 256)):
         assert c.study_status(split, n, private) == "pilot"
     assert c.study_status("dev", 128, _f_corpus(f_production=False)) == "development"
@@ -404,15 +420,15 @@ def test_exclusion_needs_exact_coverage_and_an_invalid_simulation_voids_its_cont
             assert not a["coverage"]["reference_rstar_complete"]
             continue
         assert not a["exclusion_rule"]["requirements"]["exact_coverage"], name
-        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED, name
-        assert a["verdict"] in (c.NOT_EXCLUDED,) or a["verdict"].startswith("no verdict"), name
+        assert _unavailable(a["exclusion_rule"]["reading"], "exact_coverage"), name
+        assert a["verdict"].startswith(("unavailable (", "no verdict")), name
     bad = [
         c.replace(p, hard_violations=1) if p.policy == "ranker_full" and p.parent == 300003 else p
         for p in prows
     ]
     a = _synthetic_analysis("eval", _f_corpus(), bad)
     assert a["exclusion_rule"]["void"][c.C1] and a["hard_violations_by_policy"]["ranker_full"]
-    assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+    assert _unavailable(a["exclusion_rule"]["reading"], "hard violations in ranker_full")
     bad = [
         c.replace(p, hard_violations=1)
         if p.policy == "ranker_no_msgs" and p.parent == 300003
@@ -520,6 +536,147 @@ def test_contrasts_average_the_seeds_within_parent_and_cell_and_weight_contrast_
     assert abs(one[c.C1] - want[c.C1]) > 1e-3  # and so does averaging the seeds
 
 
+def _varied_run(n_parents=24):
+    """Synthetic rows with per-parent shares and policy rows chosen from them (fixtures; no
+    result): R*age takes fork 1, each full-ranker seed a fork of its own."""
+    rows, _ = _synthetic_run(n_parents)
+    rng = np.random.default_rng(7)
+    prows = []
+    for r in rows:
+        for runs in r["outcomes"].values():
+            runs[0]["share"] = runs[0]["equal_share"] = float(np.round(rng.random(), 3))
+        if r["parent"] % 3 == 0:  # R*age's fork is the best one: no opportunity over it
+            r["outcomes"]["1"][0]["share"] = r["outcomes"]["1"][0]["equal_share"] = 1.0
+        for name in (*c.RULE_POLICIES, c.REFERENCE_POLICY):
+            prows.append(c._policy_row(r, name, None, None, 1))
+        for t in c.TREATMENTS:
+            for seed in c.TRAIN_SEEDS:
+                prows.append(c._policy_row(r, f"ranker_{t}", t, seed, int(rng.integers(4))))
+    return rows, prows
+
+
+def _independent_decomposition(rows, prows):
+    """H and U per parent recomputed from the stored rows alone: M the largest salt-zero share
+    over the menu, R the share of R*age's stored choice, L the mean over the seeds of the share
+    of each full-ranker choice, cells weighted .225/.025/.125."""
+    w = {}
+    for cell in c.CELLS:
+        fresh = cell.startswith("age2")
+        accurate = ("adv_busy" in cell) == ("act_busy" in cell)
+        w[cell] = (0.225 if accurate else 0.025) if fresh else 0.125
+    share = {}
+    for r in rows:
+        for k, runs in r["outcomes"].items():
+            share[(r["parent"], r["cell"], int(k))] = next(
+                x["share"] for x in runs if x["salt"] == 0
+            )
+    choice = {}
+    for p in prows:
+        if p.policy in ("rstar_age", "ranker_full"):
+            choice.setdefault((p.policy, p.parent, p.cell), []).append(p.choice)
+    h, u = {}, {}
+    for r in rows:
+        key = (r["parent"], r["cell"])
+        m = max(share[(*key, i)] for i in range(len(r["focal"]["menu"])))
+        rr = share[(*key, choice[("rstar_age", *key)][0])]
+        ll = np.mean([share[(*key, k)] for k in choice[("ranker_full", *key)]])
+        h[r["parent"]] = h.get(r["parent"], 0.0) + w[r["cell"]] * 100 * (m - rr)
+        u[r["parent"]] = u.get(r["parent"], 0.0) + w[r["cell"]] * 100 * (m - ll)
+    return h, u
+
+
+def test_the_decomposition_of_contrast_1_is_recomputed_from_the_rows():
+    """H = 100 (M - R) and U = 100 (M - L), weighted within parent and averaged over whole
+    parents, recomputed independently from the rows; H - U reproduces the unrounded contrast 1
+    and the fraction of parent-level H of at least five points is the one counted here. The
+    analysis labels it descriptive and the reports show it beside the verdict."""
+    rows, prows = _varied_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)
+    d = a["decomposition"]
+    h, u = _independent_decomposition(rows, prows)
+    assert not d["withheld"] and d["reasons"] == []
+    assert d["covered_parents"] == d["registered_parents"] == len(h) == 24
+    assert d["h_points"] == pytest.approx(np.mean(list(h.values())), abs=1e-9)
+    assert d["u_points"] == pytest.approx(np.mean(list(u.values())), abs=1e-9)
+    c1 = a["contrasts"][c.C1]["estimate"]
+    assert abs(d["h_points"] - d["u_points"] - c1) <= c.IDENTITY_TOLERANCE
+    assert d["identity_abs_error"] <= c.IDENTITY_TOLERANCE
+    at_five = sum(v >= 5 for v in h.values())
+    assert 0 < at_five < len(h)  # the fixture has parents on both sides of five points
+    assert d["h_at_least_five_parents"] == at_five
+    assert d["h_at_least_five"] == pytest.approx(at_five / len(h))
+    assert "descriptive" in d["label"] and "realised outcomes (hindsight)" in d["label"]
+    assert "after the fact" not in d["label"]
+    assert "salt zero" in d["label"] and "no bound on any population" in d["label"]
+    assert "no change to any verdict" in d["label"]
+    text = c.decomposition_text(d)
+    assert f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points" in text
+    # Counts are written as the rest of the page writes them.
+    big = dict(d, covered_parents=1024, registered_parents=1024, h_at_least_five_parents=1000)
+    big_text = c.decomposition_text(big)
+    assert "1,024 of 1,024 registered parents" in big_text and "1,000 of 1,024" in big_text
+    assert "small H" in text and "large H with a large U" in text
+    assert "no inference that it was locally predictable" in text
+    md = c.render(a)
+    assert text in md and md.index(text) > md.index("Contrast 1:")
+
+
+def test_the_decomposition_reading_is_withheld_when_incomplete_or_a_fork_is_invalid(tmp_path):
+    """An invalid fork (here a hard violation in a fork no policy chose, which voids no
+    contrast), a parent without its full-ranker rows, a stored choice that does not match its
+    outcome or a void contrast 1 withholds H, U and the fraction; the coverage and the reasons
+    are disclosed, in the analysis and in the program report beside the verdict."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    violating = json.loads(json.dumps(rows))
+    r0 = violating[0]
+    chosen = {p.choice for p in prows if (p.parent, p.cell) == (r0["parent"], r0["cell"])}
+    spare = next(i for i in range(4) if i not in chosen)
+    r0["outcomes"][str(spare)][0]["hard_violations"] = 1
+    missing = [p for p in prows if not (p.policy == "ranker_full" and p.parent == 300001)]
+    altered = [
+        c.replace(p, share=p.share + 0.01)
+        if p.policy == "rstar_age" and (p.parent, p.cell) == (300002, c.CELLS[3])
+        else p
+        for p in prows
+    ]
+    void = [
+        c.replace(p, hard_violations=1) if p.policy == "rstar_age" and p.parent == 300003 else p
+        for p in prows
+    ]
+    cases = {
+        "invalid fork": (violating, prows, "1 invalid forks", 11),
+        "incomplete": (rows, missing, "covers 11 of 12 registered parents", 11),
+        "mismatch": (rows, altered, "1 stored choices do not match", 11),
+        "void": (rows, void, "contrast 1 is void", 12),
+    }
+    for name, (rws, prs, why, covered) in cases.items():
+        a = _synthetic_analysis("eval", _f_corpus(), prs, rows=rws)
+        d = a["decomposition"]
+        if name == "invalid fork":
+            assert not a["exclusion_rule"]["void"][c.C1]
+        assert d["withheld"], name
+        assert any(why in w for w in d["reasons"]), (name, d["reasons"])
+        assert d["covered_parents"] == covered, name
+        assert d["h_points"] is d["u_points"] is d["h_at_least_five"] is None, name
+        text = c.decomposition_text(d)
+        assert "Reading withheld" in text and f"coverage {covered} of 12" in text, name
+        assert "points and U =" not in text and "reaches five points" not in text, name
+        run = tmp_path / name.replace(" ", "_") / "eval"
+        run.mkdir(parents=True)
+        (run / "eval_rows.jsonl").write_text("{}\n")
+        doc = json.loads(json.dumps(a, default=c._json_default))
+        doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+        (run / "analysis.json").write_text(json.dumps(doc))
+        # Beside the verdict: the reading of Table C2 (moved out of its caption), then this.
+        # Under its own heading after the verdict; the reading of Table C2 stays below it.
+        notes = rp.CStudy("").notes(run)
+        assert len(notes) == 1 and rp.note_text(notes[0]) == text, name
+        assert notes[0].heading == "Decomposition of contrast 1", name
+        assert rp.CStudy("").tables(run)[1].notes == (rp.c_contrast_reading(doc),), name
+
+
 def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_flag():
     """Ruling D: a contrast voided by an invalid simulation (a hard violation in R*age as much
     as in the ranker) or computed on fewer than the registered parents gets no endpoint
@@ -544,7 +701,7 @@ def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_
         ex = a["exclusion_rule"]
         assert ex["void"][c.C1], name
         assert why in ex["void_reasons"][c.C1], name
-        assert ex["reading"] == c.NOT_EXCLUDED, name
+        assert _unavailable(ex["reading"], why), name
         assert ex["c1_upper_strictly_below_five"] is None, name
         assert ex["within_two_points"][c.C1] is None, name
         line = next(ln for ln in c.render(a).splitlines() if ln.startswith("Contrast 1:"))
@@ -578,7 +735,8 @@ def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_
         ]
         assert a["contrasts"]["c2_full_minus_no_fresh_weighted"]["n"] == 12
         assert ex["within_two_points"]["c2_full_minus_no_fresh_weighted"] is None
-        assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+        assert not ex["requirements"]["exact_coverage"]
+        assert _unavailable(ex["reading"], "exact_coverage")
 
 
 def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(tmp_path):
@@ -614,16 +772,237 @@ def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(
         a["eval_rows_sha256"] = rp.sha256_file(d / "eval_rows.jsonl")
         (d / "analysis.json").write_text(json.dumps(a))
         frag = rp.CStudy("").tables(d)[1]
+        # Contrast 1's reading is written right below the table, in its notes.
+        notes = " ".join(frag.notes)
         if name == "clean":
-            assert "Contrast 1: upper endpoint" in frag.caption and "yes:" not in frag.html
+            assert "Contrast 1: upper endpoint" in notes and "yes:" not in frag.html
+            assert "upper endpoint" not in frag.caption
             assert "12 of 12" in frag.html
             continue
         assert "upper endpoint" not in frag.caption and "strictly below" not in frag.caption
+        assert "upper endpoint" not in notes and "strictly below" not in notes, name
         assert "[-2, +2]" not in frag.caption, name
-        assert "Contrast 1: void (" in frag.caption and "n = " in frag.caption, name
+        assert "Void and not read: contrasts 1" in frag.caption, name
+        assert "Contrast 1: void (" in notes and "n = " in notes, name
         assert "yes: " in frag.html, name
         if name in ("incomplete", "legacy"):
-            assert "11 of 12" in frag.html and "computed on 11 of 12" in frag.caption, name
+            assert "11 of 12" in frag.html and "computed on 11 of 12" in notes, name
+
+
+def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_apart(tmp_path):
+    """A valid comparison reads excluded or not excluded; one with an unmet requirement (here
+    an unverified learner lock, contrast 1 itself not void) reads "unavailable" with its
+    reasons in the analysis, report.md and the program report's headline and caption, with no
+    endpoint sentence or containment flag. Plain R* is reported separately from the 15 counted
+    policies in the program report's policy table."""
+    from oal.program import report as rp
+
+    _rows, prows = _synthetic_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows, lock_verified=False)
+    ex = a["exclusion_rule"]
+    assert not ex["void"][c.C1]
+    assert _unavailable(ex["reading"], "requirements not met: learner_lock_verified")
+    assert ex["c1_reading"].startswith("unavailable (") and "upper endpoint" not in ex["c1_reading"]
+    assert ex["c1_upper_strictly_below_five"] is None and ex["within_two_points"][c.C1] is None
+    md = c.render(a)
+    line = next(ln for ln in md.splitlines() if ln.startswith("Contrast 1:"))
+    assert "unavailable (requirements not met" in line and "strictly below" not in line
+    ok = _synthetic_analysis("eval", _f_corpus(), prows)
+    assert ok["exclusion_rule"]["reading"] in c.VERDICTS
+    for name, doc in (("unavailable", a), ("valid", ok)):
+        run = tmp_path / name / "eval"
+        run.mkdir(parents=True)
+        (run / "eval_rows.jsonl").write_text("{}\n")
+        doc = json.loads(json.dumps(doc, default=c._json_default))
+        doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+        (run / "analysis.json").write_text(json.dumps(doc))
+        study = rp.CStudy("")
+        head = study.headline(run)
+        tables = study.tables(run)
+        policies, contrasts = tables[0], tables[1]
+        assert c.REFERENCE_POLICY not in policies.html, name
+        assert "Plain R*, reported separately outside the 15 counted policies" in policies.caption
+        if name == "unavailable":
+            assert head.startswith("Full ranker minus R*age: unavailable (requirements not met")
+            assert "[" not in head and "upper end" not in head
+            notes = " ".join(contrasts.notes)
+            assert "Contrast 1: unavailable (" in notes
+            assert "strictly below" not in contrasts.caption and "strictly below" not in notes
+        else:
+            assert "excluded only if the upper end is below +5" in head
+            assert "Contrast 1: upper endpoint" in " ".join(contrasts.notes)
+    wording = rp.DECISIONS["c"][0][1]
+    assert "invalid or incomplete comparison is unavailable" in wording
+    assert "Plain R* is reported separately" in wording
+
+
+def _write_c_run(run: Path, a: dict) -> dict:
+    from oal.program import report as rp
+
+    run.mkdir(parents=True)
+    (run / "eval_rows.jsonl").write_text("{}\n")
+    doc = json.loads(json.dumps(a, default=c._json_default))
+    doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+    (run / "analysis.json").write_text(json.dumps(doc))
+    return doc
+
+
+def test_an_unmet_requirement_leaves_contrast_1_unread_on_every_surface(tmp_path):
+    """Ruling D: with a requirement unmet (here an unverified learner lock) and contrast 1 not
+    void, the comparison is unavailable everywhere. The decomposition is withheld with that
+    reason, also when a record written before carries a reading. Table C2 labels contrast 1's
+    row unavailable and its caption says it is not read. The side-of-zero sentence leaves
+    contrast 1 out of the valid contrasts. The decision line gives no endpoint."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows, lock_verified=False)
+    ex = a["exclusion_rule"]
+    assert not ex["void"][c.C1] and ex["unmet"] == ["learner_lock_verified"]
+    d = a["decomposition"]
+    assert d["withheld"] and d["h_points"] is None and d["h_minus_u_points"] is None
+    assert any("requirements not met: learner_lock_verified" in w for w in d["reasons"])
+    text = c.decomposition_text(d)
+    assert "Reading withheld" in text and "reproduces the unrounded contrast 1" not in text
+    # report.md: contrast 1's row is labelled unavailable, like a void row with its reasons.
+    md = c.render(a)
+    row = next(ln for ln in md.splitlines() if ln.startswith(f"| {c.C1} |"))
+    assert "unavailable: requirements not met: learner_lock_verified" in row
+    assert "reproduces the unrounded contrast 1" not in md
+    # The program report: Table C2, its reading, the decision line and the decomposition.
+    doc = _write_c_run(tmp_path / "unmet" / "eval", a)
+    run = tmp_path / "unmet" / "eval"
+    study = rp.CStudy("")
+    c2 = study.tables(run)[1]
+    first = re.search(r"<tr><td[^>]*>1\. full ranker − R\*age</td>.*?</tr>", c2.html).group(0)
+    assert "unavailable: requirements not met: learner_lock_verified" in first
+    assert "Unavailable and not read: contrast 1" in c2.caption
+    reading = rp.c_contrast_reading(doc)
+    assert "of 4 valid contrasts" in reading and "contrasts 1," not in reading
+    assert not re.search(r"contrasts? 1\b(?!:)", reading.split("Contrast 1:")[0])
+    line = rp.c_decision_line(doc)
+    assert line.startswith("Full ranker minus R*age is unavailable (requirements not met")
+    assert "[" not in line and "below +5" not in line
+    notes = [rp.note_text(n) for n in study.notes(run)]
+    assert "Reading withheld" in notes[-1] and "points and U =" not in notes[-1]
+    # A record written before the decomposition took the exclusion's reasons still withholds.
+    old = dict(doc)
+    old["decomposition"] = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)[
+        "decomposition"
+    ]
+    assert not old["decomposition"]["withheld"]
+    (run / "analysis.json").write_text(json.dumps(old, default=c._json_default))
+    notes = [rp.note_text(n) for n in study.notes(run)]
+    assert "Reading withheld" in notes[-1] and "learner_lock_verified" in notes[-1]
+    assert "reproduces the unrounded contrast 1" not in notes[-1]
+
+
+def test_the_decomposition_carries_its_label_terms_and_no_subgroup_reading(tmp_path):
+    """The decomposition's numbers carry the section's evidence label on the page. Its text
+    says it licenses no subgroup reading and defines salt zero and the common continuation in
+    one clause each."""
+    from oal.program import report as rp
+
+    rows, prows = _varied_run(12)
+    a = _synthetic_analysis("eval", _f_corpus(), prows, rows=rows)
+    text = c.decomposition_text(a["decomposition"])
+    assert "no subgroup reading" in text and "no subgroup reading" in a["decomposition"]["label"]
+    assert "Salt zero is the parent's own future disturbances" in text
+    assert "under the common continuation every focal choice is followed by the same" in text
+    run = tmp_path / "eval"
+    doc = _write_c_run(run, a)
+    ev = rp.CStudy._evidence(doc)  # this 12-parent fixture is a pilot
+    assert ev == "pilot"
+    notes = rp.CStudy("").notes(run)
+    assert notes and all(getattr(n, "evidence", "") == ev for n in notes)
+    sec = rp.Section(
+        "c", "T", "", rp.Status("complete", {}, "r"), "eval", None, [], [], [], "", notes=notes
+    )
+    page = rp.render_section(sec, 1)
+    assert (
+        f"<h3>Decomposition of contrast 1</h3><p class=notes><span class='ev ev-{ev}'>{ev}</span>"
+        in page
+    )
+
+
+def test_c_holds_back_its_f_derived_files_owner_only(tmp_path):
+    """Fitted on F's corpus, C's raw analysis, learner lock, check 8 detail, blocked selection
+    tables and model weights are owner-only, as F's held-back files are; C's private
+    development demonstrations carry no F detail and are left as written."""
+    for name in c.HELD_BACK_FILES:
+        p = tmp_path / name
+        if name == "models":
+            p.mkdir()
+            (p / "ranker_full_s2101.pt").write_text("w")
+        else:
+            p.write_text("{}")
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
+    (tmp_path / "report.md").write_text("# C")
+    os.chmod(tmp_path / "report.md", 0o644)
+    assert c.hold_back(tmp_path, from_f=False) == []
+    assert (tmp_path / "analysis.json").stat().st_mode & 0o777 == 0o644
+    held = c.hold_back(tmp_path, from_f=True)
+    assert {p.name for p in held} == set(c.HELD_BACK_FILES)
+    for name in c.HELD_BACK_FILES:
+        assert (tmp_path / name).stat().st_mode & 0o077 == 0, name
+    assert (tmp_path / "models" / "ranker_full_s2101.pt").stat().st_mode & 0o077 == 0
+    assert (tmp_path / "report.md").stat().st_mode & 0o777 == 0o644  # a release surface
+
+
+def test_c_withholds_protected_f_detail_from_its_release_surfaces(tmp_path):
+    """Ruling C: fitted on F's corpus, C's report.md and the program report name what is
+    deferred and show none of it: no threshold summaries on F's development decisions, no
+    calibration bins or bin counts, no number of forked candidates, no learner-lock
+    memberships; the locked triples, Brier scores and calibration errors are released. A pilot
+    on C's private demonstrations carries no F information and keeps its summaries."""
+    from oal.program import report as rp
+
+    _rows, prows = _synthetic_run()
+    a = _synthetic_analysis("eval", _f_corpus(), prows)
+    a["thresholds"]["full"] |= {"mean_share": 0.671717, "fallback_rate": 0.448811, "violations": 0}
+    a["calibration"] = {
+        "full": {
+            "2101": {
+                "ontime": {
+                    "n": 26691,
+                    "brier": 0.1281,
+                    "ece": 0.0545,
+                    "outcome_variance": 0.00631997,
+                    "bins": [{"count": 64271, "mean_observed": 0.0993311}],
+                },
+                "trouble": {"n": 26691, "brier": 0.0412, "ece": 0.0101, "bins": []},
+                "share_error": {"mean_abs": 0.1706, "bias": -0.0377, "rmse": 0.2253, "n": 26691},
+            }
+        }
+    }
+    assert c.withholds_f_detail(a["training_corpus"])
+    md = c.render(a)
+    run = tmp_path / "eval"
+    run.mkdir()
+    (run / "eval_rows.jsonl").write_text("{}\n")
+    doc = json.loads(json.dumps(a, default=c._json_default))
+    doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
+    (run / "analysis.json").write_text(json.dumps(doc))
+    frags = rp.CStudy("").tables(run)
+    html = (
+        md
+        + " ".join(f.html + f.caption for f in frags)
+        + " ".join(rp.note_text(n) for n in rp.CStudy("").notes(run))
+    )
+    for protected in ("0.6717", "0.4488", "26691", "64271", "0.0993", "0.00631", "validation mean"):
+        assert protected not in html, protected
+    assert "0.1281" in html and "0.0545" in html  # the required diagnostics stay
+    assert "std_max=0.025" in md  # the locked triple is released
+    # C's own report says what it defers; the program report names it under "Held back from
+    # release" (rp.c_release_text), and the table captions keep to their columns.
+    assert c.withheld_text() in md and not any("Deferred as" in f.caption for f in frags)
+    release = rp.c_release_text(doc)
+    for what, _why in c.WITHHELD_F_DETAIL:
+        assert what in c.withheld_text() and what in release
+    assert "c/eval/report.md" in release and c.RELEASED_C_DETAIL in release
+    private = _synthetic_analysis("dev", None, prows)
+    assert not c.withholds_f_detail(private["training_corpus"])
+    assert "validation mean" in c.render(private) and c.withheld_text() not in c.render(private)
 
 
 def test_an_invalid_ablation_voids_its_contrast():
@@ -651,7 +1030,7 @@ def test_an_invalid_ablation_voids_its_contrast():
         ex = a["exclusion_rule"]
         want = NO_VOID | ({contrast: True} if contrast else dict.fromkeys(NO_VOID, True))
         assert ex["void"] == want, view
-        assert ex["reading"] == c.NOT_EXCLUDED and ex["unmet"], view
+        assert ex["unmet"] and _unavailable(ex["reading"], "requirements not met"), view
         for k, v in ex["void"].items():
             if v:
                 assert ex["within_two_points"][k] is None
@@ -664,7 +1043,7 @@ def test_the_comparator_must_be_age_capable_and_reproduce_rstar_at_zero_penalty(
     for over in ({"age_capable": False}, {"zero_penalty_reproduces_rstar": False}):
         a = _synthetic_analysis("eval", _f_corpus(), prows, age_over=over)
         assert a["exclusion_rule"]["unmet"] == ["age_capable_comparator"], over
-        assert a["exclusion_rule"]["reading"] == c.NOT_EXCLUDED
+        assert _unavailable(a["exclusion_rule"]["reading"], "age_capable_comparator")
         assert not a["validity"]["age_capable_comparator"]
     assert _synthetic_analysis("eval", _f_corpus(), prows)["exclusion_rule"]["unmet"] == []
 
@@ -749,7 +1128,8 @@ def test_rejected_or_errored_cells_void_the_contrasts_they_enter_and_are_publish
     assert "engine error in candidate 3" in cells[(300005, stale)]
     ex = a["exclusion_rule"]
     assert ex["void"] == dict.fromkeys(NO_VOID, True)
-    assert not ex["requirements"]["exact_coverage"] and ex["reading"] == c.NOT_EXCLUDED
+    assert not ex["requirements"]["exact_coverage"]
+    assert _unavailable(ex["reading"], "contrast 1 is void", "exact_coverage")
     assert "2 rejected or errored evaluation parent-cells" in ex["void_reasons"][c.C1]
     assert (
         "1 rejected or errored evaluation parent-cells"

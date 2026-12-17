@@ -2,8 +2,9 @@
 can a five-point weighted gain of a learned candidate ranker over the age rule ``R*age`` at
 the matched focal decision be excluded?
 
-Under ruling D the only verdicts a scored run can give are **"five-point gain excluded"** and
-**"five-point gain not excluded"**; development and pilot runs give none.
+Under ruling D the only verdicts a scored run with a valid comparison can give are
+**"five-point gain excluded"** and **"five-point gain not excluded"**; an invalid or incomplete
+comparison reads **"unavailable"** with its reasons; development and pilot runs give none.
 
     python -m oal.program.c_judgment run --split dev|eval --out DIR --bin PATH/oal-judgment \
         [--threads 8] [--parents N] [--f-corpus DIR] [--demo-parents N] \
@@ -69,7 +70,9 @@ Stages (each timed; every number labelled ``simulated`` or ``measured``):
 The gain is excluded only when the upper endpoint of weighted full minus ``R*age`` is strictly
 below +5 points, with exact coverage of every parent, cell, policy and training seed, both valid
 ablations, an age-capable comparator, a verified learner lock and F's production full corpus.
-Anything else reads "five-point gain not excluded", whatever the estimate. Containment in
+Any other valid comparison reads "five-point gain not excluded", whatever the estimate; an
+invalid or incomplete one (an unmet requirement, a void or missing contrast 1) reads
+"unavailable" with its reasons. Plain ``R*`` is reported separately. Containment in
 [-2, +2] is described only when the whole interval fits. ``R*`` is read from ``frozen/rstar.json``
 without a default and must be the rule ``oal-judgment`` runs (``edf_pull``, :data:`AGE_BASE`).
 
@@ -161,6 +164,8 @@ SEALED = "sealed"
 EXCLUDED = "five-point gain excluded"
 NOT_EXCLUDED = "five-point gain not excluded"
 VERDICTS = (EXCLUDED, NOT_EXCLUDED)
+# An invalid or incomplete comparison has neither reading: it is unavailable, with its reasons.
+UNAVAILABLE = "unavailable"
 SELECTION_RULE = (
     "among the 18 triples with zero violations across validation seeds and forks: highest mean "
     "share (equal decision means over the four forks and three training seeds, rounded to "
@@ -1222,12 +1227,15 @@ def exclusion(
     """Ruling D's rule on the five contrasts: exclude the registered five-point gain only if the
     upper endpoint of weighted full minus R*age is strictly below +5 points, every requirement
     holds (exact coverage, both valid ablations, an age-capable comparator, the learner lock)
-    and contrast 1 is not void. Anything else reads "five-point gain not excluded", whatever the
-    estimate. No affirmative reading exists.
+    and contrast 1 is not void. Any other valid comparison reads "five-point gain not
+    excluded", whatever the estimate. An invalid or incomplete comparison (an unmet
+    requirement, a void or missing contrast 1) reads "unavailable" with its reasons: neither
+    reading. No affirmative reading exists.
 
     A void contrast (an invalid simulation, an invalid ablation, a rejected or errored cell, or
     a parent set other than the registered one) gets no endpoint sentence, no containment flag
-    (``None``) and no exclusion: its reading gives the reasons and n."""
+    (``None``) and no exclusion: its reading gives the reasons and n. Contrast 1 of an
+    unavailable comparison gets no endpoint sentence or containment flag either."""
     c1 = ci.get(C1)
     below = bool(c1 is not None and c1["upper"] < FIVE)
     unmet = sorted(k for k, v in requirements.items() if not v)
@@ -1236,6 +1244,13 @@ def exclusion(
     reasons = {
         k: list((void_reasons or {}).get(k) or (["void"] if void.get(k) else [])) for k in void
     }
+    why_unavailable = []
+    if C1 in voided:  # a void contrast 1 often has no interval: name why it is void
+        why_unavailable.append("contrast 1 is void: " + "; ".join(reasons.get(C1) or ["void"]))
+    elif c1 is None:
+        why_unavailable.append("contrast 1 is not computed")
+    if unmet:
+        why_unavailable.append("requirements not met: " + ", ".join(unmet))
     if C1 in voided:
         n = "0" if c1 is None else str(c1.get("n", "?"))
         c1_reading = (
@@ -1244,6 +1259,11 @@ def exclusion(
         )
     elif c1 is None:
         c1_reading = "contrast 1 is unavailable"
+    elif unmet:
+        c1_reading = (
+            f"{UNAVAILABLE} (requirements not met: {', '.join(unmet)}; n = {c1.get('n', '?')}): "
+            "no endpoint or containment is described"
+        )
     else:
         c1_reading = f"upper endpoint {c1['upper']:+.2f} points is " + (
             "strictly below +5" if below else "not below +5"
@@ -1257,16 +1277,22 @@ def exclusion(
         "comparator and a verified learner lock",
         "threshold_points": FIVE,
         "c1_upper": None if c1 is None else c1["upper"],
-        "c1_upper_strictly_below_five": None if C1 in voided else below,
+        "c1_upper_strictly_below_five": None if why_unavailable else below,
         "requirements": dict(requirements),
         "unmet": unmet,
         "void": dict(void),
         "void_reasons": reasons,
         "within_two_points": {
-            k: (None if void.get(k) else within_two_points(v)) for k, v in ci.items()
+            k: (None if void.get(k) or (k == C1 and why_unavailable) else within_two_points(v))
+            for k, v in ci.items()
         },
         "c1_reading": c1_reading,
-        "reading": EXCLUDED if excluded else NOT_EXCLUDED,
+        "unavailable_reasons": why_unavailable,
+        "reading": (
+            f"{UNAVAILABLE} ({'; '.join(why_unavailable)})"
+            if why_unavailable
+            else (EXCLUDED if excluded else NOT_EXCLUDED)
+        ),
     }
 
 
@@ -1351,7 +1377,7 @@ def contrast_void(
             )
         n = len(parents_by_contrast.get(k) or [])
         if n != registered:
-            why.append(f"computed on {n} of {registered} registered parents")
+            why.append(f"computed on {n:,} of {registered:,} registered parents")
         out[k] = why
     return out
 
@@ -1510,8 +1536,9 @@ def study_status(split: str, parents: int, corpus: Mapping | None) -> str:
 
 
 def verdict(split: str, parents: int, ex: Mapping, corpus: Mapping | None) -> str:
-    """Ruling D: a scored run reads exactly "five-point gain excluded" or "five-point gain not
-    excluded"; a development or pilot run has no verdict."""
+    """Ruling D: a scored run with a valid comparison reads exactly "five-point gain excluded"
+    or "five-point gain not excluded"; an invalid or incomplete one reads "unavailable" with its
+    reasons; a development or pilot run has no verdict."""
     if split != "eval":
         return "no verdict: development seeds"
     why = corpus_blockers(corpus)
@@ -1519,8 +1546,10 @@ def verdict(split: str, parents: int, ex: Mapping, corpus: Mapping | None) -> st
         why.append(f"{parents} of {FULL_EVAL_PARENTS} held-out parents")
     if why:
         return f"no verdict: pilot ({'; '.join(why)})"
-    reading = ex.get("reading")
-    return reading if reading in VERDICTS else NOT_EXCLUDED
+    reading = str(ex.get("reading") or "")
+    if reading in VERDICTS or reading.startswith(f"{UNAVAILABLE} ("):
+        return reading
+    return f"{UNAVAILABLE} (the analysis records no valid reading)"
 
 
 HEADROOM_LABEL = (
@@ -1568,6 +1597,320 @@ def headroom(rows: Sequence[Mapping]) -> dict:
         "parents": len(by),
         "label": HEADROOM_LABEL,
     }
+
+
+# What C withholds from every surface it offers for release when its rankers were fitted on
+# Experiment F's corpus (ruling C): what F's sealed record holds back (oal.program.f_seal: "per-split
+# and pooled label statistics, action balance, ties, rule agreement, the four-baseline table with
+# its reconstructible subtotals", quota fill and parent lists) can be read or reconstructed from
+# these C internals on F's development and training splits. Each: (what, why it is protected).
+WITHHELD_F_DETAIL = (
+    (
+        (
+            "the ten-bin calibration tables (bin counts and observed fractions), the number of "
+            "forked development candidates and their outcome variance"
+        ),
+        (
+            "outcome counts in bins of F's development split are reconstructible from them: F's "
+            "per-split label statistics"
+        ),
+    ),
+    (
+        (
+            "the threshold selection tables and each triple's development mean share, fallback "
+            "rate and violations, pooled and per training seed"
+        ),
+        (
+            "scores, rule agreement and violation counts on F's development split, which F "
+            "seals with its baseline table"
+        ),
+    ),
+    (
+        (
+            "the learner lock's training and validation example ids, native decision keys, "
+            "distinct-parent counts by split and preprocessing statistics"
+        ),
+        "split memberships and split statistics of F's corpus",
+    ),
+)
+RELEASED_C_DETAIL = (
+    "the locked threshold triples; on the development decisions, each head's Brier score and "
+    "ten-bin expected calibration error and the split-share error; the learner lock, model and "
+    "weight digests"
+)
+
+
+def withholds_f_detail(corpus: Mapping | None) -> bool:
+    """Whether the rankers were fitted on anything but C's own private demonstrations, so that
+    :data:`WITHHELD_F_DETAIL` stays off every release surface."""
+    return (corpus or {}).get("source") != PRIVATE_SOURCE
+
+
+# C's files that hold :data:`WITHHELD_F_DETAIL` (or fitted weights) when its rankers were fitted
+# on F's corpus: owner-only, as F's own held-back files are, so that a releaser who copies the
+# run directory holds them back (the report's provenance section lists them).
+HELD_BACK_FILES = (
+    "analysis.json",
+    "learner_lock.json",
+    "check8_learner.json",
+    "blocked.json",
+    "models",
+)
+
+
+def hold_back(out: Path, from_f: bool) -> list[Path]:
+    """Make C's held-back files under ``out`` owner-only when the rankers were fitted on F's
+    corpus (``from_f``); C's private development demonstrations carry no F detail. Returns the
+    paths restricted."""
+    if not from_f:
+        return []
+    from oal.program import f_seal
+
+    paths = [Path(out) / n for n in HELD_BACK_FILES if (Path(out) / n).exists()]
+    f_seal.restrict(*paths)
+    return paths
+
+
+def withheld_text() -> str:
+    """The sentence naming what C defers as protected F information, and what it releases."""
+    return (
+        "Deferred as protected Experiment F information (ruling C), kept out of every report: "
+        + "; ".join(f"{what} ({why})" for what, why in WITHHELD_F_DETAIL)
+        + ". They are released, if at all, only after F's joint model lock and a logged "
+        "unsealing. Released here: " + RELEASED_C_DETAIL + "."
+    )
+
+
+DECOMPOSITION_LABEL = (
+    "descriptive, computed from realised outcomes (hindsight), at salt zero on these "
+    "evaluation rows: no bound on any "
+    "population, no change to any verdict and no subgroup reading"
+)
+# The two terms of the decomposition a reader meets nowhere else, in one clause each.
+DECOMPOSITION_TERMS = (
+    "Salt zero is the parent's own future disturbances, never re-drawn; under the common "
+    "continuation every focal choice is followed by the same fixed policies and that same "
+    "future."
+)
+# H - U must reproduce the unrounded contrast 1 to numerical precision (points).
+IDENTITY_TOLERANCE = 1e-9
+
+
+def decomposition(
+    rows: Sequence[Mapping],
+    prows: Sequence[PolicyRow],
+    parents: Sequence[int],
+    c1: Mapping | None,
+    c1_void: bool,
+    rule: str = "rstar_age",
+    seeds: Sequence[int] = TRAIN_SEEDS,
+    *,
+    unavailable: Sequence[str] = (),
+) -> dict:
+    """The descriptive decomposition of contrast 1 from the salt-zero evaluation and policy rows,
+    on every parent-cell: R is R*age's share, L the full ranker's share averaged over the locked
+    training seeds and M the largest realized share among the focal choices of the menu under
+    the common continuation. H = 100 (M - R) is the opportunity left over R*age and U =
+    100 (M - L) the part the ranker left unrealized; both are weighted with the section 4 cell
+    weights within parent and averaged over whole parents, so H - U is contrast 1 and must
+    reproduce its unrounded estimate. ``h_at_least_five`` is the fraction of parent-level H
+    values of at least five points.
+
+    Every stored choice is verified against the stored outcomes (its index, action and share).
+    A fork is invalid when it is missing, has no single salt-zero run, errored, has a hard
+    violation or a share outside [0, 1]. The reading (H, U and the fraction) is withheld, with
+    the coverage and the reasons, when any registered parent is not covered, a fork is invalid,
+    a choice does not verify, contrast 1 is void or unavailable, the comparison is unavailable
+    (``unavailable``: the exclusion rule's reasons, :func:`exclusion`, such as an unmet
+    requirement), or the identity fails. Descriptive and computed from realised outcomes (hindsight): it bounds no
+    population, changes no verdict and licenses no subgroup reading."""
+    registered = sorted({int(p) for p in parents})
+    by_row = {(int(r["parent"]), r["cell"]): r for r in rows}
+    want_seeds = sorted(int(s) for s in seeds)
+    picks: dict[tuple[int, str], dict[str, list[PolicyRow]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for p in prows:
+        if p.policy in (rule, "ranker_full"):
+            picks[(int(p.parent), p.cell)][p.policy].append(p)
+    invalid_forks: list[dict] = []
+    mismatched: list[dict] = []
+    uncovered: dict[int, str] = {}
+    h_par: dict[int, float] = {}
+    u_par: dict[int, float] = {}
+    for parent in registered:
+        h = u = 0.0
+        for cell in CELLS:
+            r = by_row.get((parent, cell))
+            if r is None or "rejected" in r:
+                uncovered.setdefault(parent, f"cell {cell} not scored")
+                continue
+            menu = list((r.get("focal") or {}).get("menu") or [])
+            outs = r.get("outcomes") or {}
+            shares: dict[int, float] = {}
+            for i, action in enumerate(menu):
+                runs = [x for x in outs.get(str(i)) or [] if x.get("salt") == 0]
+                bad = None
+                if len(runs) != 1:
+                    bad = f"{len(runs)} salt-zero runs"
+                elif "error" in runs[0]:
+                    bad = f"engine error: {runs[0]['error']}"
+                elif int(runs[0].get("hard_violations", 0)) > 0:
+                    bad = f"{runs[0]['hard_violations']} hard violations"
+                else:
+                    s = float(runs[0].get("share", float("nan")))
+                    if not 0.0 <= s <= 1.0:
+                        bad = f"share {s} outside [0, 1]"
+                    else:
+                        shares[i] = s
+                if bad is not None:
+                    invalid_forks.append(
+                        {"parent": parent, "cell": cell, "choice": i, "action": action, "why": bad}
+                    )
+            if not menu or set(outs) - {str(i) for i in range(len(menu))}:
+                invalid_forks.append(
+                    {
+                        "parent": parent,
+                        "cell": cell,
+                        "choice": None,
+                        "action": None,
+                        "why": "the outcomes do not match the menu",
+                    }
+                )
+            if not menu or len(shares) != len(menu) or len(outs) != len(menu):
+                uncovered.setdefault(parent, f"cell {cell} has an invalid fork")
+                continue
+            got = picks.get((parent, cell)) or {}
+            ru, full = got.get(rule) or [], got.get("ranker_full") or []
+            if (
+                len(ru) != 1
+                or sorted(int(x.seed) for x in full if x.seed is not None) != want_seeds
+                or len(full) != len(want_seeds)
+            ):
+                uncovered.setdefault(
+                    parent, f"cell {cell}: not one {rule} row and one full-ranker row per seed"
+                )
+                continue
+            ok = True
+            for x in (*ru, *full):
+                c = int(x.choice)
+                if c not in shares or x.action != menu[c] or float(x.share) != shares[c]:
+                    mismatched.append(
+                        {
+                            "parent": parent,
+                            "cell": cell,
+                            "policy": x.policy,
+                            "seed": x.seed,
+                            "choice": c,
+                        }
+                    )
+                    ok = False
+            if not ok:
+                uncovered.setdefault(parent, f"cell {cell}: a choice does not match its outcome")
+                continue
+            m = max(shares.values())
+            r_share = float(ru[0].share)
+            l_share = float(np.mean([float(x.share) for x in full]))
+            h += WEIGHTS[cell] * 100.0 * (m - r_share)
+            u += WEIGHTS[cell] * 100.0 * (m - l_share)
+        if parent not in uncovered:
+            h_par[parent], u_par[parent] = h, u
+    covered = sorted(h_par)
+    reasons = []
+    if len(covered) != len(registered):
+        reasons.append(f"covers {len(covered)} of {len(registered)} registered parents")
+    if invalid_forks:
+        reasons.append(f"{len(invalid_forks)} invalid forks")
+    if mismatched:
+        reasons.append(f"{len(mismatched)} stored choices do not match their outcomes")
+    if c1 is None:
+        reasons.append("contrast 1 is unavailable")
+    elif c1_void:
+        reasons.append("contrast 1 is void")
+    # The exclusion rule's own reasons (an unmet requirement): contrast 1 is not read, so its
+    # decomposition is not read either. Its void or missing state is named above already.
+    reasons.extend(
+        f"the comparison is unavailable: {u}"
+        for u in unavailable
+        if not str(u).startswith("contrast 1 is")
+    )
+    h_mean = float(np.mean([h_par[p] for p in covered])) if covered else None
+    u_mean = float(np.mean([u_par[p] for p in covered])) if covered else None
+    identity = None
+    if h_mean is not None and c1 is not None and not reasons:
+        identity = abs((h_mean - u_mean) - float(c1["estimate"]))
+        if not identity <= IDENTITY_TOLERANCE:
+            reasons.append(f"H - U differs from the unrounded contrast 1 by {identity:.3g} points")
+    withheld = bool(reasons)
+    at_five = sum(1 for p in covered if h_par[p] >= FIVE)
+    return {
+        "label": DECOMPOSITION_LABEL,
+        "registered_parents": len(registered),
+        "covered_parents": len(covered),
+        "uncovered": [{"parent": p, "why": w} for p, w in sorted(uncovered.items())],
+        "invalid_forks": invalid_forks,
+        "choice_mismatches": mismatched,
+        "withheld": withheld,
+        "reasons": reasons,
+        "h_points": None if withheld else h_mean,
+        "u_points": None if withheld else u_mean,
+        "h_minus_u_points": None if withheld else h_mean - u_mean,
+        "c1_estimate_points": None if c1 is None else float(c1["estimate"]),
+        "identity_abs_error": identity,
+        "h_at_least_five": None if withheld else at_five / len(covered),
+        "h_at_least_five_parents": None if withheld else at_five,
+        "weights": dict(WEIGHTS),
+    }
+
+
+DECOMPOSITION_READING = (
+    "How to read it: a small H locates little realized opportunity over R*age at this "
+    "decision; a large H with a large U shows opportunity the ranker left unrealized, with no "
+    "inference that it was locally predictable."
+)
+
+
+def decomposition_text(d: Mapping | None, unavailable: Sequence[str] = ()) -> str:
+    """The report's plain account of :func:`decomposition`: H and U side by side, the identity,
+    the concentration and how to read them, or the coverage and why the reading is withheld.
+    ``unavailable`` (the exclusion rule's reasons) withholds the reading too, also for a record
+    written before the decomposition took them."""
+    if not d:
+        return "The descriptive decomposition of contrast 1 was not computed for this run."
+    label = str(d.get("label") or DECOMPOSITION_LABEL)
+    if "subgroup" not in label:
+        label += " and no subgroup reading"
+    head = (
+        f"Decomposition of contrast 1 ({label}). {DECOMPOSITION_TERMS} "
+        "On every parent-cell M is the largest realized share among the focal choices under the "
+        "common continuation, R is R*age's share and L the full ranker's averaged over the "
+        "locked training seeds; H = 100 (M − R) and U = 100 (M − L), cells weighted .225 "
+        "(fresh accurate), .025 (fresh inaccurate) and .125 (stale), averaged over whole parents. "
+    )
+    cov = (
+        f"{d.get('covered_parents', 0):,} of {d.get('registered_parents', 0):,} registered parents"
+    )
+    st = d.get("study_status")
+    tag = f" Every value here is {st}." if st and st != "scored" else ""
+    reasons = list(d.get("reasons") or [])
+    reasons += [
+        r
+        for u in unavailable
+        if not str(u).startswith("contrast 1 is")
+        and (r := f"the comparison is unavailable: {u}") not in reasons
+    ]
+    if d.get("withheld") or reasons:
+        return (
+            head + f"Reading withheld ({'; '.join(reasons or ['incomplete'])}); "
+            f"coverage {cov}." + tag
+        )
+    return (
+        head + f"H = {d['h_points']:.2f} points and U = {d['u_points']:.2f} points over {cov}; "
+        f"H − U = {d['h_minus_u_points']:+.2f} reproduces the unrounded contrast 1 (absolute "
+        f"difference {d['identity_abs_error']:.1e} points). Parent-level H reaches five points "
+        f"on {d['h_at_least_five_parents']:,} of {d['covered_parents']:,} parents "
+        f"({100 * d['h_at_least_five']:.1f}%). " + DECOMPOSITION_READING + tag
+    )
 
 
 def ablation_validity(rows: Sequence[Mapping]) -> dict:
@@ -1733,6 +2076,7 @@ def analyse(
     they are recorded, void every contrast that reads them and are listed) and the policy rows
     of the scored cells. ``registered_parents`` is the split's parent list (default: the rows'
     parents); a contrast is described only on exactly that set."""
+    all_rows = rows
     bad_cells = eval_cell_problems(rows)
     bad_set = {(b["parent"], b["cell"]) for b in bad_cells}
     rows = [r for r in rows if (int(r["parent"]), r["cell"]) not in bad_set]
@@ -1774,6 +2118,16 @@ def analyse(
     )
     void = {k: bool(v) for k, v in void_reasons.items()}
     ex = exclusion(ci, requirements, void, void_reasons)
+    decomp = decomposition(
+        all_rows,
+        prows,
+        parents,
+        ci.get(C1),
+        void[C1],
+        rule_name,
+        seeds,
+        unavailable=ex["unavailable_reasons"],
+    )
     # Every published interval carries its contrast's void flag, reasons and n.
     for tab_ci, owner in ((ci, None), (eq_ci, None), (uni_ci, UNIFORM_OF)):
         for k, v in tab_ci.items():
@@ -1852,6 +2206,7 @@ def analyse(
         "thresholds": thresholds,
         "k_effective": demo_rows_k,
         "headroom": head,
+        "decomposition": {**decomp, "study_status": status},
         "timings_measured": timings,
         **extra,
     }
@@ -1930,15 +2285,17 @@ def render(a: Mapping) -> str:
         "",
         (
             f"**Verdict: {a['verdict']}.** study_status: **{st}**. Split `{a['split']}`, "
-            f"{a['parents']} parents x 8 cells; every score below is {lab}, study_status {st}. "
+            f"{a['parents']:,} parents x 8 cells; every score below is {lab}, study_status {st}. "
             f"Rule comparator: `{a['rule_comparator']}` = `{a['rstar_age']['selected']}`."
         ),
         "",
         (
             "Ruling D registers this study for one reading only: the five-point gain of weighted "
             "full minus R*age is excluded when the two-sided 99% upper endpoint is strictly below "
-            "+5 points and every requirement holds; otherwise it is not excluded, whatever the "
-            "estimate."
+            "+5 points and every requirement holds; any other valid comparison reads not "
+            "excluded, whatever the estimate, and an invalid or incomplete comparison is "
+            "unavailable, with its reasons. Plain R* is reported separately, outside the 15 "
+            "counted policies."
         ),
         "",
         "## Training corpus and lock (study_status " + st + ")",
@@ -1964,6 +2321,9 @@ def render(a: Mapping) -> str:
         eqv = a["contrasts_equal_value"].get(k)
         within = ex["within_two_points"].get(k)
         void = "yes: " + "; ".join(reasons.get(k) or ["void"]) if ex["void"].get(k) else "no"
+        if k == C1 and void == "no" and ex.get("unmet"):
+            # An unmet requirement leaves contrast 1 unread: named here as its void reasons are.
+            void = "no; unavailable: requirements not met: " + ", ".join(ex["unmet"])
         lines.append(
             f"| {k} | {v['n'] if v else 0} of {a['parents']} | {_ci(v) if v else 'not computed'} "
             f"| {_ci(eqv) if eqv else '-'} | {_ci(u) if u else '-'} "
@@ -1973,6 +2333,8 @@ def render(a: Mapping) -> str:
     lines += [
         "",
         f"Contrast 1: {reading}.",
+        "",
+        decomposition_text(a.get("decomposition"), ex.get("unavailable_reasons") or ()),
         "",
         (
             "A void contrast (an invalid simulation, an invalid ablation, a rejected or errored "
@@ -2065,11 +2427,19 @@ def render(a: Mapping) -> str:
     lines += ["", f"## Per training seed (study_status {st})", ""] + [
         f"- {k}: {v}" for k, v in a["per_seed"].items()
     ]
+    protected = withholds_f_detail(a.get("training_corpus"))
     lines += ["", f"## Thresholds (development decisions, study_status {st})", ""] + [
-        f"- {t}: std_max={v['std_max']}, margin_min={v['margin_min']}, trouble_max={v['trouble_max']} "
-        f"(validation mean {v['mean_share']:.4f}, fallback {v['fallback_rate']:.3f}, violations {v['violations']})"
+        f"- {t}: std_max={v['std_max']}, margin_min={v['margin_min']}, trouble_max={v['trouble_max']}"
+        + (
+            ""
+            if protected
+            else f" (validation mean {v['mean_share']:.4f}, fallback {v['fallback_rate']:.3f}, "
+            f"violations {v['violations']})"
+        )
         for t, v in a["thresholds"].items()
     ]
+    if protected:
+        lines += ["", withheld_text()]
     lines += [
         "",
         "## Measured cost",
@@ -2406,6 +2776,7 @@ def run(args) -> dict:
             (out / "blocked.json").write_text(
                 json.dumps({"blocked": blocked, "selection_tables": tables}, indent=1) + "\n"
             )
+            hold_back(out, f_dir is not None)
             raise Blocked("; ".join(f"{t}: {m}" for t, m in blocked.items()))
         t0 = time.perf_counter()
         check = c_lock.learner_check8(models, thresholds, pair_rows, rstar_age)
@@ -2414,6 +2785,7 @@ def run(args) -> dict:
             "invocation": invocation,
         }
         (out / "check8_learner.json").write_text(json.dumps(check, indent=1) + "\n")
+        hold_back(out, f_dir is not None)
         if check["status"] != "pass":
             raise Blocked(
                 f"the learner pass of check 8 failed ({check['discrepancy_count']} "
@@ -2446,6 +2818,7 @@ def run(args) -> dict:
             check8=check,
         )
         c_lock.write(out, lock)
+        hold_back(out, f_dir is not None)
         # From here on the run reads its choices as the lock holds them, exactly as a run
         # resumed from this lock does, so both write the same analysis bytes.
         lock = c_lock.read(out)
@@ -2556,6 +2929,7 @@ def run(args) -> dict:
     a["projection"] = project_cost(a["timings_measured"])
     (out / "analysis.json").write_text(json.dumps(a, indent=1, default=_json_default) + "\n")
     (out / "report.md").write_text(render(a))
+    hold_back(out, withholds_f_detail(corpus))
     return a
 
 

@@ -70,6 +70,8 @@ class Fragment:
     caption: str
     evidence: str
     study_status: str = ""
+    # Sentences about this table or figure alone, shown right below it with its evidence label.
+    notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in ("table", "figure"):
@@ -89,6 +91,8 @@ class Claim:
     evidence: str
     study_status: str
     detail: str = ""
+    # An HTML table shown with the result (B's per-regime ranges), already escaped.
+    table_html: str = ""
 
     def __post_init__(self) -> None:
         if self.evidence not in EVIDENCE:

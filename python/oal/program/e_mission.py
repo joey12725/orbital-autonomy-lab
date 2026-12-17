@@ -56,6 +56,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -96,6 +97,43 @@ TRANSIENT_WARNING = (
     "transient-state warning: the arms need not have reached a periodic state by cycle 24, so "
     "these differences describe a finite-duration run and may change with a longer warm-up"
 )
+# The adviser's lead for E when the locked mask is all false (ruling F): its first sentence is
+# also E's verdict in the main report's opening, so the two surfaces say the same thing.
+PERIODIC_SHORT = "Periodic operation was not demonstrated in development."
+PERIODIC_NOT_DEMONSTRATED = (
+    PERIODIC_SHORT + " All three periodic comparisons were ineligible before evaluation."
+)
+ONE_HISTORY = (
+    "The convergence rule tests near-repetition at one phase across all nodes, so irregular "
+    "redistribution can fail it even with little aggregate drift. Failing it shows neither "
+    "instability nor stationarity, nor permanent non-convergence: a longer warm-up need not "
+    "fail. The 24 cycles are one carried history per arm: they supply no independent "
+    "replication and no average over incident phases."
+)
+# The exploratory differences after exactly 24 scripted cycles are never named by the periodic
+# contrasts ("periodic", "primary"): one plain name per contrast, the same in E's own report and
+# in the program report.
+AFTER_24_LABEL = {
+    "storage_125_vs_100": "battery 125% minus 100%, nominal cooling",
+    "storage_100_vs_075": "battery 100% minus 75%, nominal cooling",
+    "interaction": "tight minus nominal cooling, of (battery 125% minus 100%)",
+}
+AFTER_24_PREFIX = "E1 after 24 scripted cycles: "
+
+
+def after_24_label(c: Contrast) -> str:
+    """The exploratory row's name of a confirmatory contrast, or a cold-start sensitivity's
+    plain name ('E2 cold start: battery 125% minus 100%')."""
+    plain = AFTER_24_LABEL.get(c.name)
+    if plain is not None:
+        return AFTER_24_PREFIX + plain
+    m = re.match(r"(E\d) cold start ([\d.]+) minus ([\d.]+)$", c.label)
+    if not m:
+        return c.label
+    hi, lo = (round(float(x) * 100) for x in m.group(2, 3))
+    return f"{m.group(1)} cold start: battery {hi}% minus {lo}%"
+
+
 EXPLORATORY_LABEL = (
     "exploratory: after exactly 24 warm-up cycles over every assigned parent, regardless of "
     "convergence; possibly non-stationary"
@@ -248,6 +286,16 @@ def provenance_problems(run: Mapping, rows: Sequence[Mapping]) -> list[str]:
     if outside:
         out.append(f"{len(outside)} rows lie outside the run's selection")
     return out
+
+
+def mask_all_false(analysis: Mapping) -> bool:
+    """True when the locked eligibility mask (or, without one, the development eligibility the
+    analysis read) makes all three periodic comparisons ineligible."""
+    mask = (analysis.get("eligibility_mask") or {}).get("mask")
+    if isinstance(mask, Mapping) and mask:
+        return not any(bool(v) for v in mask.values())
+    periodic = analysis.get("periodic") or {}
+    return bool(periodic) and not any(p.get("eligible") for p in periodic.values())
 
 
 def convergence_matrix(rows: Iterable[Mapping]) -> dict[int, dict[str, dict]]:
@@ -709,10 +757,11 @@ def storage_plot(shares: Mapping[int, Mapping[str, float]], cooling: str) -> str
     ch = Chart(
         x_domain=(0.7, 1.3),
         y_domain=(0.0, 1.0),
-        x_label="battery factor",
+        x_label="battery (share of sampled capacity)",
         y_label="split delivery share",
     )
-    ch.axes(list(FACTORS), ticks_y, x_fmt=lambda v: f"{v:.2f}")
+    # The arms as the tables name them: "75% battery", not "battery factor 0.75".
+    ch.axes(list(FACTORS), ticks_y, x_fmt=lambda v: f"{round(v * 100)}%")
     arms = [f"E1-{cooling}-{f:.2f}" for f in FACTORS]
     for s in sorted(shares):
         if all(a in shares[s] for a in arms):
@@ -728,58 +777,96 @@ def storage_plot(shares: Mapping[int, Mapping[str, float]], cooling: str) -> str
             )
     return ch.render(
         f"Paired storage-factor plot, E1 {cooling} cooling",
-        "Each faint line is one parent across the three battery factors; markers are means.",
+        "Each faint line is one parent across the battery sizes "
+        + ", ".join(f"{round(f * 100)}%" for f in FACTORS)
+        + " of the sampled capacity; markers are means.",
     )
 
 
-def trajectory_plot(traj: Sequence[Mapping], seed: int, cooling: str, what: str) -> str:
+TRAJECTORY_WHAT = {
+    "soc": ("Minimum charge, %", "island minimum charge"),
+    "temp": ("Maximum temperature, K", "island maximum temperature"),
+}
+
+
+def trajectory_plot(
+    traj: Sequence[Mapping],
+    seed: int,
+    cooling: str,
+    what: str,
+    *,
+    layout: Mapping | None = None,
+    close_up: bool = False,
+) -> str:
+    """One panel of the battery and temperature trajectory of parent ``seed``: the island's
+    minimum charge (``what="soc"``) or maximum temperature (``"temp"``) per battery factor, one
+    line per factor in its colour and dash pattern (the page's legend names them; no labels at
+    the line ends, which overprinted each other). With the run ``layout`` (a row's
+    ``layout``), the cut is shaded and the start of the incident is a dashed vertical line.
+    ``close_up`` draws only the last warm-up cycle and the incident."""
     arms = [f"E1-{cooling}-{f:.2f}" for f in FACTORS]
     series = [t for t in traj if int(t["seed"]) == seed and t["arm"] in arms]
     if not series:
         return ""
     t_max = max(x["t_s"] for t in series for x in t["ticks"]) / 3600
-    if what == "soc":
-        lo, hi, label = 0.0, 100.0, "island minimum charge (% of capacity)"
-    else:
-        temps = [
-            max(tt for _, tt in x["island"]) / 1000
-            for t in series
+    t_min = 0.0
+    if close_up:
+        ends = [b for t in series for b in (t.get("boundaries_s") or [])[-2:-1]]
+        if not ends:
+            return ""
+        t_min = min(ends) / 3600
+
+    def value(x: Mapping) -> float:
+        if what == "soc":
+            return min(s for s, _ in x["island"]) / 1e4
+        return max(tt for _, tt in x["island"]) / 1000
+
+    lines = []
+    for t in sorted(series, key=lambda t: t["arm"]):
+        pts = [
+            (x["t_s"] / 3600, value(x))
             for x in t["ticks"]
-            if x["island"]
+            if x["island"] and x["t_s"] / 3600 >= t_min - 1e-9
         ]
-        lo, hi = math.floor(min(temps) / 10) * 10, math.ceil(max(temps) / 10) * 10
-        label = "island maximum temperature (K)"
+        lines.append((t["arm"], pts))
+    if what == "soc":
+        yt = [0.0, 25.0, 50.0, 75.0, 100.0]
+    else:
+        vals = [v for _, pts in lines for _, v in pts]
+        yt = nice_ticks(math.floor(min(vals) / 10) * 10, math.ceil(max(vals) / 10) * 10, 4)
+    xt = [v for v in nice_ticks(t_min, t_max, 4 if close_up else 6) if t_min <= v <= t_max]
+    y_title, name = TRAJECTORY_WHAT[what]
     ch = Chart(
-        x_domain=(0.0, t_max),
-        y_domain=(lo, hi),
+        x_domain=(t_min, t_max),
+        y_domain=(yt[0], yt[-1]),
         x_label="time (h)",
-        y_label=label,
-        width=640,
+        y_label=y_title,
+        width=420,
+        height=270,
+        margin=(32, 16, 46, 58),
     )
-    ch.axes(nice_ticks(0.0, t_max, 6), nice_ticks(lo, hi, 5))
-    for i, t in enumerate(sorted(series, key=lambda t: t["arm"])):
-        pts = []
-        for x in t["ticks"]:
-            if not x["island"]:
-                continue
-            y = (
-                min(s for s, _ in x["island"]) / 1e4
-                if what == "soc"
-                else max(tt for _, tt in x["island"]) / 1000
-            )
-            pts.append((x["t_s"] / 3600, y))
-        _polyline(ch, pts, i)
-        if pts:
-            ch.text(
-                ch.sx(pts[-1][0]) - 4,
-                ch.sy(pts[-1][1]) - 6,
-                t["arm"][-4:],
-                anchor="end",
-                cls="direct",
-            )
+    ch.heading(
+        f"{cooling.capitalize()} cooling: {name.removeprefix('island ')}"
+        + (", close-up" if close_up else "")
+    )
+    lay = layout or {}
+    if lay.get("cut_start_s") is not None and lay.get("cut_end_s") is not None:
+        ch.vband(
+            max(t_min, lay["cut_start_s"] / 3600),
+            min(t_max, lay["cut_end_s"] / 3600),
+            "the cut: the island has no route to ground",
+            cls="band cut",
+        )
+    ch.axes(xt, yt, x_fmt=lambda v: f"{v:g}")
+    if lay.get("incident_start_s") is not None and t_min <= lay["incident_start_s"] / 3600:
+        ch.vline(lay["incident_start_s"] / 3600)
+    for arm, pts in lines:
+        ch.polyline(pts, FACTORS.index(float(arm[-4:])), f"{arm} ({name})")
     return ch.render(
-        f"Battery and temperature trajectory, parent {seed}, E1 {cooling}",
-        "Warm-up and scored incident; one line per battery factor.",
+        f"Battery and temperature trajectory, parent {seed}, E1 {cooling}"
+        + (", last cycle and incident" if close_up else ""),
+        "One line per battery factor; shaded band: the cut; dashed vertical line: the start "
+        "of the incident.",
     )
 
 
@@ -824,10 +911,10 @@ def _estimate_table(block: Mapping[str, Mapping | None], cs: Sequence[Contrast])
     for c in cs:
         e = block.get(c.name)
         if e is None:
-            rows.append(f"<tr><td>{escape(c.label)}</td><td colspan=4>no rows</td></tr>")
+            rows.append(f"<tr><td>{escape(after_24_label(c))}</td><td colspan=4>no rows</td></tr>")
             continue
         rows.append(
-            f"<tr><td>{escape(c.label)}</td><td class=num>{e['parents']}</td>"
+            f"<tr><td>{escape(after_24_label(c))}</td><td class=num>{e['parents']}</td>"
             f"<td class=num>{e['estimate']:+.2f}</td><td class=num>{_ci(e['nominal'])}</td>"
             f"<td class=num>{_ci(e.get('adjusted'))}</td></tr>"
         )
@@ -901,7 +988,12 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         f"<title>Experiment E: storage and thermal limits</title><style>{CSS}</style></head>"
         "<body><main>"
         "<header><h1>Experiment E: battery storage, thermal limits and mission service</h1>"
-        f"<p><span class='ev ev-simulated'>simulated</span> {escape(status)}. "
+        + (
+            f"<p><strong>{escape(PERIODIC_NOT_DEMONSTRATED)}</strong></p>"
+            if mask_all_false(analysis)
+            else ""
+        )
+        + f"<p><span class='ev ev-simulated'>simulated</span> {escape(status)}. "
         "Scripted periodic illumination; synthetic engineering assumptions.</p>"
         f"<p><strong>{escape(v['reason'])}</strong></p>"
         + (f"<ul>{claims}</ul>" if claims else "")
@@ -920,7 +1012,8 @@ def render(analysis: Mapping, figures: Mapping[str, str]) -> str:
         + _estimate_table(analysis["sensitivity"], SENSITIVITY)
         + "</section><section><h2>Figures</h2>"
         + "".join(f"<figure>{svg}</figure>" for svg in figures.values() if svg)
-        + "</section><section><h2>Convergence</h2><div class=table-wrap><table><tr>"
+        + "</section><section><h2>Convergence</h2>"
+        + f"<p>{escape(ONE_HISTORY)}</p><div class=table-wrap><table><tr>"
         "<th>Arm</th><th class=num>Converged</th>"
         + "".join(f"<th class=num>{k}</th>" for k in CRITERIA)
         + f"</tr>{count_rows}</table></div>"
@@ -1278,10 +1371,11 @@ def summary(a: Mapping) -> str:
     for c in CONFIRMATORY:
         e = a["unconditional"].get(c.name)
         if e is None:
-            lines.append(f"{c.label}: no rows")
+            lines.append(f"{after_24_label(c)}: no rows")
             continue
         lines.append(
-            f"{c.label}: {e['estimate']:+.2f} pts, 95% {_ci(e['nominal'])}, n={e['parents']}"
+            f"{after_24_label(c)}: {e['estimate']:+.2f} pts, 95% {_ci(e['nominal'])}, "
+            f"n={e['parents']}"
         )
     lines.append("-- convergence (converged / parents; failing criteria)")
     for arm, x in a["convergence_criteria"].items():

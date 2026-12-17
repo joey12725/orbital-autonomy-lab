@@ -255,6 +255,44 @@ def test_sealed_values_need_unseal_the_model_lock_and_a_logged_unsealing(corpus,
     assert f_score.main(["baselines", str(d), "--unseal", "--out", str(out)]) == 2
 
 
+def test_score_writes_its_full_result_bound_to_the_freeze_lock_and_its_unsealing(corpus, tmp_path):
+    """`score` writes RUN_DIR/scores/<model>.json, whatever --out says: the full result with the
+    hashes of the freeze record, the model lock, the configuration, the commitment and the
+    answers, and the SHA-256 of its own unsealing-log line. A refused scoring writes nothing."""
+    import hashlib
+
+    from oal.program import f_seal
+
+    d, rows = corpus
+    _freeze_and_seal(d, "production")
+    model = "qwen3.5-0.8b"
+    answers = tmp_path / "a.jsonl"
+    _answers(answers, _oracle_lines(rows))
+    path = f_score.score_path(d, model)
+    lock = f_seal.write_lock(d, _contenders(model))
+    assert f_score.main(["score", str(d), str(answers), "--model", model, "--unseal"]) == 0
+    doc = json.loads(path.read_text())
+    assert doc["schema"] == f_score.SCORE_SCHEMA and doc["model"] == model
+    assert doc["decisive_test_advantage"]["draws"] > 0 and doc["declared_seeds"] == [0, 1, 2]
+    line = (d / f_seal.UNSEAL_LOG).read_bytes().splitlines()[-1]
+    rec = json.loads(line)
+    b = doc["binding"]
+    assert b["unsealing_entry_sha256"] == hashlib.sha256(line).hexdigest()
+    assert b["freeze_sha256"] == f_seal.file_sha256(d / "freeze.json") == rec["freeze_sha256"]
+    assert b["lock_sha256"] == f_seal.file_sha256(lock)
+    assert b["answers_sha256"] == f_score._file_sha256(answers)
+    assert b["commitment"] == doc["sealed_commitment"] and b["unsealed_utc"] == rec["unsealed_utc"]
+    assert (path.stat().st_mode & 0o777) == 0o600
+    # A scoring refused after its unsealing (an unknown example) leaves the earlier file alone.
+    before = path.read_bytes()
+    bad = answers.read_text() + json.dumps({"example_id": "nowhere", "answer": 0, "seed": 0})
+    answers.write_text(bad + "\n")
+    assert f_score.main(["score", str(d), str(answers), "--model", model, "--unseal"]) == 2
+    assert path.read_bytes() == before
+    with pytest.raises(ValueError):
+        f_score.score_path(d, "../x")
+
+
 def test_the_seed_list_is_parsed_exactly():
     assert f_score.parse_seeds("1101, 1102,1103") == (1101, 1102, 1103)
     assert f_score.parse_seeds("a,b") == ("a", "b")

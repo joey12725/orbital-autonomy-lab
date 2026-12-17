@@ -5,6 +5,7 @@ invented for the test."""
 from __future__ import annotations
 
 import json
+import re
 
 import numpy as np
 import pytest
@@ -555,3 +556,27 @@ def test_the_analysis_does_not_depend_on_the_order_arms_finished(tmp_path):
 def _dir_with(d, rows):
     _write(d, rows, _run("dev", DEV))
     return d
+
+
+def test_e_own_report_names_the_24_cycle_rows_plainly_and_leads_with_the_adviser_wording(
+    tmp_path,
+):
+    # Every arm fails the convergence rule on one development parent: the locked mask is all
+    # false, so all three periodic comparisons are ineligible before evaluation.
+    bad = {(DEV[0], arm) for arm in em.ALL_ARMS}
+    dev_dir, eval_dir = _locked_pair(tmp_path, dev_bad=bad)
+    em.lock_mask(dev_dir)
+    a = em.analyse(eval_dir, dev=dev_dir, resamples=500)
+    assert em.mask_all_false(a)
+    html = (eval_dir / "report.html").read_text()
+    head = html[html.index("<header>") : html.index("</header>")]
+    assert em.PERIODIC_NOT_DEMONSTRATED in head
+    after = html[html.index("<h3>After exactly 24 cycles") : html.index("<h2>Figures</h2>")]
+    rows = re.findall(r"<tr><td>([^<]*)</td>", after)
+    assert "E1 after 24 scripted cycles: battery 125% minus 100%, nominal cooling" in rows
+    assert "E1 after 24 scripted cycles: battery 100% minus 75%, nominal cooling" in rows
+    assert any(r.startswith("E2 cold start: battery 125% minus 100%") for r in rows), rows
+    for r in rows:
+        assert "periodic" not in r.lower() and "primary" not in r.lower(), r
+    text = em.summary(a)
+    assert "E1 after 24 scripted cycles: battery 125% minus 100%, nominal cooling: " in text

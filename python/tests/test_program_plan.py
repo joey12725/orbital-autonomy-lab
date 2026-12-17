@@ -962,8 +962,15 @@ def test_the_report_shows_the_uncapped_plan_and_each_launchs_measured_record(tmp
     (runs / "timings-dev.json").write_text(json.dumps({"steps": [step, over]}))
     html, _ = rp.build_report(runs)
     assert "uncapped and sequential at full allocation" in html
-    assert "80.5 s CPU; peak memory 321 MiB (one process); 1 restarts; 1 failures; done" in html
-    assert "done; ran tier 32-parents, planned 1024-parents; sampled peak of 24 threads" in html
+    # One row per launch: wall, CPU, peak memory, threads, exit, then restarts and failures.
+    row = re.search(r"<tr><td[^>]*>run_all development step a</td>(.*?)</tr>", html).group(1)
+    cells = re.findall(r"<td[^>]*>(.*?)</td>", row)
+    assert cells[:6] == ["12.0", "80.5", "321", "7", "not sampled", "0"], cells
+    assert cells[-1] == "memory of one process only; 1 restart; 1 failure"
+    row = re.search(r"<tr><td[^>]*>run_all development step c</td>(.*?)</tr>", html).group(1)
+    note = re.findall(r"<td[^>]*>(.*?)</td>", row)[-1]
+    assert note.startswith("memory of one process only; 1 restart; 1 failure; ran tier 32-parents")
+    assert "planned 1024-parents; sampled peak of 24 threads" in note
     assert "cap (min)" not in html
 
 
@@ -1288,7 +1295,12 @@ def test_an_unmatched_start_becomes_a_crashed_attempt_that_counts_as_a_restart(t
     ]
     html, _ = rp.build_report(runs)
     text = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
-    assert "Interrupted launches 2, listed under Engineering measurements" in text
+    # The opening names what was interrupted, in a sentence, and points to the details.
+    assert re.search(
+        r"Run integrity: Two held-out launches \(E and C\) were interrupted[^.]*; details under "
+        r"Engineering measurements",
+        text,
+    ), text[text.index("Run integrity") :][:300]
     assert "held-out step e , started 2027-01-15T08:00:00Z, pid" in text
     assert "measured before it ended: 135.0 s wall; CPU time unknown (at least 400.0 s" in text
 

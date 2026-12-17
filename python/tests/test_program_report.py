@@ -65,7 +65,7 @@ def test_renders_with_every_experiment_not_run(tmp_path):
     secs = _sections(html)
     assert list(secs) == list("abcdef")  # protocol order
     for letter, sec in secs.items():
-        assert _first_line(sec).startswith("Not run."), letter
+        assert _first_line(sec).startswith("Not run:"), letter
         assert "No confirmatory verdict." in sec
         outcomes = re.findall(r"Result: <strong>(.*?)</strong>", sec)
         assert outcomes and set(outcomes) == {rp.NOT_AVAILABLE}, letter
@@ -95,7 +95,7 @@ def test_renders_synthetic_development_rows_for_one_experiment(tmp_path):
         "f": "not_run",
     }
     b = _sections(html)["b"]
-    assert _first_line(b).startswith("Development only.")
+    assert _first_line(b).startswith("Development only:")
     assert "No confirmatory verdict." in b
     assert set(re.findall(r"Result: <strong>(.*?)</strong>", b)) == {rp.NOT_AVAILABLE}
     assert "Development diagnostics" in b and "<svg" in b and "<table" in b
@@ -108,7 +108,7 @@ def test_held_out_rows_without_entry_gates_are_not_run(tmp_path):
     html, sections = rp.build_report(tmp_path)
     b = next(s for s in sections if s.letter == "b")
     assert b.status.state == "not_run" and "gate" in b.status.reason
-    assert _first_line(_sections(html)["b"]).startswith("Not run.")
+    assert _first_line(_sections(html)["b"]).startswith("Not run:")
     assert {c.outcome for c in b.claims} == {rp.NOT_AVAILABLE}
 
 
@@ -632,6 +632,69 @@ def test_an_e_verdict_is_reported_and_stale_e_analyses_are_not(tmp_path):
     assert e.status.state == "incomplete" and "development rows" in e.status.reason
 
 
+def test_e_opens_with_periodic_operation_not_demonstrated_and_shows_the_full_matrix(tmp_path):
+    """Section 4 of the decision: with an all-false locked mask E opens with "Periodic
+    operation was not demonstrated in development. All three periodic comparisons were
+    ineligible before evaluation."; the glossary says "E1 after 24 scripted cycles"; the
+    finite-duration block carries descriptive paired 95% intervals over every complete assigned
+    pair and the transient-state warning; the full convergence matrix shows the criteria failed
+    at cycles 22 to 24 and the first eligibility; and the report says that the 24 cycles are one
+    carried history per arm and that failing the rule shows neither stationarity nor permanent
+    non-convergence. A mask with an eligible contrast does not open with that sentence."""
+    from test_program_e_mission import DEV, EVAL, _parents, _run, _write
+
+    from oal.program import e_mission as em
+
+    runs = tmp_path / "program"
+    dev, ev = runs / "e" / "dev", runs / "e" / "eval"
+    _write(dev, _parents(DEV, {}, bad={(DEV[0], "E1-nominal-1.00")}), _run("dev", DEV))
+    _bind(runs, "e")
+    _write(
+        ev, _parents(EVAL, {}, bad={(EVAL[2], "E1-tight-0.75")}, split="eval"), _run("eval", EVAL)
+    )
+    assert not any(em.lock_mask(dev)["mask"].values())
+    a = em.analyse(ev, dev=dev, resamples=500)
+    assert em.mask_all_false(a)
+    html, e = _section(runs, "e")
+    sec = _sections(html)["e"]
+    lead = em.PERIODIC_NOT_DEMONSTRATED
+    assert lead in _text(sec)
+    assert sec.index(lead) < sec.index("<p class=first>")  # E opens with it
+    terms = " ".join(d for _, _, d in rp.TERMS) + " ".join(d for _, d in rp.GLOSSARY)
+    assert "E1 after 24 scripted cycles" in terms and "E1 periodic operation" not in terms
+    assert "E1 periodic operation" not in html
+    assert em.ONE_HISTORY in e.notes and em.ONE_HISTORY in _text(sec)
+    assert "one carried history per arm" in em.ONE_HISTORY
+    assert "neither instability nor stationarity, nor permanent non-convergence" in em.ONE_HISTORY
+    tables = rp.EStudy("").tables(ev)
+    finite = next(f for f in tables if f.caption.startswith("Table E2"))
+    assert (
+        "descriptive paired-parent bootstrap intervals over every assigned parent with both arms "
+        "complete" in finite.caption
+    )
+    assert "Transient-state warning" in finite.caption
+    matrix = next(f for f in tables if f.caption.startswith("Table E4b"))
+    # One row per parent, folded on screen and printed open (the same table twice).
+    assert matrix.html.startswith("<details class=entries>")
+    assert "<div class=print-only>" in matrix.html
+    assert matrix.html.count("<tr>") == 2 * (len(EVAL) + 1)
+    assert "converged (eligible from cycle 8)" in matrix.html
+    assert "<td>C / C / C</td>" in matrix.html and "never eligible" not in matrix.html
+    assert "cycles 22, 23 and 24" in matrix.caption and "C charge" in matrix.caption
+    own = (ev / "report.html").read_text()
+    assert lead in own and em.ONE_HISTORY in own
+    # The opening's verdict for E is the adviser's lead, the same words E's own report opens with.
+    assert rp.EStudy("").short_verdict(ev) == em.PERIODIC_SHORT
+    assert own.index(em.PERIODIC_SHORT) < own.index("</header>")
+    # An eligible contrast: no such opening.
+    _write(dev, _parents(DEV, {}), _run("dev", DEV))
+    (dev / em.MASK_FILE).unlink()
+    em.lock_mask(dev)
+    em.analyse(ev, dev=dev, resamples=500)
+    html, e = _section(runs, "e")
+    assert lead not in html and not e.opening
+
+
 # Keys the plan and the report read from oal-mission's own output files.
 OAL_MISSION_KEYS = ("thread_cpu_s", "solo_peak_rss_mib", "per_arm_peak_mib", "workers_admitted")
 
@@ -701,7 +764,8 @@ def test_the_plan_and_the_report_read_what_the_real_writers_write(tmp_path):
     assert f"{e_row}; peak RSS 2,400 MiB" in text
     assert "Experiment B (development run) 4.00 ms CPU per episode development 4 threads" in text
     assert (
-        "Experiment A (development run) 11.11 ms CPU per scored row development 8 threads" in text
+        "Experiment A (development run) 11.11 ms worker time per scored row development 8 threads"
+        in text
     )
 
 

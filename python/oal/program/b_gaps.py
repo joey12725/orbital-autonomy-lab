@@ -7,7 +7,9 @@ Reads the rows written by ``oal gaps run`` (one JSON line per episode) and produ
 - **Figure B1**: fixed-deadline panels, one per workload and relay regime, one curve per
   policy, the 95% target and a marker at the end of each demonstrated range (SVG).
 - **Figure B2**: the same for return-aligned deadlines (SVG).
-- **Figure B3**: failure components by gap; a failed parent may count under several causes.
+- **Figure B3**: failure causes by gap, one figure per deadline mode (B3a fixed, B3b
+  return-aligned); only causes that failed some parent are drawn, the others are named.
+  A failed parent may count under several causes.
 - The longest demonstrated gap per policy, workload, relay and deadline mode
   (:func:`demonstrated_range`).
 - The exact planning checks of the protocol and the statement of what is not licensed.
@@ -46,6 +48,7 @@ import numpy as np
 
 from oal.program import seeds as seed_registry
 from oal.program.freeze import analysis_binding
+from oal.report.svg import text_width
 from oal.stats.gaps import (
     DEMONSTRATED,
     NOT_DEMONSTRATED,
@@ -136,10 +139,26 @@ REQUIRED = (
     "extra_copies",
 )
 
-# Categorical slots 1-6 of the validated reference palette (light surface), fixed order.
-SERIES = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17")
+# Categorical slots 1-6 of the validated reference palette, fixed order. Each colour is the
+# report page's CSS variable (light, dark and print schemes) with the light value as fallback
+# for the file on its own.
+_LIGHT = ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17")
+SERIES = tuple(f"var(--s{i + 1},{c})" for i, c in enumerate(_LIGHT))
 MARKERS = ("circle", "square", "triangle", "diamond", "cross", "bar")
-TEXT, TEXT_2, GRID, SURFACE = "#191919", "#666666", "#e7e7e7", "#ffffff"
+TEXT, TEXT_2 = "var(--ink,#191919)", "var(--ink2,#666666)"
+GRID, SURFACE = "var(--grid,#e7e7e7)", "var(--surface,#ffffff)"
+# Font sizes of the figures, in drawing units: a two-panel figure is drawn at full size on a
+# desktop page, so these are pixels there (at least 12).
+TICK, NOTE = 12, 12.5
+# Plain names of the failure causes (protocol section 3, success definition).
+REASON_LABELS = {
+    "service_floor": "Under 90% of value on time",
+    "job42_deadline": "Job 42 late",
+    "recovery_unverified": "Recovery not verified in 60 min",
+    "hard_violation": "Hard violation",
+    "missed_review": "Required review missed",
+    "human_action": "Human action",
+}
 
 
 # ----- loading ---------------------------------------------------------------------------
@@ -538,44 +557,53 @@ def write_table(cells: Sequence[Cell], out: Path, split: str) -> dict[str, Path]
 
 
 def _marker(shape: str, x: float, y: float, color: str, r: float = 4.5) -> str:
-    ring = f'stroke="{SURFACE}" stroke-width="2"'
+    ring = f"stroke:{SURFACE};stroke-width:2"
     if shape == "circle":
-        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" fill="{color}" {ring}/>'
+        return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r}" style="fill:{color};{ring}"/>'
     if shape == "square":
         s = r * 1.7
         return (
             f'<rect x="{x - s / 2:.1f}" y="{y - s / 2:.1f}" width="{s:.1f}" height="{s:.1f}" '
-            f'rx="1.5" fill="{color}" {ring}/>'
+            f'rx="1.5" style="fill:{color};{ring}"/>'
         )
     if shape == "triangle":
         pts = (
             f"{x:.1f},{y - r * 1.2:.1f} {x + r * 1.1:.1f},{y + r:.1f} {x - r * 1.1:.1f},{y + r:.1f}"
         )
-        return f'<polygon points="{pts}" fill="{color}" {ring}/>'
+        return f'<polygon points="{pts}" style="fill:{color};{ring}"/>'
     if shape == "diamond":
         pts = f"{x:.1f},{y - r * 1.3:.1f} {x + r:.1f},{y:.1f} {x:.1f},{y + r * 1.3:.1f} {x - r:.1f},{y:.1f}"
-        return f'<polygon points="{pts}" fill="{color}" {ring}/>'
+        return f'<polygon points="{pts}" style="fill:{color};{ring}"/>'
     if shape == "cross":
         d = r
         return (
             f'<path d="M{x - d:.1f},{y - d:.1f}L{x + d:.1f},{y + d:.1f}M{x - d:.1f},{y + d:.1f}'
-            f'L{x + d:.1f},{y - d:.1f}" stroke="{color}" stroke-width="2.5" '
+            f'L{x + d:.1f},{y - d:.1f}" style="fill:none;stroke:{color};stroke-width:2.5" '
             'stroke-linecap="round"/>'
         )
     return (
         f'<rect x="{x - r:.1f}" y="{y - 1.5:.1f}" width="{2 * r:.1f}" height="3" rx="1" '
-        f'fill="{color}"/>'
+        f'style="fill:{color}"/>'
+    )
+
+
+def _text(x: float, y: float, s: str, size: float, colour: str, extra: str = "") -> str:
+    return (
+        f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size:g}" style="fill:{colour}"{extra}>'
+        f"{html.escape(s)}</text>"
     )
 
 
 class _Panel:
-    """One small-multiple panel: categorical gap axis (tested gaps only), y in [0, 1]."""
+    """One small-multiple panel: categorical gap axis (tested gaps only), y in [0, 1]. Two
+    panels side by side make a figure narrow enough to be drawn at full size on a desktop
+    page, so no text is smaller than 12 px there."""
 
-    W, H = 330, 230
-    L, R, T, B = 48, 14, 30, 42
+    W, H = 344, 246
+    L, R, T, B = 58, 12, 30, 46
 
-    def __init__(self, ox: float, oy: float, title: str):
-        self.ox, self.oy, self.title = ox, oy, title
+    def __init__(self, ox: float, oy: float, title: str, y_title: str):
+        self.ox, self.oy, self.title, self.y_title = ox, oy, title, y_title
 
     def x(self, gap: float) -> float:
         i = GAPS.index(float(gap))
@@ -585,82 +613,139 @@ class _Panel:
     def y(self, v: float) -> float:
         return self.oy + self.T + (self.H - self.T - self.B) * (1 - v)
 
+    def open(self) -> str:
+        """The mark that opens the panel's elements: a page can draw each panel as its own
+        picture (oal.program.report.b_panels), one per row on a phone."""
+        return f"<!--panel {self.ox:g} {self.oy:g} {self.W} {self.H}-->"
+
+    CLOSE = "<!--/panel-->"
+
     def frame(self, target: bool) -> list[str]:
-        s = [
-            (
-                f'<text x="{self.ox + self.L}" y="{self.oy + 18}" font-size="12.5" '
-                f'font-weight="600" fill="{TEXT}">{html.escape(self.title)}</text>'
-            )
-        ]
+        s = [_text(self.ox + self.L, self.oy + 18, self.title, 13, TEXT, ' font-weight="600"')]
         for v in (0, 0.25, 0.5, 0.75, 1.0):
             y = self.y(v)
             s.append(
                 f'<line x1="{self.ox + self.L}" x2="{self.ox + self.W - self.R}" y1="{y:.1f}" '
-                f'y2="{y:.1f}" stroke="{GRID}" stroke-width="1"/>'
+                f'y2="{y:.1f}" style="stroke:{GRID}" stroke-width="1"/>'
             )
             s.append(
-                f'<text x="{self.ox + self.L - 6}" y="{y + 4:.1f}" font-size="10.5" '
-                f'text-anchor="end" fill="{TEXT_2}">{v:.0%}</text>'
+                _text(self.ox + self.L - 6, y + 4, f"{v:.0%}", TICK, TEXT_2, ' text-anchor="end"')
             )
         for g in GAPS:
             s.append(
-                f'<text x="{self.x(g):.1f}" y="{self.y(0) + 16:.1f}" font-size="10.5" '
-                f'text-anchor="middle" fill="{TEXT_2}">{g:g}</text>'
+                _text(self.x(g), self.y(0) + 17, f"{g:g}", TICK, TEXT_2, ' text-anchor="middle"')
             )
         s.append(
-            f'<text x="{self.ox + (self.L + self.W - self.R) / 2:.1f}" y="{self.y(0) + 32:.1f}" '
-            f'font-size="10.5" text-anchor="middle" fill="{TEXT_2}">gap (minutes)</text>'
+            _text(
+                self.ox + (self.L + self.W - self.R) / 2,
+                self.y(0) + 35,
+                "gap (minutes)",
+                TICK,
+                TEXT_2,
+                ' text-anchor="middle"',
+            )
+        )
+        cy = (self.y(0) + self.y(1)) / 2
+        s.append(
+            _text(
+                0,
+                0,
+                self.y_title,
+                TICK,
+                TEXT_2,
+                f' text-anchor="middle" transform="translate({self.ox + 14:.1f},{cy:.1f}) '
+                'rotate(-90)"',
+            )
         )
         if target:
             y = self.y(TARGET)
             s.append(
                 f'<line x1="{self.ox + self.L}" x2="{self.ox + self.W - self.R}" y1="{y:.1f}" '
-                f'y2="{y:.1f}" stroke="{TEXT}" stroke-width="1" stroke-dasharray="4 3"/>'
+                f'y2="{y:.1f}" style="stroke:{TEXT}" stroke-width="1" stroke-dasharray="4 3"/>'
             )
         return s
 
 
-def _svg(width: float, height: float, title: str, notes: Sequence[str], body: list[str]) -> str:
-    lines = "".join(
-        f'<text x="16" y="{40 + 15 * i}" font-size="11" fill="{TEXT_2}">{html.escape(n)}</text>'
-        for i, n in enumerate(notes)
-    )
+def _wrap(text: str, width: float, size: float) -> list[str]:
+    """``text`` in lines no wider than ``width`` at font ``size`` (estimated)."""
+    lines: list[str] = []
+    for word in text.split():
+        if lines and text_width(f"{lines[-1]} {word}", size) <= width:
+            lines[-1] = f"{lines[-1]} {word}"
+        else:
+            lines.append(word)
+    return lines
+
+
+def _header(
+    width: float, title: str, notes: Sequence[str], legend: Sequence[tuple[str, str, str]]
+) -> tuple[list[str], float]:
+    """The title, the notes and the legend, wrapped to ``width``; returns the elements and
+    the y at which the panels start."""
+    body = [_text(16, 24, title, 15, TEXT, ' font-weight="700"')]
+    y = 24.0
+    for n in notes:
+        for line in _wrap(n, width - 32, NOTE):
+            y += 17
+            body.append(_text(16, y, line, NOTE, TEXT_2))
+    y += 26
+    cx = 16.0
+    for label, color, shape in legend:
+        w = 22 + text_width(label, NOTE)
+        if cx > 16 and cx + w > width - 16:
+            cx, y = 16.0, y + 20
+        # Marked, so a page can show the legend as its own line of text (oal.program.report).
+        body.append("<!--legend-->" + _marker(shape, cx + 6, y - 4, color))
+        body.append(_text(cx + 16, y, label, NOTE, TEXT) + "<!--/legend-->")
+        cx += w + 18
+    return body, y + 14
+
+
+def _svg(width: float, height: float, title: str, desc: str, body: list[str]) -> str:
+    """A standalone SVG in the page's colours: every colour is a CSS variable of the report
+    (light and dark schemes, print) with the light palette as its fallback, so the file also
+    reads on its own."""
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width:.0f} {height:.0f}" '
-        f'width="{width:.0f}" height="{height:.0f}" font-family="system-ui, sans-serif" '
-        f'role="img" aria-label="{html.escape(title)}">'
+        f'<svg xmlns="http://www.w3.org/2000/svg" class="wide" viewBox="0 0 {width:.0f} '
+        f'{height:.0f}" width="{width:.0f}" height="{height:.0f}" '
+        f'font-family="system-ui, sans-serif" role="img" aria-label="{html.escape(title)}">'
         f"<title>{html.escape(title)}</title>"
-        f'<rect width="100%" height="100%" fill="{SURFACE}"/>'
-        f'<text x="16" y="22" font-size="14" font-weight="700" fill="{TEXT}">'
-        f"{html.escape(title)}</text>" + lines + "".join(body) + "</svg>\n"
+        + (f"<desc>{html.escape(desc)}</desc>" if desc else "")
+        + f'<rect width="100%" height="100%" style="fill:{SURFACE}"/>'
+        + "".join(body)
+        + "</svg>\n"
     )
-
-
-def _legend(items: Sequence[tuple[str, str, str]], x: float, y: float) -> list[str]:
-    s, cx = [], x
-    for label, color, shape in items:
-        s.append(_marker(shape, cx + 6, y - 4, color))
-        s.append(
-            f'<text x="{cx + 16}" y="{y}" font-size="11" fill="{TEXT}">{html.escape(label)}</text>'
-        )
-        cx += 30 + 6.3 * len(label)
-    return s
 
 
 def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -> str:
     """Figure B1 (fixed) or B2 (return-aligned): workload x relay panels, one curve per
     policy with its simultaneous band, the 95% target, and a ring at the end of each
     demonstrated range."""
-    top = 104
-    body = _legend(
+    width = 16 * 2 + 2 * _Panel.W
+    title = f"Figure {number}. Unassisted success by gap, {MODE_LABELS[mode]}"
+    notes = [
+        *_label(split).split(". ", 1),
+        (
+            f"Bars: 95% familywise bounds (family {FAMILY_SIZE}); open ring: lower bound at "
+            "the end of a demonstrated range; dashed line: the 95% target."
+        ),
+    ]
+    body, top = _header(
+        width,
+        title,
+        notes,
         [(POLICY_LABELS[p], SERIES[i], MARKERS[i]) for i, p in enumerate(POLICIES)]
         + [("95% target", TEXT, "bar")],
-        16,
-        94,
     )
     for wi, w in enumerate(WORKLOADS):
         for ri, rel in enumerate(RELAYS):
-            pan = _Panel(16 + ri * _Panel.W, top + wi * _Panel.H, f"{w} workload, {rel} relay")
+            pan = _Panel(
+                16 + ri * _Panel.W,
+                top + wi * _Panel.H,
+                f"{w.capitalize()} workload, {rel} relay",
+                "Share of parents succeeding",
+            )
+            body.append(pan.open())
             body += pan.frame(target=True)
             for pi, p in enumerate(POLICIES):
                 cv = next(
@@ -679,12 +764,12 @@ def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -
                 for c, (px, _) in zip(cv.cells, pts, strict=True):
                     body.append(
                         f'<line x1="{px:.1f}" x2="{px:.1f}" y1="{pan.y(c.lower):.1f}" '
-                        f'y2="{pan.y(c.upper):.1f}" stroke="{color}" stroke-width="2" '
+                        f'y2="{pan.y(c.upper):.1f}" style="stroke:{color}" stroke-width="2" '
                         'stroke-linecap="round" opacity="0.55"/>'
                     )
                 body.append(
-                    '<polyline fill="none" stroke-width="2" stroke-linejoin="round" '
-                    f'stroke="{color}" points="'
+                    '<polyline stroke-width="2" stroke-linejoin="round" '
+                    f'style="fill:none;stroke:{color}" points="'
                     + " ".join(f"{a:.1f},{b:.1f}" for a, b in pts)
                     + '"/>'
                 )
@@ -701,64 +786,80 @@ def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -
                     end = next(c for c in cv.cells if c.gap == cv.range.longest)
                     ex = pan.x(end.gap) + dx
                     body.append(
-                        f'<circle cx="{ex:.1f}" cy="{pan.y(end.lower):.1f}" r="6" fill="none" '
-                        f'stroke="{color}" stroke-width="2"><title>'
+                        f'<circle cx="{ex:.1f}" cy="{pan.y(end.lower):.1f}" r="6" '
+                        f'style="fill:none;stroke:{color}" stroke-width="2"><title>'
                         f"{html.escape(POLICY_LABELS[p])}: {range_statement(cv.range)}"
                         "</title></circle>"
                     )
-    title = f"Figure {number}. Unassisted success by gap, {MODE_LABELS[mode]}"
-    notes = [
-        *_label(split).split(". ", 1),
-        (
-            f"Bars: 95% familywise bounds (family {FAMILY_SIZE}); open ring: lower bound at "
-            "the end of a demonstrated range; dashed line: the 95% target."
-        ),
-    ]
-    return _svg(16 * 2 + 2 * _Panel.W, top + 2 * _Panel.H + 10, title, notes, body)
+            body.append(_Panel.CLOSE)
+    return _svg(width, top + 2 * _Panel.H + 6, title, notes[-1], body)
 
 
-def figure_components(cells: Sequence[Cell], split: str) -> str:
-    """Figure B3: share of parents failing each condition, by gap, per policy and deadline
-    mode (pooled over workloads and relays). A failed parent may count under several causes,
-    so the shares need not sum to the failure rate."""
-    top = 104
-    body = _legend(
-        [(r, SERIES[i], MARKERS[i]) for i, r in enumerate(REASONS)],
-        16,
-        94,
+def figure_components(cells: Sequence[Cell], split: str, mode: str, number: str) -> str:
+    """Figure B3 for one deadline mode: share of parents failing each condition, by gap, one
+    panel per policy (pooled over workloads and relays). Only causes that failed at least one
+    parent in this mode are drawn; the others are named in a note and in the description. A
+    failed parent may count under several causes, so the shares need not sum to the failure
+    rate."""
+    mine = [c for c in cells if c.mode == mode]
+    seen = [r for r in REASONS if any(c.reasons.get(r, 0) for c in mine)]
+    never = [REASON_LABELS[r][:1].lower() + REASON_LABELS[r][1:] for r in REASONS if r not in seen]
+    width = 16 * 2 + 2 * _Panel.W
+    title = f"Figure {number}. Failure causes by gap, {MODE_LABELS[mode]}"
+    zero = (
+        "Never a cause in these runs (0 parents at every gap and policy, not drawn): "
+        + ", ".join(never)
+        + "."
+        if never
+        else ""
     )
-    for mi, m in enumerate(MODES):
-        for pi, p in enumerate(POLICIES):
-            pan = _Panel(
-                16 + pi * _Panel.W, top + mi * _Panel.H, f"{POLICY_LABELS[p]}, {MODE_LABELS[m]}"
-            )
-            body += pan.frame(target=False)
-            for ri, reason in enumerate(REASONS):
-                pts = []
-                for g in GAPS:
-                    cs = [c for c in cells if (c.policy, c.mode, c.gap) == (p, m, g)]
-                    n = sum(c.trials for c in cs)
-                    if n == 0:
-                        continue
-                    k = sum(c.reasons.get(reason, 0) for c in cs)
-                    pts.append((g, k, n))
-                if not pts:
+    pooled = "Pooled over workloads and relays. A failed parent may count under several causes."
+    notes = [*_label(split).split(". ", 1), pooled, *([zero] if zero else [])]
+    body, top = _header(
+        width,
+        title,
+        notes,
+        [(REASON_LABELS[r], SERIES[REASONS.index(r)], MARKERS[REASONS.index(r)]) for r in seen],
+    )
+    for pi, p in enumerate(POLICIES):
+        pan = _Panel(
+            16 + (pi % 2) * _Panel.W,
+            top + (pi // 2) * _Panel.H,
+            POLICY_LABELS[p],
+            "Share of parents failing",
+        )
+        body.append(pan.open())
+        body += pan.frame(target=False)
+        for j, reason in enumerate(seen):
+            ri = REASONS.index(reason)
+            pts = []
+            for g in GAPS:
+                cs = [c for c in mine if (c.policy, c.gap) == (p, g)]
+                n = sum(c.trials for c in cs)
+                if n == 0:
                     continue
-                xy = [(pan.x(g) + (ri - 2.5) * 3, pan.y(k / n)) for g, k, n in pts]
-                body.append(
-                    '<polyline fill="none" stroke-width="2" stroke-linejoin="round" '
-                    f'stroke="{SERIES[ri]}" points="'
-                    + " ".join(f"{a:.1f},{b:.1f}" for a, b in xy)
-                    + '"/>'
+                k = sum(c.reasons.get(reason, 0) for c in cs)
+                pts.append((g, k, n))
+            if not pts:
+                continue
+            xy = [(pan.x(g) + (j - (len(seen) - 1) / 2) * 4, pan.y(k / n)) for g, k, n in pts]
+            body.append(
+                '<polyline stroke-width="2" stroke-linejoin="round" '
+                f'style="fill:none;stroke:{SERIES[ri]}" points="'
+                + " ".join(f"{a:.1f},{b:.1f}" for a, b in xy)
+                + '"/>'
+            )
+            for (g, k, n), (x, y) in zip(pts, xy, strict=True):
+                tip = (
+                    f"{POLICY_LABELS[p]}, {MODE_LABELS[mode]}, gap {g:g} min: "
+                    f"{REASON_LABELS[reason]} {k}/{n}"
                 )
-                for (g, k, n), (x, y) in zip(pts, xy, strict=True):
-                    tip = f"{POLICY_LABELS[p]}, {MODE_LABELS[m]}, gap {g:g}: {reason} {k}/{n}"
-                    body.append(f"<g><title>{html.escape(tip)}</title>")
-                    body.append(_marker(MARKERS[ri], x, y, SERIES[ri], 3.5))
-                    body.append("</g>")
-    title = "Figure B3. Failure components by gap (a failed parent may have several causes)"
-    notes = [*_label(split).split(". ", 1), "Pooled over workloads and relay regimes."]
-    return _svg(16 * 2 + 4 * _Panel.W, top + 2 * _Panel.H + 10, title, notes, body)
+                body.append(f"<g><title>{html.escape(tip)}</title>")
+                body.append(_marker(MARKERS[ri], x, y, SERIES[ri], 4))
+                body.append("</g>")
+        body.append(_Panel.CLOSE)
+    rows = (len(POLICIES) + 1) // 2
+    return _svg(width, top + rows * _Panel.H + 6, title, f"{pooled} {zero}".strip(), body)
 
 
 def ranges_table(curves: Sequence[Curve]) -> list[dict]:
@@ -807,10 +908,12 @@ def report(rows_path: str | Path, out: str | Path, *, allow_incomplete: bool = F
         "B1": out / "figure_b1.svg",
         "B2": out / "figure_b2.svg",
         "B3": out / "figure_b3.svg",
+        "B3b": out / "figure_b3_return_aligned.svg",
     }
     figs["B1"].write_text(figure_curves(curves, "fixed", split, "B1"))
     figs["B2"].write_text(figure_curves(curves, "next_return", split, "B2"))
-    figs["B3"].write_text(figure_components(cells, split))
+    figs["B3"].write_text(figure_components(cells, split, "fixed", "B3a"))
+    figs["B3b"].write_text(figure_components(cells, split, "next_return", "B3b"))
     (out / "not_licensed.txt").write_text(NOT_LICENSED + "\n")
     run_manifest = None
     rm = Path(str(rows_path) + ".run.json")

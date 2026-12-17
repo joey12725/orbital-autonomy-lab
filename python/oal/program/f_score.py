@@ -8,6 +8,10 @@ model, of an answers file. No model is needed to compute the baseline table.
     python -m oal.program.f_score score RUN_DIR ANSWERS --model NAME --unseal [--lock LOCK]
         [--seeds S1,S2,S3] [--out FILE]
 
+`score` always writes its full result to RUN_DIR/scores/NAME.json, bound to the freeze record,
+the model lock, the configuration, the sealed commitment, the answers file and its own entry of
+the unsealing log (``binding``); --out writes a copy, as before.
+
 Definitions (binding text in the ruling):
 
 - M is the valid menu, O the outcome-optimal set (step-4 survivors), r the stratum rule's own
@@ -60,6 +64,9 @@ from typing import Any
 import numpy as np
 
 SCORE_SCHEMA = "oal.f.score/1"
+# Every scoring's full result, bound to the freeze, the model lock and its unsealing-log entry
+# (RUN_DIR/scores/<model>.json): the record the report reads.
+SCORES_DIR = "scores"
 BASELINES = ("majority", "run_local", "rule", "uniform")
 SUBSETS = ("all", "decisive", "rule_out")
 REPORT_SPLITS = ("dev", "test", "holdout-hardware")
@@ -581,6 +588,46 @@ def markdown(doc: dict) -> str:
     return "\n".join(lines)
 
 
+def score_path(run_dir: Path, model: str) -> Path:
+    """Where `score` writes the bound result of `model`."""
+    if not model or "/" in model or model.startswith("."):
+        raise ValueError(f"model name {model!r} cannot name a score file")
+    return Path(run_dir) / SCORES_DIR / f"{model}.json"
+
+
+def last_unsealing(run_dir: Path) -> tuple[dict, str]:
+    """The unsealing log's last entry and the SHA-256 of its line (without the newline): the
+    entry `f_seal.unseal` has just appended."""
+    from oal.program import f_seal
+
+    lines = (Path(run_dir) / f_seal.UNSEAL_LOG).read_bytes().splitlines()
+    line = lines[-1]
+    return json.loads(line), hashlib.sha256(line).hexdigest()
+
+
+def write_bound_score(run_dir: Path, doc: dict, entry: dict, entry_sha256: str) -> Path:
+    """Write the scoring's full result with its binding: the freeze record, the model lock, the
+    configuration, the sealed commitment and the answers file as the unsealing-log entry records
+    their hashes, the entry's time and the SHA-256 of its log line. Atomic (temporary file in the
+    same directory, then rename); the file is readable by its owner only, like the log."""
+    from oal.program import f_seal
+
+    if entry.get("command") != "score" or entry.get("model") != doc.get("model"):
+        raise ValueError("the last unsealing-log entry is not this scoring")
+    binding = {
+        k: entry.get(k)
+        for k in ("freeze_sha256", "lock_sha256", "config_sha256", "commitment", "answers_sha256")
+    }
+    binding |= {"unsealed_utc": entry.get("unsealed_utc"), "unsealing_entry_sha256": entry_sha256}
+    path = score_path(run_dir, str(doc["model"]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(doc | {"binding": binding}, indent=2, sort_keys=True) + "\n")
+    f_seal.restrict(tmp)
+    tmp.replace(path)
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     from oal.program import f_corpus as F
     from oal.program import f_seal
@@ -683,6 +730,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"f_score: {e}", file=sys.stderr)
             return 2
         doc |= {"sealed_commitment": commit, "declared_seeds": list(declared)}
+        try:
+            entry, entry_sha = last_unsealing(args.dir)
+            write_bound_score(args.dir, doc, entry, entry_sha)
+        except (OSError, ValueError, IndexError) as e:
+            print(f"f_score: the bound score file was not written: {e}", file=sys.stderr)
+            return 2
     text = markdown(doc) if getattr(args, "markdown", False) else json.dumps(doc, indent=2)
     if args.out:
         args.out.write_text(text + "\n")

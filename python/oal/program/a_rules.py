@@ -584,6 +584,16 @@ FUNNEL = (
     ("value_staged_by_deadline", "staged by the deadline", "staged_by_deadline_share"),
     ("value_accepted", "accepted (split value)", "accepted_share"),
 )
+# The heading of each Figure A2 plot: the stage it shows, in plain words.
+A2_HEADING = {
+    "value_finished": "Finished on the island inside the cut",
+    "value_staged": "Staged for return by the cut end",
+    "value_staged_by_deadline": "Staged for return by the deadline",
+    "value_accepted": "Accepted: credited on time (split value)",
+    "on_time_value": "All on-time credit (not a funnel stage)",
+}
+# The heading of each Figure A3 plot: the baseline subtracted, in plain words.
+A3_BASELINE = {"static_split": "static placement", "local_only": "local-only"}
 FUNNEL_REQUIRED = (
     "value_finished",
     "value_staged",
@@ -915,17 +925,21 @@ def figure_a2(
     mode: str,
     check: Mapping | None = None,
 ) -> str:
-    """Mean share of offered value at one funnel stage (or on time), by return regime."""
+    """Mean share of offered value at one funnel stage (or on time), by return regime. The
+    stage is the heading above the plot; the axis title is the same short one on every stage,
+    so it fits the plot height."""
     title = {c: t for c, t, _ in FUNNEL}
     title["on_time_value"] = "credited on time, all (not a funnel stage)"
     chart = Chart(
         x_domain=(-0.5, len(RETURNS) - 0.5),
         y_domain=(0.0, 1.0),
         x_label="Return regime (all families and cuts)",
-        y_label=f"Share of offered value {title[metric]}",
+        y_label="Share of offered value",
         width=420,
-        height=300,
+        height=318,
+        margin=(32, 18, 48, 54),
     )
+    chart.heading(A2_HEADING[metric])
     chart.axes(
         list(range(len(RETURNS))), [0, 0.25, 0.5, 0.75, 1.0], x_fmt=lambda v: RETURNS[round(v)]
     )
@@ -970,8 +984,9 @@ def figure_a2(
         )
     return chart.render(
         f"Figure A2: {title[metric]} share by return regime ({mode}, simulated)",
-        f"{len(seeds)} parents; value-weighted over the nine family-cut conditions of each "
-        "return regime. " + note,
+        f"{len(seeds):,} parents; pooled by job value over the nine family-cut conditions of "
+        "each return regime, so long cuts count more: not comparable with the equal-weight "
+        "shares of Table A1. " + note,
     )
 
 
@@ -982,8 +997,10 @@ def figure_a3(
     scores: Mapping[str, np.ndarray],
     mode: str,
 ) -> str:
-    """Sorted per-parent paired differences on the primary aggregate as thin lines, one per
-    policy, with the bottom 5% of parents shaded."""
+    """Sorted per-parent paired differences on the primary aggregate against ``baseline``, one
+    line per policy in its series colour and dash pattern (so the lines stay apart without
+    colour), with the bottom 5% of parents shaded. The baseline is the heading above the plot;
+    the report names the lines in a legend of line samples."""
     qs = np.linspace(0, 1, 101)
     vals = []
     for p in adaptive:
@@ -992,12 +1009,13 @@ def figure_a3(
     chart = Chart(
         x_domain=(0.0, 1.0),
         y_domain=(yt[0], yt[-1]),
-        x_label="Parent quantile of the paired difference",
-        y_label=f"Primary aggregate minus {short_name(baseline)}, pp",
-        width=560,
+        x_label="Parent quantile of the difference",
+        y_label="Difference, points",
+        width=420,
         height=320,
-        margin=(14, 60, 48, 58),
+        margin=(32, 30, 48, 58),
     )
+    chart.heading(f"Against {A3_BASELINE.get(short_name(baseline), short_name(baseline))}")
     x0, x5 = chart.sx(0.0), chart.sx(0.05)
     chart.layers.append(
         f'<g class="band"><title>bottom 5% of parents</title><rect x="{x0:.1f}" '
@@ -1007,19 +1025,17 @@ def figure_a3(
     chart.hline(0.0, "0")
     for p in adaptive:
         d = 100 * (scores[p] - scores[baseline])
-        s = _series(order, p)
         pts = [(float(q), float(np.quantile(d, q))) for q in qs]
-        path = " ".join(f"{chart.sx(q):.1f},{chart.sy(v):.1f}" for q, v in pts)
-        p5 = float(np.quantile(d, 0.05))
-        chart.layers.append(
-            f'<g class="line s{s % 8 + 1}" tabindex="0"><title>{short_name(p)}: 5th percentile '
-            f"{p5:+.2f} pp, median {float(np.quantile(d, 0.5)):+.2f} pp</title>"
-            f'<polyline points="{path}" fill="none" stroke="var(--s{s % 8 + 1})" '
-            'stroke-width="1.5"/></g>'
+        chart.polyline(
+            pts,
+            _series(order, p),
+            f"{short_name(p)} minus {short_name(baseline)}: 5th percentile "
+            f"{float(np.quantile(d, 0.05)):+.2f} points, median "
+            f"{float(np.quantile(d, 0.5)):+.2f} points",
         )
     return chart.render(
         f"Figure A3: distribution of paired outcomes vs {short_name(baseline)} ({mode}, simulated)",
-        f"{len(next(iter(scores.values())))} parents. Quantiles of the per-parent paired "
+        f"{len(next(iter(scores.values()))):,} parents. Quantiles of the per-parent paired "
         "difference on the primary aggregate, one line per policy; the shaded band is the "
         "bottom 5% of parents.",
     )
