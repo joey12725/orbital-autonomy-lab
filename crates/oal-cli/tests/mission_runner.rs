@@ -349,24 +349,41 @@ fn a_resume_after_an_interrupted_append_reruns_the_arm_without_duplicates() {
 
 /// An invocation killed while writing its end line or its measured cost leaves that last line
 /// cut short. The next invocation removes it before appending its own lines, so every line of
-/// `invocations.jsonl` and `batches.jsonl` still parses (the report reads them strictly).
+/// `invocations.jsonl` and `batches.jsonl` still parses (the report reads them strictly), and
+/// keeps the cut fragment beside the log in `<log>.torn` with its byte offset, once however
+/// often it resumes. The rows, trajectories and timing keep their rule: the cut line goes.
 #[test]
 fn a_resume_after_a_cut_invocation_or_batch_line_keeps_every_line_whole() {
     let out = out_dir("torn-logs");
     let arms = ["--arms", "E2-nominal-1.00"];
     let o = run_with(&out, &arms);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut cut = Vec::new();
     for name in ["invocations.jsonl", "batches.jsonl"] {
         let text = std::fs::read_to_string(out.join(name)).unwrap();
-        std::fs::write(out.join(name), &text[..text.len() - 20]).unwrap();
+        let short = &text[..text.len() - 20];
+        let at = short.rfind('\n').map_or(0, |i| i + 1);
+        cut.push((name, at, short[at..].to_string()));
+        std::fs::write(out.join(name), short).unwrap();
     }
     let o = run_with(&out, &arms);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = run_with(&out, &arms);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    for (name, at, fragment) in &cut {
+        let kept = lines_of(&out.join(format!("{name}.torn")));
+        assert_eq!(kept.len(), 1, "{name}");
+        assert_eq!(kept[0]["file"], *name);
+        assert_eq!(kept[0]["offset"], *at);
+        assert_eq!(kept[0]["fragment"], fragment.as_str());
+        assert!(kept[0]["cut_utc"].is_string());
+    }
+    assert!(!out.join("rows.jsonl.torn").exists());
     let events: Vec<String> = lines_of(&out.join("invocations.jsonl"))
         .iter()
         .map(|v| v["event"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(events, ["start", "start", "end"]);
-    assert_eq!(lines_of(&out.join("batches.jsonl")).len(), 1);
+    assert_eq!(events, ["start", "start", "end", "start", "end"]);
+    assert_eq!(lines_of(&out.join("batches.jsonl")).len(), 2);
     let _ = std::fs::remove_dir_all(&out);
 }

@@ -5,6 +5,7 @@ at its launch). Every cost, row and time here is a synthetic test fixture; no en
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -1309,10 +1310,14 @@ def test_an_unmatched_start_becomes_a_crashed_attempt_that_counts_as_a_restart(t
 def test_a_line_cut_short_by_a_crash_is_removed_before_the_next_append(tmp_path):
     """A kill during a write leaves the steps file's last line cut short. reconcile and the
     next launch remove it before appending, so the crashed row is a line of its own, every
-    line parses, a second reconcile records nothing more and the report reads the file."""
+    line parses, a second reconcile records nothing more and the report reads the file. The
+    cut fragment is kept for audit (entry 144): before it is cut off it is
+    appended, with the time and its byte offset, to steps.jsonl.torn, a side record that is
+    never cut, and it is kept once, also after a kill between keeping and cutting it."""
     from oal.program import report as rp
 
     steps = tmp_path / "steps.jsonl"
+    torn = tmp_path / "steps.jsonl.torn"
     dead = subprocess.Popen(["true"])
     dead.wait()  # a pid that is no launcher now
     start = {"name": "a", "exit": None, "status": "started", "launch_id": "L1", "pid": dead.pid}
@@ -1322,12 +1327,24 @@ def test_a_line_cut_short_by_a_crash_is_removed_before_the_next_append(tmp_path)
     assert [r["status"] for r in _all_rows(steps)] == ["started", "crashed"]
     assert crash["launch_id"] == "L1" and ln.reconcile(steps) == []
     assert [r["status"] for r in rp.read_rows(steps)] == ["started", "crashed"]
+    (kept,) = _all_rows(torn)
+    assert kept["fragment"] == json.dumps(end)[:40] and kept["file"] == "steps.jsonl"
+    assert kept["offset"] == len(json.dumps(start)) + 1 and kept["bytes"] == 40
+    assert kept["cut_utc"].endswith("Z")
     # The next launch's start line, after another cut line, is a line of its own too.
+    size = steps.stat().st_size
     with steps.open("a") as fh:
         fh.write(json.dumps(start)[:30])
+    # Kept, then killed before the cut: the next append keeps it no second time.
+    ln.keep_torn(steps, size, json.dumps(start)[:30].encode())
     row = ln.launch(["true"], steps=steps, name="b", threads=1, tier="full")
     assert [r["status"] for r in _all_rows(steps)] == ["started", "crashed", "started", "done"]
     assert _all_rows(steps)[-1]["launch_id"] == row["launch_id"]
+    assert [(k["offset"], k["fragment"]) for k in _all_rows(torn)] == [
+        (kept["offset"], kept["fragment"]),
+        (size, json.dumps(start)[:30]),
+    ]
+    assert ln.reconcile(steps) == [] and len(_all_rows(torn)) == 2
 
 
 def test_a_bad_steps_line_before_the_last_is_refused_not_skipped(tmp_path):
@@ -1877,6 +1894,109 @@ def test_fresh_is_refused_under_an_evaluation_freeze(tmp_path):
     assert row["status"] == "done"
 
 
+def test_under_an_evaluation_freeze_the_tier_and_the_retries_are_the_plans(tmp_path, capsys):
+    """A launcher called by hand under an evaluation freeze took any --retries (six: seven
+    attempts) and any tier string (a new tier: a fresh budget of three). Now the entry gates
+    run at G0-G6 and a study at its tier in plan.json (E at its locked tier), with the plan's
+    two retries; anything else refuses (exit 2) before it runs or appends anything."""
+    prog = tmp_path / "program"
+    prog.mkdir()
+    freeze = prog / "freeze.json"
+    freeze.write_text(json.dumps({"fingerprint": "fp", "mode": "eval", "frozen": True}))
+    steps = prog / "steps.jsonl"
+    kw = {"steps": steps, "threads": 1, "freeze": freeze}
+    # The gates come before the plan.
+    assert ln.launch(["true"], name="gates", tier="G0-G6", **kw)["status"] == "done"
+    with pytest.raises(ln.LaunchRefused, match="no a"):
+        ln.launch(["true"], name="a", tier="full", **kw)
+    plan = pl.make_plan(prog, "eval", 20, mem_gib=64)
+    (prog / "plan.json").write_text(json.dumps(plan))
+    a_tier = plan["experiments"]["a"]["tier"]
+    before = steps.read_text()
+    for name, tier, retries in (
+        ("a", a_tier, 6),
+        ("a", a_tier + " ", 2),
+        ("a", "half", 2),
+        ("gates", "G0", 2),
+        ("gates", "G0-G6", 3),
+    ):
+        with pytest.raises(ln.LaunchRefused, match="the tier and the retries are the plan's"):
+            ln.launch(["true"], name=name, tier=tier, retries=retries, **kw)
+    args = ["--steps", str(steps), "--name", "a", "--threads", "1", "--freeze", str(freeze)]
+    assert ln.main([*args, "--tier", a_tier, "--retries", "6", "--", "true"]) == 2
+    assert "the tier and the retries are the plan's" in capsys.readouterr().err
+    assert steps.read_text() == before
+    assert ln.launch(["true"], name="a", tier=a_tier, **kw)["status"] == "done"
+    # E runs at its locked tier (ruling E), not the plan's once it is locked.
+    lock = pl.e_lock_path(prog, "eval")
+    lock.parent.mkdir(parents=True)
+    lock.write_text(json.dumps({"tier": "64x6-E1"}))
+    with pytest.raises(ln.LaunchRefused, match="plan's"):
+        ln.launch(["true"], name="e", tier=plan["experiments"]["e"]["tier"], **kw)
+    assert ln.launch(["true"], name="e", tier="64x6-E1", **kw)["status"] == "done"
+
+
+def test_an_evaluation_runner_runs_only_as_a_study_of_run_all(tmp_path):
+    """`run_a.sh eval` called by hand took no lock and recorded no attempt, so it could run
+    beside run_all.sh and outside the count of attempts. Every evaluation runner now refuses
+    (exit 2) unless it runs under a launcher holding the program lock run_all.sh took; a
+    launcher holding a lock of its own is not enough. Development runs are unchanged."""
+    root = tmp_path / "root"
+    prog = root / "experiments" / "program"
+    prog.mkdir(parents=True)
+    shutil.copy(PROGRAM / "common.sh", prog / "common.sh")
+    (root / "python").symlink_to(REPO / "python")
+    runner = prog / "run_x.sh"
+    runner.write_text(
+        '#!/usr/bin/env bash\nset -euo pipefail\nsource "$(dirname "$0")/common.sh"\n'
+        'program_init x "" "$@"\nprogram_require_clean\necho ran\n'
+    )
+    runner.chmod(0o755)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    runs = tmp_path / "out"
+    lockfile = runs / "program" / "program.lock"
+    lockfile.parent.mkdir(parents=True)
+    steps = lockfile.parent / "steps.jsonl"
+    env = {
+        **{k: v for k, v in _HOST_ENV.items() if k not in ("PYTHONPATH", ln.LAUNCH_ENV)},
+        "OAL_PYTHON": sys.executable,
+        "OAL_RUNS": str(runs),
+        "OAL_ALLOW_DIRTY": "1",
+    }
+    env.pop(ln.LOCK_ENV, None)
+    r = subprocess.run([str(runner), "eval"], capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 2 and "only as a study of run_all.sh" in r.stderr, r.stderr
+    assert "ran" not in r.stdout
+    r = subprocess.run([str(runner), "dev"], capture_output=True, text=True, env=env, check=False)
+    assert r.returncode == 0 and "ran" in r.stdout, r.stderr
+    launcher = [sys.executable, "-m", "oal.program.launch", "--steps", str(steps), "--name",
+                "x", "--threads", "1", "--tier", "t", "--", str(runner), "eval"]  # fmt: skip
+    # A launcher with a lock of its own (no run_all.sh): refused.
+    r = subprocess.run(
+        launcher, capture_output=True, text=True, env=env, cwd=REPO / "python", check=False
+    )
+    assert r.returncode == 2 and "program lock run_all.sh holds" in r.stderr, r.stderr
+    # Under the lock run_all.sh holds and hands to its launcher: it runs.
+    fd = os.open(lockfile, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        r = subprocess.run(
+            launcher, capture_output=True, text=True, cwd=REPO / "python", check=False,
+            env={**env, ln.LOCK_ENV: str(fd)}, pass_fds=(fd,),
+        )  # fmt: skip
+        assert r.returncode == 0 and "ran" in r.stdout, r.stderr
+        # Its launch id copied into a command it is not running: refused.
+        start = next(x for x in _all_rows(steps)[::-1] if x["status"] == "started")
+        r = subprocess.run(
+            [str(runner), "eval"], capture_output=True, text=True, check=False,
+            env={**env, ln.LAUNCH_ENV: start["launch_id"]},
+        )  # fmt: skip
+        assert r.returncode == 2 and "only as a study of run_all.sh" in r.stderr
+    finally:
+        os.close(fd)
+    assert [x["status"] for x in _all_rows(steps)] == ["started", "failed", "started", "done"]
+
+
 def test_a_kill_between_attempts_or_before_the_first_counts_no_attempt(tmp_path):
     """a whole-run kill while no attempt runs (the heartbeat says so) adds a crashed
     launch but no crashed attempt; without a heartbeat an attempt is assumed to have run. A
@@ -2098,6 +2218,173 @@ def test_a_signal_before_the_first_attempt_is_one_interrupted_launch(tmp_path, m
     assert row["status"] == "done" and row["retries_spent"] == 0
 
 
+def test_a_second_stop_spends_no_retry_and_three_never_lock_the_work_out(tmp_path):
+    """The operator's Ctrl-C reaches a command that ignores SIGINT, so the operator sends
+    SIGTERM, which ends it. Both signals are the operator's: the attempt is interrupted and
+    spends no retry (it was an infrastructure failure, checked against the first signal
+    only). Three such double stops, and a fourth launch still runs."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    marker = tmp_path / "running"
+    script, count = _counting_script(
+        tmp_path, f'[ "$n" -le 3 ] && {{ trap "" INT; touch "{marker}"; exec sleep 60; }}\nexit 0'
+    )
+    for n in (1, 2, 3):
+        p = _launcher(steps, freeze, str(script))
+        _wait_for(marker, p)
+        p.send_signal(signal.SIGINT)
+        time.sleep(0.5)
+        assert p.poll() is None  # the command ignores SIGINT
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=120)
+        assert p.returncode == -signal.SIGINT and _calls(count) == n
+        end = _all_rows(steps)[-1]
+        (a,) = end["attempts"]
+        assert a["classification"] == "interrupted" and a["exit"] == -signal.SIGTERM
+        assert a["operator_signal"] == "SIGINT" and a["operator_signals"] == ["SIGINT", "SIGTERM"]
+        assert end["status"] == "interrupted" and end["retries_spent"] == 0
+        marker.unlink()
+    kw = {"steps": steps, "name": "f", "threads": 1, "tier": "full", "freeze": freeze}
+    row = ln.launch([str(script)], **kw)
+    assert row["status"] == "done" and row["retries_spent"] == 0 and _calls(count) == 4
+
+
+def test_no_process_of_an_attempt_outlives_its_end_line(tmp_path):
+    """The command exits at once on the operator's SIGTERM while a process it started ignores
+    the signal. The launcher keeps the command unreaped, waits --kill-after seconds from the
+    signal, kills what is left of its session and only then writes the end line, so nothing of
+    the attempt writes after it. An attempt that ends by itself leaves nothing running either:
+    what is left of its session gets SIGTERM, then SIGKILL."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    marker = tmp_path / "running"
+    tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+    cmd = ["sh", "-c", f"(trap '' TERM; exec sleep {tag}) & touch \"{marker}\"; wait"]
+    p = subprocess.Popen(
+        [sys.executable, "-m", "oal.program.launch", "--steps", str(steps), "--name", "f",
+         "--threads", "1", "--tier", "full", "--freeze", str(freeze), "--kill-after", "2",
+         "--", *cmd],
+        cwd=REPO / "python", stderr=subprocess.DEVNULL,
+    )  # fmt: skip
+    _wait_for(marker, p)
+    while not _live_sleeps(tag):
+        time.sleep(0.05)
+    t0 = time.time()
+    p.send_signal(signal.SIGTERM)
+    p.wait(timeout=120)
+    assert p.returncode == -signal.SIGTERM and time.time() - t0 < 60
+    assert _live_sleeps(tag) == []
+    (a,) = _all_rows(steps)[-1]["attempts"]
+    assert a["classification"] == "interrupted" and a["exit"] == -signal.SIGTERM
+    assert a["processes_left_at_end"] == 1 and a["left_killed_after_s"] == 2
+    # Ended by itself, a process left behind is ended before the attempt is recorded.
+    tag2 = f"{700 + time.time_ns() % 10**6 / 10**6:.6f}"
+    kw = {"steps": tmp_path / "two.jsonl", "name": "f", "threads": 1, "tier": "full"}
+    row = ln.launch(["sh", "-c", f"sleep {tag2} & exit 0"], **kw, kill_after=30)
+    assert _live_sleeps(tag2) == [] and row["status"] == "done"
+    (a,) = row["attempts"]
+    assert a["processes_left_at_end"] == 1 and "left_killed_after_s" not in a
+
+
+def test_a_dead_launchers_attempt_is_ended_before_its_crash_is_recorded(tmp_path):
+    """The launcher is killed (SIGKILL, as a kill of run_all's process group does) while its
+    attempt runs in a session of its own, which the kill does not reach. reconcile (and so
+    the next run_all) ends that attempt's processes first and then records the crash once;
+    a launch without a reconcile ends them before its own attempt starts, so the same work
+    never runs twice at once."""
+    freeze = _frozen(tmp_path)
+    for how in ("reconcile", "launch"):
+        d = tmp_path / how
+        d.mkdir()
+        steps, marker = d / "steps.jsonl", d / "running"
+        tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+        p = _launcher(steps, freeze, "sh", "-c", f'touch "{marker}"; exec sleep {tag}')
+        _wait_for(marker, p)
+        p.kill()
+        p.wait(timeout=60)
+        p.stderr.close()
+        (orphan,) = _live_sleeps(tag)  # the attempt outlived its launcher
+        kw = {"steps": steps, "name": "f", "threads": 1, "tier": "full", "freeze": freeze}
+        if how == "reconcile":
+            (crash,) = ln.reconcile(steps)
+            assert _live_sleeps(tag) == [] and crash["status"] == "crashed"
+            assert ln.reconcile(steps) == []
+        else:
+            check = ["sh", "-c", f"! [ -e /proc/{orphan} ]"]  # ended before it runs
+            row = ln.launch(check, **kw)
+            assert row["status"] == "done" and row["retries_spent"] == 1
+            assert _live_sleeps(tag) == []
+
+
+def test_an_orphans_session_is_signalled_only_when_shown_to_be_the_attempts(tmp_path):
+    """reconcile ends an orphaned attempt only when its session is shown to be the attempt's:
+    its leader alive with the recorded start time, or a process of it carrying the launch id
+    (a session id is never reused while a process of the session lives). A leader with
+    another start time is a reused pid, never signalled; processes of a session whose leader
+    has ended and that carry no launch id refuse; this process's own session is never
+    touched."""
+    tag = f"{600 + time.time_ns() % 10**6 / 10**6:.6f}"
+    lead = subprocess.Popen(
+        ["sh", "-c", f"sleep {tag} & exit 0"],
+        start_new_session=True,
+        env={**os.environ, ln.LAUNCH_ENV: "theirs"},
+    )
+    lead.wait()
+    other = subprocess.Popen(["sleep", "300"], start_new_session=True)
+    try:
+        t0 = time.time()
+        while not _live_sleeps(tag) and time.time() - t0 < 30:
+            time.sleep(0.05)
+        (pid,) = _live_sleeps(tag)
+        info = {"session": lead.pid, "session_leader_start": 1}
+        pids, why = ln.orphaned_session(info, "mine")
+        assert pids == [] and "cannot be shown to be the attempt's" in why
+        assert ln.orphaned_session(info, "theirs") == ([pid], None)
+        start = ln.start_ticks(other.pid)
+        reused = {"session": other.pid, "session_leader_start": start + 1}
+        assert ln.orphaned_session(reused, None) == ([], None)
+        ours = {"session": other.pid, "session_leader_start": start}
+        assert ln.orphaned_session(ours, None) == ([other.pid], None)
+        own = {"session": os.getsid(0), "session_leader_start": ln.start_ticks(os.getsid(0))}
+        assert ln.orphaned_session(own, None) == ([], None)
+    finally:
+        # Both sessions were made here (start_new_session).
+        for x in [*_live_sleeps(tag), other.pid]:
+            os.kill(x, signal.SIGKILL)
+        other.wait()
+
+
+def test_a_stop_while_no_launch_runs_takes_effect_when_the_step_ends(tmp_path):
+    """SIGTERM to run_all.sh alone while its build runs (no launch is running) waits for the
+    build to end; run_all.sh then starts nothing, exits 143 and records no line for the stop,
+    as the README and entry 146 say (before, they claimed a stop at any moment is recorded as
+    an interrupted launch)."""
+    marker = tmp_path / "building"
+    root = _tree(tmp_path)
+    cargo = root / "fakebin" / "cargo"
+    cargo.write_text(cargo.read_text() + f'touch "{marker}"; sleep 3\n')
+    runs = tmp_path / "out"
+    p = _run_all_bg(root, runs, "dev")
+    try:
+        _wait_for(marker, p)
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=120)
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+    assert p.returncode == 128 + signal.SIGTERM and time.time() - t0 > 1.5
+    assert _calls_of(tmp_path) == []
+    steps = runs / "program" / "steps-dev.jsonl"
+    assert not steps.exists() or steps.read_text() == ""
+    said = re.sub(r"\s+", " ", (PROGRAM / "README.md").read_text())
+    assert "A stop that comes while no launch runs (during the build," in said
+    assert "takes effect when that step ends" in said
+    entry = re.sub(r"\s+", " ", (REPO / "docs/amendments-before-freeze.md").read_text())
+    assert "outside a launch takes effect when its step ends and records no line" in entry
+
+
 _BIND_STUB = """
 import json, sys
 from pathlib import Path
@@ -2307,7 +2594,6 @@ def test_the_table_of_states_of_a_launch_and_its_relaunch(tmp_path, case):
             if kill == "kill":
                 os.killpg(p.pid, signal.SIGKILL)  # run_all and its launcher, at once
                 p.wait(timeout=60)
-                os.kill(int(pidf.read_text()), signal.SIGKILL)  # the study, in its own session
             else:
                 os.killpg(p.pid, signal.SIGINT)
                 p.wait(timeout=120)
@@ -2315,15 +2601,18 @@ def test_the_table_of_states_of_a_launch_and_its_relaunch(tmp_path, case):
             if p.poll() is None:
                 os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
-        t0 = time.time()
-        while _live_sleeps(tag) and time.time() - t0 < 30:
-            time.sleep(0.05)
-        assert _live_sleeps(tag) == []
+        if kill == "kill":
+            # The study runs on in its own session, which the kill did not reach.
+            assert _live_sleeps(tag) == [int(pidf.read_text())]
+        else:
+            assert _live_sleeps(tag) == []
         assert p.returncode == (-signal.SIGKILL if kill == "kill" else 130)
     assert a_lines() == first
     assert [c for c in _calls_of(tmp_path) if c != "run_a.sh"] == ([] if kill else others)
     r = _run_all(root, runs, "eval")
     assert r.returncode == 0, r.stderr[-3000:]
+    # The next run_all ended it before it recorded the crash and launched anything.
+    assert _live_sleeps(tag) == []
     lines = a_lines()
     if kill == "kill":
         # The crash's attempts: those its heartbeat recorded, then the one it killed.

@@ -21,7 +21,9 @@ the run's binding) to ``frozen: false``: the report gives no confirmatory verdic
 A new evaluation record also lists, outside the fingerprint, every earlier evaluation freeze of
 the same runs directory (``earlier_evaluation_freezes``): a new commit after an earlier freeze,
 for example after the entry gates' retries were spent without a verdict, is disclosed with the
-run that replaced it.
+run that replaced it. A new evaluation freeze is refused (exit 2) while the runs directory
+records a held-out study started, or a decision of F, under another evaluation freeze
+(``held_out_work``: its steps file and F's decision record, also those set aside in ``attic/``).
 
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
 through ``program_freeze`` in ``experiments/program/common.sh``: ``--bind LETTER --run-dir
@@ -613,6 +615,42 @@ def earlier_evaluation_freezes(runs: Path, fingerprint: str) -> list[dict]:
     return out
 
 
+def held_out_work(runs: Path, fingerprint: str) -> list[str]:
+    """What this runs directory records of held-out work under evaluation freezes other than
+    ``fingerprint``: every study (not the entry gates) a launch started in an evaluation steps
+    file, and every decision of F in a program decision record, in place or set aside under
+    ``attic/``. A new evaluation freeze is refused while any exists (``write_freeze``)."""
+    from oal.program import f_audit, launch
+
+    out = []
+    for steps in [runs / "steps.jsonl", *sorted(runs.glob("attic/**/steps.jsonl"))]:
+        try:
+            rows = launch._read_rows(steps)
+        except ValueError as e:
+            raise FreezeError(f"{steps} cannot be read for earlier held-out work: {e}") from e
+        for r in rows:
+            fp = r.get("freeze_fingerprint")
+            name = str(r.get("name"))
+            if r.get("status") == "started" and name != GATES_STEP[0] and fp != fingerprint:
+                out.append(
+                    f"{name} started under freeze {str(fp)[:16]} ({steps.relative_to(runs)})"
+                )
+    for log in [runs / f_audit.DECISIONS, *sorted(runs.glob(f"attic/**/{f_audit.DECISIONS}"))]:
+        try:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue  # a fragment a kill left decides nothing
+            fp = rec.get("program_freeze_fingerprint") if isinstance(rec, dict) else None
+            if isinstance(rec, dict) and fp != fingerprint:
+                out.append(f"F decided under freeze {str(fp)[:16]} ({log.relative_to(runs)})")
+    return list(dict.fromkeys(out))
+
+
 def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
     """Write the record, or record a resume when the same fingerprint is already frozen.
     Raises :class:`FreezeError` on a different fingerprint. Returns the path and
@@ -650,6 +688,16 @@ def write_freeze(runs: Path, record: dict) -> tuple[Path, str]:
             write_atomic(path, json.dumps(old, indent=2) + "\n")
             return path, "resumed"
     if record["mode"] == "eval":
+        # A new commit after a held-out study has started never restarts the program, whatever
+        # was moved aside (entry 153; the entry gates' spent retries alone allow one).
+        work = held_out_work(runs, record["fingerprint"])
+        if work:
+            raise FreezeError(
+                "this runs directory records held-out work under an earlier evaluation freeze ("
+                + "; ".join(work)
+                + "): a new evaluation freeze never restarts a program after a held-out study "
+                "has started or F has decided, whatever was moved aside; that freeze is final"
+            )
         # Outside the fingerprint: the disclosure of every earlier evaluation freeze.
         record = {
             **record,
@@ -678,6 +726,12 @@ def _stale_freeze_remedy(runs: Path, old: dict) -> str:
         return (
             f"Held-out run directories are bound to it ({', '.join(bound)}): that freeze is "
             "final, and this build cannot run them."
+        )
+    work = held_out_work(runs, "")
+    if work:
+        return (
+            f"Held-out work is recorded under it ({'; '.join(work)}): that freeze is final, and "
+            "this build cannot run it."
         )
     stamp = str(old.get("created_utc", "old")).replace(":", "")
     return (

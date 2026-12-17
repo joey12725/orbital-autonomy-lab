@@ -41,7 +41,10 @@ and processes of the tree (sampled). ``restarts`` counts the retries of this lau
 
 **The retries are counted over every launch of the same frozen work** (``--freeze``: the same
 step name, freeze fingerprint and planned tier): at most ``--retries`` (two) infrastructure
-retries in all, so at most three attempts, whatever number of launchers ran them. Every
+retries in all, so at most three attempts that are not operator interruptions, whatever
+number of launchers ran them. Under an evaluation freeze the tier and the retries are the
+plan's (``plan_refusal``: the entry gates at ``G0-G6``, a study at its tier in ``plan.json``,
+two retries); a launch with others refuses (exit 2). Every
 infrastructure failure counts, and so does every crashed attempt ``reconcile`` recorded (a
 whole-run kill while an attempt ran; a kill between two attempts ran none and spends none); a
 crash inside the first attempt leaves at most two. The launcher reconciles before it counts.
@@ -58,15 +61,32 @@ that launch, which its ``started`` line records.
 the steps file from before they read it until they end; the kernel releases it when the
 process dies. A second launch or reconcile while one holds it refuses (exit 2) and appends
 nothing. ``run_all.sh`` takes the same lock for its whole run and hands it to its launches
-(``OAL_PROGRAM_LOCK_FD``), so a second ``run_all.sh`` refuses too.
+(``OAL_PROGRAM_LOCK_FD``), so a second ``run_all.sh`` refuses too. An evaluation runner
+refuses (exit 2) unless it runs as a study of ``run_all.sh`` under that lock (``under-lock``,
+``lock_problem``).
+
+**An attempt's processes.** Each attempt's command leads a session of its own; its pid and
+start time are in the heartbeat and the launch id in its environment (``OAL_LAUNCH_ID``).
+When the command has ended, the launcher keeps it unreaped and ends the other processes of
+its session (SIGTERM, SIGKILL ``--kill-after`` seconds later; after an operator's stop,
+SIGKILL ``--kill-after`` seconds after the signal) before it records the attempt, so none
+outlives its record. A launch or ``reconcile`` first ends the attempt a dead launcher left
+running (``end_orphans``: SIGTERM, SIGKILL after that launch's ``--kill-after``), and only
+then is its crash recorded or the work run again; processes of that session that cannot be
+shown to be the attempt's are never signalled, and the launch or reconcile refuses (exit 2).
+
+A final line of the steps file cut short by a crash is kept, before it is cut off, in the
+append-only ``steps.jsonl.torn`` with the time and its byte offset (``append_rows``).
 
 **An operator's stop.** From before its start line until its end line is written, the launcher
 catches SIGINT, SIGTERM and SIGHUP. Its command runs in a session of its own (so a terminal's
 Ctrl-C or hangup reaches it only through the launcher, also under a window's ``timeout``): the
 launcher passes the signal on to the command's whole tree, and kills that tree (SIGKILL)
-when it has not ended ``--kill-after`` seconds later. An attempt the signal ended (it died of
-that signal, exited 128 plus it, or was killed by the launcher) is ``interrupted`` with that
-``operator_signal`` and consumes no retry; an attempt that ended otherwise keeps its own
+when it has not ended ``--kill-after`` seconds later. An attempt any operator's signal
+received ended (it died of one, exited 128 plus one, or was killed by the launcher after
+one) is ``interrupted`` with the first signal as ``operator_signal`` (all of them in
+``operator_signals`` when there were several) and consumes no retry; an attempt that ended
+otherwise keeps its own
 classification (an infrastructure failure still counts) with ``operator_signal_received``
 beside it. No further attempt starts; the end line records ``operator_signal`` and the
 launcher then ends by that same signal, so ``run_all.sh`` stops without starting anything
@@ -77,6 +97,7 @@ counts.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import json
 import os
@@ -99,6 +120,11 @@ SPENDING = ("infrastructure failure", "crashed")
 OPERATOR_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # run_all.sh holds the program lock for its whole run and names its descriptor here.
 LOCK_ENV = "OAL_PROGRAM_LOCK_FD"
+# The launch id, in every attempt's environment: it marks the processes of an attempt (module
+# docstring, "An attempt's processes"), and an evaluation runner checks it (``under-lock``).
+LAUNCH_ENV = "OAL_LAUNCH_ID"
+# /proc/<pid>/stat fields after the command name: state, ppid, pgrp, session, ... starttime.
+_STATE, _PPID, _PGRP, _SESSION, _START = 0, 1, 2, 3, 19
 SAMPLE_S = 0.5
 HEARTBEAT_S = 10.0
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -174,8 +200,9 @@ def _write_atomic(path: Path, doc: dict) -> None:
 
 def append_rows(path: Path, rows: Sequence[Mapping], **dumps) -> None:
     """Append ``rows`` to the JSON-lines file ``path`` in one write. A final line cut short by
-    a crash (the text after the last newline) is removed first, as the Rust runners do on
-    resume and as every reader already skips it, so no row is glued onto it."""
+    a crash (the text after the last newline) is first kept in the append-only side record
+    ``<path>.torn`` (``keep_torn``) and then removed, so no row is glued onto it; every reader
+    already skips it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as fh:
         end = fh.seek(0, os.SEEK_END)
@@ -183,18 +210,95 @@ def append_rows(path: Path, rows: Sequence[Mapping], **dumps) -> None:
             fh.seek(end - 1)
             if fh.read(1) != b"\n":
                 fh.seek(0)
-                fh.truncate(fh.read().rfind(b"\n") + 1)
+                data = fh.read()
+                keep = data.rfind(b"\n") + 1
+                keep_torn(path, keep, data[keep:])
+                fh.truncate(keep)
         fh.write(b"".join(json.dumps(r, **dumps).encode() + b"\n" for r in rows))
+
+
+TORN_SCHEMA = "oal.program.torn/1"
+
+
+def torn_path(path: Path) -> Path:
+    return path.with_name(path.name + ".torn")
+
+
+def keep_torn(path: Path, offset: int, fragment: bytes) -> None:
+    """Keep the final line of ``path`` cut short by a crash (``fragment``, from byte
+    ``offset``) for audit, before it is cut off: one JSON line of ``<path>.torn``, a side
+    record that is only ever appended to, with the time, the offset and the text (base64 when
+    it is not UTF-8). A fragment already kept at that offset (a kill between keeping it and
+    cutting it off) is not kept twice; a side line itself cut short stays on a line of its own."""
+    side = torn_path(path)
+    try:
+        text = fragment.decode()
+        body = {"fragment": text}
+    except UnicodeDecodeError:
+        body = {"fragment_base64": base64.b64encode(fragment).decode()}
+    entry = {"schema": TORN_SCHEMA, "file": path.name, "offset": offset, **body}
+    with side.open("a+b") as fh:
+        fh.seek(0)
+        for line in fh.read().splitlines():
+            try:
+                old = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(old, dict) and {k: old.get(k) for k in entry} == entry:
+                return
+        lead = b""
+        if fh.seek(0, os.SEEK_END):
+            fh.seek(-1, os.SEEK_END)
+            lead = b"" if fh.read(1) == b"\n" else b"\n"
+        line = {**entry, "cut_utc": _utc(time.time()), "bytes": len(fragment)}
+        fh.write(lead + json.dumps(line, sort_keys=True).encode() + b"\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def heartbeat_path(steps: Path, launch_id: str) -> Path:
     return steps.parent / "launches" / f"{launch_id}.json"
 
 
+def _stats() -> dict[int, list[str]]:
+    """The fields after the command name of every process's /proc/<pid>/stat, now."""
+    out = {}
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit():
+            try:
+                out[int(d.name)] = (d / "stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+    return out
+
+
+def start_ticks(pid: int) -> int | None:
+    """The start time of process ``pid`` (clock ticks since boot), which a reused pid never
+    shares, or None when there is no such process."""
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[_START])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def session_members(sid: int, stats: Mapping[int, list[str]] | None = None) -> list[int]:
+    """The live processes (zombies excluded) of session ``sid`` other than its leader. Never
+    this process's own session."""
+    if sid == os.getsid(0):
+        return []
+    stats = _stats() if stats is None else stats
+    return [
+        pid
+        for pid, f in stats.items()
+        if pid != sid and f[_STATE] != "Z" and f[_SESSION] == str(sid)
+    ]
+
+
 def signal_tree(root: int, sig: int) -> None:
     """Send ``sig`` to ``root``, every descendant it has now and every process of its process
-    group (the launcher starts each command as the leader of a session of its own, so its
-    group also holds a process whose parent has died), each once."""
+    group and its session (the launcher starts each command as the leader of a session of its
+    own, so its session also holds a process whose parent has died), each once. Never a
+    process of the launcher's own session."""
     kids = _children()
     todo, seen = [root], set()
     while todo:
@@ -203,25 +307,77 @@ def signal_tree(root: int, sig: int) -> None:
             continue
         seen.add(pid)
         todo.extend(kids.get(pid, []))
-    for d in Path("/proc").iterdir():
-        if d.name.isdigit() and int(d.name) not in seen:
-            try:
-                if int((d / "stat").read_text().rsplit(")", 1)[1].split()[2]) == root:
-                    seen.add(int(d.name))
-            except (OSError, ValueError, IndexError):
-                continue
+    own = os.getsid(0)
+    for pid, f in _stats().items():
+        if str(root) in (f[_PGRP], f[_SESSION]):
+            seen.add(pid)
     for pid in seen:
         try:
+            if os.getsid(pid) == own:
+                continue
             os.kill(pid, sig)
         except OSError:
             pass
 
 
-def _ended_by(code: int, sig: str, killed: bool) -> bool:
-    """Whether an attempt that exited ``code`` was ended by the operator's signal ``sig``:
-    it died of it or exited 128 plus it, or the launcher killed its tree after it."""
-    n = int(signal.Signals[sig])
-    return code in (-n, 128 + n) or (killed and code in (-signal.SIGKILL, 128 + signal.SIGKILL))
+def _ended_by(code: int, sigs: Sequence[str], killed: bool) -> bool:
+    """Whether an attempt that exited ``code`` was ended by one of the operator's signals
+    ``sigs`` (every one received): it died of one or exited 128 plus one, or the launcher
+    killed its tree after one."""
+    for sig in sigs:
+        n = int(signal.Signals[sig])
+        if code in (-n, 128 + n):
+            return True
+    return bool(sigs) and killed and code in (-signal.SIGKILL, 128 + signal.SIGKILL)
+
+
+def _note_signal(state: dict, signum: int) -> None:
+    """Record the operator's signal ``signum`` in ``state``: the first (``signal``, with its
+    time) and every one (``signals``)."""
+    name = signal.Signals(signum).name
+    state.setdefault("signal", name)
+    state.setdefault("signal_epoch", time.time())
+    sigs = state.setdefault("signals", [])
+    if name not in sigs:
+        sigs.append(name)
+
+
+def end_session(sid: int, running: Mapping | None, kill_after: int) -> dict:
+    """After the command ``sid`` (the leader of its session, ended and not yet reaped, so its
+    pid, the session id, is still its own) has ended: end every other process of its session
+    before the attempt is recorded. On an operator's stop they are killed (SIGKILL) at
+    ``kill_after`` seconds after the signal; otherwise they are sent SIGTERM and killed
+    ``kill_after`` seconds later. Waits until none is left. Returns what was found."""
+    members = session_members(sid)
+    if not members:
+        return {}
+    found = len(members)
+    r = running or {}
+    if r.get("signal"):
+        deadline = float(r["signal_epoch"]) + kill_after
+    else:
+        deadline = time.time() + kill_after
+        for pid in members:
+            _kill(pid, signal.SIGTERM)
+    killed = False
+    while members:
+        if killed or time.time() >= deadline:
+            killed = True
+            for pid in members:
+                _kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
+        members = session_members(sid)
+    out: dict = {"processes_left_at_end": found}
+    if killed:
+        out["left_killed_after_s"] = kill_after
+    return out
+
+
+def _kill(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
 
 
 def attempt(
@@ -230,15 +386,19 @@ def attempt(
     kill_after: int,
     beat: Callable[[dict | None], None] | None = None,
     running: dict | None = None,
+    launch_id: str | None = None,
 ) -> dict:
     """Run once; measure. ``exit`` is the command's status (negative for a signal). ``beat``
-    receives the running attempt's measurements when it starts and every ``HEARTBEAT_S``
-    seconds. ``running`` (the launch's signal state) receives the child's pid; a ``signal`` it
-    holds (the operator's, which the launch's handler records and passes on to the child's
-    tree) is passed on to a child started after it too, the tree is killed ``kill_after``
-    seconds after it, and it makes the attempt ``interrupted`` with that ``operator_signal``
-    when it ended the attempt (``_ended_by``); otherwise the attempt keeps its classification,
-    with ``operator_signal_received``."""
+    receives the running attempt's measurements when it starts (with its session: the
+    command's pid and start time) and every ``HEARTBEAT_S`` seconds. ``running`` (the launch's
+    signal state) receives the child's pid; a ``signal`` it holds (the operator's, which the
+    launch's handler records and passes on to the child's tree) is passed on to a child started
+    after it too, the tree is killed ``kill_after`` seconds after it, and it makes the attempt
+    ``interrupted`` with that ``operator_signal`` when one of the signals received ended the
+    attempt (``_ended_by``); otherwise the attempt keeps its classification, with
+    ``operator_signal_received``. The command runs with ``OAL_LAUNCH_ID`` set to
+    ``launch_id``. When it has ended, the other processes of its session are ended
+    (``end_session``) before the attempt is returned."""
     full = list(cmd)
     windowed = until is not None
     if windowed:
@@ -253,10 +413,16 @@ def attempt(
             }
         full = ["timeout", "--signal=INT", f"--kill-after={kill_after}", f"{left:.0f}", *full]
     t0 = time.time()
+    ident: dict = {"attempt_started_epoch": t0, "kill_after": kill_after}
     if beat is not None:
         # Running from now on: a kill from here is a crashed attempt (reconcile).
-        beat({"attempt_started_epoch": t0, "cpu_s_sampled_lower_bound": None})
-    p = subprocess.Popen(full, start_new_session=True)
+        beat({**ident, "cpu_s_sampled_lower_bound": None})
+    env = None if launch_id is None else {**os.environ, LAUNCH_ENV: launch_id}
+    p = subprocess.Popen(full, start_new_session=True, env=env)
+    # The attempt's session: its id is the command's pid, which the start time identifies.
+    ident.update(session=p.pid, session_leader_start=start_ticks(p.pid))
+    if beat is not None:
+        beat({**ident, "cpu_s_sampled_lower_bound": None})
     if running is not None:
         running["pid"] = p.pid
         if running.get("signal"):
@@ -264,14 +430,10 @@ def attempt(
     peak_rss = 0.0
     peak_threads = peak_procs = 0
     load_max = _load()
-    status = None
-    ru = None
     last_beat = time.time()
-    while status is None:
-        pid, st, usage = os.wait4(p.pid, os.WNOHANG)
-        if pid:
-            status, ru = st, usage
-            break
+    # Until the command has ended. It is not reaped yet (WNOWAIT): its pid, the session id,
+    # stays its own while the rest of its session is ended.
+    while os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
         now = time.time()
         r = running or {}
         if r.get("signal") and not r.get("killed") and now - r["signal_epoch"] >= kill_after:
@@ -289,13 +451,15 @@ def attempt(
             last_beat = now
             beat(
                 {
-                    "attempt_started_epoch": t0,
+                    **ident,
                     "cpu_s_sampled_lower_bound": None if cpu is None else round(cpu, 3),
                     "peak_rss_mib_tree_sampled": round(peak_rss, 1),
                     "peak_threads_sampled": peak_threads,
                 }
             )
         time.sleep(SAMPLE_S)
+    left_over = end_session(p.pid, running, kill_after)
+    _, status, ru = os.wait4(p.pid, 0)
     code = os.waitstatus_to_exitcode(status)
     p.returncode = code
     if running is not None:
@@ -303,15 +467,19 @@ def attempt(
     wall = time.time() - t0
     window_over = windowed and time.time() >= until - 1.0
     cls = classify(code, windowed=windowed, window_over=window_over)
-    out: dict = {}
-    sig = (running or {}).get("signal")
-    if sig:
+    out: dict = dict(left_over)
+    sigs = list((running or {}).get("signals") or [])
+    if (running or {}).get("signal") and not sigs:
+        sigs = [running["signal"]]  # type: ignore[index]
+    if sigs:
         killed = bool((running or {}).get("killed"))
-        if cls in ("infrastructure failure", "interrupted") and _ended_by(code, sig, killed):
+        if cls in ("infrastructure failure", "interrupted") and _ended_by(code, sigs, killed):
             cls = "interrupted"
-            out["operator_signal"] = sig
+            out["operator_signal"] = sigs[0]
         else:
-            out["operator_signal_received"] = sig
+            out["operator_signal_received"] = sigs[0]
+        if len(sigs) > 1:
+            out["operator_signals"] = sigs
         if killed:
             out["killed_after_s"] = kill_after
     return {
@@ -550,6 +718,81 @@ def hold_lock(steps: Path) -> int | None:
     return fd if own else None
 
 
+def plan_refusal(freeze: Path, name: str, tier: str, retries: int) -> str | None:
+    """Under an evaluation freeze, why a launch of ``name`` with ``tier`` and ``retries`` is
+    not the plan's (None when it is): the entry gates at ``G0-G6``, a study at the tier of
+    ``plan.json`` beside the freeze record (with its contingency, and E's locked tier when
+    ``tier-lock.json`` exists), both with the plan's retries (two)."""
+    from oal.program import plan as pl
+
+    runs = Path(freeze).parent
+    base = name.split("@")[0]
+    if base == "gates":
+        want, most = "G0-G6", pl.MAX_RETRIES
+    else:
+        doc = pl._json(pl.plan_path(runs, "eval"))
+        if doc is None or base not in (doc.get("experiments") or {}):
+            return (
+                f"-- {name}: under an evaluation freeze a study runs at the tier of the plan "
+                f"({pl.plan_path(runs, 'eval')}), which names no {base}; this launch starts "
+                "nothing"
+            )
+        lock = pl._json(pl.e_lock_path(runs, "eval")) if base == "e" else None
+        cont = pl._json(pl.contingency_path(runs, "eval"))
+        want = (lock or {}).get("tier") or pl.effective(doc, cont, base).get("tier")
+        most = (doc.get("retries") or {}).get("max")
+    if tier != want or retries != most:
+        return (
+            f"-- {name}: under an evaluation freeze the tier and the retries are the plan's "
+            f"({want!r}, {most}), not {tier!r} and {retries}; this launch starts nothing"
+        )
+    return None
+
+
+def _ancestors(pid: int) -> list[int]:
+    out = []
+    while pid > 1:
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[_PPID])
+        except (OSError, IndexError, ValueError):
+            break
+        out.append(pid)
+    return out
+
+
+def lock_problem(steps: Path) -> str | None:
+    """Why this process does not run as a study of ``run_all.sh`` under the program lock
+    beside ``steps`` (None when it does): its environment names its launch
+    (``OAL_LAUNCH_ID``), whose ``started`` line no line closes, whose launcher is alive and
+    one of this process's ancestors and holds the lock ``run_all.sh`` took, which is held."""
+    lid = os.environ.get(LAUNCH_ENV)
+    if not lid:
+        return "it was not started by a launch of run_all.sh (no OAL_LAUNCH_ID)"
+    try:
+        rows = _read_rows(steps)
+    except ValueError as e:
+        return str(e)
+    start = next((r for r in unmatched_starts(rows) if r.get("launch_id") == lid), None)
+    if start is None:
+        return f"{steps} records no running launch {lid}"
+    if start.get("program_lock") != "run_all.sh":
+        return f"its launch {lid} does not run under the program lock run_all.sh holds"
+    pid = start.get("pid")
+    if not _launcher_running(pid) or pid not in _ancestors(os.getpid()):
+        return f"the launcher of launch {lid} (pid {pid}) is not running it"
+    try:
+        fd = os.open(lock_path(steps), os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return f"{lock_path(steps)} does not exist"
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None  # held, by run_all.sh and the launcher
+    finally:
+        os.close(fd)
+    return f"{lock_path(steps)} is not held"
+
+
 def launch(
     cmd: Sequence[str],
     *,
@@ -579,13 +822,13 @@ def launch(
     starts the count again. The operator's SIGINT, SIGTERM or SIGHUP is caught from the start
     (module docstring); the returned row then holds ``operator_signal`` (also one that came
     after the end line was written), and so does :class:`LaunchRefused`."""
-    running: dict = dict(_EARLY)
+    running: dict = {**_EARLY, "signals": list(_EARLY.get("signals") or [])}
+    if running.get("signal") and not running["signals"]:
+        running["signals"] = [running["signal"]]
     _EARLY.clear()
 
     def operator(signum: int, _frame: object) -> None:
-        if "signal" not in running:
-            running["signal"] = signal.Signals(signum).name
-            running["signal_epoch"] = time.time()
+        _note_signal(running, signum)
         if running.get("pid"):
             signal_tree(running["pid"], signum)
 
@@ -601,6 +844,7 @@ def launch(
         row = _launch_locked(
             cmd,
             running,
+            lock_holder="launcher" if lock is not None else "run_all.sh",
             steps=steps,
             name=name,
             threads=threads,
@@ -631,6 +875,7 @@ def _launch_locked(
     cmd: Sequence[str],
     running: dict,
     *,
+    lock_holder: str,
     steps: Path,
     name: str,
     threads: int,
@@ -655,6 +900,13 @@ def _launch_locked(
             "evaluation freeze every launch of the same work counts, so this launch starts "
             "nothing"
         )
+    if record.get("mode") == "eval" or record.get("frozen") is True:
+        why = plan_refusal(Path(freeze), name, tier, retries)  # type: ignore[arg-type]
+        if why:
+            raise LaunchRefused(why)
+    # A launch whose launcher died may have left its attempt running: ended now, before
+    # anything is counted or started (reconcile records the crash).
+    end_orphans(steps)
     prior = 0
     if fingerprint and not fresh:
         rec = work_record(steps, name, fingerprint, tier)
@@ -700,6 +952,7 @@ def _launch_locked(
         "freeze_fingerprint": fingerprint,
         "pid": os.getpid(),
         "launch_id": launch_id,
+        "program_lock": lock_holder,
         "started_epoch": round(t_launch, 3),
         "started_utc": _utc(t_launch),
         "evidence": "measured",
@@ -743,7 +996,7 @@ def _launch_locked(
             )
             break
         beat()
-        a = attempt(cmd, until, kill_after, beat, running)
+        a = attempt(cmd, until, kill_after, beat, running, launch_id)
         attempts.append(a)
         used = prior + spent(attempts)
         if a["classification"] != "infrastructure failure" or used > retries:
@@ -955,6 +1208,93 @@ def crashed_row(start: Mapping, beat: Mapping | None, now: float) -> dict:
     }
 
 
+def orphaned_session(info: Mapping | None, launch_id: str | None) -> tuple[list[int], str | None]:
+    """The live processes of the attempt a dead launcher's heartbeat ``info`` says was running
+    (its ``session``, identified by its leader's start time, and the launch id every process
+    of the attempt has in its environment): ``(pids, None)``. A session id is never reused
+    while a process of that session lives, so the session is the attempt's when its leader
+    is alive with the recorded start time or one of its processes carries the launch id; a
+    leader with another start time means the attempt's session has ended. Processes of the
+    recorded session that cannot be shown to be the attempt's are never signalled:
+    ``([], why)``. Never this process's own session."""
+    info = info or {}
+    stats = _stats()
+    own = os.getsid(0)
+    sessions: set[int] = set()
+    if launch_id:
+        mark = f"{LAUNCH_ENV}={launch_id}".encode()
+        for pid, f in stats.items():
+            if f[_STATE] == "Z" or int(f[_SESSION]) == own:
+                continue
+            try:
+                env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if mark in env:
+                sessions.add(int(f[_SESSION]))
+    sid, lead = info.get("session"), info.get("session_leader_start")
+    why = None
+    if isinstance(sid, int) and sid != own and sid not in sessions:
+        leader = stats.get(sid)
+        if leader is not None and lead is not None and int(leader[_START]) == lead:
+            sessions.add(sid)
+        elif leader is None:
+            unknown = session_members(sid, stats)
+            if unknown:
+                why = (
+                    f"processes {unknown} of session {sid}, which the attempt ran in, are alive, "
+                    "but its leader has ended and none carries the launch id, so they cannot be "
+                    "shown to be the attempt's"
+                )
+    pids = sorted(
+        pid
+        for pid, f in stats.items()
+        if int(f[_SESSION]) in sessions and f[_STATE] != "Z" and pid != os.getpid()
+    )
+    return pids, why
+
+
+def end_orphans(steps: Path) -> list[int]:
+    """End the attempt each dead launcher of ``steps`` left running (an unmatched start whose
+    launcher is gone, ``orphaned_session``): SIGTERM, then SIGKILL after the launch's
+    ``--kill-after`` seconds, waiting until none is left, so a crash is recorded, and the work
+    run again, only once its attempt has ended. Raises :class:`LaunchRefused` when processes of
+    such an attempt's session cannot be shown to be its own (nothing is signalled). Returns
+    the processes ended."""
+    rows = _read_rows(steps)
+    ended: list[int] = []
+    for start in unmatched_starts(rows):
+        if _launcher_running(start.get("pid")):
+            continue
+        info = (_heartbeat(steps, start) or {}).get("running") or {}
+        lid = start.get("launch_id")
+        deadline, sent = None, False
+        while True:
+            pids, why = orphaned_session(info, str(lid) if lid else None)
+            if why:
+                raise LaunchRefused(
+                    f"-- {start.get('name')}: launch {lid or '?'} ended with no end record and "
+                    f"{why}; end them, then rerun (nothing was started or appended)"
+                )
+            if not pids:
+                break
+            if deadline is None:
+                deadline = time.time() + float(info.get("kill_after") or 60)
+                _say(
+                    f"-- {start.get('name')}: launch {lid or '?'} ended with no end record while "
+                    f"its attempt still runs (processes {pids}): ending them before the crash "
+                    "is recorded"
+                )
+            sig = signal.SIGKILL if sent and time.time() >= deadline else signal.SIGTERM
+            if sig == signal.SIGKILL or not sent:
+                for pid in pids:
+                    _kill(pid, sig)
+                ended.extend(x for x in pids if x not in ended)
+            sent = True
+            time.sleep(0.2)
+    return ended
+
+
 def reconcile(steps: Path) -> list[dict]:
     """Append a ``crashed`` line for every unmatched start whose launcher is gone; returns
     them. Run before any new launch, so a crashed attempt is recorded and counted. Holds the
@@ -962,6 +1302,7 @@ def reconcile(steps: Path) -> list[dict]:
     writer holds it), so one crash is never recorded twice."""
     lock = hold_lock(steps)
     try:
+        end_orphans(steps)
         rows = _read_rows(steps)
         out = []
         now = time.time()
@@ -985,8 +1326,7 @@ _EARLY: dict = {}
 
 
 def _early(signum: int, _frame: object) -> None:
-    _EARLY.setdefault("signal", signal.Signals(signum).name)
-    _EARLY.setdefault("signal_epoch", time.time())
+    _note_signal(_EARLY, signum)
 
 
 def _end_by(name: str) -> int:
@@ -1074,6 +1414,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         except LaunchRefused as e:
             _say(str(e))
+            return REFUSED
+        return 0
+    if argv[:1] == ["under-lock"]:
+        ap = argparse.ArgumentParser(description="refuse unless run as a study of run_all.sh")
+        ap.add_argument("--steps", type=Path, required=True)
+        args = ap.parse_args(argv[1:])
+        why = lock_problem(args.steps)
+        if why:
+            _say(
+                f"an evaluation runner runs only as a study of run_all.sh, under its launcher and "
+                f"program lock: {why}; nothing was started (experiments/program/run_all.sh eval)"
+            )
             return REFUSED
         return 0
     if argv[:1] == ["reconcile"]:
