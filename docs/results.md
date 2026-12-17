@@ -6,15 +6,15 @@
 
 ## In short
 
-**Words used on this page.** *Registered* means fixed in the [protocol](preregistration.md) before the run. **Split share** is the share of the offered job value earned by work that was started and finished on the cut-off satellites during the outage, and received on the ground before its deadline. One **point** is one percentage point of it. The **fixed plan** is static placement, an assignment made before the outage. The **frozen rule** (`R*`, here `edf_pull`) is the best live rule of Experiment A's development study, fixed before the run. A **parent** is one randomly generated world, reused across matched comparisons; intervals, in brackets, describe variation across those worlds.
+**Words used on this page.** *Registered* means fixed in the [protocol](preregistration.md) before the run. **Split share** is the share of the offered job value that earns credit: the work must start and finish on the cut-off satellites during the outage, and ground must receive and validate the result by its deadline. Each job counts once. One **point** is one percentage point. The **fixed plan** is static placement, an assignment made before the outage. The **frozen rule** (`R*`, here `edf_pull`) is the best live rule of Experiment A's development study, fixed before the run.
 
-> In these simulations, satellites gained much more from having a way to share work than from choosing a more sophisticated way to share it. A simple plan set in advance captured most of the benefit, and no learned method showed a large further advantage over the rules it was compared with.
+> In the outages with known return times and ample room to send results back, a plan made in advance captured most of the gain from sharing work. In separate tests, a learned ranker gained 1.72 points over its age-aware rule, and all nine reinforcement-learning pilots finished below their reference rule.
 
 - **The fixed plan captured most of the gain from sharing work.** With room to send results back, the best live rule gained 18.68 points over keeping every job local and 3.36 over the fixed plan. The protocol asked for five points over each.
-- **The learned ranker gained 1.72 points over its comparator,** the frozen rule with a penalty for old messages. A gain of five points is ruled out in this task. Two simple rules, with nothing learned in them, scored within 0.02 points of the ranker.
+- **The learned ranker gained 1.72 points over its comparator,** the frozen rule with a penalty for old messages. The 99% interval, 1.41 to 2.04, rules out a gain of five points in this single-decision task. Two simple rules, with nothing learned in them, scored 0.9026 against the ranker's 0.9028.
 - **Reinforcement learning did not beat the frozen rule.** Nine untuned pilot runs of three methods finished 2.2 to 4.9 points below it.
-- **The recovery experiment had a design flaw, found after the run.** Asking for status with a retry deadline, the method it set out to support, had almost no chance of reaching 95% success, even with no added communication gap. Sending a second copy at once did reach it, for gaps up to 30 minutes under light load, at the cost of duplicate work.
-- **The storage comparisons were ruled out before the run.** They count only once the fleet repeats the same state from cycle to cycle, and development runs had failed that check. The battery differences below are descriptive only.
+- **The recovery experiment had a design flaw, found after the run.** Asking for status with a retry deadline, the method it set out to support, had almost no chance of demonstrating 95% success, even with no added communication gap. With fixed deadlines and light load, sending a second copy at once passed at the tested gaps of 0, 10 and 30 minutes, at the cost of duplicate work.
+- **The storage comparisons were ruled out before the run.** They count only if the fleet's state stays within set limits at the same point of cycles 22 to 24, and development runs had failed that check. The battery differences below are descriptive only.
 - **The GPU rental stays no-go.** Four preparation checks were not attempted. No language model was tested.
 
 <picture>
@@ -22,7 +22,11 @@
   <img alt="Chart of eight simulated differences in split share, in points. Experiment A: best live rule minus local-only, +18.68; minus the fixed plan, +3.36, below the five-point margin. Experiment C: learned ranker minus the age-aware rule, +1.72. Experiment D, averages over three training seeds: three learned methods minus the frozen rule, between −3.81 and −2.61. Experiment E, exploratory, after 24 scripted cycles: battery 125% minus 100%, +0.31; battery 100% minus 75%, +13.75." src="images/results-light.svg">
 </picture>
 
+*Experiment D, as the protocol words it: Native-engine RL pilot. Three trainer seeds per method, one million submitted decisions per run, no native-engine hyperparameter search. Intervals describe evaluation-scenario variability conditional on these trained models. Results do not establish an algorithm ranking.*
+
 ## The six verdicts
+
+A **parent** is one randomly generated world, shared by the policies being compared. Brackets show the uncertainty of the estimated average across worlds. For learned policies, the trained models stay fixed.
 
 | | Question | Registered verdict | Main number |
 |---|---|---|---|
@@ -56,7 +60,9 @@ Intervals are adjusted for 15 comparisons. Two of the four live rules did worse 
 
 A satellite hands a job to a neighbour, and no receipt comes back. The job, the receipt or the reply to a status query may have been lost or delayed. The rule must decide whether to wait, ask, or send a second copy.
 
-**Hypothesis not observed, and the design is the reason.** After the run we found that the registered design left deadline-aware querying almost no chance of meeting the target. Even with no added communication gap, a late status reply together with a return forecast that is ten minutes late makes the retry too late. That limits expected success to about eight episodes in nine. The test needed 627 of 640.
+**Hypothesis not observed.** After the run we found that the registered design gave deadline-aware querying almost no chance of passing. Even with no added communication gap, a late status reply together with a return forecast that is ten minutes late can push the retry past its last useful start. We would expect about eight successes in nine.
+
+An episode succeeds only if job 42 and at least 90% of all offered value arrive on time, the faulty worker is verified as recovered within an hour, and there is no hard violation, no missed review and no human action. To demonstrate 95% success, the lower confidence bound of a setting had to reach 95%, adjusted for 192 comparisons. That takes 627 successes in 640. A rule that fails with no gap has no demonstrated range.
 
 | Recovery rule | Successes with no added gap, light load, fixed deadlines | When it fails |
 |---|---:|---|
@@ -67,7 +73,7 @@ A satellite hands a job to a neighbour, and no receipt comes back. The job, the 
 
 The raw rows show the cause. In 82 of the 640 scenarios the reply was late and the forecast ten minutes late. Deadline-aware querying failed in 75 of those, and in no other; a fast neighbour saved the remaining seven.
 
-With fixed deadlines, only copying at once passed the test: at the tested gaps of 0, 10 and 30 minutes, under light load. It cost 22.5 duplicate worker-minutes per episode. Under heavy load it failed too, with no gap at all.
+With fixed deadlines, only copying at once passed the test: under light load, at the tested gaps of 0, 10 and 30 minutes, with either relay setting. Across the tested gaps it averaged 22.5 duplicate worker-minutes per episode. Under heavy load it failed too, even with no gap.
 
 **What it does not show.** It does not show how well deadline-aware querying would work with a different forecast or a more careful retry time. The flaw was already present in the development runs, and we should have caught it before the freeze. [Entry 188](amendments-after-run.md) records it. A fair test needs a new registration and new scenarios.
 
@@ -145,7 +151,7 @@ A separate, exploratory study used 30 development scenarios. A planner that coul
 
 - **Registered in advance.** The [protocol](preregistration.md) was written before the runners were finished. 186 numbered decisions and disclosures were added before the run, and a [separate supplement](amendments-after-run.md) records what was found afterwards.
 - **Run once.** All six experiments completed their planned size in about 24 minutes on a desktop computer with 24 logical processors, with no restart. Entry checks took extra time.
-- **One resource rule was broken.** The protocol allows each experiment 20 configured threads. Counted that way, F came to about 60, C to 36 and D to 31, because the plan left out the engine's native pools and the pools that math libraries open themselves. From the code, at most about 20 computed at once. Tests show that A, B, E and F do not depend on the number of workers; no test covers C or D. We found this after the run ([entry 187](amendments-after-run.md)).
+- **One resource rule was broken.** The protocol allows each experiment 20 configured threads. Counted that way, F came to about 60, C to 36 and D to 31, because the plan left out the engine's native pools and the pools that math libraries open themselves. From the code, at most about 20 computed at once. For the workloads and worker counts tested, A, B, E and F produced identical rows. C and D were not tested at other thread counts. We found this after the run ([entry 187](amendments-after-run.md)).
 - **Recomputed.** Separate programs reproduced the main estimates, intervals and decisions of A to E from the recorded simulation rows, and checked F's public integrity records and its sealed commitment. They do not validate the simulator's physics, and they did not recompute every diagnostic and timing.
 - **Some registered seeds had been touched before the freeze.** A test simulated one parent of A outside A's study matrix. Another drew the parameters of all 640 parents of B without running them. Early pilots of C used demonstration parents that F then left out. [Entry 185](amendments-before-freeze.md) records the known uses and what was changed.
 - **One simulator.** Its orbits, links, power and heat have not been checked against flight measurements or another simulator. The results apply to these policies in these synthetic scenarios.
@@ -164,4 +170,4 @@ Another comparison of learned policies should wait until a development study sho
 
 The tag `oal-cpu-01-freeze` holds the code, configurations and seeds of the run, and the [operator sequence](../experiments/program/README.md#from-a-clean-commit-to-the-report) says how it was executed. Tests check that rows do not depend on the worker count for specified workloads. Timings and some build records depend on the computer.
 
-The [full report](results/report.html) is one offline HTML file; GitHub shows only its source, so open it from a clone. It was built from the original run records by a later commit, and it opens with a list of everything that changed after the run, including the hash of the original report. [`RELEASE_SCRUB.json`](results/RELEASE_SCRUB.json) records the paths of the computer that were replaced before publication. Some registered outputs are separate files that are not in this repository, and F's protected material stays sealed.
+The [full report](results/report.html) is one offline HTML file; GitHub shows only its source, so open it from a clone. It was built from the original run records by a later commit, and it opens with a list of everything that changed after the run, including the hash of the original report. [`RELEASE_SCRUB.json`](results/RELEASE_SCRUB.json) lists the files whose machine paths were replaced before release, the placeholders used, and each file's SHA-256 before and after. The raw simulation rows are not in this repository; they can be regenerated from the tag. F's protected material stays sealed.
