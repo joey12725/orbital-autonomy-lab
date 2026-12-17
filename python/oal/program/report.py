@@ -10238,8 +10238,10 @@ def _changed_section(runs: Path, freeze: Mapping, rev: str, dirty: bool | None) 
         "after the registered run, from the run's own files, by a later commit than the one "
         "that ran the experiments. No estimate, interval, count, denominator, figure value, "
         "decision or verdict of the original report changed.</strong> The corrections are "
-        "wording, notes, labels, two added tables and two added sections; the counts they add "
-        "come from the run's existing records and are post-run diagnostics.</p><dl>"
+        "wording, notes, labels, two added tables and "
+        + ("two added sections" if entries else "this added section")
+        + "; the counts they add come from the run's existing records and are post-run "
+        "diagnostics.</p><dl>"
         + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
         + "</dl><h3>What changed</h3><ul class=changes>"
         + "".join(f"<li>{escape(x)}</li>" for x in changes_after_run())
