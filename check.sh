@@ -159,8 +159,10 @@ fi
 step 'python: lint'
 (cd python && "$bin/ruff" check . ../jobs/lambda && "$bin/ruff" format --check . ../jobs/lambda)
 
+# The evidence report builds strictly here: a figure whose text leaves its box, or any part
+# that cannot be drawn, fails (a normal build draws it with a note and a line on stderr).
 step 'python: tests (the whole suite in one process)'
-(cd python && OAL_BIN="${OAL_BIN:-$target/release/oal}" "$py" -m pytest -q -rs)
+(cd python && OAL_REPORT_STRICT=1 OAL_BIN="${OAL_BIN:-$target/release/oal}" "$py" -m pytest -q -rs)
 
 finish_step
 for tool in "${NODE:-node}" "${CHROMIUM:-chromium}"; do

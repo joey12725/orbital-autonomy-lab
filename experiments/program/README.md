@@ -1140,6 +1140,15 @@ and says when a study is incomplete because its retries are spent; it labels eac
 of an earlier freeze by fingerprint and lists the earlier evaluation freezes the freeze record
 names; and it takes its holdback list from `f_seal.RELEASE_LIST`. The loader refuses any run directory holding a row or run manifest whose
 `backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 2).
+So are the other refusals that protect correctness or sealed data (an unsafe fragment, a
+citation of no deviation-log entry, F's disclosure boundary, C's learner lock, D's refused
+analysis). Nothing else stops the build after the run: a figure whose text leaves its box is
+drawn with a plain note under it and a line on stderr, and a table, figure, note or whole
+section that cannot be drawn (an unexpected record, an empty or void cell, a missing
+interval) says in its place that it could not be drawn and which error was raised (the
+message itself goes to stderr only), while every other section is drawn; a section whose
+result could not be drawn shows no verdict. `--strict` (or `OAL_REPORT_STRICT=1`, as the test
+suite and `check.sh` build it) fails on all of these instead.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are

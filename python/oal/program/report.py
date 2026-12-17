@@ -39,7 +39,7 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from html import escape, unescape
@@ -48,6 +48,8 @@ from typing import Self
 
 from ..report.html import CSS
 from . import NOT_AVAILABLE, Claim, Fragment, Status, Study
+from . import c_lock as _c_lock
+from . import d_rl as _d_rl
 from . import f_seal as _f_seal
 from . import freeze as _freeze_mod
 
@@ -5762,8 +5764,10 @@ def collect(
     freeze_dev = _json(runs / "freeze-dev.json")
     dev_lines = [] if freeze else launch_records(runs, "dev")
     out = []
-    for letter in LETTERS:
-        study = (studies or {}).get(letter) or study_for(letter, protocol_text)
+
+    def one(letter: str, study: Study) -> Section:
+        """The section of experiment ``letter`` (a part that cannot be drawn says so)."""
+        problems: list[str] = []
         eval_dir, dev_dir = runs / letter / "eval", runs / letter / "dev"
         for d in (eval_dir, dev_dir):
             check_run_dir(d)
@@ -5859,65 +5863,87 @@ def collect(
             )
         else:
             split, st, run_dir = "none", ev if ev.reason else dv, eval_dir
+        X = letter.upper()
+
+        def part(what: str, fn: Callable[[], object], default: object) -> object:
+            # A part that cannot be drawn says so in its section; the rest is drawn.
+            try:
+                return fn()
+            except Exception as e:  # noqa: BLE001
+                problems.append(undrawn(what, e))
+                return default
+
         if letter == "a" and isinstance(study, AStudy):
-            under = study.underpowered(dev_dir)
+            under = part(f"{X}'s underpowered flags", lambda: study.underpowered(dev_dir), [])
             if under:
                 notes.append(
                     "Flagged underpowered before opening (development sizing exceeds 1,024 "
                     "parents): " + "; ".join(under)
                 )
             if split != "none":
-                note = study.figure_a2_note(run_dir)
+                note = part("The note on figure A2", lambda: study.figure_a2_note(run_dir), "")
                 if note:
                     notes.append(note)
         if letter == "f" and isinstance(study, FStudy) and split != "none":
-            notes.extend(study.not_scored(run_dir))
-            notes.extend(study.outstanding(run_dir))
+            notes.extend(part(f"{X}'s unscored list", lambda: study.not_scored(run_dir), []))
+            notes.extend(part(f"{X}'s outstanding list", lambda: study.outstanding(run_dir), []))
         if letter in "bcd" and isinstance(study, (BStudy, CStudy, DStudy)) and split != "none":
             notes.extend(
                 n if isinstance(n, (Note, Block, Limit)) else Note(n, EVIDENCE_OF[letter])
-                for n in study.notes(run_dir)
+                for n in part(f"The notes of experiment {X}", lambda: study.notes(run_dir), [])
             )
         opening: list[str] = []
         if letter == "e" and isinstance(study, EStudy) and split != "none":
             opening = study.opening(run_dir)
-            notes.extend(study.notes(run_dir))
+            notes.extend(part(f"The notes of experiment {X}", lambda: study.notes(run_dir), []))
         claims = study.claims(run_dir) if st.state == "complete" else not_available(letter, st)
-        tables = study.tables(run_dir) if split != "none" else []
-        figures = [_with_desc(f) for f in study.figures(run_dir)] if split != "none" else []
-        for f in (*tables, *figures):
-            _check_fragment(f)
+        tables = figures = []
+        if split != "none":
+            tables = part(f"The tables of experiment {X}", lambda: study.tables(run_dir), [])
+            figures = part(
+                f"The figures of experiment {X}",
+                lambda: [_with_desc(f) for f in study.figures(run_dir)],
+                [],
+            )
+        tables = [checked_fragment(f) for f in tables]
+        figures = [checked_fragment(f) for f in figures]
         headline = verdict = ""
         if st.state == "complete" and hasattr(study, "headline"):
-            headline = study.headline(run_dir) or ""
+            headline = part(f"{X}'s headline", lambda: study.headline(run_dir) or "", "")
         if st.state == "complete" and hasattr(study, "short_verdict"):
-            verdict = study.short_verdict(run_dir) or ""
+            verdict = part(f"{X}'s short verdict", lambda: study.short_verdict(run_dir) or "", "")
+        notes.extend(problems)
         sealed = ""
         if split != "none" and hasattr(study, "sealed_reason"):
             sealed = study.sealed_reason(run_dir) or ""
         sec = secs.get(letter)
-        out.append(
-            Section(
-                letter=letter,
-                title=sec.title if sec else letter.upper(),
-                question=sec.question if sec else "",
-                status=st,
-                split=split,
-                dev_status=dv if split == "eval" else None,
-                claims=claims,
-                tables=tables,
-                figures=figures,
-                limits=study.limits(),
-                notes=notes,
-                unregistered=unregistered or "" if split == "eval" else "",
-                headline=headline,
-                number=sec.number if sec else 0,
-                opening=opening,
-                verdict=verdict,
-                run_dir=str(run_dir) if split != "none" else "",
-                sealed=sealed,
-            )
+        return Section(
+            letter=letter,
+            title=sec.title if sec else letter.upper(),
+            question=sec.question if sec else "",
+            status=st,
+            split=split,
+            dev_status=dv if split == "eval" else None,
+            claims=claims,
+            tables=tables,
+            figures=figures,
+            limits=study.limits(),
+            notes=notes,
+            unregistered=unregistered or "" if split == "eval" else "",
+            headline=headline,
+            number=sec.number if sec else 0,
+            opening=opening,
+            verdict=verdict,
+            run_dir=str(run_dir) if split != "none" else "",
+            sealed=sealed,
         )
+
+    for letter in LETTERS:
+        study = (studies or {}).get(letter) or study_for(letter, protocol_text)
+        try:
+            out.append(one(letter, study))
+        except Exception as e:  # noqa: BLE001 - one section degrades, never the report
+            out.append(_undrawn_section(letter, study, secs.get(letter), e))
     ctx = {
         "launches": eval_lines if freeze else dev_lines,
         "freeze": freeze,
@@ -5966,6 +5992,10 @@ class FigureTextOverflow(ValueError):
     line end or a reference line drawn past the edge)."""
 
 
+class UnsafeFragment(ValueError):
+    """A fragment that references an external asset or a script: always refused."""
+
+
 def _check_fragment(f: Fragment) -> None:
     """A fragment must be self-contained: no script, no external link or asset. Every text of
     a figure, rotated axis titles and end labels included, must fit inside its own SVG box
@@ -5974,10 +6004,102 @@ def _check_fragment(f: Fragment) -> None:
     from ..report.svg import label_overflow
 
     if _FORBIDDEN.search(f.html):
-        raise ValueError(f"fragment {f.caption!r} references an external asset or script")
+        raise UnsafeFragment(f"fragment {f.caption!r} references an external asset or script")
     bad = label_overflow(f.html) if f.kind == "figure" else []
     if bad:
         raise FigureTextOverflow(f"figure {f.caption[:60]!r}: " + "; ".join(bad))
+
+
+# The strict build (the tests and the gate): a figure whose text leaves its box, and any part
+# of the page that cannot be drawn, fail the build. A normal build (after the one-time run)
+# draws the page anyway and says in it, and on stderr, what could not be drawn.
+STRICT_ENV = "OAL_REPORT_STRICT"
+
+
+def strict_mode() -> bool:
+    return os.environ.get(STRICT_ENV, "") not in ("", "0")
+
+
+def refusal(e: BaseException) -> bool:
+    """Whether ``e`` is a refusal that protects correctness or sealed data: mock rows, a page
+    citing no entry, an unsafe fragment, F's disclosure boundary, C's learner lock or D's
+    refused analysis. A refusal always stops the build; nothing else does in a normal build."""
+    return isinstance(
+        e,
+        (
+            MockRowsError,
+            CitationError,
+            UnsafeFragment,
+            _f_seal.SealError,
+            _c_lock.LockRefused,
+            _d_rl.AnalysisRefused,
+        ),
+    )
+
+
+def undrawn(what: str, e: BaseException) -> str:
+    """The sentence that stands in for ``what`` when drawing it raised ``e``, also printed on
+    stderr with the message. The page names the error and where it was raised only: a message
+    may quote a value (of a sealed record, too). Re-raises a refusal, and anything in the strict
+    build."""
+    if strict_mode() or refusal(e):
+        raise e
+    tb = e.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    where = f" in {tb.tb_frame.f_code.co_name}" if tb is not None else ""
+    print(f"report: {what} could not be drawn: {type(e).__name__}{where}: {e}", file=sys.stderr)
+    return (
+        f"{what} could not be drawn, because {type(e).__name__} was raised{where} (its "
+        "message is on the build's standard error)"
+    )
+
+
+def checked_fragment(f: Fragment) -> Fragment:
+    """``f`` after :func:`_check_fragment`. In a normal build a figure whose text leaves its box
+    is drawn as it is, with a plain note under it and a line on stderr; the strict build fails."""
+    try:
+        _check_fragment(f)
+    except FigureTextOverflow as e:
+        if strict_mode():
+            raise
+        print(f"report: {e}", file=sys.stderr)
+        note = (
+            "Some text of this figure runs outside its drawing and may be cut off: "
+            + str(e).split(": ", 1)[-1]
+        )
+        return replace(f, notes=(*f.notes, note))
+    return f
+
+
+NOT_DRAWN = "not drawn"
+
+
+def _undrawn_section(
+    letter: str, study: Study, sec: ProtocolSection | None, e: BaseException
+) -> Section:
+    """The section of an experiment whose status or result could not be drawn: no verdict, the
+    reason, the protocol's question and limits; F's values stay sealed."""
+    why = undrawn(f"The section of experiment {letter.upper()}", e)
+    st = Status("incomplete", {}, why, (NOT_DRAWN,))
+    try:
+        limits = study.limits()
+    except Exception:  # noqa: BLE001
+        limits = ""
+    return Section(
+        letter=letter,
+        title=sec.title if sec else letter.upper(),
+        question=sec.question if sec else "",
+        status=st,
+        split="none",
+        dev_status=None,
+        claims=not_available(letter, st),
+        tables=[],
+        figures=[],
+        limits=limits,
+        number=sec.number if sec else 0,
+        sealed=why if letter == "f" else "",
+    )
 
 
 # ----------------------------------------------------------------------------- render
@@ -8979,6 +9101,8 @@ def _verdict(sec: Section) -> str:
     study, otherwise why there is no verdict. Never "Complete", which reads as success."""
     if sec.unregistered:
         return "No verdict: practice seeds, not a registered result"
+    if NOT_DRAWN in sec.status.qualifiers:
+        return "No verdict: this section could not be drawn"
     if sec.status.state != "complete":
         return f"No verdict: {STATE_TEXT[sec.status.state].lower()}"
     if sec.verdict:
@@ -9029,10 +9153,34 @@ def _banner(sections: Sequence[Section], freeze: Mapping | None) -> str:
     )
 
 
-def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text: str) -> str:
-    rev, dirty = git_state()
-    freeze = ctx.get("freeze")
-    fdev = ctx.get("freeze_dev")
+def _undrawn_p(why: str) -> str:
+    return f"<p class=notes><strong>{escape(why)}.</strong></p>"
+
+
+def _said(what: str, fn: Callable[[], object], instead: Callable[[str], object]) -> object:
+    """``fn()``, or what stands in for it when it cannot be drawn (:func:`undrawn`)."""
+    try:
+        return fn()
+    except Exception as e:  # noqa: BLE001
+        return instead(undrawn(what, e))
+
+
+def _drawn_section(anchor: str, title: str, fn: Callable[[], str]) -> str:
+    """One section of the page, or one saying why it could not be drawn: a section that cannot
+    be drawn never stops the others."""
+    return str(
+        _said(
+            title,
+            fn,
+            lambda why: (
+                f"<section id='{anchor}'><h2>{escape(title)}</h2>{_undrawn_p(why)}</section>"
+            ),
+        )
+    )
+
+
+def _freeze_line(runs: Path, freeze: Mapping | None, fdev: Mapping | None) -> tuple[str, str]:
+    """The freeze record's hash and its description, for the provenance."""
     if freeze:
         fz = f"{sha256_file(runs / 'freeze.json')} (runs/program/freeze.json)"
         not_frozen = freeze_problem(freeze)
@@ -9051,11 +9199,14 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         fz_note = f"development commit {fdev.get('git_revision', '?')}"
     else:
         fz, fz_note = "none: no freeze manifest", "no scored run"
-    machine = (freeze or fdev or {}).get("machine") or {
-        "platform": platform.platform(),
-        "cpus": os.cpu_count(),
-    }
-    plan = ctx.get("plan") or {}
+    return fz, fz_note
+
+
+def _thread_cap(
+    plan: Mapping, freeze: Mapping | None, fdev: Mapping | None, runs: Path
+) -> tuple[str, str, list]:
+    """The provenance's thread cap with the configured threads over the plan's ceiling
+    (``over``) and the sampled peaks above it (``peaks``)."""
     threads = plan.get("workers") or (freeze or fdev or {}).get("workers") or "not recorded"
     mode = "eval" if freeze else "dev"
     over = _thread_exceptions(plan, launch_records(runs, mode)) if plan else ""
@@ -9069,7 +9220,29 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             "whole process tree rather than the configured pools (entry 123; see run_all "
             "launches): " + ", ".join(f"{x.upper() if x in LETTERS else x} {n}" for x, n in peaks)
         )
-    resumes = unlogged_resumes(runs)
+    return str(threads), over, peaks
+
+
+def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text: str) -> str:
+    rev, dirty = git_state()
+    freeze = ctx.get("freeze")
+    fdev = ctx.get("freeze_dev")
+    fz, fz_note = _said(
+        "The freeze line", lambda: _freeze_line(runs, freeze, fdev), lambda why: ("?", why)
+    )
+    machine = (freeze or fdev or {}).get("machine") or {
+        "platform": platform.platform(),
+        "cpus": os.cpu_count(),
+    }
+    if not isinstance(machine, Mapping):
+        machine = {"platform": str(machine)}
+    plan = ctx.get("plan") or {}
+    threads, over, peaks = _said(
+        "The thread cap", lambda: _thread_cap(plan, freeze, fdev, runs), lambda w: (w, "", [])
+    )
+    resumes = _said("The unlogged-resume check", lambda: unlogged_resumes(runs), lambda w: [w])
+    lines = _said("The run-integrity line", lambda: integrity_sentences(runs), lambda w: [w])
+    earlier = _said("The earlier freezes", lambda: earlier_freezes_text(freeze), lambda w: [w])
     meta = [
         ("Protocol", "OAL-CPU-01, docs/preregistration.md"),
         ("Report commit", f"{rev}{' (work tree has uncommitted changes)' if dirty else ''}"),
@@ -9083,12 +9256,11 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         ("Thread cap", str(threads)),
         (
             "Interrupted launches",
-            "; ".join(integrity_sentences(runs) + resumes)
-            or "none logged, and no unexplained resume",
+            "; ".join(lines + resumes) or "none logged, and no unexplained resume",
         ),
         (
             "Earlier evaluation freezes",
-            "; ".join(earlier_freezes_text(freeze))
+            "; ".join(earlier)
             or (
                 "none listed by the freeze record"
                 if freeze and "earlier_evaluation_freezes" in freeze
@@ -9098,7 +9270,6 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
             ),
         ),
     ]
-    lines = integrity_sentences(runs)
     said = (["; ".join(lines)] if lines else []) + [r[:1].upper() + r[1:] for r in resumes]
     if peaks:
         said.append(
@@ -9115,7 +9286,6 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "; details under Engineering measurements" if lines or peaks else ""
     )
     integrity = integrity or "No launch was interrupted"
-    earlier = earlier_freezes_text(freeze)
     if earlier:
         integrity += (
             f". This freeze follows {_count_words(len(earlier)).lower()} earlier evaluation "
@@ -9127,12 +9297,12 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         f"{escape(_verdict(s))}</li>"
         for s in sections
     )
-    banner = _banner(sections, freeze)
+    banner = _said("The rehearsal banner", lambda: _banner(sections, freeze), _undrawn_p)
     header = (
         "<header><h1>OAL-CPU-01 evidence package</h1>"
-        + banner
+        + str(banner)
         + "".join(f"<p class=lede>{escape(x)}</p>" for x in LEDE)
-        + _overview(sections)
+        + str(_said("The findings at a glance", lambda: _overview(sections), _undrawn_p))
         + f"<p class=notes><strong>Run integrity:</strong> {escape(integrity, quote=False)}.</p>"
         + "<details class=terms open><summary>Terms used throughout</summary><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in GLOSSARY)
@@ -9152,23 +9322,44 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "<li><a href='#provenance'>Provenance</a></li></ol></nav></header>"
     )
     body = header + "".join(
-        render_section(s, i, protocol_text) for i, s in enumerate(sections, start=1)
+        _drawn_section(
+            f"exp-{s.letter}",
+            f"Experiment {s.letter.upper()}",
+            lambda s=s, i=i: render_section(s, i, protocol_text),
+        )
+        for i, s in enumerate(sections, start=1)
     )
-    resolved = resolve_outputs(sections, ctx, protocol_text)
-    body += _gates_section(ctx, protocol_text, runs)
-    body += _engineering(sections, ctx, runs)
-    body += _profile_section(ctx)
-    body += _placement_section(ctx)
-    body += _deviation_section(parse_deviation_log(protocol_text), freeze)
-    body += _outputs_section(resolved)
-    body += _not_run_section(sections, ctx, resolved)
+    try:
+        resolved = resolve_outputs(sections, ctx, protocol_text)
+        outputs = _drawn_section(
+            "outputs", "Registered outputs", lambda: _outputs_section(resolved)
+        )
+    except Exception as e:  # noqa: BLE001
+        resolved = []
+        why = undrawn("The list of registered outputs", e)
+        outputs = _drawn_section("outputs", "Registered outputs", lambda: _undrawn_p(why))
+    body += _drawn_section("gates", "Entry gates", lambda: _gates_section(ctx, protocol_text, runs))
+    body += _drawn_section(
+        "engineering", "Engineering measurements", lambda: _engineering(sections, ctx, runs)
+    )
+    body += _drawn_section("profile", "Execution profile", lambda: _profile_section(ctx))
+    body += _drawn_section("placement", "Placement screen", lambda: _placement_section(ctx))
+    body += _drawn_section(
+        "deviations",
+        "Deviation log",
+        lambda: _deviation_section(parse_deviation_log(protocol_text), freeze),
+    )
+    body += outputs
+    body += _drawn_section(
+        "not-run", "Everything not run", lambda: _not_run_section(sections, ctx, resolved)
+    )
     body += (
         "<section id=provenance><h2>Provenance</h2><p class=muted>What this report was built "
         "from: the report's commit, the freeze record and the machine, and which raw files are held "
         "back from release.</p><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(str(v))}</dd>" for k, v in meta)
         + "</dl>"
-        + _release_section(sections)
+        + str(_said("The holdback list", lambda: _release_section(sections), _undrawn_p))
         + "</section>"
     )
     return (
@@ -9261,11 +9452,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--runs", type=Path, default=REPO / "runs" / "program")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--protocol", type=Path, default=PROTOCOL)
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help=f"fail on any part that cannot be drawn, a figure's text outside its box included "
+        f"(also {STRICT_ENV}=1; the tests and the gate build this way)",
+    )
     args = ap.parse_args(argv)
     out = args.out or args.runs / "report.html"
+    if args.strict:
+        os.environ[STRICT_ENV] = "1"
     try:
         _, sections = build_report(args.runs, out, protocol=args.protocol)
-    except (MockRowsError, CitationError) as e:
+    except Exception as e:
+        if not refusal(e):
+            raise
         print(f"report refused: {e}", file=sys.stderr)
         return 2
     for s in sections:
