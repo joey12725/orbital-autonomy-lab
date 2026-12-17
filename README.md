@@ -7,7 +7,7 @@
 > This is a working research repository made public, not a release.
 >
 > - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
-> - **No confirmatory results yet.** No registered evaluation has begun. Two tests and some early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
+> - **No confirmatory results yet.** No registered evaluation has begun. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
 > - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
 
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
