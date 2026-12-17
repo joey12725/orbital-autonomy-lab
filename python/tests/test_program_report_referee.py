@@ -273,10 +273,10 @@ def test_b_opening_states_the_hypothesis_and_answers_in_minutes_with_relays_coun
     head = rp.b_headline(ranges, cells, 640)
     assert head == (
         "Fixed deadlines, 95% target, 640 parents per cell (simulated): immediate retry holds 0 "
-        "to 30 minutes under the light workload (reserved and shared relays, identical counts), "
-        "and fails even at gap 0 under the heavy workload (reserved and shared relays, identical "
-        "counts); deadline-aware querying, trust and ordinary querying fail even at gap 0 in "
-        "every regime."
+        "to 30 minutes under the light workload (reserved and shared relays, identical "
+        "fixed-deadline counts), and fails even at gap 0 under the heavy workload (reserved and "
+        "shared relays, identical fixed-deadline counts); deadline-aware querying, trust and "
+        "ordinary querying fail even at gap 0 in every regime."
     )
     assert "2 of 4" not in head
     assert "Hypothesis: deadline-aware querying keeps a longer range" in rp.QUESTION_SHORT["b"]
@@ -344,9 +344,10 @@ def test_f_opening_says_the_corpus_passed_and_names_the_rental_checks_not_attemp
     assert s.short_verdict(d) == "No-go: corpus passed, 2 rental checks not attempted"
     assert len(s.short_verdict(d)) <= rp.VERDICT_MAX
     assert s.headline(d) == (
-        "Corpus and pipeline: all 2 checks pass. Rental preparation: 0 of 2 checks pass; 2 not "
-        "attempted on this CPU host (exact-resume dry run, a fresh price quote). Each check not "
-        "passed is a no-go under G6."
+        "Corpus and pipeline: all 2 checks pass. Rental preparation: 0 of 2 checks pass. Not "
+        "attempted on this CPU host (2): exact-resume dry run; a fresh price quote. Each check "
+        "not passed is a no-go under G6. Gate G6 checks the software only, so its pass is not "
+        "rental readiness."
     )
 
 
@@ -576,8 +577,11 @@ def test_c2_shows_the_sensitivities_beside_the_weighted_contrasts_and_says_if_th
     # How to read the table is body text beside it, not its caption (captions say what is shown).
     reading = rp.c_contrast_reading(_c_analysis())
     assert "agree on their side of zero for 1 of 2 valid contrasts" in reading
-    assert "they differ for contrast 1" in reading and reading.endswith(
-        "Contrast 1: " + FIXTURE + "."
+    assert "they differ for contrast 1" in reading and ("Contrast 1: " + FIXTURE + ".") in reading
+    assert reading.endswith(
+        "Contrast 1 keeps its sign but shrinks from +1.50 to +0.10 points at equal job values; "
+        "its size reflects the focal job's 25% value (the declared stress treatment), not "
+        "ordinary equal-value service."
     )
     assert "agree on their side" not in f.caption and "Contrast 1:" not in f.caption
     study = rp.CStudy("")
@@ -1436,10 +1440,14 @@ def test_b_range_table_carries_each_decision_and_counts_identical_relays_once():
     b = _b_study(ranges, cells)
     (b2, *_) = b.tables(Path("unused"))
     text = _text(b2.html)
-    assert "light workload, reserved and shared relays (identical counts)" in text
+    assert "light workload, reserved and shared relays (identical fixed-deadline counts)" in text
     assert "light reason" in text and "why (fixed deadlines)" in text
     assert "heavy workload, reserved relay" in text and "heavy workload, shared relay" in text
-    assert "Relays that gave identical counts share one row" in b2.caption
+    assert (
+        "Relays share one row when their fixed-deadline success counts are identical at every "
+        "gap" in b2.caption
+    )
+    assert "their return-aligned counts can still differ" in b2.caption
     assert "made no difference" not in b2.caption  # the design reading is body text
     claims = b.claims(Path("unused"))
     assert len(claims) == 2 and claims[0].outcome == (
@@ -1669,10 +1677,12 @@ def test_a_registered_output_absent_from_a_complete_study_is_missing_and_listed(
         "Experiment E: Broader pending-work score beside the split share (entry 44): MISSING"
         in (page)
     )
-    # The profile and the placement screen are listed under "Not run", with the reason.
+    # The profile is listed under "Not run", with the reason; the placement screen, which ran
+    # separately with its own record, is not, and its row says where it is.
     not_run = page[page.index("<h3>Not run</h3>") :]
     assert "Execution profile (section 8): no profile record" in not_run
-    assert "Placement screen (ruling J): no placement-screen analysis" in not_run
+    assert "Placement screen" not in not_run
+    assert "<td>run separately</td>" in page and rp.PLACEMENT_RECORD in page
     a = rp.Section("a", "T", "Q", rp.Status("not_run", {}, "no rows"), "none", None, [], [], [], "")
     resolved = rp.resolve_outputs([a], {})
     assert all(r.state == "not_run" for r in resolved if r.output.letter == "a")

@@ -1182,6 +1182,23 @@ line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict`
 `OAL_REPORT_STRICT=1`, as the test suite and `check.sh` build it) fails on all of these
 instead.
 
+**The report after the run.** A report built from a finished evaluation freeze by another
+commit than the frozen one opens, right after the findings table, with **Changed after the
+run**: the frozen experiment commit, the reporting commit, the original report's SHA-256 (from
+`runs/program/report.html` while the frozen commit wrote it, else from the tracked record
+`docs/results/report-history.json`), the entries written after the run and every correction,
+one line each, and the statement that no number, interval, count or verdict changed. It also
+tells the three report hashes apart: the original, the rebuilt page before path removal and
+the published page, which `RELEASE_SCRUB.json` maps when the scrub altered the file. The
+entries from 187 onward are read from `docs/amendments-after-run.md` into a dated section
+**After the run** after the deviation log (none when the file is missing), never under the
+statement that every entry precedes every held-out result; "entry N" on the page resolves
+against both, and a citation of an entry neither holds refuses the page. The placement screen,
+whose analysis was not in the registered run directory, is named as run separately with its
+own record (`docs/placement-screen.md`). `python -m oal.program.report_numbers compare OLD NEW`
+lists every number, interval, figure coordinate and identifier one build has and the other
+lacks, over the whole page and per section; `... text REPORT` prints a report as plain text.
+
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
 **not run**; before an evaluation freeze, development seeds only are **development only**;

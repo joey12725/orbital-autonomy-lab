@@ -549,11 +549,13 @@ def test_not_run_names_the_sealed_values_apart_and_gives_one_reason_per_item():
 def test_the_thread_note_says_only_what_entry_123_and_the_sampled_peaks_support():
     within = rp.thread_note(20, "")
     assert "(entry 123) counts configured threads" in within
-    assert "Every study's configured sum stayed within it." in within
+    # The plan's sums left pools out, so they show no study within the ceiling (entry 187).
+    assert "Every study's configured sum stayed within it." not in within
+    assert "so they do not show that a study stayed within it" in within
     assert "sampled separately over the whole process tree" in within
     assert "exceeded" not in within
     over = rp.thread_note(20, "exceeded by D with 21 configured threads")
-    assert "The configured sums exceeded it: D with 21 configured threads." in over
+    assert "The plan's configured sums exceeded it: D with 21 configured threads." in over
     assert "stayed within" not in over and "therefore includes" not in over
 
 
