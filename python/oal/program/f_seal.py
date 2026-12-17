@@ -28,9 +28,9 @@ freeze.json whose released fields differ from the sealed copy, naming the fields
 **Release and holdback** (`RELEASE_LIST`, printed by `python -m oal.program.f_seal holdback
 [--runs RUNS/program]`): every path under runs/program, releasable or held back with the reason,
 while the joint lock is pending. In `attic/` only the superseded freeze, gate and plan records
-are releasable; the development runs and rehearsals set aside there are held back. The held-back
-files F writes are owner-only (mode 0600, directories 0700: `restrict`, applied by
-`f_audit.hold_back` before the decision is published);
+and the freeze bindings are releasable; everything else of the development runs and rehearsals
+set aside there is held back. The held-back files F writes are owner-only (mode 0600,
+directories 0700: `restrict`, applied by `f_audit.hold_back` before the decision is published);
 C writes its own owner-only when fitted on F's corpus. With `--runs` it also lists the releasable
 files that hold this machine's paths and whatever of this machine would remain after the scrub;
 `python -m oal.program.f_seal release --runs RUNS/program --out NEW_DIR` copies the releasable

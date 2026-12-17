@@ -714,9 +714,9 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
   releasable or held back and why; with `--runs runs/program` it classifies every file of a
   run and exits 3 for one the list does not name (in `attic/` the superseded freeze, gate and
-  plan records are releasable and every other file, the development runs and rehearsals set
-  aside before the freeze, is held back), and lists the releasable files that hold
-  this machine's paths and what of this machine would remain after the scrub; `python -m
+  plan records and the freeze bindings are releasable, and every other file of the development
+  runs and rehearsals set aside before the freeze is held back), and lists the releasable files
+  that hold this machine's paths and what of this machine would remain after the scrub; `python -m
   oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the scrubbed copy to
   publish, with `RELEASE_SCRUB.json` mapping each altered file's original SHA-256 (the one
   the records state) to its published one (step 14 of "From a clean commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
