@@ -23,8 +23,8 @@ the same runs directory (``earlier_evaluation_freezes``): a new commit after an 
 for example after the entry gates' retries were spent without a verdict, is disclosed with the
 run that replaced it. A new evaluation freeze is refused (exit 2) while the runs directory
 records a held-out study started, or a decision of F, under another evaluation freeze
-(``held_out_work``: every steps file and F decision record anywhere under the runs directory,
-``attic/`` included; a launch that ran no command, or whose attempts were all refused while no
+(``held_out_work``: every evaluation steps file and F decision record anywhere under the runs
+directory, ``attic/`` included, renamed copies too; a launch that ran no command, or whose attempts were all refused while no
 binding, row or decision of that study exists anywhere there, started nothing).
 
 Every runner (``run_a.sh`` ... ``run_f.sh``) makes the same check before it writes a row,
@@ -668,19 +668,36 @@ def study_traces(runs: Path, letter: str) -> list[str]:
     return out
 
 
+def _evaluation_records(runs: Path, pattern: str) -> list[Path]:
+    """Files under ``runs`` matching ``pattern`` that may record held-out work: a renamed or
+    copied record (``steps.jsonl.1``, ``f-decisions.jsonl.bak``) is still one. A development
+    steps file (``steps-dev.jsonl`` and its copies) records development work only, and a
+    ``.torn`` side record holds only a line a crash cut short (``launch.keep_torn``): neither
+    is read."""
+    return [
+        p
+        for p in sorted(runs.rglob(pattern))
+        if p.is_file() and not p.name.startswith("steps-dev") and not p.name.endswith(".torn")
+    ]
+
+
 def held_out_work(runs: Path, fingerprint: str) -> list[str]:
     """What this runs directory records of held-out work under evaluation freezes other than
     ``fingerprint``: every study (not the entry gates) a launch started in an evaluation steps
     file, and every decision of F in a program decision record, anywhere under ``runs``
-    (``attic/`` or any other place a file was moved to). A new evaluation freeze is refused
-    while any exists (``write_freeze``). A start whose launch ran no command (stopped before
-    its first attempt, a window that had ended, a kill before the first attempt) is no held-out
-    work, and neither is one whose attempts all ended refused (exit 2) while nothing anywhere
-    under ``runs`` shows that study touched (``study_traces``): no binding, row or decision."""
+    (``attic/`` or any other place a file was moved to, under any name that starts with
+    ``steps`` and holds ``.jsonl``, or starts with ``f-decisions.jsonl``:
+    :func:`_evaluation_records`). A start or decision found in several copies is listed once,
+    at its first path. A new evaluation freeze is refused while any exists (``write_freeze``).
+    A start whose launch ran no command (stopped before its first attempt, a window that had
+    ended, a kill before the first attempt) is no held-out work, and neither is one whose
+    attempts all ended refused (exit 2) while nothing anywhere under ``runs`` shows that study
+    touched (``study_traces``): no binding, row or decision."""
     from oal.program import f_audit, launch
 
     out = []
-    for steps in sorted(runs.rglob("steps.jsonl")):
+    seen: set[str] = set()
+    for steps in _evaluation_records(runs, "steps*.jsonl*"):
         try:
             rows = launch._read_rows(steps)
         except ValueError as e:
@@ -693,6 +710,10 @@ def held_out_work(runs: Path, fingerprint: str) -> list[str]:
             name = str(r.get("name"))
             if r.get("status") != "started" or name == GATES_STEP[0] or fp == fingerprint:
                 continue
+            key = json.dumps(r, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
             end = ends.get(r.get("launch_id")) if r.get("launch_id") else None
             if end is not None:
                 ran = _ran(end)
@@ -705,7 +726,7 @@ def held_out_work(runs: Path, fingerprint: str) -> list[str]:
                 if refused and not study_traces(runs, name.split("@")[0]):
                     continue
             out.append(f"{name} started under freeze {str(fp)[:16]} ({steps.relative_to(runs)})")
-    for log in sorted(runs.rglob(f_audit.DECISIONS)):
+    for log in _evaluation_records(runs, f_audit.DECISIONS + "*"):
         try:
             lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
@@ -715,9 +736,14 @@ def held_out_work(runs: Path, fingerprint: str) -> list[str]:
                 rec = json.loads(line)
             except ValueError:
                 continue  # a fragment a kill left decides nothing
-            fp = rec.get("program_freeze_fingerprint") if isinstance(rec, dict) else None
-            if isinstance(rec, dict) and fp != fingerprint:
-                out.append(f"F decided under freeze {str(fp)[:16]} ({log.relative_to(runs)})")
+            if not isinstance(rec, dict) or rec.get("program_freeze_fingerprint") == fingerprint:
+                continue
+            key = json.dumps(rec, sort_keys=True)
+            if key in seen:
+                continue
+            seen.add(key)
+            fp = rec.get("program_freeze_fingerprint")
+            out.append(f"F decided under freeze {str(fp)[:16]} ({log.relative_to(runs)})")
     return list(dict.fromkeys(out))
 
 

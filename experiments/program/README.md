@@ -1073,7 +1073,9 @@ freeze refuses another fingerprint while a held-out directory is bound to it, an
 evaluation freeze is refused (exit 2) whenever the runs directory records a held-out study
 started, or a decision of F, under an earlier evaluation freeze (every `steps.jsonl` and
 `f-decisions.jsonl` anywhere under `runs/program`, `attic/` or any other place it was moved
-to included). A launch that ran no command (stopped before its first attempt, or `not run`)
+to included, also under another name that starts with `steps` and holds `.jsonl`, or starts
+with `f-decisions.jsonl`; development steps files, `steps-dev*`, and `.torn` side records are
+not read). A launch that ran no command (stopped before its first attempt, or `not run`)
 starts nothing, and neither does a launch whose attempts all ended refused (exit 2) while no
 freeze binding, row or decision of F for that study exists anywhere under `runs/program`,
 `attic/` included; every other launch makes its freeze final. The entry

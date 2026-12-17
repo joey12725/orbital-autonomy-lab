@@ -297,6 +297,38 @@ def test_held_out_work_moved_anywhere_under_the_runs_directory_still_counts(tmp_
     ]
 
 
+def test_held_out_work_under_another_name_still_counts_once(tmp_path):
+    """A steps file or F decision record renamed or copied (steps.jsonl.1, steps-old.jsonl,
+    f-decisions.jsonl.bak) still records held-out work, and a start or decision found in two
+    copies is listed once. A development steps file (steps-dev.jsonl and its copies) and a
+    .torn side record are not read."""
+    runs = tmp_path / "runs"
+    (runs / "old").mkdir(parents=True)
+    done = [INFRA, {**INFRA, "exit": 0}]
+    f_lines = _launch_lines("f", "fp-old", "L1", done, "done")
+    a_lines = _launch_lines("a", "fp-old", "L2", done, "done")
+    dev_lines = _launch_lines("b", "fp-dev", "L3", done, "done")
+
+    def put(rel: str, lines: list) -> None:
+        (runs / rel).write_text("".join(json.dumps(r) + "\n" for r in lines))
+
+    put("steps.jsonl.1", f_lines)
+    put("old/steps.jsonl.1", f_lines)  # the same launch, copied: listed once
+    put("old/steps-old.jsonl", a_lines)
+    put("steps-dev.jsonl", dev_lines)
+    put("steps-dev.jsonl.1", dev_lines)
+    (runs / "steps.jsonl.torn").write_text('{"schema": "oal.program.torn/1"}\nnot json\n')
+    rec = {"program_freeze_fingerprint": "fp-old", "passed": False}
+    put("f-decisions.jsonl.bak", [rec])
+    put("old/f-decisions.jsonl.bak", [rec])
+    put("f-decisions.jsonl.torn", ["not a decision"])
+    assert fz.held_out_work(runs, "fp-new") == [
+        "a started under freeze fp-old (old/steps-old.jsonl)",
+        "f started under freeze fp-old (old/steps.jsonl.1)",
+        "F decided under freeze fp-old (f-decisions.jsonl.bak)",
+    ]
+
+
 def test_ds_held_out_pilot_is_a_bound_directory_and_its_rows_are_held_out_rows(tmp_path):
     """D binds and writes its held-out pilot one level down, in d/eval/pilot (run_d.sh). An
     evaluation freeze bound only there is final, and R*'s rows there or a trainer's rows under
