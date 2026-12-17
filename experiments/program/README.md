@@ -11,6 +11,11 @@ The protocol's rulings and amendments of 14 December 2026 are in
 [`docs/amendments-experiment-f.md`](../../docs/amendments-experiment-f.md) (the Experiment F
 ruling, entries 58 to 75).
 
+**Status: under development.** This page describes the commands as they are built on this
+commit, including the section 8 profile (`run_profile.sh`), the holdback list (`python -m
+oal.program.f_seal holdback`) and stopping and resuming `run_all.sh`. They change without
+notice. No held-out seed has been run, and nothing here reports a result.
+
 ## The runners
 
 One runner per experiment, all with the same arguments, environment and output layout
@@ -864,6 +869,10 @@ identical across worker counts, repetitions, capture settings and between the ba
 sampled for half a second before every run. If it exceeds two cores, the record is labelled not
 quiet and the exit status stays 0. The worker recommendation is advisory: the fastest stable
 count no larger than the physical cores, with room left. It changes no frozen setting.
+Every profiled workload runs deterministic rules, so the profile shows no replay invariance for
+seeded stochastic policies (entry 180). The profile's directory, `runs/program/profile/`, is
+releasable in `f_seal.RELEASE_LIST`. No profile record is committed, and none is cited as a
+result.
 
 ## The whole program and the evidence report
 
@@ -1073,7 +1082,13 @@ thread cap, and the four evidence labels. Then one section per experiment, A to 
 order: status first, the question, the pre-registered decision rule and its result, tables
 and figures, and what it cannot establish (from the protocol). Then the engineering
 measurements (measured), the deviation log rendered from section 12 of the protocol, and
-everything not run. The loader refuses any run directory holding a row or run manifest whose
+everything not run. The report reads the launcher's and F's records (entry 181): it calls a run
+registered only when the freeze record's and the checkout's seed registry are the reviewed pin
+(`seeds.record_pin_problem`); it shows C's admission on F's corpus from the `c-admission`
+lines; it lists, under Not run, every launch that started nothing, with its status and reason,
+and says when a study is incomplete because its retries are spent; it labels each launch line
+of an earlier freeze by fingerprint and lists the earlier evaluation freezes the freeze record
+names; and it takes its holdback list from `f_seal.RELEASE_LIST`. The loader refuses any run directory holding a row or run manifest whose
 `backend` (or `evidence`) is `mock`, or with `is_mock: true`: the report is not built (exit 2).
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
@@ -1298,5 +1313,6 @@ failed or a gate blocks.
     default path, with steps 12 and 13 skipped: the joint lock pending and nothing unsealed).
     Before anything leaves the machine, `py oal.program.f_seal holdback --runs
     ../runs/program` classifies every file as releasable or held back (exit 3 names a file the
-    list does not cover): only releasable files are published, each first scrubbed of this
+    list does not cover; every record the report, the profile and the placement screen write is
+    listed, and a test checks the files of a full run against the list): only releasable files are published, each first scrubbed of this
     machine's absolute paths (C's `manifest.json` can hold one).

@@ -134,6 +134,12 @@ Three of the commands need a note:
 
 `experiments/program/run_all.sh` runs the whole program and builds one offline HTML report. The report prints a confirmatory verdict only for an experiment that is complete on held-out seeds; otherwise it says *development only*, *incomplete* or *not run*. On this build, `run_all.sh dev --parents 2 --workers 20` ran all six experiments end to end in about three and a half minutes (209 s, measured once on a shared 24-thread desktop; `--parents` cuts only A, B and E, and E admits fewer arms at once when free memory is low) and built a report in which each of A to F is *development only* and C is also labelled pilot. A cap below 20 is refused while D is planned, because D's configured pools total 20 threads (ruling G's ceiling read literally, entry 123 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md)). [experiments/program/README.md](experiments/program/README.md) has every flag, input and output.
 
+Three more commands are built and, like the rest, under development; none has produced a committed result:
+
+- `experiments/program/run_profile.sh [--dry-run]` runs the engineering profile of section 8 on the first 64 parents of the `integration` namespace at 1, 6, 12 and 24 workers and writes `runs/program/profile/profile.json`. Any other namespace is refused. A mismatch of event digests across worker counts, repetitions or capture settings ends it with exit 3.
+- `python -m oal.program.f_seal holdback [--runs runs/program]` prints the one list of what may leave the machine and what is held back, and with `--runs` classifies every file of a run, exiting 3 for a file the list does not name.
+- **Stop and resume.** Ctrl-C, SIGTERM or SIGHUP stops `run_all.sh`: the running study's process tree is ended, its launch is recorded as interrupted without spending a retry, and nothing else starts. Rerunning the same command resumes from the first study not yet done or blocked.
+
 ## How results are kept honest
 
 - **Determinism.** Time is an integer count of microseconds. Event order is derived from event content, never from insertion order. Random draws are keyed by what they are for, so a retry cannot resample the weather. Every committed change appends one record to a ledger, and the run digest is a BLAKE3 chain over those records. Capture level, worker count, batching, and snapshot then continue must leave the digest unchanged; the conformance suite checks each and pins the digests of the fixtures.
