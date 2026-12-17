@@ -3,6 +3,7 @@ docs/amendments-before-freeze.md decide."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -67,6 +68,23 @@ def test_the_results_are_stated_alike_in_the_readme_and_the_results_page():
         assert quoted in readme, quoted
     for rel in ("README.md", "docs/README.md", "docs/results.md", "experiments/program/README.md"):
         assert "No registered evaluation has begun" not in _text(rel), rel
+
+
+def test_the_published_report_is_the_release_copy_the_results_page_names():
+    """docs/results/report.html has the hash the results page states, names the original report
+    and the freeze commit, links to nothing outside itself, and holds no path of the computer
+    that built it."""
+    data = (REPO / "docs/results/report.html").read_bytes()
+    page = data.decode()
+    assert hashlib.sha256(data).hexdigest() in _text("docs/results.md")
+    history = json.loads((REPO / "docs/results/report-history.json").read_text())
+    assert history["original_sha256"] in page
+    assert history["built_at_commit"] in page
+    assert not [h for h in re.findall(r'(?:href|src)="([^"]*)"', page) if h[:1] != "#"]
+    scrub = (REPO / "docs/results/RELEASE_SCRUB.json").read_text()
+    assert "report.html" not in [f["path"] for f in json.loads(scrub)["files"]]
+    for name, text in (("report.html", page), ("RELEASE_SCRUB.json", scrub)):
+        assert not re.search(r"/(home|Users)/|/tmp/", text), name
 
 
 def test_no_page_says_no_held_out_seed_was_used_and_each_points_to_entry_185():
