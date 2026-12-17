@@ -1238,7 +1238,8 @@ def test_f_shows_a_scored_contender_beside_the_baselines_with_seeds_rule_and_ver
     assert claim.rule == rp.F_CONTENDER_RULE and "lower bound strictly above zero" in claim.rule
     assert claim.detail.startswith(
         "decisive test set-accuracy advantage over the best baseline (rule): +1.2 points "
-        "[-3.8, +6.2] (95%), n = 1,234 decisive rows on 56 test parents, 50,000 draws"
+        "[-3.8, +6.2] (95%), n = 1,234 decisive rows; all 56 test parents resampled whole "
+        "(those without a decisive row add none), 50,000 draws"
     )
     assert "Not met: lower bound <= 0." in claim.detail
     assert s.not_scored(d) == []

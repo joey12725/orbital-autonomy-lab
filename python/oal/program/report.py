@@ -4375,8 +4375,8 @@ def f_contender_detail(doc: Mapping) -> str:
             f"decisive test set-accuracy advantage over the best baseline "
             f"({adv.get('best_baseline_point', '?')}): {100 * pt:+.1f} points "
             f"[{100 * lo:+.1f}, {100 * hi:+.1f}] (95%), n = {adv.get('decisive_rows', '?'):,} "
-            f"decisive rows on {adv.get('parents', '?'):,} test parents, "
-            f"{adv.get('draws', '?'):,} draws"
+            f"decisive rows; all {adv.get('parents', '?'):,} test parents resampled whole "
+            f"(those without a decisive row add none), {adv.get('draws', '?'):,} draws"
         )
     test = ((doc.get("table") or {}).get("test") or {}).get("all") or {}
     m, rule = test.get(doc.get("model")) or {}, test.get("rule") or {}
