@@ -299,8 +299,13 @@ out of the inference.
    - jobs released in three batches at 0, 1/3 and 2/3 of the cut, with keyed per-job
      assignment
 10. **Decision delay.** A simulated 10 ms for every policy, with no cost.
-11. **Resource-aware point (0, 0).** It keeps the rule's fixed exclusion of local work at or
-    below the reserve or hot limit.
+11. **Resource-aware point (0, 0).** It has no fixed exclusion (entry 22 removed it): with
+    both penalties at zero, local work at or below the reserve or at or above the hot limit is
+    not forbidden, and the point decides exactly as `earliest_delivery`. A positive penalty
+    still forbids local work past its own limit (`local_penalty` in
+    `crates/oal-policy/src/rules.rs`; tests
+    `zero_penalties_decide_as_earliest_delivery_even_at_either_limit` there and
+    `prereg_a::both_zero_penalties_reproduce_earliest_delivery_events_at_either_limit`).
 12. **Regime probabilities.** In the family files these are generator weights. The
     analysis applies its own 1/9 weights to the ample conditions.
 
