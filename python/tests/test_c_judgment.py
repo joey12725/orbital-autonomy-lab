@@ -1850,7 +1850,7 @@ def test_cs_held_back_files_fitted_on_fs_corpus_are_owner_only_when_written(tmp_
 
 
 def test_the_released_report_prints_no_host_name():
-    """R13C-5: C's report.md, which is released, printed the machine's host name in its
+    """C's report.md, which is released, printed the machine's host name in its
     measured-cost block. The run records the CPU model and the thread count only, and an
     analysis written before still holding a host name is rendered without it."""
     a = _synthetic_analysis("eval", _f_corpus())

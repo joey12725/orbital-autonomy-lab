@@ -527,7 +527,7 @@ def _machine(tmp_path: Path, monkeypatch) -> tuple[Path, Path, dict[str, str]]:
 def test_release_replaces_the_checkout_interpreter_and_target_the_records_name(
     tmp_path, monkeypatch
 ):
-    """R13C-2: the copy kept every path below the home directory outside the runs root
+    """The copy kept every path below the home directory outside the runs root
     ('<home>/.../src/experiments/fleet', the interpreter's environment, the cargo target).
     The markers now come from this process and from the run's records (another shell may
     release later), most specific first, in each form a file may hold them; nothing of the
@@ -618,7 +618,7 @@ def test_release_refuses_while_anything_of_this_machine_remains(
 def test_release_records_each_altered_file_with_its_original_and_published_hash(
     tmp_path, monkeypatch
 ):
-    """R13C-3: the scrub changes hashed records (freeze, gates, F's record, C's manifest), so the
+    """The scrub changes hashed records (freeze, gates, F's record, C's manifest), so the
     hashes the report states no longer match the published bytes. The copy carries
     RELEASE_SCRUB.json: each altered file with the SHA-256 of its original bytes (what the
     report and the records state) and of its published bytes, and the placeholders used."""
@@ -656,7 +656,7 @@ def test_release_records_each_altered_file_with_its_original_and_published_hash(
 
 
 def test_no_writer_records_the_host_or_the_login_name():
-    """R13C-5: a writer recorded platform.node() in C's released report. No module under
+    """A writer recorded platform.node() in C's released report. No module under
     python/oal and no program script asks for the host name or the login name; a record that
     needs the machine keeps the CPU model and the thread count. Only the release scrub
     (f_seal) reads them, to refuse a copy that still holds them."""
@@ -683,7 +683,7 @@ def test_no_writer_records_the_host_or_the_login_name():
 
 
 def test_the_report_says_its_hashes_are_of_the_original_bytes(tmp_path):
-    """R13C-3: the report's provenance says that the hashes it states refer to the original
+    """The report's provenance says that the hashes it states refer to the original
     bytes and points to the copy's record of the scrubbed files."""
     import re
 
@@ -696,7 +696,7 @@ def test_the_report_says_its_hashes_are_of_the_original_bytes(tmp_path):
 
 
 def test_the_readmes_say_what_release_replaces_and_that_stated_hashes_are_original():
-    """R13C-2 and R13C-3, as the READMEs and entry 183 describe them: every placeholder, the
+    """The release, as the READMEs and entry 183 describe them: every placeholder, the
     refusal while anything of this machine remains, and the record that maps each stated hash
     (of the original bytes) to the published file."""
     import re

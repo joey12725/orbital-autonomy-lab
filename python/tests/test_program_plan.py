@@ -2814,7 +2814,7 @@ def test_run_all_writes_its_pid_for_the_operators_stop_and_removes_it_on_exit(tm
 
 
 def test_the_readme_says_the_load_warnings_for_a_and_e_describe_a_resume():
-    """R13C-6: the plan's loaded-host warning reads the last development launch. After steps 4
+    """The plan's loaded-host warning reads the last development launch. After steps 4
     and 6 of the operator sequence A's and E's last launch is a short resume, so step 6 says
     that their warnings describe that resume, not the run whose cost the plan freezes."""
     said = re.sub(r"\s+", " ", (PROGRAM / "README.md").read_text())

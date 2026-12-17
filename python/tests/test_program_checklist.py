@@ -638,7 +638,7 @@ def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monke
         direct = [x for x in item.checks if x.source != "none" and "mask" not in x.what]
         assert direct and all(x.status == cl.PASS for x in direct), (i, item.checks)
         assert any(x.what.startswith("the rest:") for x in item.checks), i
-    # F and C bound to another build's freeze are no registered result of this one (R13C-4).
+    # F and C bound to another build's freeze are no registered result of this one.
     from oal.program import freeze
 
     for letter, check in (("f", cl.f_production), ("c", cl.c_learner_lock)):
@@ -650,7 +650,7 @@ def test_after_the_program_the_run_directory_is_checked_directly(tmp_path, monke
 
 
 def test_the_direct_after_checks_pass_only_a_registered_run_of_this_freeze(tmp_path, monkeypatch):
-    """R13C-4: after-ab, after-f and after-c passed a run on practice seeds bound to another
+    """The after-ab, after-f and after-c checks passed a run on practice seeds bound to another
     commit's freeze, which the report calls not registered. Each direct check now also requires
     the registry pin, the registered held-out seeds and the run's binding to this freeze's
     fingerprint and commit, with the report's own functions (F and C: in the test above)."""
