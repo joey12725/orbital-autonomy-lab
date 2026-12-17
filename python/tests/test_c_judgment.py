@@ -663,7 +663,9 @@ def test_the_decomposition_reading_is_withheld_when_incomplete_or_a_fork_is_inva
         doc = json.loads(json.dumps(a, default=c._json_default))
         doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
         (run / "analysis.json").write_text(json.dumps(doc))
-        assert rp.CStudy("").notes(run) == [text], name
+        # Beside the verdict: the reading of Table C2 (moved out of its caption), then this.
+        notes = rp.CStudy("").notes(run)
+        assert notes[-1] == text and notes[:-1] == [rp.c_contrast_reading(doc)], name
 
 
 def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_flag():
@@ -761,16 +763,21 @@ def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(
         a["eval_rows_sha256"] = rp.sha256_file(d / "eval_rows.jsonl")
         (d / "analysis.json").write_text(json.dumps(a))
         frag = rp.CStudy("").tables(d)[1]
+        # Contrast 1's reading is written beside the table, in the section's notes.
+        notes = " ".join(rp.CStudy("").notes(d))
         if name == "clean":
-            assert "Contrast 1: upper endpoint" in frag.caption and "yes:" not in frag.html
+            assert "Contrast 1: upper endpoint" in notes and "yes:" not in frag.html
+            assert "upper endpoint" not in frag.caption
             assert "12 of 12" in frag.html
             continue
         assert "upper endpoint" not in frag.caption and "strictly below" not in frag.caption
+        assert "upper endpoint" not in notes and "strictly below" not in notes, name
         assert "[-2, +2]" not in frag.caption, name
-        assert "Contrast 1: void (" in frag.caption and "n = " in frag.caption, name
+        assert "Void and not read: contrasts 1" in frag.caption, name
+        assert "Contrast 1: void (" in notes and "n = " in notes, name
         assert "yes: " in frag.html, name
         if name in ("incomplete", "legacy"):
-            assert "11 of 12" in frag.html and "computed on 11 of 12" in frag.caption, name
+            assert "11 of 12" in frag.html and "computed on 11 of 12" in notes, name
 
 
 def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_apart(tmp_path):
@@ -809,11 +816,12 @@ def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_a
         if name == "unavailable":
             assert head.startswith("Full ranker minus R*age: unavailable (requirements not met")
             assert "[" not in head and "upper end" not in head
-            assert "Contrast 1: unavailable (" in contrasts.caption
-            assert "strictly below" not in contrasts.caption
+            notes = " ".join(study.notes(run))
+            assert "Contrast 1: unavailable (" in notes
+            assert "strictly below" not in contrasts.caption and "strictly below" not in notes
         else:
             assert "excluded only if the upper end is below +5" in head
-            assert "Contrast 1: upper endpoint" in contrasts.caption
+            assert "Contrast 1: upper endpoint" in " ".join(study.notes(run))
     wording = rp.DECISIONS["c"][0][1]
     assert "invalid or incomplete comparison is unavailable" in wording
     assert "Plain R* is reported separately" in wording
