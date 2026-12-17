@@ -310,4 +310,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy, as every command line of the package does.
+    from oal.program import results_figure as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())
