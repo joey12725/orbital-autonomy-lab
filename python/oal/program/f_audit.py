@@ -1257,7 +1257,11 @@ def ledger_replay(
 
     - the parents considered are the profile's source parents in index order (up to the
       generation's parent cap), one parent entry each, `parents_considered` of them, and each
-      parent entry's split, stratum, family and regime are `f_corpus.assign`'s;
+      parent entry's split, stratum, family and regime are `f_corpus.assign`'s; indices are
+      absolute (production starts at `f_corpus.PRODUCTION_START`), and an entry below the
+      source's first index, past its last, renumbered (its index is another parent's) or
+      after a skipped eligible parent is named, as is a decision whose row claims another
+      parent index;
     - the order in which the quotas closed: no parent was considered after every open quota
       closed; a parent of an unavailable stratum, or of a cell whose quota was full when the
       generation reached it, was not processed, and every other parent was; an otherwise

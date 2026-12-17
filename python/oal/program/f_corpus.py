@@ -87,9 +87,9 @@ OBS = ("self_job", "peers", "history", "candidates", "valid")
 # Anything else is an infrastructure failure, which the launcher may retry.
 EXIT_REFUSED = 2
 EXIT_BLOCKED = 3
-# The first demonstration index a production corpus uses. Not the registered stream's 0: earlier
+# The first demonstration index a production corpus uses, not the registered stream's 0: earlier
 # C development pilots generated judgment outcomes for indices 0-4,095, so that whole prefix is
-# excluded from every split (deviation entry 185); the registry itself is unchanged.
+# excluded from every split (deviation entry 185).
 PRODUCTION_START = 4096
 
 
