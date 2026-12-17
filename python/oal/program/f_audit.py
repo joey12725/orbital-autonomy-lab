@@ -1763,11 +1763,76 @@ def audit_refusals(run_dir: Path, cfg: dict) -> list[str]:
     return F.generation_problems(run_dir, want)
 
 
+def decision_passed(released: dict) -> bool:
+    """The audit's pass bits as a released record states them: all ten leakage checks pass and
+    the regeneration, the double assembly and the stored tensors check out."""
+    checks = released.get("checks") or {}
+    leak = checks.get("leakage") or {}
+    integ = checks.get("integrity") or {}
+    return (
+        bool(leak)
+        and all((c or {}).get("status") == "pass" for c in leak.values())
+        and all(
+            integ.get(k) is True for k in ("regeneration", "double_assembly", "tensors_match_rows")
+        )
+    )
+
+
+def completed_decision(run_dir: Path, cfg: dict) -> dict | None:
+    """The released record of the audit decision already completed in `run_dir` (pass or fail),
+    verified against its sealed commitment, or None when no decision exists (no freeze.json: the
+    audit never finished writing one, which `finalize` does last and atomically). A decision
+    that exists is never recomputed or replaced: one that cannot be read, does not verify
+    against its commitment or was made on other rows, another configuration or another program
+    freeze is refused (exit 2), never re-adjudicated."""
+    from oal.program import f_seal
+    from oal.program import freeze as programfreeze
+
+    run_dir = Path(run_dir)
+    path = run_dir / "freeze.json"
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        doc = None
+    problems = []
+    if not isinstance(doc, dict) or doc.get("schema") != FREEZE_SCHEMA:
+        problems.append(f"freeze.json is not one {FREEZE_SCHEMA} record")
+    else:
+        try:
+            f_seal.read_sealed(run_dir, doc)
+        except f_seal.SealError as e:
+            problems.append(f"it does not verify against its commitment ({e})")
+        if (doc.get("config") or {}).get("sha256") != F.config_sha256(cfg):
+            problems.append("it was made with another configuration")
+        if (doc.get("inputs") or {}).get("rows_sha256") != F._file_sha256(run_dir / "rows.jsonl"):
+            problems.append("it was made on other rows")
+        bound = (programfreeze.binding(run_dir) or {}).get("fingerprint")
+        if (doc.get("program_freeze") or {}).get("fingerprint") != bound:
+            problems.append("it was made under another program freeze")
+    if problems:
+        raise F.Refused(
+            f"{path} holds a completed audit decision that is never recomputed or replaced, "
+            "but " + "; ".join(problems) + ": move the corpus away"
+        )
+    return doc
+
+
 def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
-    """The sealed builder on a complete, bound generation (refused otherwise: exit 2)."""
+    """The sealed builder on a complete, bound generation (refused otherwise: exit 2). Once a
+    decision is complete (`completed_decision`), a later call verifies it against its
+    commitment and returns its pass bits: it never adjudicates again, writes no new nonce,
+    commitment or freeze.json, so a failure stays a failure and a pass a pass. An audit
+    interrupted before its decision existed is completed."""
     problems = audit_refusals(run_dir, cfg)
     if problems:
         raise F.Refused("the sealed builder refuses this corpus: " + "; ".join(problems))
+    decided = completed_decision(run_dir, cfg)
+    if decided is not None:
+        kept = {"decision": "kept: completed earlier and verified against its commitment"}
+        print(json.dumps(kept | console_summary(decided), indent=2))
+        return decision_passed(decided)
     t0 = _clock()
     rows = F.read_jsonl(run_dir / "rows.jsonl")
     ledger = F.read_jsonl(run_dir / "ledger.jsonl")
@@ -1775,10 +1840,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
         tens = {k: z[k] for k in F.OBS}
     evidence = collect_evidence(run_dir, cfg, rows, ledger, tens, jobs=jobs, sample=sample)
     released = finalize(run_dir, cfg, evidence, t0=t0, jobs=jobs)
-    integ = released["checks"]["integrity"]
-    return all(c["status"] == "pass" for c in released["checks"]["leakage"].values()) and all(
-        integ[k] for k in ("regeneration", "double_assembly", "tensors_match_rows")
-    )
+    return decision_passed(released)
 
 
 def released_gates(gates: dict | None) -> dict:
@@ -2102,7 +2164,9 @@ def finalize(
             "audit_jobs": jobs,
         },
     }
-    (run_dir / "freeze.json").write_text(json.dumps(released, indent=2, sort_keys=True) + "\n")
+    # The decision exists once this file does: written whole (renamed into place), last.
+    text = json.dumps(released, indent=2, sort_keys=True) + "\n"
+    F._atomic_write(run_dir / "freeze.json", lambda f: f.write(text.encode()))
     f_seal.restrict(*(run_dir / p for p in RESTRICTED if (run_dir / p).exists()))
     print(json.dumps(console_summary(released), indent=2))
     return released
@@ -2221,6 +2285,74 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
     """Recompute the assembly and the exports from the stored inputs, check the sealed
     commitment and compare with freeze.json. Refuses an older freeze schema. Prints only
     verdicts and the names of what differs."""
+    run_dir = Path(run_dir)
+    freeze = _read_json(run_dir / "freeze.json")
+    problems = verify_problems(run_dir, cfg)
+    print(
+        json.dumps(
+            {
+                "verified": not problems,
+                "problems": problems,
+                "status": freeze.get("status"),
+                # A successful reassembly of a development manifest cannot pass the rental gate.
+                "rental_decision": (freeze.get("rental") or {}).get("decision", "no-go"),
+            }
+        )
+    )
+    return not problems
+
+
+# What `verify_problems` names for the rental alone: the Qwen files of the assembly and the
+# rental bundle exports/qwen. Experiment C reads neither.
+RENTAL_ONLY = ("qwen_files", "exports/qwen/")
+
+
+def rental_only(problem: str) -> bool:
+    return problem == RENTAL_ONLY[0] or problem.startswith(RENTAL_ONLY[1])
+
+
+def c_admission(
+    run_dir: Path, cfg: dict, *, production: bool = True, build: dict | None = None
+) -> tuple[list[str], dict]:
+    """Whether F's corpus admits Experiment C, on its own evidence and whatever F's exit status
+    was: (problems, rental). Empty problems admit C: a completed audit decision whose released
+    record passes every corpus check C relies on (`f_export.freeze_problems`: status frozen,
+    all ten leakage checks, integrity, quotas, strata, a clean tree, the sealed commitment and
+    the build binding), every verification of the stored inputs against it except the ones that
+    concern the rental alone (`rental_only`: the Qwen files and bundle), and both exports C reads
+    opened by the verifying reader. A failed exact-resume dry run or a defect of the Qwen bundle
+    leaves the rental no-go and C admitted; `rental` states both. A missing audit, a bad corpus
+    or a defect in an export C reads is a problem. Prints nothing."""
+    from oal.program import f_export
+
+    run_dir = Path(run_dir)
+    if not (run_dir / "freeze.json").exists():
+        return ["no audit decision (freeze.json): F's audit is missing"], {}
+    freeze = _read_json(run_dir / "freeze.json")
+    problems = f_export.freeze_problems(freeze, production=production)
+    verified = verify_problems(run_dir, cfg)
+    problems += [f"verification: {p}" for p in verified if not rental_only(p)]
+    if not problems:
+        for split in f_export.FIT_SPLITS:
+            try:
+                f_export.open_split(run_dir, split, production=production, build=build)
+            except f_export.ExportError as e:
+                problems.append(f"export {split}: {e}")
+    dryrun, why = dryrun_condition(run_dir, freeze)
+    rental = {
+        "decision": (freeze.get("rental") or {}).get("decision", "no-go"),
+        "dryrun": dryrun,
+        "dryrun_why": why,
+        "rental_only_verification_problems": [p for p in verified if rental_only(p)],
+    }
+    if dryrun != "pass" or rental["rental_only_verification_problems"]:
+        rental["decision"] = "no-go"
+    return problems, rental
+
+
+def verify_problems(run_dir: Path, cfg: dict) -> list[str]:
+    """What `verify_freeze` finds different between freeze.json and its stored inputs (names
+    only, never a value); empty when everything verifies."""
     from oal.program import f_export, f_score, f_seal
 
     run_dir = Path(run_dir)
@@ -2272,18 +2404,7 @@ def verify_freeze(run_dir: Path, cfg: dict) -> bool:
         except f_seal.SealError:
             problems.append("sealed commitment")
         f_seal.restrict(run_dir / "assembly-verify")
-    print(
-        json.dumps(
-            {
-                "verified": not problems,
-                "problems": problems,
-                "status": freeze.get("status"),
-                # A successful reassembly of a development manifest cannot pass the rental gate.
-                "rental_decision": (freeze.get("rental") or {}).get("decision", "no-go"),
-            }
-        )
-    )
-    return not problems
+    return problems
 
 
 if __name__ == "__main__":

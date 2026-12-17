@@ -34,6 +34,21 @@ waited for, from ``wait4``), peak resident memory of the largest single process 
 and of the whole process tree (sampled every half second), and the peak number of threads
 and processes of the tree (sampled). ``restarts`` counts the retries of this launch; a resumed
 ``run_all.sh`` adds a launch, so the timings count restarts across launches too.
+
+**The retries are counted over every launch of the same frozen work** (``--freeze``: the same
+step name, freeze fingerprint and planned tier): at most ``--retries`` (two) infrastructure
+retries in all, so at most three attempts, whatever number of launchers ran them. Every
+infrastructure failure counts, and so does every crashed attempt ``reconcile`` recorded (a
+whole-run kill); a crash inside the first attempt leaves at most two. The launcher reconciles
+before it counts. Once three attempts are recorded, a further launch refuses before it runs
+anything (exit 2, no line appended): it says what is recorded, and the work stays incomplete.
+A launch whose earlier launch of that work ended with a refusal or a final verdict (done or
+blocked) refuses the same way: neither is ever run again. An operator's interruption that the
+launcher itself received (SIGINT or SIGTERM, recorded as ``operator_signal`` on the attempt
+before the launcher exits; SIGTERM is passed on to the running command's process tree) is
+recorded as ``interrupted`` and consumes no retry; an exit 130 the launcher received no signal
+for is not demonstrably the operator's and counts. ``--fresh`` (development ``run_all.sh
+--fresh`` only) starts the count again from that launch, which its ``started`` line records.
 """
 
 from __future__ import annotations
@@ -52,6 +67,10 @@ from pathlib import Path
 
 SCHEMA = "oal.program.step/2"
 REFUSED, BLOCKED, INTERRUPTED = 2, 3, 130
+# The ends that are never run again under the same freeze, and the attempts that consume the
+# retry budget of frozen work (see the module docstring).
+FINAL = ("done", "blocked", "refused")
+SPENDING = ("infrastructure failure", "crashed")
 SAMPLE_S = 0.5
 HEARTBEAT_S = 10.0
 CLK_TCK = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -144,14 +163,34 @@ def heartbeat_path(steps: Path, launch_id: str) -> Path:
     return steps.parent / "launches" / f"{launch_id}.json"
 
 
+def signal_tree(root: int, sig: int) -> None:
+    """Send ``sig`` to ``root`` and every descendant it has now."""
+    kids = _children()
+    todo, seen = [root], set()
+    while todo:
+        pid = todo.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+        todo.extend(kids.get(pid, []))
+
+
 def attempt(
     cmd: Sequence[str],
     until: float | None,
     kill_after: int,
     beat: Callable[[dict], None] | None = None,
+    running: dict | None = None,
 ) -> dict:
     """Run once; measure. ``exit`` is the command's status (negative for a signal). ``beat``
-    receives the running attempt's measurements every ``HEARTBEAT_S`` seconds."""
+    receives the running attempt's measurements every ``HEARTBEAT_S`` seconds. ``running``
+    (the launch's signal state) receives the child's pid; a ``signal`` it holds (the operator's
+    SIGINT or SIGTERM, which the launch's handler records) makes the attempt ``interrupted``
+    with that ``operator_signal``, and a SIGTERM is passed on to the child's process tree."""
     full = list(cmd)
     windowed = until is not None
     if windowed:
@@ -167,6 +206,10 @@ def attempt(
         full = ["timeout", "--signal=INT", f"--kill-after={kill_after}", f"{left:.0f}", *full]
     t0 = time.time()
     p = subprocess.Popen(full)
+    if running is not None:
+        running["pid"] = p.pid
+        if running.get("signal") == "SIGTERM":
+            signal_tree(p.pid, signal.SIGTERM)
     peak_rss = 0.0
     peak_threads = peak_procs = 0
     status = None
@@ -202,12 +245,19 @@ def attempt(
             interrupted = True  # the operator's interrupt reached the child's group too
     code = os.waitstatus_to_exitcode(status)
     p.returncode = code
+    if running is not None:
+        running.pop("pid", None)
     wall = time.time() - t0
     window_over = windowed and time.time() >= until - 1.0
     cls = classify(code, windowed=windowed, window_over=window_over)
-    if interrupted and cls == "infrastructure failure":
+    operator = (running or {}).get("signal") or ("SIGINT" if interrupted else None)
+    if operator and cls in ("infrastructure failure", "interrupted"):
         cls = "interrupted"
+    else:
+        operator = None
+    out = {"operator_signal": operator} if operator else {}
     return {
+        **out,
         "exit": code,
         "classification": cls,
         "wall_s": round(wall, 3),
@@ -278,6 +328,86 @@ def blocked_final(steps: Path, name: str, freeze: Path) -> dict | None:
     return None
 
 
+class LaunchRefused(RuntimeError):
+    """The launch must not start: its frozen work has used its retries or ended for good."""
+
+
+def spent(attempts: Sequence[Mapping]) -> int:
+    """How many of ``attempts`` consume the retry budget: infrastructure failures, crashed
+    attempts and interruptions the launcher received no signal for."""
+    return sum(
+        1
+        for a in attempts
+        if a.get("classification") in SPENDING
+        or (a.get("classification") == "interrupted" and not a.get("operator_signal"))
+    )
+
+
+def work_record(steps: Path, name: str, fingerprint: str, tier: str) -> dict:
+    """What the step records hold of one frozen work (``name`` under ``fingerprint`` at the
+    planned ``tier``) since its last ``--fresh`` launch: its ended launches, the attempts that
+    consumed its retry budget and the first launch that ended for good, if any. A start whose
+    launcher is gone and that no line closes yet counts as the crashed launch ``reconcile``
+    will record (``crashed_row``), so a whole-run kill counts before it is reconciled."""
+    rows = _read_rows(steps)
+
+    def same(r: Mapping) -> bool:
+        return (
+            r.get("name") == name
+            and r.get("freeze_fingerprint") == fingerprint
+            and r.get("tier_planned", r.get("tier")) == tier
+        )
+
+    first = max(
+        (
+            i
+            for i, r in enumerate(rows)
+            if r.get("status") == "started" and r.get("fresh") and same(r)
+        ),
+        default=0,
+    )
+    ended = [r for r in rows[first:] if r.get("status") != "started" and same(r)]
+    now = time.time()
+    for start in unmatched_starts(rows[first:]):
+        if same(start) and not _launcher_running(start.get("pid")):
+            beat = None
+            if start.get("launch_id"):
+                try:
+                    beat = json.loads(heartbeat_path(steps, str(start["launch_id"])).read_text())
+                except (OSError, json.JSONDecodeError):
+                    beat = None
+            ended.append(crashed_row(start, beat, now))
+    attempts = [a for r in ended for a in (r.get("attempts") or [])]
+    return {
+        "launches": len(ended),
+        "attempts": len(attempts),
+        "spent": spent(attempts),
+        "spending": [a.get("classification") for a in attempts if spent([a])],
+        "final": next((r for r in ended if r.get("classification") in FINAL), None),
+    }
+
+
+def refusal(name: str, fingerprint: str, tier: str, rec: Mapping, retries: int) -> str | None:
+    """Why a launch of this frozen work must not start (``work_record``), or None."""
+    where = f"under freeze {fingerprint[:16]} at tier {tier}"
+    if rec["final"] is not None:
+        f = rec["final"]
+        return (
+            f"-- {name}: a launch {where} already ended {f.get('classification')} (exit "
+            f"{f.get('exit')}, launch {f.get('launch_id') or '?'}); a refusal or a final verdict "
+            "is never run again, so this launch starts nothing"
+        )
+    if rec["spent"] > retries:
+        kinds = ", ".join(f"{rec['spending'].count(k)} {k}" for k in dict.fromkeys(rec["spending"]))
+        return (
+            f"-- {name}: {rec['spent']} attempts {where} are recorded over {rec['launches']} "
+            f"launches ({kinds}), the first and its {retries} retries with identical inputs "
+            f"(ruling G); no further attempt starts, and {name} stays incomplete under this "
+            "freeze"
+        )
+    return None
+
+
 def launch(
     cmd: Sequence[str],
     *,
@@ -292,6 +422,7 @@ def launch(
     thread_total: int | None = None,
     tier_report: Path | None = None,
     freeze: Path | None = None,
+    fresh: bool = False,
 ) -> dict:
     """Run ``cmd`` as one launch of study ``name`` and append its measured row. ``tier`` is the
     plan's; ``tier_report`` names the record in which the runner states the tier it actually
@@ -299,11 +430,21 @@ def launch(
     ``thread_total`` is the plan's sum of the study's configured pools (ruling G's ceiling read
     literally); the sampled peak of the process tree is recorded beside it, separately.
     ``freeze`` is the program freeze record the launch runs under: its fingerprint is recorded
-    on both lines, so ``run_all.sh`` holds a blocked launch final for that freeze only."""
+    on both lines, so ``run_all.sh`` holds a blocked launch final for that freeze only, and its
+    retries are counted over every launch of that work (``work_record``; raises
+    :class:`LaunchRefused` before anything is written or run when none is left, or when the work
+    ended for good). ``fresh`` (development ``--fresh``) starts the count again."""
     t_launch = time.time()
     fingerprint = freeze_fingerprint(freeze) if freeze else None
     launch_id = uuid.uuid4().hex
     steps.parent.mkdir(parents=True, exist_ok=True)
+    prior = 0
+    if fingerprint and not fresh:
+        rec = work_record(steps, name, fingerprint, tier)
+        why = refusal(name, fingerprint, tier, rec, retries)
+        if why:
+            raise LaunchRefused(why)
+        prior = rec["spent"]
     start_row = {
         "name": name,
         "exit": None,
@@ -319,6 +460,10 @@ def launch(
         "started_utc": _utc(t_launch),
         "evidence": "measured",
     }
+    if fresh:
+        start_row["fresh"] = True
+    if prior:
+        start_row["retries_spent_before"] = prior
     append_rows(steps, [start_row])
     attempts: list[dict] = []
     alive = heartbeat_path(steps, launch_id)
@@ -336,17 +481,50 @@ def launch(
             },
         )
 
-    while True:
-        beat()
-        a = attempt(cmd, until, kill_after, beat)
-        attempts.append(a)
-        if a["classification"] != "infrastructure failure" or len(attempts) > retries:
-            break
-        print(
-            f"-- {name}: infrastructure failure (exit {a['exit']}); retry "
-            f"{len(attempts)} of {retries} with identical inputs",
-            file=sys.stderr,
-        )
+    # The operator's SIGINT or SIGTERM, received by this launcher, is recorded on the attempt
+    # (operator_signal) and ends the launch with its end line; it consumes no retry.
+    running: dict = {}
+
+    def operator(signum: int, _frame: object) -> None:
+        running.setdefault("signal", signal.Signals(signum).name)
+        if signum == signal.SIGTERM and running.get("pid"):
+            signal_tree(running["pid"], signal.SIGTERM)
+
+    handlers = {}
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            handlers[sig] = signal.signal(sig, operator)
+        except ValueError:  # not the main thread: the default handling stays
+            pass
+    try:
+        while True:
+            if running.get("signal"):
+                if not attempts:
+                    attempts.append(
+                        {
+                            "exit": INTERRUPTED,
+                            "classification": "interrupted",
+                            "operator_signal": running["signal"],
+                            "wall_s": 0.0,
+                            "cpu_s": 0.0,
+                            "note": "interrupted before the attempt started",
+                        }
+                    )
+                break
+            beat()
+            a = attempt(cmd, until, kill_after, beat, running)
+            attempts.append(a)
+            used = prior + spent(attempts)
+            if a["classification"] != "infrastructure failure" or used > retries:
+                break
+            print(
+                f"-- {name}: infrastructure failure (exit {a['exit']}); retry "
+                f"{used} of {retries} with identical inputs",
+                file=sys.stderr,
+            )
+    finally:
+        for sig, h in handlers.items():
+            signal.signal(sig, h)
     last = attempts[-1]
     ran = [x for x in attempts if "peak_rss_mib_process" in x]
     row = {
@@ -372,6 +550,7 @@ def launch(
         "failures": [x["classification"] for x in attempts if x["exit"] != 0],
         "window_end_epoch": until,
         "freeze_fingerprint": fingerprint,
+        "retries_spent": prior + spent(attempts),
         "pid": start_row["pid"],
         "launch_id": launch_id,
         "evidence": "measured",
@@ -495,6 +674,8 @@ def crashed_row(start: Mapping, beat: Mapping | None, now: float) -> dict:
         ),
         "schema": SCHEMA,
         "tier": start.get("tier"),
+        "tier_planned": start.get("tier"),
+        "freeze_fingerprint": start.get("freeze_fingerprint"),
         "classification": "crashed",
         # Only what was recorded: the finished attempts' CPU; the crashed attempt's is unknown.
         "cpu_s": None,
@@ -595,12 +776,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--thread-total", type=int, default=None)
     ap.add_argument("--tier-report", type=Path, default=None)
     ap.add_argument("--freeze", type=Path, default=None)
+    ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args(argv[:i])
     cmd = argv[i + 1 :]
     if not cmd:
         print("no command after --", file=sys.stderr)
         return 2
-    row = launch(
+    try:
+        row = _launch_from_args(cmd, args)
+    except LaunchRefused as e:
+        print(str(e), file=sys.stderr)
+        return REFUSED
+    code = row["exit"]
+    return code if 0 <= code < 256 else 128 + abs(code)
+
+
+def _launch_from_args(cmd: Sequence[str], args: argparse.Namespace) -> dict:
+    return launch(
         cmd,
         steps=args.steps,
         name=args.name,
@@ -613,9 +805,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         thread_total=args.thread_total,
         tier_report=args.tier_report,
         freeze=args.freeze,
+        fresh=args.fresh,
     )
-    code = row["exit"]
-    return code if 0 <= code < 256 else 128 + abs(code)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ from oal.program import freeze as fz
 from oal.program import plan as pl
 
 REPO = Path(__file__).resolve().parents[2]
+SEEDS = "experiments/program/seeds.toml"
 
 
 def _git(root: Path, *args: str) -> None:
@@ -37,6 +38,8 @@ def _repo(tmp_path: Path) -> Path:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(rel + "\n")
+    # The registry is the reviewed one: an evaluation freeze refuses any other.
+    (root / "experiments/program/seeds.toml").write_bytes((REPO / SEEDS).read_bytes())
     layout = root / "crates/oal-contract/fixtures/layout.json"
     layout.parent.mkdir(parents=True)
     layout.write_text(json.dumps({"schema": "oal.obs/2", "schema_digest": "oal.obs/2:feed"}))
@@ -92,7 +95,7 @@ def test_freeze_records_and_binds_the_fingerprint(tmp_path, native):
     again = fz.build_record("eval", root=root)
     assert fz.write_freeze(runs, again)[1] == "resumed"
     assert len(json.loads((runs / "freeze.json").read_text())["resumes"]) == 1
-    (root / "experiments/program/seeds.toml").write_text("changed\n")
+    (root / "experiments/program/a_policies.toml").write_text("changed\n")
     _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "change")
     with pytest.raises(fz.FreezeError, match="never resumed against a different build") as e:
         fz.write_freeze(runs, fz.build_record("eval", root=root))

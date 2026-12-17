@@ -4,6 +4,7 @@ item required before the freeze passes. The records below are synthetic test fix
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -82,8 +83,79 @@ def test_an_attestation_counts_only_for_this_commit_with_its_evidence(tmp_path):
     (d / "b.json").write_text(json.dumps(rec))
     assert cl.attested(ctx, "b", "x").status == cl.MISSING
     (d / "b.json").write_text(json.dumps({**rec, "git_revision": HEAD}))
+    # An evidence string alone satisfies a parser only: refused.
+    c = cl.attested(ctx, "b", "x")
+    assert c.status == cl.MISSING and "attestation refused" in c.detail
+    (d / "b.json").write_text(json.dumps({**rec, **FULL, "git_revision": HEAD}))
     c = cl.attested(ctx, "b", "x")
     assert c.status == cl.PASS and "attested" in c.detail and c.source.startswith("recorded")
+
+
+# Every field an attestation records (an agent's record of work it did here).
+FULL = {
+    "scope": "B's 30 x 192 development matrix under R*; not the held-out matrix",
+    "commands": [{"command": "experiments/program/run_b.sh dev --workers 8", "exit_status": 0}],
+    "artifacts": [{"path": "runs/program/b/dev/rows.jsonl", "sha256": "e" * 64}],
+    "results": "5,760 rows, every fixture passed",
+    "limitations": "one machine; development parents only",
+    "operator": "coding agent (identified in the run log)",
+    "recorded_by": "agent",
+}
+
+
+def test_an_attestation_lacking_its_provenance_fields_is_refused(tmp_path):
+    """The nine attestation slots before the freeze (and after-ab, after-f, after-c) record the
+    exact revision, scope, commands with exit statuses, artifact paths with hashes, results,
+    limitations and the responsible operator, agent-recorded when an agent did the work. The
+    checklist refuses an attestation that lacks any of them, and fails one whose artifact
+    changed since."""
+    attested = {
+        i
+        for i, phase, _, fn in cl.ITEMS
+        if phase == "before freeze"
+        for c in fn(_ctx(tmp_path))
+        if c.detail.startswith("no check observes this")
+    }
+    assert attested == set(cl.ATTESTATION_SLOTS)
+    assert cl.ATTESTATION_SLOTS == (
+        "history", "build", "gate", "repairs", "a", "b", "age", "cdf", "registry",
+    )  # fmt: skip
+    ctx = _ctx(tmp_path)
+    d = ctx.runs / "checklist"
+    d.mkdir(parents=True)
+    rec = {"status": "pass", "git_revision": HEAD, **FULL}
+    (d / "registry.json").write_text(json.dumps(rec))
+    c = cl.attested(ctx, "registry", "x")
+    assert c.status == cl.PASS and "agent-recorded" in c.detail and "operator coding" in c.detail
+    for field in ("scope", "commands", "artifacts", "results", "limitations", "operator",
+                  "recorded_by"):  # fmt: skip
+        (d / "registry.json").write_text(json.dumps({k: v for k, v in rec.items() if k != field}))
+        c = cl.attested(ctx, "registry", "x")
+        assert c.status == cl.MISSING and field in c.detail, field
+    for bad in (
+        {"commands": [{"command": "run_b.sh dev"}]},  # no exit status
+        {"commands": []},
+        {"artifacts": [{"path": "rows.jsonl"}]},  # no hash
+        {"artifacts": [{"path": "rows.jsonl", "sha256": "not a hash"}]},
+        {"recorded_by": "someone"},
+        {"limitations": "  "},
+    ):
+        (d / "registry.json").write_text(json.dumps({**rec, **bad}))
+        assert cl.attested(ctx, "registry", "x").status == cl.MISSING, bad
+    # A person's record says so; an artifact present here must still have its hash.
+    art = ctx.root / "archive.txt"
+    art.write_text("archived inputs\n")
+    sha = hashlib.sha256(art.read_bytes()).hexdigest()
+    mine = {**rec, "recorded_by": "person", "artifacts": [{"path": "archive.txt", "sha256": sha}]}
+    (d / "registry.json").write_text(json.dumps(mine))
+    c = cl.attested(ctx, "registry", "x")
+    assert c.status == cl.PASS and "recorded by a person" in c.detail
+    art.write_text("edited\n")
+    c = cl.attested(ctx, "registry", "x")
+    assert c.status == cl.FAIL and "archive.txt" in c.detail
+    # A recorded failure fails, whatever it holds.
+    (d / "registry.json").write_text(json.dumps({"status": "fail", "git_revision": HEAD}))
+    assert cl.attested(ctx, "registry", "x").status == cl.FAIL
 
 
 def test_a_check_that_cannot_run_is_missing_and_one_failure_fails_the_item(tmp_path, monkeypatch):

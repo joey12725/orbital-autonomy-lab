@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -971,10 +972,21 @@ def test_a_completed_gates_record_of_the_freeze_is_final_pass_or_fail(tmp_path):
     calls = (tmp_path / "second/calls.log").read_text()
     assert "run_a.sh" in calls
 
-    # A gates record of another freeze is not this freeze's record: the gates run.
+    # A gates record of another freeze is not this freeze's record, but the launcher's own
+    # record holds this freeze's verdict (blocked): final, so the gates are not rerun under it
+    # and no study runs.
     rec = json.loads((runs / "program/gates.json").read_text())
     rec["freeze_fingerprint"] = "another build"
     (runs / "program/gates.json").write_text(json.dumps(rec))
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert log.read_text().splitlines() == ["gates"]
+    assert "is never run again" in r.stderr
+    assert not (tmp_path / "calls.log").exists()
+    # Under another freeze (a new commit) the gates run.
+    other = {**FREEZE, "fingerprint": "fp-other"}
+    fz = root / "experiments" / "program" / "freeze.sh"
+    fz.write_text(fz.read_text().replace(json.dumps(FREEZE), json.dumps(other)))
     r = _run_all(root, runs, "eval", env=env)
     assert r.returncode == 0, r.stderr[-3000:]
     assert log.read_text().splitlines() == ["gates", "gates"]
@@ -1389,3 +1401,234 @@ def test_done_before_takes_no_end_row_cut_by_a_kill_for_a_result(tmp_path):
     assert not done(row[: row.index('"reason"')])
     assert done(row + "\n" + row[:30])
     assert not done("")
+
+
+def _frozen(tmp_path: Path, fingerprint: str = "fp-work") -> Path:
+    path = tmp_path / f"freeze-{fingerprint}.json"
+    path.write_text(json.dumps({"fingerprint": fingerprint}))
+    return path
+
+
+def _counting_script(tmp_path: Path, body: str) -> tuple[Path, Path]:
+    """A command that counts its calls in ``count`` and then runs ``body`` with ``$n`` the
+    call's number (1 for the first)."""
+    count = tmp_path / "count"
+    script = tmp_path / "work.sh"
+    script.write_text(f'#!/bin/sh\necho x >> "{count}"\nn=$(wc -l < "{count}")\n{body}\n')
+    script.chmod(0o755)
+    return script, count
+
+
+def _launcher(steps: Path, freeze: Path, *cmd: str, **kw) -> subprocess.Popen:
+    """The launcher in a process of its own (so a command can kill it, as a whole-run kill
+    does), from python/ so `oal` imports."""
+    return subprocess.Popen(
+        [sys.executable, "-m", "oal.program.launch", "--steps", str(steps), "--name", "f",
+         "--threads", "1", "--tier", "full", "--freeze", str(freeze), "--", *cmd],
+        cwd=REPO / "python", stderr=subprocess.PIPE, text=True, **kw,
+    )  # fmt: skip
+
+
+def _calls(count: Path) -> int:
+    return len(count.read_text().splitlines()) if count.exists() else 0
+
+
+def test_retries_are_counted_over_every_launch_of_the_same_frozen_work(tmp_path, capsys):
+    """Ruling G: at most two infrastructure retries of the same frozen work over all launches.
+    Two failures, then a whole-run kill inside the third attempt (its launcher dies with no end
+    line), then no fourth attempt: the next launch reconciles the crash, counts three attempts
+    and refuses before it runs anything, saying what is recorded and that the work stays
+    incomplete. A crash inside the first attempt leaves at most two."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    script, count = _counting_script(
+        tmp_path, '[ "$n" -le 2 ] && exit 1\nkill -9 $PPID\nsleep 1\nexit 0'
+    )
+    p = _launcher(steps, freeze, str(script))
+    p.communicate(timeout=120)
+    assert p.returncode == -9 and _calls(count) == 3
+    assert [r["status"] for r in _all_rows(steps)] == ["started"]
+    kw = {"steps": steps, "name": "f", "threads": 1, "tier": "full", "freeze": freeze}
+    with pytest.raises(ln.LaunchRefused, match="no further attempt starts") as e:
+        ln.launch([str(script)], **kw)
+    assert "3 attempts under freeze fp-work at tier full are recorded over 1 launches" in str(
+        e.value
+    )
+    assert "2 infrastructure failure, 1 crashed" in str(e.value)
+    assert "f stays incomplete under this freeze" in str(e.value)
+    assert _calls(count) == 3  # the fourth attempt never started
+    assert len(_all_rows(steps)) == 1  # the refusal appends nothing
+    # Reconciled (as run_all does before any launch): the same count, the same refusal.
+    assert len(ln.reconcile(steps)) == 1
+    with pytest.raises(ln.LaunchRefused, match="no further attempt starts"):
+        ln.launch([str(script)], **kw)
+    _, crash = _all_rows(steps)
+    assert crash["status"] == "crashed" and crash["freeze_fingerprint"] == "fp-work"
+    assert [a["classification"] for a in crash["attempts"]] == [
+        "infrastructure failure",
+        "infrastructure failure",
+        "crashed",
+    ]
+    # From the command line: exit 2, the same message, still nothing run or appended.
+    args = ["--steps", str(steps), "--name", "f", "--threads", "1", "--tier", "full"]
+    assert ln.main([*args, "--freeze", str(freeze), "--", str(script)]) == 2
+    assert "stays incomplete" in capsys.readouterr().err
+    assert _calls(count) == 3 and len(_all_rows(steps)) == 2
+    # Other frozen work has its own count: another freeze, or another tier.
+    other = _frozen(tmp_path, "fp-other")
+    sub = tmp_path / "x"
+    sub.mkdir()
+    script2, _ = _counting_script(sub, "exit 1")
+    row = ln.launch([str(script2)], **{**kw, "freeze": other})
+    assert len(row["attempts"]) == 3 and row["retries_spent"] == 3
+    row = ln.launch([str(script2)], **{**kw, "tier": "half"})
+    assert len(row["attempts"]) == 3
+    # Development --fresh starts the count again, and its start says so.
+    row = ln.launch([str(script2)], **kw, fresh=True)
+    assert len(row["attempts"]) == 3
+    assert [r.get("fresh") for r in _all_rows(steps) if r["status"] == "started"][-1] is True
+    with pytest.raises(ln.LaunchRefused):
+        ln.launch([str(script2)], **kw)
+
+    # A crash inside the first attempt leaves at most two.
+    steps = tmp_path / "one" / "steps.jsonl"
+    steps.parent.mkdir()
+    script, count = _counting_script(
+        tmp_path / "one", '[ "$n" -eq 1 ] && { kill -9 $PPID; sleep 1; }\nexit 1'
+    )
+    p = _launcher(steps, freeze, str(script))
+    p.communicate(timeout=120)
+    assert p.returncode == -9 and _calls(count) == 1
+    row = ln.launch([str(script)], **{**kw, "steps": steps})
+    assert [a["classification"] for a in row["attempts"]] == ["infrastructure failure"] * 2
+    assert row["retries_spent"] == 3 and _calls(count) == 3
+    with pytest.raises(ln.LaunchRefused, match="3 attempts"):
+        ln.launch([str(script)], **{**kw, "steps": steps})
+    assert _calls(count) == 3
+
+
+def test_an_operator_interruption_is_recorded_apart_and_consumes_no_retry(tmp_path):
+    """SIGTERM sent to the launcher alone (its exact pid): the launcher passes it on to the
+    command's process tree, records the attempt as interrupted with the operator's signal and
+    writes its end line before it exits. That interruption spends no retry: the next launch of
+    the same frozen work still has its three attempts."""
+    steps = tmp_path / "steps.jsonl"
+    freeze = _frozen(tmp_path)
+    marker = tmp_path / "running"
+    script, _ = _counting_script(
+        tmp_path, f'[ "$n" -eq 1 ] && {{ touch "{marker}"; sleep 60; }}\nexit 1'
+    )
+    p = _launcher(steps, freeze, str(script))
+    t0 = time.time()
+    while not marker.exists():
+        assert time.time() - t0 < 60 and p.poll() is None
+        time.sleep(0.05)
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=120)
+    assert p.returncode == 128 + signal.SIGTERM
+    _, end = _all_rows(steps)
+    assert end["status"] == "interrupted" and end["classification"] == "interrupted"
+    (a,) = end["attempts"]
+    assert a["operator_signal"] == "SIGTERM" and a["exit"] == -signal.SIGTERM
+    assert end["retries_spent"] == 0
+    kw = {"steps": steps, "name": "f", "threads": 1, "tier": "full", "freeze": freeze}
+    row = ln.launch([str(script)], **kw)
+    assert len(row["attempts"]) == 3 and row["retries_spent"] == 3
+    # An exit 130 the launcher received no signal for is not the operator's: it counts.
+    steps2 = tmp_path / "two" / "steps.jsonl"
+    row = ln.launch(["sh", "-c", "exit 130"], **{**kw, "steps": steps2})
+    assert row["classification"] == "interrupted" and "operator_signal" not in row["attempts"][0]
+    assert row["retries_spent"] == 1
+
+
+@pytest.mark.parametrize("code", [0, 2, 3])
+def test_a_refusal_or_a_final_verdict_of_frozen_work_is_never_run_again(tmp_path, code):
+    steps = tmp_path / "steps.jsonl"
+    kw = {"steps": steps, "name": "c", "threads": 1, "tier": "t", "freeze": _frozen(tmp_path)}
+    script, count = _counting_script(tmp_path, f"exit {code}")
+    ln.launch([str(script)], **kw)
+    with pytest.raises(ln.LaunchRefused, match="is never run again"):
+        ln.launch([str(script)], **kw)
+    assert _calls(count) == 1 and len(_all_rows(steps)) == 2
+
+
+def test_run_all_never_starts_a_fourth_attempt_after_a_killed_third(tmp_path):
+    """Through run_all: F fails twice, then the whole run is killed inside F's third attempt.
+    The resumed run_all records the crash and launches no fourth attempt: F stays incomplete
+    under this freeze, and C, which needs F's corpus, is not run."""
+    count = tmp_path / "f-count"
+    body = {
+        "f": f'echo x >> "{count}"; n=$(wc -l < "{count}")\n'
+        '[ "$n" -le 2 ] && exit 1\nkill -9 $PPID; sleep 1'
+    }
+    root = _tree(tmp_path, body=body)
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates)
+    for _ in range(2):
+        r = _run_all(root, runs, "eval")
+        assert r.returncode == 0, r.stderr[-3000:]
+    assert _calls(count) == 3
+    assert "no further attempt starts, and f stays incomplete under this freeze" in r.stderr
+    f = [x for x in _all_rows(prog / "steps.jsonl") if x["name"] == "f"]
+    assert [x["status"] for x in f] == ["started", "crashed"]
+    assert len(f[1]["attempts"]) == 3
+    by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
+    assert by["c"]["status"] == "not run"
+
+
+def _admission_python(tmp_path: Path) -> Path:
+    """An interpreter that answers F's C admission (`f_corpus c-admission DIR`) with the exit
+    in $ADMISSION_EXIT, logging the call, and runs everything else with this interpreter. The
+    admission's own checks are tested on a real corpus in test_f_corpus.py."""
+    log = tmp_path / "admission.log"
+    py = tmp_path / "python-admission"
+    py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2 $3" = "-m oal.program.f_corpus c-admission" ]; then\n'
+        f'    echo "$4" >> "{log}"; exit "$ADMISSION_EXIT"\n'
+        "fi\n"
+        f'exec "{sys.executable}" "$@"\n'
+    )
+    py.chmod(0o755)
+    return py
+
+
+@pytest.mark.parametrize(("admission", "c_runs"), [(0, True), (3, False)])
+def test_cs_dependency_on_f_reads_the_corpus_not_fs_exit(tmp_path, admission, c_runs):
+    """F ends blocked (exit 3). When only a check of the language-model rental failed (the
+    exact-resume dry run) the full production corpus still admits C, so C runs while F stays
+    blocked, recorded as failed. When the corpus does not admit C (a bad corpus, a defect in an
+    export C reads, a missing audit) C is not run. F done admits C without asking."""
+    root = _tree(tmp_path, body={"f": "exit 3"})
+    runs = tmp_path / "out"
+    prog = runs / "program"
+    prog.mkdir(parents=True)
+    gates = {g: {"status": "passed"} for g in ("G0", "G1", "G2", "G3", "G4", "G5", "G6")}
+    _gates_record(prog, gates)
+    py = _admission_python(tmp_path)
+    env = {"OAL_PYTHON": str(py), "ADMISSION_EXIT": str(admission)}
+    r = _run_all(root, runs, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    by = {s["name"]: s for s in _steps(prog / "steps.jsonl")}
+    assert by["f"]["status"] == "failed" and by["f"]["classification"] == "blocked"
+    assert (tmp_path / "admission.log").read_text().splitlines() == [str(prog / "f/eval")]
+    calls = [c.split()[0] for c in (tmp_path / "calls.log").read_text().splitlines()]
+    assert ("run_c.sh" in calls) is c_runs
+    if c_runs:
+        assert by["c"]["status"] == "done"
+    else:
+        assert by["c"]["status"] == "not run" and "full tier" in by["c"]["reason"]
+        assert "does not admit it: C is blocked" in r.stderr
+    # F done: C runs, and the admission is not asked.
+    root2 = _tree(tmp_path / "done")
+    runs2 = tmp_path / "out2"
+    (runs2 / "program").mkdir(parents=True)
+    _gates_record(runs2 / "program", gates)
+    (tmp_path / "admission.log").unlink()
+    r = _run_all(root2, runs2, "eval", env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert "run_c.sh" in (tmp_path / "done" / "calls.log").read_text()
+    assert not (tmp_path / "admission.log").exists()

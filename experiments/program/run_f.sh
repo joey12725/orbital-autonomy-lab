@@ -26,8 +26,12 @@
 #
 # Resuming (`f_corpus run`, `prepare_generation`): the generation's files are renamed into place
 # whole and bound by $OUT/generation.json to the program freeze, the configuration, the rules,
-# the profile, tier and parent cap. A rerun with the same binding skips generation and redoes
-# the audit, the verification and the dry run. A rerun under another binding is refused (exit 2)
+# the profile, tier and parent cap. A rerun with the same binding skips generation. Once the
+# audit has completed a decision (freeze.json, pass or fail, with its sealed commitment) no
+# rerun recomputes or replaces it: `f_corpus audit` verifies it against its commitment and
+# returns its result, and only unfinished work resumes: the verification, and the dry run unless
+# its result is recorded (dryrun.json is read back, never rerun). An audit interrupted before
+# its decision existed is completed. A rerun under another binding is refused (exit 2)
 # for eval and starts over for dev. A directory without a complete generation (an interrupted
 # one) restarts from nothing, which gives the same bytes. A corpus with a model lock or a logged
 # unsealing is never regenerated or re-audited (exit 2).
@@ -98,11 +102,15 @@ T1=$(date +%s)
 program_py -m oal.program.f_corpus audit "$OUT" --jobs "$PROGRAM_WORKERS" --sample "$SAMPLE"
 program_py -m oal.program.f_corpus verify "$OUT"
 T2=$(date +%s)
-if [[ $DRYRUN == 1 ]]; then
+if [[ $DRYRUN == 1 && -f $OUT/dryrun.json ]]; then
+    # A result an earlier launch recorded on this frozen export is read back, never rerun.
+    echo "   the exact-resume dry run is recorded ($OUT/dryrun.json): read back, not rerun" >&2
+    program_py -m oal.program.f_corpus dryrun-record "$OUT"
+elif [[ $DRYRUN == 1 ]]; then
     # dryrun.json holds the dry run's JSON object alone (`f_corpus dryrun-record`), read back
     # as the rental condition: exit 3 unless it passed, resumed in a fresh process and ran on
     # the frozen Qwen export. The verdict line goes to stderr.
-    rm -rf "$OUT/dryrun" "$OUT/dryrun.json" "$OUT/dryrun.out"
+    rm -rf "$OUT/dryrun" "$OUT/dryrun.out"
     drc=0
     program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
         --data "$OUT/exports/qwen" >"$OUT/dryrun.out" || drc=$?

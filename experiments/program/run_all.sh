@@ -12,9 +12,11 @@
 # needs F's full production run (the F-to-C dependency). A runner that is absent is skipped
 # and the reason recorded. Every step resumes: rerun the same command after an interruption;
 # finished steps are skipped (--fresh reruns them; the runners themselves skip work already
-# written). An infrastructure failure is retried at most twice with identical inputs; a
-# refusal or a blocked check is not (python -m oal.program.launch), and a study blocked under
-# this freeze is never launched again (development --fresh reruns it).
+# written). An infrastructure failure is retried at most twice with identical inputs, counted
+# over every launch of the same frozen work (the gates or a study, under the same freeze
+# fingerprint and tier), crashed attempts of a killed run included; a refusal or a blocked
+# check is not retried (python -m oal.program.launch), and a study blocked under this freeze is
+# never launched again (development --fresh reruns it and starts the count again).
 #
 #   --workers N          the cap on each study's configured threads, every native and math
 #                        pool counted, idle or busy (ruling G's 20-thread total ceiling read
@@ -98,6 +100,9 @@ if [[ $PREPARE == 1 && -n $BUDGET ]]; then
     exit 2
 fi
 [[ $MODE == eval ]] && GATES=1
+# --fresh resets the launcher's retry count too, in development only.
+LFRESH=()
+[[ $FRESH == 1 && $MODE == dev ]] && LFRESH=(--fresh)
 RUNS=$(realpath -m "${OAL_RUNS:-$PROGRAM_ROOT/runs}")/program
 export OAL_RUNS=${RUNS%/program}
 SUFFIX=$([[ $MODE == eval ]] && echo "" || echo "-$MODE")
@@ -187,7 +192,8 @@ if [[ $GATES == 1 ]]; then
         echo "-- gates: the record of this freeze is complete and final ($GATES_RECORD)" >&2
     else
         program_py -m oal.program.launch --steps "$STEPS" --name gates --threads "$WORKERS" \
-            --tier "G0-G6" --reason "entry gates G0-G6" -- \
+            --tier "G0-G6" --reason "entry gates G0-G6" --freeze "$FREEZE_RECORD" \
+            "${LFRESH[@]+"${LFRESH[@]}"}" -- \
             "$PROGRAM_PY" -m oal.program.gates --mode "$MODE" --runs "$RUNS" || true
     fi
 fi
@@ -236,14 +242,22 @@ PY
 }
 
 # dep_ok LETTER: eval needs each study the plan names (C needs F's full production run, ruling
-# G and the F-to-C dependency); development C draws its own demonstrations.
+# G and the F-to-C dependency); development C draws its own demonstrations. F done (every
+# check passed, the rental's dry run included) admits C. So does an F that ended otherwise when
+# its production corpus admits C on its own evidence: audit decision, leakage, integrity,
+# quotas, commitment and the exports C reads all verify (python -m oal.program.f_corpus
+# c-admission). A failed check that concerns only the language-model rental (the exact-resume
+# dry run, the Qwen bundle) leaves F blocked and the rental no-go, never C; a bad corpus, a
+# defect in an export C reads or a missing audit blocks C.
 dep_ok() {
     [[ $MODE == dev ]] && return 0
     local deps
     deps=$(pget "$1" depends_on | tr -d "[]',\"")
     for dep in $deps; do
-        done_before "$dep" || return 1
         [[ $(pget "$dep" tier) == full ]] || return 1
+        done_before "$dep" && continue
+        [[ $dep == f ]] || return 1
+        program_py -m oal.program.f_corpus c-admission "$RUNS/f/$MODE" || return 1
     done
     return 0
 }
@@ -268,7 +282,7 @@ launch() {
     fi
     if ! dep_ok "$x"; then
         record "$x" 0 "not run" "needs $(pget "$x" depends_on) complete at its full tier"
-        echo "-- $x: not run (F did not complete its full production run: C is blocked)" >&2
+        echo "-- $x: not run (F's full production corpus does not admit it: C is blocked)" >&2
         return 0
     fi
     until=$(pget "$x" window_end_epoch)
@@ -341,7 +355,10 @@ launch() {
     program_py -m oal.program.launch --steps "$STEPS" --name "$(step_name "$x")" \
         --threads "$threads" --thread-total "$(pget "$x" thread_total)" --tier "$tier" \
         --freeze "$FREEZE_RECORD" "${report[@]}" ${until:+--until-epoch "$until"} \
-        -- "${cmd[@]}" || code=$?
+        "${LFRESH[@]+"${LFRESH[@]}"}" -- "${cmd[@]}" || code=$?
+    # Exit 2: refused (by the runner, or by the launcher before it started anything: the work's
+    # retries are used or it ended for good); nothing was capped.
+    [[ $code == 2 ]] && return 0
     # A launcher killed before or while writing its own end row has no result: it is a crash,
     # which the next run_all records (reconcile), and the cut line is never read as a status.
     status=$(tail -n 1 "$STEPS" | "$PROGRAM_PY" -c 'import json, sys

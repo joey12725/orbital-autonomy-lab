@@ -8,7 +8,8 @@ the observation schema digest, the seed registry hash, the frozen policy files, 
 hash, the registration and its decision records (the SHA-256 of each and one digest over them;
 an evaluation freeze refuses to be written without all four), the analysis code hash, the Rust toolchain (``rustc -vV`` and the channel pinned in
 ``rust-toolchain.toml``) and the machine. The evaluation freeze refuses a dirty work tree
-(``OAL_ALLOW_DIRTY=1`` overrides and the record then says ``frozen: false``).
+(``OAL_ALLOW_DIRTY=1`` overrides and the record then says ``frozen: false``) and a seed registry
+that is not the reviewed one (``seeds.REVIEWED_SHA256``; ``seed_registry_reviewed`` records it).
 
 Every run and resumed shard is bound to one fingerprint: the hash of everything above except
 the machine and the times. A second call with the same fingerprint records a resume; a call
@@ -441,6 +442,11 @@ def build_record(
                 "the evaluation freeze refuses frozen pins that do not name this build:\n  "
                 + "\n  ".join(stale)
             )
+    from oal.program import seeds
+
+    registry_sha = _sha(root / "experiments/program/seeds.toml")
+    if mode == "eval" and seeds.pin_problem(digest=registry_sha):
+        raise FreezeError(str(seeds.pin_problem(digest=registry_sha)))
     records = decision_records(root, decision_record)
     absent_records = [rel for rel, h in records.items() if h is None]
     if mode == "eval" and absent_records:
@@ -458,7 +464,7 @@ def build_record(
         "build_scheme": scheme,
         "schema_digest": layout.get("schema_digest"),
         "layout_sha256": _sha(root / "crates/oal-contract/fixtures/layout.json"),
-        "seed_registry_sha256": _sha(root / "experiments/program/seeds.toml"),
+        "seed_registry_sha256": registry_sha,
         "frozen_files": frozen,
         "frozen_files_digest": digest(frozen),
         "protocol_sha256": _sha(root / "docs/preregistration.md"),
@@ -476,6 +482,8 @@ def build_record(
         "mode": mode,
         "frozen": mode == "eval" and not dirty,
         "work_tree_clean": not dirty,
+        # Outside the fingerprint (the registry's hash is in it): the reviewed registry or not.
+        "seed_registry_reviewed": registry_sha == seeds.REVIEWED_SHA256,
         "dirty_paths": dirty[:50],
         **inputs,
         "native_module": native,

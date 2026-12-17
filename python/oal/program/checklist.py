@@ -12,9 +12,14 @@ check reports ``pass``, ``fail`` or ``missing``:
 - ``fail`` for an observed failure or a record that states one;
 - ``missing`` for everything else: no record, a record of another commit, a check that could
   not run, or a requirement no check here can observe. Such a requirement passes only through
-  an attestation file ``<runs>/checklist/<item>.json`` (``{"status": "pass", "git_revision":
-  HEAD, "evidence": "..."}``) written by the person who did the work; it is reported as
-  recorded, with its evidence, never as observed.
+  an attestation file ``<runs>/checklist/<item>.json`` written by the operator who did the work
+  or directly verified it from inspectable records, a person or an identified agent (then
+  agent-recorded): ``{"status": "pass", "git_revision": HEAD, "scope": ..., "commands":
+  [{"command": ..., "exit_status": N}, ...], "artifacts": [{"path": ..., "sha256": ...}, ...],
+  "results": ..., "limitations": ..., "operator": ..., "recorded_by": "person" | "agent"}``
+  (:data:`ATTESTATION_FIELDS`). One that lacks any of these is refused (missing): a nonempty
+  evidence string alone satisfies a parser only. An artifact that exists here must still have
+  its recorded SHA-256. It is reported as recorded, never as observed.
 
 An item is ``fail`` if any check fails, else ``missing`` if any is missing, else ``pass``. The
 command exits 0 only when every item required before the freeze passes, and 3 otherwise; a
@@ -148,16 +153,37 @@ def toolchain(ctx: Context) -> Check:
 
 
 def seed_registry(ctx: Context) -> Check:
+    """The checkout's registry, expanded and disjoint, is the reviewed one (its SHA-256 is
+    ``seeds.REVIEWED_SHA256``), and so is the one the evaluation freeze of this commit holds:
+    an edited registry fails even when the run and the checkout agree on it."""
     from oal.program import seeds
 
-    what = "disjoint expanded seed registry"
+    what = "the reviewed seed registry, expanded and disjoint"
+    path = ctx.root / "experiments/program/seeds.toml"
     try:
-        sizes = seeds.check(seeds.load(ctx.root / "experiments/program/seeds.toml"))
+        sizes = seeds.check(seeds.load(path))
+        pins = [seeds.pin_problem(path)]
     except ValueError as e:
         return Check(what, FAIL, str(e), "observed")
     except Exception as e:  # noqa: BLE001 - an unreadable registry is missing evidence
         return Check(what, MISSING, f"registry could not be read: {e}", "none")
-    return Check(what, PASS, f"{len(sizes)} namespaces, no overlap", "observed")
+    fr = _eval_freeze(ctx)
+    if fr is not None:
+        held = fr.get("seed_registry_sha256")
+        pins.append(None if held is None else seeds.pin_problem(digest=held))
+        if held is None:
+            pins.append("the evaluation freeze record holds no seed registry hash")
+    bad = [p for p in pins if p]
+    if bad:
+        return Check(what, FAIL, "; ".join(bad), "observed")
+    where = " and the evaluation freeze of this commit" if fr is not None else ""
+    return Check(
+        what,
+        PASS,
+        f"{len(sizes)} namespaces, no overlap; SHA-256 {seeds.REVIEWED_SHA256[:16]} of the "
+        f"reviewed registry in the checkout{where}",
+        "observed",
+    )
 
 
 def _eval_freeze(ctx: Context) -> dict | None:
@@ -410,20 +436,112 @@ def tests(ctx: Context, what: str, *nodes: str) -> Check:
     return Check(what, FAIL, tail, "observed")
 
 
+# What an attestation must record (the provenance a checklist slot needs, whoever did the
+# work): field -> what it holds.
+ATTESTATION_FIELDS = {
+    "git_revision": "the exact revision attested (HEAD)",
+    "scope": "what was done or verified, and what was not",
+    "commands": 'every command run, each {"command": ..., "exit_status": N}',
+    "artifacts": 'every artifact, each {"path": ..., "sha256": ...}',
+    "results": "the results observed",
+    "limitations": "the limitations of this evidence",
+    "operator": "the responsible operator",
+    "recorded_by": '"person", or "agent" when an agent did or verified the work',
+}
+# The nine attestation slots required before the freeze; after-ab, after-f and after-c later.
+ATTESTATION_SLOTS = ("history", "build", "gate", "repairs", "a", "b", "age", "cdf", "registry")
+
+
+def attestation_problems(rec: dict, root: Path | None = None) -> tuple[list[str], list[str]]:
+    """``(lacking, changed)``: the :data:`ATTESTATION_FIELDS` an attestation lacks or holds
+    malformed, and the artifacts that exist (absolute, or under ``root``) with another SHA-256
+    than the one recorded."""
+    import hashlib
+    import re
+
+    lacking = [
+        k
+        for k in ("scope", "results", "limitations", "operator")
+        if not isinstance(rec.get(k), str) or not rec[k].strip()
+    ]
+    cmds = rec.get("commands")
+    if not (
+        isinstance(cmds, list)
+        and cmds
+        and all(
+            isinstance(c, dict)
+            and isinstance(c.get("command"), str)
+            and c["command"].strip()
+            and type(c.get("exit_status")) is int
+            for c in cmds
+        )
+    ):
+        lacking.append("commands (each a command with its exit_status)")
+    arts = rec.get("artifacts")
+    sha = re.compile(r"[0-9a-f]{64}")
+    if not (
+        isinstance(arts, list)
+        and arts
+        and all(
+            isinstance(a, dict)
+            and isinstance(a.get("path"), str)
+            and a["path"].strip()
+            and isinstance(a.get("sha256"), str)
+            and sha.fullmatch(a["sha256"])
+            for a in arts
+        )
+    ):
+        lacking.append("artifacts (each a path with its sha256)")
+        arts = []
+    if rec.get("recorded_by") not in ("person", "agent"):
+        lacking.append('recorded_by ("person" or "agent")')
+    changed = []
+    for a in arts:
+        f = Path(a["path"]) if Path(a["path"]).is_absolute() or root is None else root / a["path"]
+        if f.is_file() and hashlib.sha256(f.read_bytes()).hexdigest() != a["sha256"]:
+            changed.append(a["path"])
+    return lacking, changed
+
+
 def attested(ctx: Context, item: str, what: str) -> Check:
-    """A requirement no check here observes: missing unless the person who did the work
-    recorded it for this commit."""
+    """A requirement no check here observes: missing unless the operator who did the work, or
+    verified it directly, recorded it for this commit with every field of
+    :data:`ATTESTATION_FIELDS`."""
     path = ctx.runs / "checklist" / f"{item}.json"
     rec = _json(path)
     if rec is None:
         return Check(what, MISSING, "no check observes this; no attestation recorded", "none")
     if rec.get("git_revision") != ctx.head:
         return Check(what, MISSING, "attestation recorded for another commit", f"recorded: {path}")
-    if rec.get("status") == PASS and rec.get("evidence"):
-        return Check(what, PASS, f"attested: {rec['evidence']}", f"recorded: {path}")
     if rec.get("status") == FAIL:
-        return Check(what, FAIL, f"attested failure: {rec.get('evidence')}", f"recorded: {path}")
-    return Check(what, MISSING, "attestation without status pass and evidence", f"recorded: {path}")
+        why = rec.get("results") or rec.get("evidence")
+        return Check(what, FAIL, f"attested failure: {why}", f"recorded: {path}")
+    if rec.get("status") != PASS:
+        return Check(what, MISSING, "attestation without status pass", f"recorded: {path}")
+    lacking, changed = attestation_problems(rec, ctx.root)
+    if lacking:
+        return Check(
+            what,
+            MISSING,
+            f"attestation refused: it lacks {', '.join(lacking)}",
+            f"recorded: {path}",
+        )
+    if changed:
+        return Check(
+            what,
+            FAIL,
+            f"attested artifacts changed since: {', '.join(changed)}",
+            f"recorded: {path}",
+        )
+    who = "agent-recorded" if rec["recorded_by"] == "agent" else "recorded by a person"
+    return Check(
+        what,
+        PASS,
+        f"attested ({who}, operator {rec['operator']}): {rec['results']}; scope: {rec['scope']}; "
+        f"limitations: {rec['limitations']}; {len(rec['commands'])} commands, "
+        f"{len(rec['artifacts'])} artifacts",
+        f"recorded: {path}",
+    )
 
 
 # ----- the checklist ----------------------------------------------------------------------

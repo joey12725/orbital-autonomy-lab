@@ -1699,6 +1699,82 @@ def test_the_export_reader_opens_only_verified_fitting_splits(corpus, tmp_path, 
     refused(lambda d: None, "quotas")
 
 
+def test_a_rental_only_failure_leaves_a_valid_corpus_admitting_c(corpus, tmp_path, monkeypatch):
+    """Ruling C: "A failed rental gate alone leaves a valid full corpus usable for C." A failed
+    exact-resume dry run or a defect of the Qwen bundle alone is recorded and makes the rental
+    no-go, while the corpus still admits C (`c_admission`, what run_all.sh asks when F did not
+    end done). A bad corpus, a defect in an export C reads or a missing audit blocks C."""
+    import shutil
+
+    from oal.program import f_audit, f_export
+
+    cfg = corpus[0]
+    run = _copy_run(corpus, tmp_path / "run")
+    rows = F.read_jsonl(run / "rows.jsonl")
+    have = Counter((r["fork"]["audit"]["split"], r["stratum"]) for r in rows)
+    real_quotas = F.quotas
+    monkeypatch.setattr(F, "quotas", lambda c, t: {k: have.get(k, 0) for k in real_quotas(c, t)})
+    _bound_finalize(run, cfg, monkeypatch, tmp_path)
+    build = f_export.current_build()
+
+    def admission(d):
+        return f_audit.c_admission(d, cfg, production=False, build=build)
+
+    problems, rental = admission(run)
+    assert problems == [] and rental["decision"] == "no-go" and rental["dryrun"] == "unverified"
+    # The dry run failed: recorded (exit 3, dryrun.json), the rental no-go, C admitted.
+    frozen = json.loads((run / "freeze.json").read_text())["exports"]["qwen"]["dataset_sha256"]
+    failed = {
+        "passed": False,
+        "checks": {"resumed_in_fresh_process": False, "weighted_loss_matches": True},
+        "dataset": {"dataset_sha256": frozen},
+    }
+    out = tmp_path / "dryrun.out"
+    out.write_text(json.dumps(failed) + "\nFAIL - pipeline correctness only\n")
+    assert F.main(["dryrun-record", str(run), str(out)]) == 3
+    problems, rental = admission(run)
+    assert problems == [] and rental["dryrun"] == "fail" and rental["decision"] == "no-go"
+    assert F.main(["c-admission", str(run), "--development"]) == 0
+    assert F.main(["c-admission", str(run)]) == 3  # a development corpus admits no held-out C
+
+    def trial(edit):
+        d = tmp_path / f"trial-{len(list(tmp_path.glob('trial-*')))}"
+        shutil.copytree(run, d)
+        edit(d)
+        return d
+
+    def append(rel):
+        def edit(d):
+            with open(d / rel, "a") as f:
+                f.write("\n")
+
+        return edit
+
+    # The Qwen bundle alone is damaged: the verification fails (F ends blocked), C admitted.
+    bundle = min((run / "exports" / "qwen").glob("*.jsonl")).name
+    d = trial(append(f"exports/qwen/{bundle}"))
+    assert f_audit.verify_problems(d, cfg) == [f"exports/qwen/{bundle}"]
+    problems, rental = admission(d)
+    assert problems == [] and rental["rental_only_verification_problems"]
+    assert rental["decision"] == "no-go"
+    # An export C reads, the corpus itself, or the audit: C is blocked.
+    d = trial(append("exports/train/rows.jsonl"))
+    assert admission(d)[0]
+    assert F.main(["c-admission", str(d), "--development"]) == 3
+    d = trial(append("rows.jsonl"))
+    assert any("verification: rows" in p for p in admission(d)[0])
+
+    def failing_leakage(d):
+        doc = json.loads((d / "freeze.json").read_text())
+        doc["checks"]["leakage"]["3"]["status"] = "fail"
+        (d / "freeze.json").write_text(json.dumps(doc))
+
+    assert any("leakage checks [3]" in p for p in admission(trial(failing_leakage))[0])
+    d = trial(lambda d: (d / "freeze.json").unlink())
+    assert admission(d)[0] == ["no audit decision (freeze.json): F's audit is missing"]
+    assert F.main(["c-admission", str(d), "--development"]) == 3
+
+
 def test_the_audit_compares_the_stored_tensors_with_the_rows(corpus, tmp_path, monkeypatch):
     """tensors.npz is checked against rows.jsonl from the stored arrays themselves: two rows'
     tensors swapped (as a generator writing them out of step would leave them), or one row's
@@ -1913,6 +1989,113 @@ def test_another_binding_restarts_development_and_is_refused_in_production(corpu
     assert [p.name for p in d.iterdir()] == ["freeze-binding.json"]
 
 
+class _Killed(BaseException):
+    """The process is killed here: nothing after this point runs."""
+
+
+def _audit_fixture(monkeypatch, evidence: dict) -> None:
+    """The sealed builder with fixture evidence, a clean tree and a fixed clock."""
+    from oal.program import f_audit
+
+    monkeypatch.setattr(f_audit, "_now", lambda: CLEAN_AT)
+    monkeypatch.setattr(f_audit, "_clock", lambda: 0.0)
+    monkeypatch.setattr(f_audit, "_git", lambda *a: "" if a[0] == "status" else "c" * 40)
+    monkeypatch.setattr(f_audit, "collect_evidence", lambda *a, **k: evidence)
+
+
+def _no_second_adjudication(monkeypatch) -> None:
+    from oal.program import f_audit, f_seal
+
+    def never(*_a, **_k):
+        raise AssertionError("a completed audit decision was adjudicated again")
+
+    monkeypatch.setattr(f_audit, "collect_evidence", never)
+    monkeypatch.setattr(f_audit, "finalize", never)
+    monkeypatch.setattr(f_seal, "write_sealed", never)
+
+
+def _decision(d: Path) -> dict:
+    from oal.program import f_audit
+
+    freeze = d / "freeze.json"
+    doc = json.loads(freeze.read_text())
+    return {
+        "freeze_sha256": _sha(freeze),
+        "commitment": doc["sealed"]["commitment"],
+        "sealed": (d / "sealed/sealed.json").read_bytes(),
+        "nonce": (d / "sealed/nonce").read_bytes(),
+        "leakage": {k: v["status"] for k, v in doc["checks"]["leakage"].items()},
+        "integrity": doc["checks"]["integrity"],
+        "passed": f_audit.decision_passed(doc),
+    }
+
+
+def test_a_completed_audit_decision_is_never_recomputed_or_replaced(corpus, tmp_path, monkeypatch):
+    """F's audit decision, pass or fail, is final once it exists. A launch killed after the
+    sealing and the released freeze.json, before the launcher wrote its completion row, is
+    relaunched: the audit verifies the decision against its commitment and returns its pass
+    bits with the same commitment, the same freeze.json bytes and no second adjudication (no
+    evidence collected, nothing sealed, no new nonce). A completed failure stays a failure.
+    An audit killed after sealing but before its freeze.json existed made no decision: the
+    relaunch completes it."""
+    from oal.program import f_audit
+
+    cfg = F.load_config()
+    d = _generation_copy(corpus, tmp_path / "run")
+    _audit_fixture(monkeypatch, _evidence())
+    # Killed between the sealing and the released record: no decision exists yet.
+    real_write = F._atomic_write
+
+    def killed_at_freeze(path, write):
+        if Path(path).name == "freeze.json":
+            raise _Killed
+        real_write(path, write)
+
+    monkeypatch.setattr(F, "_atomic_write", killed_at_freeze)
+    with pytest.raises(_Killed):
+        f_audit.audit_and_freeze(d, cfg, jobs=1)
+    assert (d / "sealed/sealed.json").exists() and not (d / "freeze.json").exists()
+    assert f_audit.completed_decision(d, cfg) is None
+    monkeypatch.setattr(F, "_atomic_write", real_write)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 0  # the interrupted audit is completed
+    first = _decision(d)
+    assert first["passed"] is True
+    # Killed later (the verification or the dry run), before the launcher's completion row:
+    # the relaunch keeps the decision.
+    monkeypatch.setattr(f_audit, "_now", lambda: "2027-01-01T00:00:00Z")
+    _no_second_adjudication(monkeypatch)
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 0
+    assert _decision(d) == first
+    assert F.main(["verify", str(d)]) == 0
+    assert f_audit.completed_decision(d, cfg)["sealed"]["commitment"] == first["commitment"]
+
+    # A completed failure stays a failure, whatever a second audit would have found.
+    monkeypatch.undo()
+    d2 = _generation_copy(corpus, tmp_path / "failed")
+    failing = _evidence()
+    failing["checks"][2]["status"] = "fail"
+    _audit_fixture(monkeypatch, failing)
+    assert F.main(["audit", str(d2), "--jobs", "1"]) == 3
+    failed = _decision(d2)
+    assert failed["passed"] is False and failed["leakage"]["3"] == "fail"
+    _audit_fixture(monkeypatch, _evidence())  # a rerun that would now pass
+    _no_second_adjudication(monkeypatch)
+    assert F.main(["audit", str(d2), "--jobs", "1"]) == 3
+    assert _decision(d2) == failed
+
+    # A decision that does not verify against its commitment, or cannot be read, is refused
+    # (exit 2), never replaced.
+    nonce = (d2 / "sealed/nonce").read_bytes()
+    (d2 / "sealed/nonce").write_text("0" * 64 + "\n")
+    assert F.main(["audit", str(d2), "--jobs", "1"]) == 2
+    (d2 / "sealed/nonce").write_bytes(nonce)
+    text = (d2 / "freeze.json").read_bytes()
+    (d2 / "freeze.json").write_bytes(text[: len(text) // 2])
+    with pytest.raises(F.Refused, match="never recomputed or replaced"):
+        f_audit.audit_and_freeze(d2, cfg, jobs=1)
+    assert (d2 / "freeze.json").read_bytes() == text[: len(text) // 2]
+
+
 def test_the_audit_refuses_a_generation_it_is_not_bound_to(corpus, tmp_path):
     """The sealed builder runs on a complete generation bound to its own configuration and
     program freeze only; anything else is refused (exit 2), as is a used corpus."""
@@ -1981,6 +2164,35 @@ def test_the_dry_run_result_is_json_alone_and_read_back_as_its_rental_condition(
     assert f_audit.dryrun_condition(d)[0] == "fail"
     runner = (F.PROGRAM / "run_f.sh").read_text()
     assert '>"$OUT/dryrun.json"' not in runner and "f_corpus dryrun-record" in runner
+
+
+def test_a_recorded_dry_run_is_read_back_and_never_rerun(tmp_path, capsys):
+    """Once the exact-resume dry run's result is recorded on the frozen export, a relaunched
+    run_f.sh reads it back (`dryrun-record RUN` without an output) and never runs or removes
+    it: a failure stays a failure. Without a recorded result the read-back refuses (exit 2)."""
+    from oal.program import f_audit
+
+    d = tmp_path / "run"
+    d.mkdir()
+    frozen = "d" * 64
+    (d / "freeze.json").write_text(json.dumps({"exports": {"qwen": {"dataset_sha256": frozen}}}))
+    assert F.main(["dryrun-record", str(d)]) == 2
+    failed = {
+        "passed": False,
+        "checks": {"resumed_in_fresh_process": True, "weighted_loss_matches": False},
+        "dataset": {"dataset_sha256": frozen},
+    }
+    out = tmp_path / "dryrun.out"
+    out.write_text(json.dumps(failed) + "\nFAIL - pipeline correctness only\n")
+    assert F.main(["dryrun-record", str(d), str(out)]) == 3
+    recorded = (d / f_audit.DRYRUN_FILE).read_bytes()
+    assert F.main(["dryrun-record", str(d)]) == 3
+    assert (d / f_audit.DRYRUN_FILE).read_bytes() == recorded
+    assert '"dryrun": "fail"' in capsys.readouterr().err
+    runner = (F.PROGRAM / "run_f.sh").read_text()
+    assert "if [[ $DRYRUN == 1 && -f $OUT/dryrun.json ]]; then" in runner
+    assert 'program_py -m oal.program.f_corpus dryrun-record "$OUT"\n' in runner
+    assert not [ln for ln in runner.splitlines() if "rm " in ln and "dryrun.json" in ln]
 
 
 def test_progress_is_elapsed_time_on_a_wall_clock_cadence(tmp_path):
