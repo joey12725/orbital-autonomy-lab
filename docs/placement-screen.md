@@ -2,7 +2,69 @@
 
 [Orbital Autonomy Lab](../README.md) · [Headroom map](headroom-map.md) · [Experiment F rulings](amendments-experiment-f.md) · [Network split](network-split.md)
 
-**Status: exploratory, outside the registered analyses of OAL-CPU-01.** Everything this screen produces is simulated, from development parents only, and exploratory. It is the one CPU study of deeper placement search that ruling J of the decisions before the evaluation freeze allows: 30 `split_dev` parents, no rental, no new parent, no alternative endpoint. **The matrix has not been run.** This page fixes its design, its command and its measured cost so the design can be reviewed first. Code: [`python/oal/explore/placement.py`](../python/oal/explore/placement.py) and the native planner [`crates/oal-batch/src/placement.rs`](../crates/oal-batch/src/placement.rs).
+**Status: exploratory, outside the registered analyses of OAL-CPU-01.** Everything this screen produces is simulated, from development parents only, and exploratory. It is the one CPU study of deeper placement search that ruling J of the decisions before the evaluation freeze allows: 30 `split_dev` parents, no rental, no new parent, no alternative endpoint. **The matrix has been run once, after this design was fixed, and fails its stop rule: no rental recommendation** ([Result](#result)). Everything from [What it decides](#what-it-decides) to [Commands](#commands) is the design, command and cost estimate as fixed before the run, unchanged. Code: [`python/oal/explore/placement.py`](../python/oal/explore/placement.py) and the native planner [`crates/oal-batch/src/placement.rs`](../crates/oal-batch/src/placement.rs).
+
+## Result
+
+**Simulated, development, exploratory.** One run of the fixed matrix on the 30 `split_dev` parents, outside the registered analyses (deviation entry 104). Verdict of `analyse`: **fail: stop, no rental recommendation.** Both bars fail in both salt blocks. The depth-2 oracle gains about four points against a bar of five, and the local cue replay gains exactly nothing.
+
+| Points over R\* per parent (nine cells, equal weight), 30 parents, paired 95% interval | Block A, salts {1, 2} | Block B, salts {3, 4} |
+|---|---|---|
+| Depth 1 | +3.10 [+2.13, +4.22] | +3.06 [+2.10, +4.20] |
+| **Depth 2** (bar: at least +5 with lower bound above 0) | **+3.96 [+2.82, +5.27]** | **+3.84 [+2.72, +5.13]** |
+| Depth 2 minus depth 1 | +0.86 [+0.59, +1.16] | +0.78 [+0.52, +1.06] |
+| **Local cue replay** (bar: lower bound above 0) | **0.00 [0.00, 0.00]** | **0.00 [0.00, 0.00]** |
+| Decisions changed from the rule: depth 2, cue replay | 1,126 of 40,507; 9 of 41,792 | 1,015 of 40,823; 82 of 41,599 |
+
+- **Integrity.** All 1,890 rows are present (30 parents × 9 cells × 7 policies: 1,350 rows of R\*, depth 1 and depth 2 and 540 cue replays), none twice, all with the label, one plan hash and one build. The build identity of the plan is also the one at this commit. R\*'s mean is 0.6795267, equal to the frozen development sweep, so the gains are interpreted. Scored trajectories have no hard violations, the planners found no hard-violation forks, no unsafe candidate and no empty safe menu, every row replays to its digest and its last planned decision, and every block planned only with its own salts. Depth 2 never scored below R\* in any of the 270 episodes of either block: it was higher in 121 (A) and 120 (B) and equal in the rest.
+- **Independent recomputation.** Separate code that imports nothing from the project recomputed every number of the analysis from the rows. That covers the R\* level and its reconciliation, the counts, the cell weights and whole-parent averaging, and the bootstrap (PCG64, 50,000 resamples, seed 20261214, percentile limits). All 246 numbers agree exactly.
+- **By condition.** The table below is descriptive only. The cue replay is 0.00 [0.00, 0.00] in every cell of both blocks.
+
+| Cell | R\* | Depth 1, A | Depth 2, A | Depth 2, B |
+|---|---|---|---|---|
+| A1, 2 min | 0.517 | +1.11 [+0.00, +2.78] | +1.11 [+0.00, +2.78] | +1.11 [+0.00, +2.78] |
+| A1, 10 min | 0.857 | +2.08 [+1.11, +3.19] | +2.36 [+1.11, +3.75] | +2.36 [+1.11, +3.75] |
+| A1, 30 min | 0.890 | +1.71 [+0.74, +2.82] | +1.81 [+0.79, +3.01] | +1.81 [+0.79, +3.01] |
+| A2, 2 min | 0.500 | +1.67 [+0.00, +3.33] | +2.22 [+0.56, +4.44] | +2.22 [+0.56, +4.44] |
+| A2, 10 min | 0.819 | +2.78 [+1.67, +4.03] | +3.89 [+2.36, +5.42] | +3.33 [+2.08, +4.72] |
+| A2, 30 min | 0.828 | +3.66 [+2.45, +5.05] | +4.77 [+3.33, +6.30] | +4.77 [+3.29, +6.39] |
+| A3, 2 min | 0.333 | +5.56 [+1.11, +10.56] | +6.11 [+1.67, +11.11] | +6.11 [+1.67, +11.11] |
+| A3, 10 min | 0.660 | +5.69 [+3.61, +7.92] | **+7.50 [+5.42, +9.58]** | **+7.36 [+5.28, +9.58]** |
+| A3, 30 min | 0.711 | +3.66 [+2.50, +4.86] | +5.88 [+4.44, +7.36] | +5.51 [+4.17, +6.85] |
+
+### Why the local replay is exactly zero
+
+The zero is real, and it is not a defect. Almost all of it is abstention. The few changes the cue made were exact ties.
+
+- **The trees mostly abstain.** Each block has two trees, each fitted on one half and replayed on the other. Two of the four trees, one per block, have only negative leaves, so they never leave the rule. The other two have one positive leaf each: in A, 45 training rows with a mean gain of +0.008 share; in B, 849 rows with +0.027, where the node has unplaced work, a continue trigger and almost no backlog. The logged candidate gains explain why. Of the 98,030 (A) and 98,997 (B) logged rows, 87% are exactly 0, 10–11% negative and only 2.1–2.2% positive. A depth-3 tree of mean gains with leaves of at least 30 rows therefore predicts a negative mean almost everywhere. The rule "take the largest strictly positive prediction, otherwise R\*" then keeps R\*.
+- **The changes had no effect on the score.** The cue changed 9 decisions in 7 episodes (A) and 82 decisions in 23 episodes (B), all with the tree of the positive leaf. Those episodes end with other digests than R\*'s, so the trajectories really changed (in three of them checked, the episode took 1, 2 and 72 fewer decisions). Their split shares are identical, however, in all 270 episodes of each block. All 30 parent differences are therefore exactly 0, and every bootstrap resample is 0 too. The interval [0, 0] shows that the cue never changed a split share. It is not a precise estimate.
+- **The changed decisions, replayed with the engine.** All 91 changed decisions were replayed from the state the cue saw. At all 91, the rule's action and the cue's have equal depth-1 values under the block's salts and the same realized split share (salt 0) when R\* follows. At 89 of them their depth-2 values are equal too (one is lower in A, one higher in B), and depth 2 itself kept the rule's action at 90 of the 91. In B, 80 of the 82 changes ran a job locally where the rule deferred it, and 2 ran it locally where the rule offered it to a peer. In A, 6 of the 9 ran a job locally instead of deferring it, and where the rule ran a job locally, 2 made a duplicate offer and 1 sent a status query. Either way, the episode delivered the same split share.
+- **Held out correctly.** The halves reproduce the keyed split of the sorted parents (seed 20261214). No replay used a tree fitted on its own parent, and refitting each tree from the logged gains reproduces it exactly.
+- **Positive controls.** These are diagnostics, outside the fixed protocol, and cannot change the verdict.
+  - Synthetic rows. The screen's own tree and pick rule ran on 50,000 synthetic rows with the screen's mix of zero, negative and positive gains, plus a planted binary cue: present in 0.2% to 5% of the rows, worth +0.01 or +0.03 in 70% of them. A positive leaf was found every time. On fresh rows the pick rule chose exactly the planted rows and nothing else. With nothing planted, it abstained.
+  - The real engine. A planted tree that predicts a gain everywhere changes every eligible decision on parents 10000–10002 (27 episodes). The split share changed in 25 of those episodes, by −28 points on average. The replay and the score respond to the choices.
+- **When a tree does act, it loses.** These variants are post hoc and not part of the screen, which allows no feature or model search. Fitted on all 30 parents and replayed on the same parents (in-sample), the screen's tree shape abstains in A (0.00) and loses in B: −4.33 [−6.69, −2.15] over 4,969 changes. Deeper trees (depth 8, minimum leaf 5, 16 cuts) fitted on the screen's halves and replayed on the other half lose too: −4.08 [−6.56, −1.92] in A and −1.80 [−3.62, −0.13] in B. Only the same deep tree fitted and replayed in-sample, which leaks, gains in B: +1.22 [+0.73, +1.77]; in A it gives −0.12 [−1.15, +0.92]. The labels do not match the replay. Each label is a candidate's gain when lookahead plans everything after it, averaged over two planning futures, at states on the depth-2 trajectory. The replay takes the action on R\*'s trajectory and lets R\* decide everything after it.
+
+**Verdict on the zero:** a true negative for the rule as fixed. Held out, it found nothing to change except ties. As a test of whether local information can recover placement gains, though, it is weak, for three reasons. Most of the zero is abstention by construction. The label does not match how the rule is replayed. With 2% positive rows, a shallow tree of means cannot isolate the decisive decisions. The screen's verdict does not depend on this: the oracle bar fails in both blocks on its own.
+
+### What it shows and what it does not
+
+- **It shows** that on these 30 development parents, in the nine ample cells, against R\* = `edf_pull`, the depth-2 search planned on two salts per block gains about four points (+3.96 and +3.84), with upper limits of +5.27 and +5.13. The second level adds 0.8–0.9 points to one-step lookahead, which holds most of the gain. The search uses the simulator: it forks the full engine state, including the state no node can see. Within this rule family (one or two levels of lookahead with R\* beyond), this horizon, these salts and this load, a learner that imitates this planner has about four points to recover, not five. That is an upper reference for this family and these conditions only.
+- **It does not show** that no policy can gain five points. Deeper search, more or other planning futures, another base rule, scarce return, other families and evaluation parents were not measured. It makes no claim about learners in general. The cue is one shallow tree with one fixed label, and its zero is mostly abstention. It also does not show that local records carry no signal: a leaky in-sample tree gained +1.2 in B.
+- **Largest gain: A3 (coupled resources) at 10 minutes,** +7.50 [+5.42, +9.58] in A and +7.36 [+5.28, +9.58] in B. Over its three cuts, A3 gives +6.50 [+4.65, +8.53] and +6.33 [+4.44, +8.38]. Finite reserves, thermal headroom, competing relay traffic and derating leave R\* furthest from the best play there (0.333 at 2 minutes, 0.660 at 10). In A1, R\* is already at 0.86–0.89 at 10 and 30 minutes, and depth 2 gains 1.1–2.4 points there.
+- **No slice can rescue the verdict.** The stop rule fixed the nine-cell endpoint before the run, and the cells above are descriptive. Picking the best of 9 cells × 2 blocks after seeing them is selection on the outcome. And the local bar fails in every cell of both blocks, since the cue replay is 0.00 in all 18, so no slice passes both bars.
+- **For learning to have room, several things would have to change,** and each would be a new, separately registered study:
+  1. An oracle that clears the bar first, for example under heavier load, scarce return or more A3-like coupling.
+  2. Labels that match deployment: the gain of an action followed by the policy that will actually follow it, on the states that policy visits.
+  3. A learner aimed at the rare decisive decisions (2% of candidates, 87% exact ties) rather than at mean gains.
+  4. More than 15 training parents per fold.
+
+### Deviations and limits
+
+- **Protocol.** No deviation. The fixed matrix ran once to completion, with no interim look, on the plan and build bound before it started. The design sections below are unchanged.
+- **Cost.** The run took 118.6 CPU-hours, against the 72.2 projected below. Depth 2 at 30 minutes took 116.1 of them. The longest task took 4.24 hours (parent 10007, `prereg_a3`, 30 minutes, depth 2, block A), against a projected longest of 1.22, and the peak resident memory of a worker was 311 MiB, against 48. Cost on screen parents varied more than on the integration parents measured, as the uncertainty paragraph below allowed. This has no effect on any row.
+- **Record.** The rows, trajectories, cue trees and analysis are not committed, because this page names no place for them. Their SHA-256: `analysis.json` `8ab8a997e1f11ec73d60d8a49ba66fbf3ec66746fd09289634dfa0b94766ef6a`, `rows.jsonl` `0a40f27b6e3289a5909dd9410a3fc068017caae27a7812181bdfe782fe30bdac`, `plan.json` `cc9619373409b9dcecf86b8be6465f791f73a8f0738887cc2d7310d0b506d31e`, `cue/A.json` `1e68909f75bcd39d9891ebcdf8d3014de23d9c78d397122c5ece24c0c7e430c3`, `cue/B.json` `b7e4cd77c24c29cadcadfe09ac337524d1b6aedc4cf686054481be7a3d817add`. The plan hash in every row is `7490858e…`.
+- **Limits.** The results are simulated and come from 30 development parents only, with ample return, two planning salts per block and depth 2 at most. The oracle sees the hidden present state; the salts replace only exogenous futures. The cue intervals are approximate because the training folds overlap, and here they are degenerate. The diagnostics in [Why the local replay is exactly zero](#why-the-local-replay-is-exactly-zero) are post hoc and cannot change the verdict.
 
 ## What it decides
 
