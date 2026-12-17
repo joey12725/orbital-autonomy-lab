@@ -757,10 +757,11 @@ def storage_plot(shares: Mapping[int, Mapping[str, float]], cooling: str) -> str
     ch = Chart(
         x_domain=(0.7, 1.3),
         y_domain=(0.0, 1.0),
-        x_label="battery factor",
+        x_label="battery (share of sampled capacity)",
         y_label="split delivery share",
     )
-    ch.axes(list(FACTORS), ticks_y, x_fmt=lambda v: f"{v:.2f}")
+    # The arms as the tables name them: "75% battery", not "battery factor 0.75".
+    ch.axes(list(FACTORS), ticks_y, x_fmt=lambda v: f"{round(v * 100)}%")
     arms = [f"E1-{cooling}-{f:.2f}" for f in FACTORS]
     for s in sorted(shares):
         if all(a in shares[s] for a in arms):
@@ -776,7 +777,9 @@ def storage_plot(shares: Mapping[int, Mapping[str, float]], cooling: str) -> str
             )
     return ch.render(
         f"Paired storage-factor plot, E1 {cooling} cooling",
-        "Each faint line is one parent across the three battery factors; markers are means.",
+        "Each faint line is one parent across the battery sizes "
+        + ", ".join(f"{round(f * 100)}%" for f in FACTORS)
+        + " of the sampled capacity; markers are means.",
     )
 
 

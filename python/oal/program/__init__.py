@@ -69,6 +69,8 @@ class Fragment:
     caption: str
     evidence: str
     study_status: str = ""
+    # Sentences about this table or figure alone, shown right below it with its evidence label.
+    notes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in ("table", "figure"):

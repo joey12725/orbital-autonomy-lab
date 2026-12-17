@@ -522,7 +522,7 @@ def test_c2_shows_the_sensitivities_beside_the_weighted_contrasts_and_says_if_th
     assert "agree on their side" not in f.caption and "Contrast 1:" not in f.caption
     study = rp.CStudy("")
     study._analysis = lambda _d: _c_analysis()  # type: ignore[method-assign]
-    assert reading in study.notes(Path("unused"))
+    assert study.tables(Path("unused"))[1].notes == (reading,)  # right below Table C2
     # The withdrawal is stated once, in the section, never again in a caption.
     assert rp.WITHDRAWN_C not in f.caption and "Withdrawn" not in f.caption
     assert "are published" not in rp.DECISIONS["c"][0][1]
@@ -852,9 +852,7 @@ def test_e_arms_and_exploratory_rows_are_named_in_plain_words():
     )
 
 
-def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywhere(tmp_path):
-    dev = tmp_path / "dev"
-    dev.mkdir()
+def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywhere():
     crit = {
         a: {
             "converged": 0,
@@ -863,12 +861,11 @@ def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywher
         }
         for a in ("E1-nominal-1.25", "E1-nominal-1.00")
     }
-    (dev / "eligibility.json").write_text(json.dumps({"convergence_criteria": crit}))
     reason = (
         "locked mask: periodic operation not demonstrated in development: 16 of 16 development "
         "arms did not converge (E1-nominal-1.25@1 (charge); E1-nominal-1.25@2 (charge); ...)"
     )
-    out = rp.e_periodic_reason({"development_run": str(dev)}, "storage_125_vs_100", reason)
+    out = rp.e_periodic_reason(crit, "storage_125_vs_100", reason)
     assert out.startswith(
         "None of the 16 development runs (2 arms × 8 parents) met the convergence rule at "
         "cycles 22–24"
@@ -876,7 +873,8 @@ def test_e_unavailable_reason_is_one_sentence_with_the_criteria_failed_everywher
     for word in ("settle", "repeating", "steady", "stationar"):
         assert word not in out
     assert "the charge and temperature criteria failed in every one" in out
-    assert "locked mask" not in out and "@" not in out and "Table E4" in out
+    assert "locked mask" not in out and "@" not in out
+    assert out.endswith("(development columns of Table E4; runs/program/e/dev/analysis.json).")
     assert rp.e_periodic_reason({}, "storage_125_vs_100", "other reason") == "other reason"
 
 
@@ -972,7 +970,8 @@ def test_e_examples_and_diagnostics_use_readable_units():
     assert "peak island temperature (K)" in t and "% of capacity" in t
     # a column that is zero in every arm is dropped and named; one with no values at all is
     # dropped without a claim about it
-    assert zero == ["thermal trips"] and "thermal trips" not in t and "payload sheds" not in t
+    assert zero == ["thermal trips (whole fleet)"] and "thermal trips" not in t
+    assert "payload sheds" not in t
 
 
 def test_e_tables_are_numbered_and_carry_the_disclosures(tmp_path):
@@ -1457,7 +1456,7 @@ def test_d_initial_policy_notes_are_body_text_not_the_d1_caption(tmp_path):
     assert "same weights" not in d1.caption and "delivers nothing" not in d1.caption
     rep = json.loads((full / "pilot" / "report" / "report.json").read_text())
     note = rp.d_init_note(rep["evaluation"]).strip()
-    assert s.notes(full) == ([note] if note else [])
+    assert d1.notes == ((note,) if note else ())  # right below Table D1
 
 
 # ---------------------------------------------------------------------------------- A figures
@@ -1753,7 +1752,7 @@ def test_f_byte_preference_and_realised_counts_from_the_sealed_statistics():
 
 def test_a_resources_and_the_entire_tuning_grid(tmp_path):
     t = rp.a_resource_table([{"policy": "edf_pull", "fallbacks": 0, "control_bytes_mean": 12}])
-    assert "control bytes per episode" in t and "thermal throttles" not in t
+    assert "control bytes (per episode)" in t and "thermal throttles" not in t
     assert rp.a_resource_table([{"policy": "x"}]) == ""
     run = tmp_path / "a" / "eval"
     run.mkdir(parents=True)

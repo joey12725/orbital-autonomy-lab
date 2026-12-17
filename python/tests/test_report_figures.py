@@ -96,8 +96,32 @@ def test_the_report_refuses_a_figure_whose_text_leaves_its_box(tmp_path, monkeyp
         rp.build_report(runs)
 
 
+# The narrowest chart box: a 390 px phone less the page's and the section's padding.
+PHONE_CHART_PX = 348
+# The widest drawing a chart box may hold: on a phone it is scaled to the box, and at this width
+# its 13 px labels still read at about 10 px.
+MAX_DRAWING = 440
+
+
+def _drawing_widths(html: str) -> list[tuple[str, float]]:
+    """Every drawing inside a chart box, as (its title, its own width in viewBox units); legend
+    swatches excluded."""
+    out = []
+    for box in re.findall(r"<div class=chart-box>(.*?)</div><figcaption>", html, re.DOTALL):
+        for svg in re.findall(r"<svg\b[^>]*>", box):
+            if 'class="swatch"' in svg:
+                continue
+            vb = re.search(r'viewBox="([^"]+)"', svg)
+            w = float(vb.group(1).split()[2]) if vb else float("inf")
+            out.append((svg[:80], w))
+    return out
+
+
 def test_every_figure_the_report_draws_fits_its_box(tmp_path, a_eval_namespace):
-    """A, B and E with their own analyses: every figure on the page passes the fit check."""
+    """A, B and E with their own analyses: every figure on the page passes the fit check, and
+    every drawing fits a phone's chart box whole: it scales to the box (a viewBox, no minimum
+    width in the stylesheet) and is narrow enough to stay readable there, so no part of a
+    figure is ever hidden past the right edge (B's four panels are four drawings that wrap)."""
     runs = tmp_path / "program"
     _a_analyse(_bind(runs, "a"), a_eval_namespace)
     _b_fixture(runs, "dev", range(200_000, 200_003))
@@ -107,6 +131,16 @@ def test_every_figure_the_report_draws_fits_its_box(tmp_path, a_eval_namespace):
     assert {s.letter for s in sections if s.figures} >= {"a", "b", "e"}
     assert len(figures) >= 12
     assert label_overflow(html) == []
+    widths = _drawing_widths(html)
+    assert len(widths) >= 20
+    assert [x for x in widths if x[1] > MAX_DRAWING] == []
+    assert 'class="wide"' not in html.split("<main>", 1)[1]
+    css = rp.EXTRA_CSS + CSS
+    assert not re.search(r"svg[^{}]*\{[^}]*min-width", css)
+    assert "figure svg{max-width:100%;height:auto}" in rp.EXTRA_CSS
+    b1 = next(f for s in sections if s.letter == "b" for f in s.figures)
+    assert b1.html.count("<svg") - b1.html.count('class="swatch"') == 4
+    assert "<ul class=legend>" in b1.html and "Bars: 95% familywise bounds" in b1.caption
 
 
 def test_d_training_curves_fit_their_panels(tmp_path):
@@ -436,4 +470,3 @@ def test_no_figure_is_cut_across_printed_pages():
 def test_lines_of_every_series_take_the_page_colours():
     for k in range(1, 9):
         assert f".line.s{k}{{stroke:var(--s{k})}}" in rp.EXTRA_CSS
-    assert "figure .chart-box>svg.wide{min-width:600px}" in rp.EXTRA_CSS

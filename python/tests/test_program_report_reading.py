@@ -130,8 +130,9 @@ def test_f_states_the_pending_lock_with_verified_fields_only(tmp_path):
     (d / "freeze.json").write_text(json.dumps(freeze))
     s = rp.FStudy("")
     commit = freeze["sealed"]["commitment"]
-    (text, *rest) = s.not_scored(d)
-    assert rest == []
+    (block, *rest) = s.not_scored(d)
+    assert rest == [] and block.heading == "Status of the sealed values"
+    text = rp.note_text(block)
     for want in (
         "F production audit complete: the production corpus is frozen.",
         (
@@ -176,22 +177,22 @@ def test_f_states_the_pending_lock_with_verified_fields_only(tmp_path):
         check8={"status": "pass"},
     )
     (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc))
-    text = s.not_scored(d)[0]
+    text = rp.note_text(s.not_scored(d)[0])
     assert (
         f"The C ranker is locked by its own learner lock (sha256 {doc['lock_sha256']}, fitted "
         "on this freeze's corpus) and is separate from the joint F model lock." in text
     )
     (c_dir / c_lock.LOCK_FILE).write_text(json.dumps(doc | {"thresholds": {}}))
-    assert "has a learner lock that does not verify" in s.not_scored(d)[0]
+    assert "has a learner lock that does not verify" in rp.note_text(s.not_scored(d)[0])
     # A quota or commitment that does not verify is never stated as verified.
     sealed = d / f_seal.SEALED_FILE
     good = sealed.read_bytes()
     sealed.write_bytes(good.replace(b"4321", b"4322"))
-    text = s.not_scored(d)[0]
+    text = rp.note_text(s.not_scored(d)[0])
     assert f"The released commitment {commit} does not verify" in text and "4322" not in text
     sealed.write_bytes(good)
     (d / "freeze.json").write_text(json.dumps(freeze | {"tier_quotas": {"train": 1792}}))
-    assert "The released quotas are not the registered" in s.not_scored(d)[0]
+    assert "The released quotas are not the registered" in rp.note_text(s.not_scored(d)[0])
     (d / "freeze.json").write_text(json.dumps(freeze))
     # A complete lock bound to this freeze: the pending statement is gone.
     (c_dir / c_lock.LOCK_FILE).unlink()
@@ -222,7 +223,7 @@ def test_f_statement_withdraws_nothing_on_a_lock_that_does_not_verify(tmp_path):
         assert rp.f_disclosure(d, json.loads((d / "freeze.json").read_text())).state == (
             rp.F_REFUSED
         )
-        text = s.not_scored(d)[0]
+        text = rp.note_text(s.not_scored(d)[0])
         assert "None has been withdrawn." in text and "Withdrawn:" not in text, text
         assert "model_lock.json) exists but does not verify" in text, text
         assert "locks and withdraws nothing" in text
@@ -241,15 +242,15 @@ def test_f_statement_never_calls_a_broken_seal_sealed(tmp_path):
     f_seal.write_lock(d, _contenders())
     f_seal.unseal(d, f_corpus.load_config(), command="baselines")
     (d / f_seal.LOCK_FILE).unlink()  # the log stays; no lock verifies it
-    text = s.not_scored(d)[0]
+    text = rp.note_text(s.not_scored(d)[0])
     assert "an unsealing is logged" in text and "no unsealing has occurred" not in text
     assert "can no longer be relied on" in text and "remain sealed" not in text
     assert "4321" not in text and "777" not in text
     (d / f_seal.UNSEAL_LOG).unlink()
-    assert "remain sealed" in s.not_scored(d)[0]
+    assert "remain sealed" in rp.note_text(s.not_scored(d)[0])
     sealed = d / f_seal.SEALED_FILE
     sealed.write_bytes(sealed.read_bytes().replace(b"4321", b"4322"))
-    text = s.not_scored(d)[0]
+    text = rp.note_text(s.not_scored(d)[0])
     assert "complete: the production corpus is frozen" not in text
     assert "recorded as complete, but the sealed files do not verify" in text
     assert "can no longer be relied on" in text and "remain sealed" not in text
@@ -646,9 +647,11 @@ def test_figure_a3_has_no_tick_that_collides_with_its_origin():
 
 
 def test_a_figure_keeps_readable_ticks_on_a_phone():
-    """On a narrow screen a figure scrolls inside its box instead of shrinking its tick labels
-    below reading size."""
-    assert "@media (max-width:640px){figure .chart-box>svg{min-width:480px}" in rp.EXTRA_CSS
+    """On a narrow screen a figure is scaled to its box, never scrolled with part of it hidden;
+    its drawing is narrow enough that tick labels stay readable (the full check of every drawing
+    is in test_report_figures)."""
+    assert "figure svg{max-width:100%;height:auto}" in rp.EXTRA_CSS
+    assert "min-width:480px" not in rp.EXTRA_CSS and "min-width:600px" not in rp.EXTRA_CSS
 
 
 def test_running_text_in_a_table_keeps_a_readable_width_on_a_phone():

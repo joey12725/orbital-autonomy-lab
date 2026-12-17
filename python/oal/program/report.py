@@ -38,6 +38,7 @@ import platform
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -406,6 +407,41 @@ def _svg_fragment(path: Path, caption: str, evidence: str, state: str) -> Fragme
     return Fragment("figure", svg, caption, evidence, state)
 
 
+def b_panels(svg: str) -> str:
+    """A B figure as the page shows it: its legend as a line of text, then each panel as its own
+    picture in a row that wraps (two per row on a desktop, one on a phone), so no panel is ever
+    drawn wider than the screen. The panels and legend items are the ones b_gaps marks in the
+    figure file, which keeps its own layout. A figure without those marks is returned as it
+    is."""
+    panels = re.findall(
+        r"<!--panel ([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)-->(.*?)<!--/panel-->", svg, re.DOTALL
+    )
+    if not panels:
+        return svg
+    items = []
+    for mark, label in re.findall(
+        r"<!--legend-->(.*?)(<text\b.*?</text>)<!--/legend-->", svg, re.DOTALL
+    ):
+        x = float(re.search(r'\bx="([-\d.]+)"', label).group(1))
+        y = float(re.search(r'\by="([-\d.]+)"', label).group(1))
+        items.append(
+            f'<li><svg class="swatch" viewBox="{x - 16:g} {y - 13:g} 16 16" width="16" '
+            f'height="16" aria-hidden="true">{mark}</svg>'
+            f"<span>{re.sub(r'<[^>]+>', '', label)}</span></li>"
+        )
+    pics = []
+    for ox, oy, w, h, body in panels:
+        name = re.sub(r"<[^>]+>", "", re.search(r"<text\b.*?</text>", body, re.DOTALL).group(0))
+        pics.append(
+            f'<svg xmlns="http://www.w3.org/2000/svg" class="fit" viewBox="0 0 {w} {h}" '
+            f'width="{w}" height="{h}" font-family="system-ui, sans-serif" role="img" '
+            f'aria-label="{name}"><title>{name}</title>'
+            f'<g transform="translate({-float(ox):g},{-float(oy):g})">{body}</g></svg>'
+        )
+    legend = f"<ul class=legend>{''.join(items)}</ul>" if items else ""
+    return legend + "<div class=panels>" + "".join(pics) + "</div>"
+
+
 def _prose(cell: object) -> str:
     return " class=prose" if len(str(cell)) > PROSE_CHARS else ""
 
@@ -479,6 +515,10 @@ class _Base:
     def limits(self) -> str:
         sec = protocol_sections(self.protocol_text).get(self.letter)
         return sec.cannot if sec else ""
+
+    def notes(self, run_dir: Path) -> list:
+        """Results beside the decision (each table's own notes travel with the table)."""
+        return []
 
 
 A_CONTROLS = ("local_only", "static_split")
@@ -646,25 +686,66 @@ def a2_shared_once(figs: Sequence[Fragment]) -> list[Fragment]:
     return out
 
 
+# Table A3's columns: (table_a1.csv key, header, source, format). "aggregate" is the primary
+# aggregate row; "coupled" the coupled-resources family's ample rows, the only family with
+# modelled battery and heat (thermal values are zero by construction in the other two).
+# Reserve crossings are in Table A1 and are not repeated.
 A_RESOURCE_COLUMNS = (
-    ("fallbacks", "fallbacks"),
-    ("control_bytes_mean", "control bytes per episode"),
-    ("duplicate_compute_s_mean", "duplicate compute (s per episode)"),
-    ("reserve_crossings", "reserve crossings"),
-    ("thermal_throttles", "thermal throttles"),
-    ("thermal_throttle_s_mean", "throttled (s per episode)"),
+    ("fallbacks", "fallbacks (total)", "aggregate", "{:,.0f}"),
+    ("control_bytes_mean", "control bytes (per episode)", "aggregate", "{:,.0f}"),
+    ("duplicate_compute_s_mean", "duplicate compute (s per episode)", "aggregate", "{:,.1f}"),
+    ("thermal_throttles", "thermal throttles, coupled resources (total)", "coupled", "{:,.0f}"),
+    (
+        "thermal_throttle_s_mean",
+        "throttled, coupled resources (island node-s per episode)",
+        "coupled",
+        "{:,.1f}",
+    ),
 )
+A_COUPLED_CODE = "A3"  # the coupled-resources family's code in table_a1.csv's condition names
 
 
-def a_resource_table(agg: Sequence[Mapping]) -> str:
-    """Table A1's registered resource columns for the primary aggregate rows, as
-    analysis/table_a1.csv records them; "" when the table has none of them."""
-    cols = [c for c in A_RESOURCE_COLUMNS if any(c[0] in r for r in agg)]
+def _a_coupled(rows: Sequence[Mapping], policy: str, key: str) -> float | None:
+    """A resource column over the coupled-resources family's ample conditions for one policy:
+    the sum of a total, the mean of a per-episode mean (the conditions have equal parents)."""
+    pat = re.compile(rf"^{A_COUPLED_CODE} \d+m ample$")
+    vals = [
+        float(r[key])
+        for r in rows
+        if r.get("policy") == policy and pat.match(str(r.get("condition", ""))) and r.get(key)
+    ]
+    if not vals:
+        return None
+    return sum(vals) if key == "thermal_throttles" else sum(vals) / len(vals)
+
+
+def a_resource_table(agg: Sequence[Mapping], rows: Sequence[Mapping] = ()) -> str:
+    """Table A3: the rest of Table A1's registered resource columns, each header saying whether
+    it is a total or a per-episode mean. The thermal columns are read from the coupled-resources
+    family's rows of analysis/table_a1.csv and left out when those rows are absent; "" when the
+    table has none of the columns."""
+
+    def value(r: Mapping, key: str, source: str) -> float | None:
+        if source == "coupled":
+            return _a_coupled(rows, str(r.get("policy", "")), key)
+        v = r.get(key)
+        return None if v in (None, "") else float(v)
+
+    cols = [c for c in A_RESOURCE_COLUMNS if any(value(r, c[0], c[2]) is not None for r in agg)]
     if not agg or not cols:
         return ""
     return _table(
         ["policy", *(c[1] for c in cols)],
-        [[r.get("policy", ""), *(r.get(k, "") for k, _ in cols)] for r in agg],
+        [
+            [
+                r.get("policy", ""),
+                *(
+                    "" if (v := value(r, k, src)) is None else fmt.format(v)
+                    for k, _, src, fmt in cols
+                ),
+            ]
+            for r in agg
+        ],
         numeric=set(range(1, len(cols) + 1)),
     )
 
@@ -802,16 +883,19 @@ class AStudy(_Base):
             f"{len(rows)} rows in analysis/table_a1.csv include every condition."
         )
         out = [Fragment("table", html, cap, "simulated", st)]
-        res = a_resource_table(agg)
+        res = a_resource_table(agg, rows)
         if res:
             out.append(
                 Fragment(
                     "table",
                     res,
-                    "Costs and resources on the primary aggregate, the rest of Table A1's "
-                    "registered columns (section 2): fallbacks, control bytes and duplicate "
-                    "compute per episode, reserve crossings, thermal throttles and throttled time "
-                    "per episode. Every condition is in analysis/table_a1.csv.",
+                    "Costs and resources, the rest of Table A1's registered columns (section 2). "
+                    "Fallbacks are a total over all 36 conditions. Control bytes and duplicate "
+                    "compute are means per episode over the nine ample conditions. The thermal "
+                    "columns come from the coupled-resources family alone (its three ample "
+                    "conditions), the only family with modelled battery and heat. Throttled time "
+                    "is summed over the three island nodes. Reserve crossings are in Table A1. "
+                    "Every condition is in analysis/table_a1.csv.",
                     "simulated",
                     st,
                 )
@@ -1583,6 +1667,7 @@ class BStudy(_Base):
                 f"{escape(str(s.get('label', '')))} Every cell is in report/table_b1.*.",
                 "simulated",
                 st,
+                notes=tuple(b_design_notes(cells)),
             )
         ]
         cap_rows = [
@@ -1612,10 +1697,6 @@ class BStudy(_Base):
             )
         return out
 
-    def notes(self, run_dir: Path) -> list[str]:
-        """Beside the result: what the fixed-deadline cells show about the design."""
-        return b_design_notes(self._cells(run_dir))
-
     def figures(self, run_dir: Path) -> list[Fragment]:
         st = self.status(run_dir).state
         d = run_dir / "report"
@@ -1631,7 +1712,7 @@ class BStudy(_Base):
         ):
             f = _svg_fragment(d / name, cap, "simulated", st)
             if f:
-                out.append(f)
+                out.append(replace(_with_desc(f), html=b_panels(f.html)))
         return out
 
     def claims(self, run_dir: Path) -> list[Claim]:
@@ -1744,24 +1825,25 @@ def e_finite_label(name: str, label: str) -> str:
     return em.after_24_label(em.Contrast(name, label, (), "positive"))
 
 
-def _e_dev_criteria(a: Mapping) -> Mapping:
-    """Per-arm convergence counts of the development run the locked mask read."""
-    dev = a.get("development_run")
-    if not dev:
-        return {}
-    for name in ("eligibility.json", "analysis.json"):
-        doc = _json(Path(dev) / name) or {}
-        if doc.get("convergence_criteria"):
+def e_dev_criteria(run_dir: Path, a: Mapping) -> Mapping:
+    """Per-arm convergence counts of the development run, read from ``e/dev/analysis.json``
+    beside the evaluation run (as the other development records are read), else from the locked
+    ``eligibility.json``. Only a record of the rows the eligibility mask read is used: anything
+    else returns {}."""
+    want = (a.get("eligibility_mask") or {}).get("rows_sha256")
+    for name in ("analysis.json", "eligibility.json"):  # the analysis, else the locked mask
+        doc = _json(run_dir.parent / "dev" / name) or {}
+        if doc.get("convergence_criteria") and (not want or doc.get("rows_sha256") == want):
             return doc["convergence_criteria"]
     return {}
 
 
-def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
+def e_periodic_reason(dev: Mapping, name: str, reason: str) -> str:
     """The registered reason a periodic contrast is unavailable, in one sentence: how many
     development runs met the convergence rule at cycles 22 to 24, which criteria failed in
-    every one, and where the full list is. Failing the rule shows no instability and no
-    stationarity (e_mission.ONE_HISTORY), so the sentence says only which rule was not met.
-    Any other reason is returned unchanged."""
+    every one, and where the counts are. ``dev`` is :func:`e_dev_criteria`. Failing the rule
+    shows no instability and no stationarity (e_mission.ONE_HISTORY), so the sentence says only
+    which rule was not met. Any other reason is returned unchanged."""
     m = re.search(r"(\d+) of (\d+) development arms did not converge", reason)
     if not reason.startswith("locked mask") or not m:
         return reason
@@ -1769,8 +1851,7 @@ def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
     from . import e_mission as em
 
     arms = next((c.arms for c in em.CONFIRMATORY if c.name == name), ())
-    cc = _e_dev_criteria(a)
-    rows = [cc[x] for x in arms if x in cc]
+    rows = [dev[x] for x in arms if x in dev]
     always = [
         E_CRITERIA[k][0]
         for k in E_CRITERIA
@@ -1785,7 +1866,7 @@ def e_periodic_reason(a: Mapping, name: str, reason: str) -> str:
     )
     if always:
         s += f": the {' and '.join(always)} criteria failed in every one"
-    return s + " (criteria per arm in Table E4; every run listed in analysis.json)."
+    return s + " (development columns of Table E4; runs/program/e/dev/analysis.json)."
 
 
 # One letter per convergence criterion in the full matrix (Table E4b).
@@ -1798,14 +1879,64 @@ E_CRITERION_CODE = {
 }
 
 
-def e_matrix_table(a: Mapping) -> str | None:
-    """The full convergence matrix: one row per parent, one column per E1 arm; each cell says
-    whether the arm converged at the incident, the criteria that failed at each judged cycle
-    (22 to 24) and the first cycle at which the arm was eligible, if any."""
+def _e_failing_text(fails: Mapping[str, int]) -> str:
+    """Failure counts per criterion, in the criteria's order, zeros left out."""
+    order = list(E_CRITERIA)
+    return ", ".join(
+        f"{E_CRITERIA.get(k, (k,))[0]} {n:,}"
+        for k, n in sorted(
+            fails.items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else 99
+        )
+        if n
+    )
+
+
+def e_convergence_table(a: Mapping, dev: Mapping) -> str | None:
+    """Table E4: one row per E1 arm. The development columns come from the development record
+    that decided eligibility (:func:`e_dev_criteria`), the evaluation columns from this run's
+    convergence matrix. Each cell counts parents."""
+    from . import e_mission as em
+
     cm = a.get("convergence_matrix") or {}
     if not cm:
         return None
-    arms = [x for x in sorted({arm for p in cm.values() for arm in p})]
+    arms = sorted({arm for p in cm.values() for arm in p} | {x for x in dev if x in em.E1_ARMS})
+    rows = []
+    for arm in arms:
+        cells = [cm[seed].get(arm) or {} for seed in cm]
+        fails: dict[str, int] = {}
+        for c in cells:
+            if not c.get("at_incident"):
+                for k in c.get("failing") or []:
+                    fails[k] = fails.get(k, 0) + 1
+        missing = sum(1 for c in cells if not c)
+        ev = _e_failing_text(fails) + (f", missing {missing:,}" if missing else "")
+        row = [e_arm_label(arm)]
+        if dev:
+            d = dev.get(arm) or {}
+            row += (
+                [f"{int(d.get('converged') or 0):,} of {int(d['parents']):,}"]
+                + [_e_failing_text(d.get("failing") or {}) or "none"]
+                if d.get("parents")
+                else ["not run", ""]
+            )
+        ok = sum(1 for c in cells if c.get("at_incident"))
+        rows.append(row + [f"{ok:,} of {len(cells):,}", ev.lstrip(", ") or "none"])
+    head = ["arm"]
+    if dev:
+        head += ["development: converged", "development: failing criterion"]
+    head += ["evaluation: converged", "evaluation: failing criterion"]
+    return _table(head, rows)
+
+
+def e_matrix_table(a: Mapping) -> str | None:
+    """The full convergence matrix: one row per parent, one column per E1 arm. A cell holds the
+    letters of the criteria that failed at each judged cycle (22, 23 and 24, separated by
+    slashes), or 'converged' with the first eligible cycle."""
+    cm = a.get("convergence_matrix") or {}
+    if not cm:
+        return None
+    arms = sorted({arm for p in cm.values() for arm in p})
     rows = []
     for seed in sorted(cm, key=int):
         row = [str(seed)]
@@ -1815,16 +1946,14 @@ def e_matrix_table(a: Mapping) -> str | None:
                 row.append("missing")
                 continue
             first = c.get("first_converged")
-            when = f"first eligible at cycle {first}" if first is not None else "never eligible"
             if c.get("at_incident"):
-                row.append(f"yes; {when}")
+                row.append(f"converged (eligible from cycle {first})")
                 continue
-            judged = [
-                f"{j.get('cycle')}: "
-                + (" ".join(E_CRITERION_CODE.get(k, k) for k in j.get("failed") or []) or "–")
+            cell = " / ".join(
+                " ".join(E_CRITERION_CODE.get(k, k) for k in j.get("failed") or []) or "–"
                 for j in c.get("judged") or []
-            ]
-            row.append("no; " + "; ".join(judged + [when]))
+            )
+            row.append(cell + (f" (eligible at cycle {first})" if first is not None else ""))
         rows.append(row)
     return _table(["parent", *(e_arm_label(x) for x in arms)], rows)
 
@@ -1885,22 +2014,23 @@ def e_funnel_figure(f: Mapping[str, Mapping[str, float]], arms: Sequence[str]) -
     arms = [a for a in arms if a in f]
     if not arms:
         return ""
-    bar, gap = 9, 14
-    group = bar * len(E_FUNNEL_STAGES) + gap
-    top, bottom, left = 8, 44, 214
+    # The arm's name heads its group of bars, so the drawing stays narrow enough for a phone.
+    bar, gap, head = 9, 10, 18
+    group = head + bar * len(E_FUNNEL_STAGES) + gap
+    top, bottom, left = 8, 44, 24
     ch = Chart(
         x_domain=(0.0, 1.0),
         y_domain=(0.0, 1.0),
-        x_label="share of the frozen cohort value (mean of per-parent shares)",
+        x_label="share of the cohort's value (mean of per-parent shares)",
         y_label="",
-        width=600,
+        width=420,
         height=top + bottom + group * len(arms),
         margin=(top, 24, bottom, left),
     )
     ch.axes([0.0, 0.25, 0.5, 0.75, 1.0], [], x_fmt=lambda v: f"{v:.2f}")
     for i, arm in enumerate(arms):
-        y0 = top + group * i + gap / 2
-        ch.text(left - 6, y0 + bar * 1.5 + 4, e_arm_label(arm), anchor="end", cls="cat")
+        ch.text(left, top + group * i + head - 4, e_arm_label(arm), anchor="start", cls="cat")
+        y0 = top + group * i + head
         for j, (k, name) in enumerate(E_FUNNEL_STAGES):
             v = f[arm].get(k)
             if v is not None:
@@ -2002,34 +2132,39 @@ def e_examples_table(a: Mapping) -> str:
             "split share, 125%",
             "difference (points)",
             "usable energy above reserve at start, 100% (kWh, island)",
-            "island time at reserve in the cut, 100% / 125% (s)",
+            "at reserve in the cut, 100% / 125% (island node-s)",
         ),
         rows,
         numeric={1, 2, 3, 4, 5, 6},
     )
 
 
-# Table E5 in readable units: (analysis key, header, scale, format). Times over the whole run
-# are hours, times in the cut minutes, the reserve margin per cent of capacity, temperatures K.
+def e_mission_shape() -> tuple[int, int]:
+    """(island nodes, cut length in seconds) of Experiment E, from scenarios/mission-e.toml:
+    the affected neighbourhood, and the dark part of the period (period minus sunlit arc)."""
+    m = tomllib.loads((REPO / "scenarios" / "mission-e.toml").read_text(encoding="utf-8"))
+    m = m["mission"]
+    return int(m["neighbourhood"]), int(m["period_s"]) - int(m["sunlit_s"])
+
+
+# Table E5 in readable units: (analysis key, header, scale, format). The latch times are summed
+# over the island nodes (oal-eval's LatchTime and diagnostics), so they are node-time: in the
+# cut node-minutes, over the whole run node-hours. Sheds and bus-safe entries count island
+# events; thermal trips count the whole fleet. The margin is per cent of capacity, temperature K.
 E_RESOURCE_COLUMNS = (
-    ("reserve_time_island_cut_s", "island at reserve in the cut (min)", 1 / 60, "{:,.1f}"),
-    (
-        "throttle_time_island_cut_s",
-        "island thermally throttled in the cut (min)",
-        1 / 60,
-        "{:,.1f}",
-    ),
-    ("reserve_s_island_run", "island at reserve, whole run (h)", 1 / 3600, "{:,.1f}"),
+    ("reserve_time_island_cut_s", "at reserve in the cut (node-min)", 1 / 60, "{:,.1f}"),
+    ("throttle_time_island_cut_s", "thermally throttled in the cut (node-min)", 1 / 60, "{:,.1f}"),
+    ("reserve_s_island_run", "at reserve, whole run (node-h)", 1 / 3600, "{:,.1f}"),
     (
         "thermal_throttle_s_island_run",
-        "island thermally throttled, whole run (h)",
+        "thermally throttled, whole run (node-h)",
         1 / 3600,
         "{:,.1f}",
     ),
-    ("derate_s_island_run", "island other derating, whole run (h)", 1 / 3600, "{:,.1f}"),
-    ("reserve_crossings_island", "payload sheds", 1, "{:,.1f}"),
-    ("bus_safe_entries_island", "bus-safe entries", 1, "{:,.1f}"),
-    ("thermal_trips", "thermal trips", 1, "{:,.1f}"),
+    ("derate_s_island_run", "other derating, whole run (node-h)", 1 / 3600, "{:,.1f}"),
+    ("reserve_crossings_island", "payload sheds (island)", 1, "{:,.1f}"),
+    ("bus_safe_entries_island", "bus-safe entries (island)", 1, "{:,.1f}"),
+    ("thermal_trips", "thermal trips (whole fleet)", 1, "{:,.1f}"),
     (
         "min_reserve_margin_ppm_island",
         "lowest island reserve margin (% of capacity)",
@@ -2099,20 +2234,20 @@ def e_pending_table(rows: Sequence[Mapping]) -> str:
     out = [
         [
             e_arm_label(a),
-            n[a],
             f"{100 * primary[a]:.1f}",
             f"{100 * broader[a]:.1f}",
             f"{100 * (broader[a] - primary[a]):+.1f}",
+            f"{n[a]:,}",
         ]
         for a in arms
     ]
     return _table(
         (
             "arm",
-            "parents",
             "split share, primary (%)",
             "pending-work score, broader (%)",
             "broader minus primary (points)",
+            "parents",
         ),
         out,
         numeric={1, 2, 3, 4},
@@ -2239,6 +2374,7 @@ class EStudy(_Base):
         if not a:
             return []
         out = []
+        dev = e_dev_criteria(run_dir, a)
 
         def ci(x) -> str:
             return "" if x is None else "[{:+.2f}, {:+.2f}]".format(*x)
@@ -2254,7 +2390,7 @@ class EStudy(_Base):
                     e.get("parents", ""),
                     f"{e['estimate']:+.2f}" if e.get("estimate") is not None else "",
                     ci(e.get("adjusted")),
-                    e_periodic_reason(a, c.name, str(p.get("reason", ""))),
+                    e_periodic_reason(dev, c.name, str(p.get("reason", ""))),
                 ]
             )
         out.append(
@@ -2265,9 +2401,11 @@ class EStudy(_Base):
                     prow,
                     numeric={2, 3, 4},
                 ),
-                "Table E1: periodic-state contrasts (amendment 7): eligible only if every arm "
-                "converged "
-                "on all eight development parents; a verdict only on all 64 evaluation parents.",
+                "Table E1: periodic-state contrasts (amendment 7). A contrast is eligible only "
+                f"if every arm converged on all {em.DEV_PARENTS} development parents (the "
+                "development columns of Table E4). A verdict needs all "
+                f"{em.EVAL_PARENTS} evaluation parents. The parents column counts the "
+                "evaluation parents in an estimate.",
                 "simulated",
                 st,
             )
@@ -2323,97 +2461,80 @@ class EStudy(_Base):
                 if key == "sensitivity" and all(x in usable for x in c.arms):
                     kwh = " / ".join(f"{usable[x]:,.1f}" for x in c.arms)
                 if not e:
-                    rows.append([name, "unavailable", "", "", "", kwh])
+                    rows.append([name, "unavailable", "", "", kwh, ""])
                     continue
                 rows.append(
                     [
                         name,
-                        e.get("parents", ""),
                         f"{e['estimate']:+.2f}",
                         ci(e.get("adjusted")),
                         ci(e.get("nominal")),
                         kwh,
+                        f"{int(e['parents']):,}" if e.get("parents") is not None else "",
                     ]
                 )
             if rows:
                 html = _table(
                     (
                         "contrast",
-                        "parents",
                         "estimate (points)",
                         "98.33%",
                         "95%",
                         "usable energy above reserve at start, larger / smaller (kWh)",
+                        "parents",
                     ),
                     rows,
                     numeric={1, 2, 3, 4, 5},
                 )
                 out.append(Fragment("table", html, cap or key, "simulated", st))
-        cm = a.get("convergence_matrix") or {}
-        arms = sorted({arm for p in cm.values() for arm in p})
-        if cm:
-            # One row per arm (the per-parent matrix is Table E4b): how many parents
-            # converged at the incident, and how often each criterion failed.
-            rows = []
-            for arm in arms:
-                cells = [cm[seed].get(arm) or {} for seed in cm]
-                ok = sum(1 for c in cells if c.get("at_incident"))
-                fails: dict[str, int] = {}
-                missing = 0
-                for c in cells:
-                    if c.get("at_incident"):
-                        continue
-                    if not c:
-                        missing += 1
-                    for k in c.get("failing") or []:
-                        fails[k] = fails.get(k, 0) + 1
-                why = ", ".join(
-                    f"{E_CRITERIA.get(k, (k,))[0]} {n}"
-                    for k, n in sorted(
-                        fails.items(),
-                        key=lambda kv: list(E_CRITERIA).index(kv[0]) if kv[0] in E_CRITERIA else 99,
-                    )
-                )
-                if missing:
-                    why += (", " if why else "") + f"missing {missing}"
-                rows.append([e_arm_label(arm), f"{ok} of {len(cells)}", why or "none"])
+        if html := e_convergence_table(a, dev):
             crit = "; ".join(f"{n}: {d}" for n, d in E_CRITERIA.values())
+            split = (
+                f"The development columns are the {em.DEV_PARENTS} development parents per arm "
+                "that decided eligibility (runs/program/e/dev/analysis.json). The evaluation "
+                f"columns are the {em.EVAL_PARENTS} evaluation parents. "
+                if dev
+                else f"Counts are the {em.EVAL_PARENTS} evaluation parents per arm. "
+            )
             out.append(
                 Fragment(
                     "table",
-                    _table(
-                        ["arm", "parents converged at the incident", "failing criterion (parents)"],
-                        rows,
-                    ),
-                    "Table E4: convergence of every E1 arm at the incident: an arm converges "
-                    "when cycles "
-                    "22 to 24 each stay within every tolerance of section 6. A criterion fails "
-                    f"when, between consecutive cycles, {crit}. Counts are parents (a parent can "
-                    "fail several). The full per-parent matrix follows.",
+                    html,
+                    "Table E4: convergence of every E1 arm at the incident. An arm converges on "
+                    "a parent when cycles 22 to 24 each stay within every tolerance of section "
+                    f"6. A criterion fails when, between consecutive cycles, {crit}. {split}"
+                    "Each cell counts parents. A parent can fail several criteria.",
                     "simulated",
                     st,
                 )
             )
-            matrix = e_matrix_table(a)
-            if matrix:
+            if matrix := e_matrix_table(a):
                 codes = ", ".join(
                     f"{code} {E_CRITERIA[k][0]}" for k, code in E_CRITERION_CODE.items()
                 )
+                what = "Table E4b: the full convergence matrix (evaluation parents)"
                 out.append(
                     Fragment(
                         "table",
-                        matrix,
-                        "Table E4b: the full convergence matrix, one row per parent and one "
-                        "column per E1 arm: whether the arm converged at the incident, the "
-                        "criteria that failed at each judged cycle 22, 23 and 24 "
-                        f"({codes}) and the first cycle at which it was eligible. "
-                        + em.ONE_HISTORY,
+                        f"<details class=entries><summary>{what}</summary>{matrix}</details>"
+                        f"<div class=print-only>{matrix}</div>",
+                        f"{what}, one row per parent and one column per E1 arm, folded on "
+                        "screen. "
+                        + (
+                            "No arm converged on any parent and none was ever eligible. "
+                            if e_none_converged(a)
+                            else "A cell reads 'converged' when the arm converged at the "
+                            "incident, with the first eligible cycle. "
+                        )
+                        + f"Otherwise a cell lists the criteria that failed at cycles 22, 23 and "
+                        f"24, separated by slashes ({codes}). " + em.ONE_HISTORY,
                         "simulated",
                         st,
                     )
                 )
         diag = a.get("diagnostics") or {}
         html, zero = e_resource_table(diag)
+        nodes, cut_s = e_mission_shape()
         if html:
             dropped = (
                 f" Columns that are zero in every arm are not shown: {', '.join(zero)}."
@@ -2424,11 +2545,14 @@ class EStudy(_Base):
                 Fragment(
                     "table",
                     html,
-                    "Table E5: power and heat diagnostics per arm, means over parents: time at "
-                    "reserve (any "
-                    "power latch) and time thermally throttled are separate. The reserve margin is "
-                    "the lowest charge above the payload reserve on any island node, in per cent "
-                    f"of capacity (negative: below the reserve).{dropped}",
+                    "Table E5: power and heat diagnostics per arm, means over parents. Times "
+                    f"are node-time, summed over the {nodes} island nodes. The cut lasts "
+                    f"{cut_s // 60} minutes, so the island has {nodes * cut_s // 60:,} "
+                    "node-minutes in it. Time at reserve (any power latch) and time thermally "
+                    "throttled are separate. Payload sheds and bus-safe entries count island "
+                    "events. Thermal trips count the whole fleet. The reserve margin is the "
+                    "lowest charge above the payload reserve on any island node, in per cent of "
+                    f"capacity (negative: below the reserve).{dropped}",
                     "simulated",
                     st,
                 )
@@ -2441,8 +2565,9 @@ class EStudy(_Base):
                     "Table E6: asset-level examples (section 6), E1 nominal cooling: the parent "
                     "where "
                     "battery 125% changes the split share most against 100%, and the first "
-                    "parent where it changes nothing. Exploratory, after 24 cycles; per-node "
-                    "states are in analysis.json (examples).",
+                    "parent where it changes nothing. Time at reserve is summed over the "
+                    f"{nodes} island nodes. Exploratory, after 24 cycles. Per-node states are in "
+                    f"runs/program/e/{run_dir.name}/analysis.json (examples).",
                     "simulated",
                     st,
                 )
@@ -2535,7 +2660,7 @@ class EStudy(_Base):
         convergence rule does not show."""
         from . import e_mission as em
 
-        return [em.ONE_HISTORY] if self._analysis(run_dir) else []
+        return [Limit(em.ONE_HISTORY)] if self._analysis(run_dir) else []
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         from . import e_mission as em
@@ -2657,7 +2782,9 @@ class EStudy(_Base):
                             NOT_AVAILABLE,
                             "simulated",
                             st.state,
-                            e_periodic_reason(a, k, str(p.get("reason", "not converged")))
+                            e_periodic_reason(
+                                e_dev_criteria(run_dir, a), k, str(p.get("reason", "not converged"))
+                            )
                             if not e or p.get("status") != "verdict"
                             else f"the periodic estimate covers {e.get('parents')} of "
                             f"{em.EVAL_PARENTS} evaluation parents",
@@ -3048,6 +3175,48 @@ def c_contrast_reading(a: Mapping) -> str:
     return f"{sent}Contrast 1: {c_c1_reading(a, why)}."
 
 
+C_DECOMPOSITION_ROWS = (
+    ("h_points", "H: the best realised focal choice minus R*age", "{:.2f}"),
+    ("u_points", "U: the best realised focal choice minus the full ranker", "{:.2f}"),
+    ("h_minus_u_points", "H − U: the full ranker minus R*age (contrast 1)", "{:+.2f}"),
+)
+
+
+def c_decomposition_block(a: Mapping, evidence: str) -> Block:
+    """The descriptive decomposition of contrast 1 (adviser section 5) under its own heading:
+    what it is, H, U and H − U as a three-row table with plain names, the identity and the
+    concentration, and how to read it; or its coverage and why the reading is withheld
+    (:func:`oal.program.c_judgment.decomposition`)."""
+    from . import c_judgment as cj
+
+    d = a.get("decomposition")
+    head = "Decomposition of contrast 1"
+    text = cj.decomposition_text(d, c_unavailable(a))
+    if not d or d.get("withheld") or "Reading withheld" in text:
+        return Block(head, f"<p>{escape(text)}</p>", evidence)
+    what = (
+        f"{cj.DECOMPOSITION_LABEL[:1].upper()}{cj.DECOMPOSITION_LABEL[1:]}. "
+        f"{cj.DECOMPOSITION_TERMS} On every parent-cell, M is the largest realised split share "
+        "among node E's focal choices, R is R*age's share and L the full ranker's, averaged over "
+        "its training seeds. Cells carry contrast 1's weights and parents count equally."
+    )
+    rows = [[label, fmt.format(d[k])] for k, label, fmt in C_DECOMPOSITION_ROWS]
+    cov = f"{_num(d.get('covered_parents', 0))} of {_num(d.get('registered_parents', 0))}"
+    after = (
+        f"Points of split share, over {cov} registered parents. H − U reproduces the unrounded "
+        f"contrast 1 (difference {d['identity_abs_error']:.1e} points). Parent-level H reaches "
+        f"five points on {_num(d['h_at_least_five_parents'])} parents "
+        f"({100 * d['h_at_least_five']:.1f}%). {cj.DECOMPOSITION_READING}"
+    )
+    return Block(
+        head,
+        f"<p>{escape(what)}</p><div class=table-wrap>"
+        + _table(("quantity", "points"), rows, numeric={1})
+        + f"</div><p>{escape(after)}</p>",
+        evidence,
+    )
+
+
 def c_contrast_table(a: Mapping, ev: str, st: str) -> Fragment:
     """Table C2: the five contrasts with their weighted estimates beside the registered
     sensitivities (ruling D, amendment 6): equal job values and uniform cell weights. Every row
@@ -3268,24 +3437,21 @@ class CStudy(_Base):
         ]
         con = a.get("contrasts") or {}
         if con:
-            out.append(c_contrast_table(a, ev, st))
+            reading = c_contrast_reading(a)
+            out.append(replace(c_contrast_table(a, ev, st), notes=(reading,) if reading else ()))
         out.extend(c_diagnostics(a, ev, st))
         return out
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         return []
 
-    def notes(self, run_dir: Path) -> list[str]:
-        """Beside the verdict: the descriptive decomposition of contrast 1
-        (:func:`oal.program.c_judgment.decomposition`), or its coverage and why it is withheld."""
-        from . import c_judgment
-
+    def notes(self, run_dir: Path) -> list[Block]:
+        """Beside the verdict, under its own heading: the descriptive decomposition of contrast
+        1 (:func:`c_decomposition_block`), or its coverage and why it is withheld."""
         a = self._analysis(run_dir)
         if not a:
             return []
-        reading = c_contrast_reading(a) if a.get("contrasts") else ""
-        decomp = c_judgment.decomposition_text(a.get("decomposition"), c_unavailable(a))
-        return [Note(x, self._evidence(a)) for x in (reading, decomp) if x]
+        return [c_decomposition_block(a, self._evidence(a))]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         st = self.status(run_dir)
@@ -3666,11 +3832,14 @@ class DStudy(_Base):
         )
         rows = rep.get("evaluation") or []
         if rows:
+            # The parent count is the same for every policy: said once in the caption, not
+            # repeated in a first column that pushes the estimates off a phone's screen.
+            counts = {r.get("n_parents") for r in rows}
+            same = len(counts) == 1
             body = [
                 [
                     _d_policy(r),
                     r.get("checkpoint", ""),
-                    r.get("n_parents", ""),
                     _f3(r.get("mean_split_share")),
                     _f3(r.get("worst5_mean")),
                     _f3(r.get("p05")),
@@ -3679,8 +3848,15 @@ class DStudy(_Base):
                     _of(r.get("applied_mismatch"), r.get("decisions")),
                     r.get("hard_violations", ""),
                 ]
+                + ([] if same else [_num(r.get("n_parents", ""))])
                 for r in rows
             ]
+            parents = (
+                f"the same {_num(rows[0].get('n_parents', '?'))} evaluation parents"
+                if same
+                else "the evaluation parents (each row's count in its last column)"
+            )
+            note = d_init_note(rows).strip()
             out.append(
                 Fragment(
                     "table",
@@ -3688,7 +3864,6 @@ class DStudy(_Base):
                         (
                             "policy",
                             "checkpoint",
-                            "parents",
                             "mean split share",
                             "worst 5% mean",
                             "5th percentile",
@@ -3696,17 +3871,19 @@ class DStudy(_Base):
                             "minus R* (pp)",
                             "applied mismatches (of decisions)",
                             "hard violations",
-                        ),
+                        )
+                        + (() if same else ("parents",)),
                         body,
                         numeric=set(range(2, 10)),
                     ),
-                    f"Table D1: {rep.get('caption', '')} Greedy evaluation on the same "
-                    f"{rows[0].get('n_parents', '?')} evaluation parents for every policy. Split "
-                    "share is a fraction from 0 to 1; differences are percentage points (pp) of "
-                    f"split share. Applied mismatches count decisions whose applied action "
-                    f"differed from the proposed one. {how} {rep.get('no_ordering', '')}",
+                    f"Table D1: {rep.get('caption', '')} Greedy evaluation on {parents} for "
+                    "every policy. Split share is a fraction from 0 to 1; differences are "
+                    "percentage points (pp) of split share. Applied mismatches count decisions "
+                    f"whose applied action differed from the proposed one. {how} "
+                    f"{rep.get('no_ordering', '')}",
                     ev,
                     st,
+                    notes=(note,) if note else (),
                 )
             )
         runs = d_runs_table(rep)
@@ -3792,15 +3969,6 @@ class DStudy(_Base):
                 )
             )
         return out
-
-    def notes(self, run_dir: Path) -> list[str]:
-        """Beside the pilot table (only where it is shown): matched initial weights and initial
-        policies that deliver nothing, per method and trainer seed."""
-        rep = self._report(run_dir) or {}
-        if run_dir.name == "eval" and self.status(run_dir).state != "complete":
-            return []
-        note = d_init_note(rep.get("evaluation") or []).strip()
-        return [note] if note else []
 
     def figures(self, run_dir: Path) -> list[Fragment]:
         from . import d_rl
@@ -4748,7 +4916,7 @@ class FStudy(_Base):
             return "sealed: the model lock is recorded but no unsealing is logged (ruling C)"
         return "sealed until the model lock (ruling C)"
 
-    def not_scored(self, run_dir: Path) -> list[str]:
+    def not_scored(self, run_dir: Path) -> list[str | Block]:
         f = self._freeze(run_dir)
         if not f:
             return []
@@ -4759,8 +4927,11 @@ class FStudy(_Base):
             for name, (doc, why, when) in f_scores(run_dir, f, disc).items()
             if doc is None
         ]
+        status = (
+            [Block("Status of the sealed values", f"<p>{escape(pending)}</p>")] if pending else []
+        )
         return (
-            ([pending] if pending else [])
+            status
             + f_not_scored(run_dir, disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None)
             + unshown
         )
@@ -5404,7 +5575,7 @@ def collect(
             notes.extend(study.not_scored(run_dir))
         if letter in "bcd" and isinstance(study, (BStudy, CStudy, DStudy)) and split != "none":
             notes.extend(
-                n if isinstance(n, Note) else Note(n, EVIDENCE_OF[letter])
+                n if isinstance(n, (Note, Block, Limit)) else Note(n, EVIDENCE_OF[letter])
                 for n in study.notes(run_dir)
             )
         opening: list[str] = []
@@ -5530,8 +5701,7 @@ tr.why td{color:var(--ink2);font-size:.9em;padding-top:0;white-space:normal}
 no-repeat local,linear-gradient(to left,var(--surface) 30%,transparent) right/24px 100% no-repeat
 local,linear-gradient(to right,var(--grid),transparent) left/10px 100% no-repeat scroll,
 linear-gradient(to left,var(--grid),transparent) right/10px 100% no-repeat scroll}
-@media (max-width:640px){figure .chart-box>svg{min-width:480px}figure .chart-box>svg.fit{min-width:0}td.prose{min-width:14em}
-figure .chart-box>svg.wide{min-width:600px}
+@media (max-width:640px){td.prose{min-width:14em}
 #findings+.table-wrap{overflow:visible;background:none}
 #findings+.table-wrap table,#findings+.table-wrap tbody,#findings+.table-wrap tr,
 #findings+.table-wrap td{display:block;width:auto}
@@ -5576,6 +5746,28 @@ class Note(str):
         obj = super().__new__(cls, text)
         obj.evidence = evidence
         return obj
+
+
+class Limit(str):
+    """A sentence that says what a study cannot establish: shown under that heading, with the
+    protocol's limits, and nowhere else."""
+
+
+@dataclass(frozen=True)
+class Block:
+    """A result beside the decision with its own heading (C's decomposition, F's sealed values):
+    ``html`` is ready to show, ``evidence`` the label of its numbers ("" for none)."""
+
+    heading: str
+    html: str
+    evidence: str = ""
+
+
+def note_text(n: object) -> str:
+    """A note's words: a sentence as it is, a block's text without its markup."""
+    if isinstance(n, Block):
+        return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", n.html))).strip()
+    return str(n)
 
 
 def _num(v: object) -> str:
@@ -6108,7 +6300,9 @@ def numbered_fragments(sec: Section, protocol_text: str = "") -> list[tuple[str,
     outputs link to."""
     sec_text = protocol_sections(protocol_text).get(sec.letter) if protocol_text else None
     mentions = " ".join(
-        [*(f.caption for f in (*sec.tables, *sec.figures)), *sec.notes, sec.question]
+        [*(f.caption for f in (*sec.tables, *sec.figures)), sec.question]
+        + [n if isinstance(n, str) else n.html for n in sec.notes]
+        + [n for f in (*sec.tables, *sec.figures) for n in f.notes]
         + ([_protocol_body(protocol_text, sec.letter)] if sec_text else [])
     )
     out = []
@@ -6183,16 +6377,28 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
             f"below is <em>{NOT_AVAILABLE}</em>.</p>"
         )
     answer += _claims_html(sec.claims)
-    if sec.limits:
-        extra = EXTRA_CANNOT.get(sec.letter)
-        answer.append(
-            f"<div class=limits><h3>What it cannot establish</h3><p>{inline_md(sec.limits)}</p>"
-            + (f"<p>{escape(extra)}</p>" if extra else "")
-            + "</div>"
-        )
+    # Results beside the decision first, each limit under the limits heading only.
+    limits = [n for n in sec.notes if isinstance(n, Limit)]
     for n in sec.notes:
+        if isinstance(n, (Block, Limit)):
+            continue
         ev = getattr(n, "evidence", "")
         answer.append(f"<p class=notes>{_ev(ev) + ' ' if ev else ''}{escape(n)}</p>")
+    for b in (n for n in sec.notes if isinstance(n, Block)):
+        answer.append(
+            f"<h3>{escape(b.heading)}</h3>"
+            + (f"<p class=notes>{_ev(b.evidence)}</p>" if b.evidence else "")
+            + b.html
+        )
+    if sec.limits or limits:
+        extra = EXTRA_CANNOT.get(sec.letter)
+        answer.append(
+            "<div class=limits><h3>What it cannot establish</h3>"
+            + (f"<p>{inline_md(sec.limits)}</p>" if sec.limits else "")
+            + (f"<p>{escape(extra)}</p>" if extra else "")
+            + "".join(f"<p>{escape(x)}</p>" for x in limits)
+            + "</div>"
+        )
     evidence = []
     if sec.tables or sec.figures:
         lab = "Development diagnostics" if st.state == "development" else "Tables and figures"
@@ -6214,6 +6420,7 @@ def render_section(sec: Section, number: int, protocol_text: str = "") -> str:
                 f"<figure id='{anchor}'><div class=chart-box>{f.html}</div><figcaption>"
                 f"{_ev(f.evidence)} <strong>{num}.</strong> {escape(cap)}</figcaption></figure>"
             )
+        evidence += [f"<p class=notes>{_ev(f.evidence)} {escape(n)}</p>" for n in f.notes]
     parts += [*answer, _terms("".join(answer + evidence)), *evidence]
     parts.append("</section>")
     return "".join(parts)
@@ -7359,7 +7566,7 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
         "Table A1's cost and resource columns",
         "section 2",
         "caption",
-        r"^Costs and resources on the primary aggregate",
+        r"^Costs and resources, the rest of Table A1",
     ),
     RegisteredOutput(
         "a",
@@ -7682,6 +7889,8 @@ def _not_run_section(
                 f"{''.join(' · ' + escape(q) for q in s.status.qualifiers)}.</li>"
             )
         for n in s.notes:
+            if not isinstance(n, str) or isinstance(n, Limit):
+                continue
             if "withheld" in n or "not scored" in n or "score is not shown" in n:
                 items.append(f"<li>Experiment {s.letter.upper()}: {escape(n)}</li>")
     if not ctx.get("freeze"):

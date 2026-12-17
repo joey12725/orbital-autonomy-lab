@@ -1679,7 +1679,8 @@ def withheld_text() -> str:
 
 
 DECOMPOSITION_LABEL = (
-    "descriptive, after the fact, at salt zero on these evaluation rows: no bound on any "
+    "descriptive, computed from realised outcomes (hindsight), at salt zero on these "
+    "evaluation rows: no bound on any "
     "population, no change to any verdict and no subgroup reading"
 )
 # The two terms of the decomposition a reader meets nowhere else, in one clause each.
@@ -1718,7 +1719,7 @@ def decomposition(
     the coverage and the reasons, when any registered parent is not covered, a fork is invalid,
     a choice does not verify, contrast 1 is void or unavailable, the comparison is unavailable
     (``unavailable``: the exclusion rule's reasons, :func:`exclusion`, such as an unmet
-    requirement), or the identity fails. Descriptive and after the fact: it bounds no
+    requirement), or the identity fails. Descriptive and computed from realised outcomes (hindsight): it bounds no
     population, changes no verdict and licenses no subgroup reading."""
     registered = sorted({int(p) for p in parents})
     by_row = {(int(r["parent"]), r["cell"]): r for r in rows}

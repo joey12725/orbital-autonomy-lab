@@ -605,7 +605,8 @@ def test_the_decomposition_of_contrast_1_is_recomputed_from_the_rows():
     assert 0 < at_five < len(h)  # the fixture has parents on both sides of five points
     assert d["h_at_least_five_parents"] == at_five
     assert d["h_at_least_five"] == pytest.approx(at_five / len(h))
-    assert "descriptive" in d["label"] and "after the fact" in d["label"]
+    assert "descriptive" in d["label"] and "realised outcomes (hindsight)" in d["label"]
+    assert "after the fact" not in d["label"]
     assert "salt zero" in d["label"] and "no bound on any population" in d["label"]
     assert "no change to any verdict" in d["label"]
     text = c.decomposition_text(d)
@@ -669,8 +670,11 @@ def test_the_decomposition_reading_is_withheld_when_incomplete_or_a_fork_is_inva
         doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
         (run / "analysis.json").write_text(json.dumps(doc))
         # Beside the verdict: the reading of Table C2 (moved out of its caption), then this.
+        # Under its own heading after the verdict; the reading of Table C2 stays below it.
         notes = rp.CStudy("").notes(run)
-        assert notes[-1] == text and notes[:-1] == [rp.c_contrast_reading(doc)], name
+        assert len(notes) == 1 and rp.note_text(notes[0]) == text, name
+        assert notes[0].heading == "Decomposition of contrast 1", name
+        assert rp.CStudy("").tables(run)[1].notes == (rp.c_contrast_reading(doc),), name
 
 
 def test_a_void_or_incomplete_contrast_gets_no_endpoint_sentence_or_containment_flag():
@@ -768,8 +772,8 @@ def test_the_program_report_gives_no_endpoint_for_a_void_or_incomplete_contrast(
         a["eval_rows_sha256"] = rp.sha256_file(d / "eval_rows.jsonl")
         (d / "analysis.json").write_text(json.dumps(a))
         frag = rp.CStudy("").tables(d)[1]
-        # Contrast 1's reading is written beside the table, in the section's notes.
-        notes = " ".join(rp.CStudy("").notes(d))
+        # Contrast 1's reading is written right below the table, in its notes.
+        notes = " ".join(frag.notes)
         if name == "clean":
             assert "Contrast 1: upper endpoint" in notes and "yes:" not in frag.html
             assert "upper endpoint" not in frag.caption
@@ -821,12 +825,12 @@ def test_an_invalid_comparison_reads_unavailable_everywhere_and_plain_rstar_is_a
         if name == "unavailable":
             assert head.startswith("Full ranker minus R*age: unavailable (requirements not met")
             assert "[" not in head and "upper end" not in head
-            notes = " ".join(study.notes(run))
+            notes = " ".join(contrasts.notes)
             assert "Contrast 1: unavailable (" in notes
             assert "strictly below" not in contrasts.caption and "strictly below" not in notes
         else:
             assert "excluded only if the upper end is below +5" in head
-            assert "Contrast 1: upper endpoint" in " ".join(study.notes(run))
+            assert "Contrast 1: upper endpoint" in " ".join(contrasts.notes)
     wording = rp.DECISIONS["c"][0][1]
     assert "invalid or incomplete comparison is unavailable" in wording
     assert "Plain R* is reported separately" in wording
@@ -879,7 +883,7 @@ def test_an_unmet_requirement_leaves_contrast_1_unread_on_every_surface(tmp_path
     line = rp.c_decision_line(doc)
     assert line.startswith("Full ranker minus R*age is unavailable (requirements not met")
     assert "[" not in line and "below +5" not in line
-    notes = study.notes(run)
+    notes = [rp.note_text(n) for n in study.notes(run)]
     assert "Reading withheld" in notes[-1] and "points and U =" not in notes[-1]
     # A record written before the decomposition took the exclusion's reasons still withholds.
     old = dict(doc)
@@ -888,7 +892,7 @@ def test_an_unmet_requirement_leaves_contrast_1_unread_on_every_surface(tmp_path
     ]
     assert not old["decomposition"]["withheld"]
     (run / "analysis.json").write_text(json.dumps(old, default=c._json_default))
-    notes = study.notes(run)
+    notes = [rp.note_text(n) for n in study.notes(run)]
     assert "Reading withheld" in notes[-1] and "learner_lock_verified" in notes[-1]
     assert "reproduces the unrounded contrast 1" not in notes[-1]
 
@@ -915,7 +919,10 @@ def test_the_decomposition_carries_its_label_terms_and_no_subgroup_reading(tmp_p
         "c", "T", "", rp.Status("complete", {}, "r"), "eval", None, [], [], [], "", notes=notes
     )
     page = rp.render_section(sec, 1)
-    assert f"<p class=notes><span class='ev ev-{ev}'>{ev}</span> Decomposition" in page
+    assert (
+        f"<h3>Decomposition of contrast 1</h3><p class=notes><span class='ev ev-{ev}'>{ev}</span>"
+        in page
+    )
 
 
 def test_c_holds_back_its_f_derived_files_owner_only(tmp_path):
@@ -977,7 +984,11 @@ def test_c_withholds_protected_f_detail_from_its_release_surfaces(tmp_path):
     doc["eval_rows_sha256"] = rp.sha256_file(run / "eval_rows.jsonl")
     (run / "analysis.json").write_text(json.dumps(doc))
     frags = rp.CStudy("").tables(run)
-    html = md + " ".join(f.html + f.caption for f in frags) + " ".join(rp.CStudy("").notes(run))
+    html = (
+        md
+        + " ".join(f.html + f.caption for f in frags)
+        + " ".join(rp.note_text(n) for n in rp.CStudy("").notes(run))
+    )
     for protected in ("0.6717", "0.4488", "26691", "64271", "0.0993", "0.00631", "validation mean"):
         assert protected not in html, protected
     assert "0.1281" in html and "0.0545" in html  # the required diagnostics stay

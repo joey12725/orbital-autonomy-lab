@@ -674,10 +674,13 @@ def test_e_opens_with_periodic_operation_not_demonstrated_and_shows_the_full_mat
     )
     assert "Transient-state warning" in finite.caption
     matrix = next(f for f in tables if f.caption.startswith("Table E4b"))
-    assert matrix.html.count("<tr>") == len(EVAL) + 1  # one row per parent
-    assert "yes; first eligible at cycle 8" in matrix.html
-    assert "no; 22: C; 23: C; 24: C; never eligible" in matrix.html
-    assert "cycle 22, 23 and 24" in matrix.caption and "C charge" in matrix.caption
+    # One row per parent, folded on screen and printed open (the same table twice).
+    assert matrix.html.startswith("<details class=entries>")
+    assert "<div class=print-only>" in matrix.html
+    assert matrix.html.count("<tr>") == 2 * (len(EVAL) + 1)
+    assert "converged (eligible from cycle 8)" in matrix.html
+    assert "<td>C / C / C</td>" in matrix.html and "never eligible" not in matrix.html
+    assert "cycles 22, 23 and 24" in matrix.caption and "C charge" in matrix.caption
     own = (ev / "report.html").read_text()
     assert lead in own and em.ONE_HISTORY in own
     # The opening's verdict for E is the adviser's lead, the same words E's own report opens with.

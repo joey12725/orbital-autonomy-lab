@@ -613,6 +613,13 @@ class _Panel:
     def y(self, v: float) -> float:
         return self.oy + self.T + (self.H - self.T - self.B) * (1 - v)
 
+    def open(self) -> str:
+        """The mark that opens the panel's elements: a page can draw each panel as its own
+        picture (oal.program.report.b_panels), one per row on a phone."""
+        return f"<!--panel {self.ox:g} {self.oy:g} {self.W} {self.H}-->"
+
+    CLOSE = "<!--/panel-->"
+
     def frame(self, target: bool) -> list[str]:
         s = [_text(self.ox + self.L, self.oy + 18, self.title, 13, TEXT, ' font-weight="600"')]
         for v in (0, 0.25, 0.5, 0.75, 1.0):
@@ -687,8 +694,9 @@ def _header(
         w = 22 + text_width(label, NOTE)
         if cx > 16 and cx + w > width - 16:
             cx, y = 16.0, y + 20
-        body.append(_marker(shape, cx + 6, y - 4, color))
-        body.append(_text(cx + 16, y, label, NOTE, TEXT))
+        # Marked, so a page can show the legend as its own line of text (oal.program.report).
+        body.append("<!--legend-->" + _marker(shape, cx + 6, y - 4, color))
+        body.append(_text(cx + 16, y, label, NOTE, TEXT) + "<!--/legend-->")
         cx += w + 18
     return body, y + 14
 
@@ -737,6 +745,7 @@ def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -
                 f"{w.capitalize()} workload, {rel} relay",
                 "Share of parents succeeding",
             )
+            body.append(pan.open())
             body += pan.frame(target=True)
             for pi, p in enumerate(POLICIES):
                 cv = next(
@@ -782,7 +791,8 @@ def figure_curves(curves: Sequence[Curve], mode: str, split: str, number: str) -
                         f"{html.escape(POLICY_LABELS[p])}: {range_statement(cv.range)}"
                         "</title></circle>"
                     )
-    return _svg(width, top + 2 * _Panel.H + 6, title, "", body)
+            body.append(_Panel.CLOSE)
+    return _svg(width, top + 2 * _Panel.H + 6, title, notes[-1], body)
 
 
 def figure_components(cells: Sequence[Cell], split: str, mode: str, number: str) -> str:
@@ -803,11 +813,8 @@ def figure_components(cells: Sequence[Cell], split: str, mode: str, number: str)
         if never
         else ""
     )
-    notes = [
-        *_label(split).split(". ", 1),
-        "Pooled over workloads and relays. A failed parent may count under several causes.",
-        *([zero] if zero else []),
-    ]
+    pooled = "Pooled over workloads and relays. A failed parent may count under several causes."
+    notes = [*_label(split).split(". ", 1), pooled, *([zero] if zero else [])]
     body, top = _header(
         width,
         title,
@@ -821,6 +828,7 @@ def figure_components(cells: Sequence[Cell], split: str, mode: str, number: str)
             POLICY_LABELS[p],
             "Share of parents failing",
         )
+        body.append(pan.open())
         body += pan.frame(target=False)
         for j, reason in enumerate(seen):
             ri = REASONS.index(reason)
@@ -849,8 +857,9 @@ def figure_components(cells: Sequence[Cell], split: str, mode: str, number: str)
                 body.append(f"<g><title>{html.escape(tip)}</title>")
                 body.append(_marker(MARKERS[ri], x, y, SERIES[ri], 4))
                 body.append("</g>")
+        body.append(_Panel.CLOSE)
     rows = (len(POLICIES) + 1) // 2
-    return _svg(width, top + rows * _Panel.H + 6, title, zero, body)
+    return _svg(width, top + rows * _Panel.H + 6, title, f"{pooled} {zero}".strip(), body)
 
 
 def ranges_table(curves: Sequence[Curve]) -> list[dict]:
