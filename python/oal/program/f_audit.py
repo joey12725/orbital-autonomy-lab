@@ -13,7 +13,14 @@ rulings A to C of docs/amendments-before-freeze.md. Reads a corpus run directory
   detailed leakage, regeneration and check 8 archives (`oal.program.f_check8`, ruling B);
 - `freeze.json`: the released record, schema `oal.f.freeze/3`
   (`experiments/program/f_freeze.schema.json`): pass or fail, provenance, fixed quotas,
-  integrity status and commitments, nothing else.
+  integrity status and commitments, nothing else; a copy of it is sealed with the decision;
+- under an evaluation freeze, one line of the program's decision record
+  `runs/program/f-decisions.jsonl` (`record_decision`, before freeze.json is renamed into
+  place): the decision exists for the program freeze from that line on;
+- `c_admission.json` (`f_corpus c-admission`): whether the corpus admits Experiment C.
+
+Every file the release list holds back (`f_seal.RELEASE_LIST`) is owner-only before the
+decision is published (`hold_back`).
 
 A production freeze needs all ten checks to pass (check 8 included: missing or vacuous
 evidence fails), every integrity check, no stop condition, a clean tree, every stratum, full
