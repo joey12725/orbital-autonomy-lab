@@ -1154,15 +1154,24 @@ suite and `check.sh` build it) fails on all of these instead.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
-**not run**; development seeds only are **development only**; missing assigned rows, a stale
-analysis, or a run commit that differs from the freeze are **incomplete**. An evaluation
-freeze that is not frozen, a run directory that records no commit or was bound by an unfrozen
-invocation, and a summary or analysis that does not record the sha256 of the rows it was
-computed from, the freeze fingerprint of its run and the freeze's analysis code digest
-(`oal.program.freeze.analysis_binding`, written by `a_rules`, `b_gaps` and `e_mission`), or
-records other ones, are **incomplete** (`unverified` or `stale`), never a result. The header
-says whether the freeze is frozen, its mode, work-tree state, fingerprint and resumes. Only **complete**
-shows a confirmatory verdict; every other state shows *not available* for every decision.
+**not run**; before an evaluation freeze, development seeds only are **development only**;
+missing assigned rows, a stale analysis, or a run commit that differs from the freeze are
+**incomplete**. An evaluation freeze that is not frozen, a run directory that records no commit
+or was bound by an unfrozen invocation, and a summary or analysis that does not record the
+sha256 of the rows it was computed from, the freeze fingerprint of its run and the freeze's
+analysis code digest (`oal.program.freeze.analysis_binding`, written by `a_rules`, `b_gaps` and
+`e_mission`), or records other ones, are **incomplete** (`unverified` or `stale`), never a
+result. Under an evaluation freeze a study whose held-out run left no row is **not run** with
+what became of that run, from the last line of its step under this freeze: refused (exit 2) with
+the line's reason, blocked by a registered check (exit 3) with the check named (C's from
+`blocked.json` or `check8_learner.json`), not started or skipped by `run_all.sh` with its reason
+(C not admitted on F's corpus named), stopped, crashed or failed before any row, or not started
+under this freeze. The status, the findings table, Registered outputs and Not run say so, C's
+decision and outputs read **unavailable**, and the development run appears only as labelled
+development diagnostics (entry 181); a later launch under the same freeze that wrote rows
+decides instead. The header says whether the freeze is frozen, its mode, work-tree state,
+fingerprint and resumes. Only **complete** shows a confirmatory verdict; every other state shows
+*not available* for every decision (C's *unavailable* when its held-out run left no row).
 
 ### The study interface (`python/oal/program/__init__.py`)
 
