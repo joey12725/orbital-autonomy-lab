@@ -22,6 +22,7 @@ use oal_scenario::incident_gen::{
     generate, seeds, Cell, DeadlineMode, Hidden, IncidentEpisode, IncidentFamily, Parent, Relay,
     SeedSet, GAPS_MIN,
 };
+use oal_scenario::seed_registry;
 
 const D: AssetId = AssetId(999);
 const E: AssetId = AssetId(42);
@@ -163,8 +164,11 @@ fn exogenous_events_match_across_policies() {
 fn hidden_causes_are_drawn_with_roughly_equal_frequency() {
     let fam = light();
     let mut n = [0usize; 3];
-    for seed in 210_000..210_640u64 {
-        // Drawing the parent runs nothing: no held-out episode is simulated here.
+    // The first 640 integration ids (as many as incident_eval holds), fixed in advance with
+    // the bounds below: no held-out parent is drawn here.
+    let ids = seed_registry::namespace("integration");
+    assert!(!seed_registry::held_out("integration") && ids.end - ids.start >= 640);
+    for seed in ids.start..ids.start + 640 {
         let p = fam.parent(seed);
         n[Hidden::ALL.iter().position(|h| *h == p.hidden).unwrap()] += 1;
         assert!([-10, 0, 10].contains(&p.forecast_error_min));

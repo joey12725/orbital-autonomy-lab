@@ -128,3 +128,9 @@ def test_families_share_default_evaluation_seeds():
     demo = demo_seeds(parse_seeds(rk.get_default("demo_episodes")))
     assert not set(demo.tolist()) & set(parse_seeds(rl_eval))
     assert np.all(demo >= np.uint64(1 << 63))
+    # The default indices lie past the program's registered demonstration stream.
+    from oal.program import seeds as registry
+
+    reg = registry.load()
+    stream = next(e for e in reg["stream"] if e["name"] == "demonstrations")
+    assert min(parse_seeds(rk.get_default("demo_episodes"))) >= int(stream["stop"])

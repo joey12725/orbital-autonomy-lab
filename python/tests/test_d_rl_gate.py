@@ -96,7 +96,9 @@ def test_the_mixture_is_the_nine_primary_a_conditions_with_equal_weight():
         (r,) = [r for r in doc["regimes"] if r["label"] == regime]
         assert r["set"]["cut"] == "cut" and r["set"]["return_capacity_ppm"] == 1_250_000
         assert r["set"]["outage_s"] == 60 * int(regime[1:3])
-    counts = np.bincount([condition_of(s) for s in range(100_000, 118_000)], minlength=9)
+    # The generator's development list (dev:N, from 1,000,000), outside every held-out
+    # namespace: no draw at a held-out parent.
+    counts = np.bincount([condition_of(s) for s in range(1_000_000, 1_018_000)], minlength=9)
     assert counts.min() > 1850 and counts.max() < 2150  # 2000 expected each
     # A parent's condition depends on its seed alone.
     assert [condition_of(s) for s in range(1000, 1050)] == [

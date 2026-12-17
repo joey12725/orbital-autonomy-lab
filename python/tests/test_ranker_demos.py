@@ -102,8 +102,10 @@ def test_ranker_cli(tmp_path):
     out = tmp_path / "rk"
     rc = ranker_cli.main(
         [
+            # Past the registered demonstration stream (0:100000), so even the mock backend
+            # never runs an episode at a registered demonstration seed.
             "--demo-episodes",
-            "0:4",
+            "100000:100004",
             "--k",
             "2",
             "--sample-prob",

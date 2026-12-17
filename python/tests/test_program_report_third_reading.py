@@ -108,11 +108,13 @@ def test_d_and_f_set_ups_take_their_figures_from_the_code():
     prod = cfg["profiles"]["production"]
     want = {
         str(len(cfg["salts"])),
-        f"{prod['stop'] - prod['start']:,}",
+        f"{prod['start']:,}",  # the first eligible index (entry 185), not 0
+        f"{prod['stop'] - 1:,}",
         str(cfg["max_decisions_per_parent"]),
         *(f"{full[k]:,}" for k in ("train", "dev", "test", "holdout")),
     }
     assert _numbers(f) == want, _numbers(f) ^ want
+    assert f"indices {prod['start']:,} to {prod['stop'] - 1:,}" in f
     for words in (
         "decision of an island node",
         "Every valid choice is replayed",

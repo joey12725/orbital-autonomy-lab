@@ -99,13 +99,13 @@ seed registry), `freeze` (the one program freeze record and the build identity, 
     --resume ../runs/ddqn-s0/checkpoints/latest.pt
 
 # Ranker: demonstrations, training, calibration and evaluation in one run.
-.venv/bin/python -m oal.train.ranker --manifest ../scenarios/split24.toml --demo-episodes 0:200 \
+.venv/bin/python -m oal.train.ranker --manifest ../scenarios/split24.toml --demo-episodes 100000:100200 \
     --k 4 --sample-prob 0.25 --seed 0 --out ../runs/ranker-s0 --eval-seeds 0:64
 ```
 
 `--backend mock` forces the test double; the manifest path above is an example. Override any config field with `--set field=value`. A run directory holds `config.json` (every input, manifest and schema digests, git commit), `metrics.jsonl` (one line per wave or ranker epoch), `checkpoints/`, `eval.jsonl` (one line per policy and seed) and `summary.json`. Every JSONL row and every printed line carries `backend`, and on the mock the notice as well. A resumed run appends to `metrics.jsonl` and `eval.jsonl`.
 
-Both CLIs evaluate on the same held-out seeds by default (`0:64`, `DEFAULT_EVAL_SEEDS`), so RL, ranker and rule results pair seed by seed. RL training seeds (`derive_seeds`) and ranker demonstration seeds (`demo_seeds`, indexed by `--demo-episodes`) both carry the top bit and never coincide with them. The ranker refuses to run when any demonstration seed, generated or loaded with `--dataset`, is an evaluation seed.
+Both CLIs evaluate on the same held-out seeds by default (`0:64`, `DEFAULT_EVAL_SEEDS`), so RL, ranker and rule results pair seed by seed. RL training seeds (`derive_seeds`) and ranker demonstration seeds (`demo_seeds`, indexed by `--demo-episodes`) both carry the top bit and never coincide with them. The ranker's demonstration indices start past the program's registered demonstration stream (0 to 99,999), which they never touch. The ranker refuses to run when any demonstration seed, generated or loaded with `--dataset`, is an evaluation seed.
 
 From Python, `oal.train.evaluate.evaluate(policy, env_factory, seeds)` runs any policy (a rule callable, an `RLPolicy`, a `RankerPolicy`) on a fixed seed list and returns one outcome dict per seed, including engine fallbacks and policy-side fallbacks. `paired_differences(a, b)` compares two such lists seed by seed with a bootstrap interval over whole seeds.
 

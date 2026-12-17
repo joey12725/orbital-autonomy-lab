@@ -1,11 +1,25 @@
 //! `oal sweep` provenance through the real binary: the build is identified by the SHA-256 of
 //! the executable that ran (the digest the program freeze record holds), never by the source
 //! tree read at run time, and held-out parents run only against a freeze record that holds
-//! this binary.
+//! this binary. No held-out parent is simulated here: the binary refuses each one before any
+//! episode runs, the successful authorization of a held-out parent is tested through
+//! `sweep::check_freeze` itself, which runs no episode, and a written row's binding to the
+//! record is shown on a development parent.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+// The binary's own `check_freeze`, compiled here from its source files. A unit test inside the
+// binary's sources would change the release executable's bytes (a source change moves its
+// symbol names, not its code), and so the frozen build identity; this leaves it unchanged.
+// Their own unit tests run here as well.
+#[allow(dead_code, unused_imports)]
+#[path = "../src/provenance.rs"]
+mod provenance;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/sweep.rs"]
+mod sweep;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_oal")
@@ -131,11 +145,11 @@ fn freeze_record(dir: &Path, oal: &str, mode: &str, frozen: bool) -> PathBuf {
 }
 
 #[test]
-fn held_out_parents_run_only_against_a_freeze_record_that_holds_this_binary() {
+fn held_out_parents_are_refused_without_a_freeze_record_that_holds_this_binary() {
     let d = scratch("freeze");
     let digest = sha256sum(bin());
     let here = std::env::temp_dir();
-    // The first held-out parent of Experiment A (namespace split_eval).
+    // The first held-out parent of Experiment A (namespace split_eval): only ever refused.
     let held = "100000";
     let refused = |o: &Output, why: &str| {
         assert!(!o.status.success());
@@ -162,12 +176,14 @@ fn held_out_parents_run_only_against_a_freeze_record_that_holds_this_binary() {
         &[],
     );
     refused(&o, "is not the binary the freeze record holds");
-    // The evaluation freeze of this binary: rows are written, bound to it.
+    // The evaluation freeze of this binary: a development parent's rows are written, bound
+    // to it.
     let ok = freeze_record(&d, &digest, "eval", true);
-    let o = sweep(&d, held, &["--freeze", ok.to_str().unwrap()], &here, &[]);
+    let o = sweep(&d, "dev:1", &["--freeze", ok.to_str().unwrap()], &here, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let rs = rows(&d);
     assert_eq!(rs.len(), 1);
+    assert_eq!(rs[0]["seed"], 1_000_000);
     assert_eq!(rs[0]["binary_sha256"], digest.as_str());
     let m: Value =
         serde_json::from_str(&std::fs::read_to_string(d.join("rows.jsonl.run.json")).unwrap())
@@ -176,5 +192,40 @@ fn held_out_parents_run_only_against_a_freeze_record_that_holds_this_binary() {
     assert_eq!(f["binary_sha256"], digest.as_str());
     assert_eq!(f["mode"], "eval");
     assert_eq!(f["git_revision"], "1".repeat(40));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The successful authorization of a held-out parent, through `check_freeze` itself: it reads
+/// the record and runs no episode, so no held-out parent is simulated.
+#[test]
+fn an_evaluation_record_of_this_build_authorizes_a_held_out_parent() {
+    let d = scratch("authorize");
+    let b = provenance::Build::current();
+    let record = |mode: &str, digest: &str| freeze_record(&d, digest, mode, true);
+    // The first held-out parent of Experiment A (namespace split_eval).
+    let held = oal_scenario::seed_registry::namespace("split_eval").start;
+    let mut o = sweep::Opts {
+        seeds: vec![held],
+        ..sweep::Opts::default()
+    };
+    let e = sweep::check_freeze(&o, &b).unwrap_err();
+    assert!(e.contains("split_eval"), "{e}");
+    o.freeze = Some(record("eval", &"ab".repeat(32)));
+    let e = sweep::check_freeze(&o, &b).unwrap_err();
+    assert!(
+        e.contains("is not the binary the freeze record holds"),
+        "{e}"
+    );
+    o.freeze = Some(record("dev", &b.binary_sha256));
+    let e = sweep::check_freeze(&o, &b).unwrap_err();
+    assert!(e.contains("need an evaluation freeze record"), "{e}");
+    let ok = record("eval", &b.binary_sha256);
+    o.freeze = Some(ok.clone());
+    let kept = sweep::check_freeze(&o, &b).unwrap();
+    assert_eq!(kept["binary_sha256"], b.binary_sha256.as_str());
+    assert_eq!(kept["mode"], "eval");
+    assert_eq!(kept["frozen"], true);
+    assert_eq!(kept["git_revision"], "1".repeat(40));
+    assert_eq!(kept["path"], ok.display().to_string());
     let _ = std::fs::remove_dir_all(&d);
 }
