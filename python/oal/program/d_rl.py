@@ -431,6 +431,23 @@ def seed_rows(data: dict, resamples: int = RESAMPLES) -> list[dict]:
     return out
 
 
+# The pilot's registered design: the full tier of the pilot's tiers (oal.rl.pilot.TIERS) trains
+# every trainer seed of the seed registry (experiments/program/seeds.toml), read from both,
+# never a copy of either.
+FULL_TIER = "full"
+
+
+def registered_full_tier() -> tuple[int, ...] | None:
+    """The trainer seeds of the full tier: every trainer seed of the registry's RL stream, which
+    the pilot's full tier must name. None when the two disagree: no plan is then the full
+    design."""
+    from oal.rl import pilot
+
+    registered = tuple(int(s) for s in pilot.registered_trainer_seeds())
+    tier = tuple(int(s) for s in pilot.TIERS.get(FULL_TIER, ()))
+    return registered if registered and tier == registered else None
+
+
 def completeness(data: dict) -> dict[str, Any]:
     """`full_pilot` (the registered caption) needs the full design, all nine runs complete and
     no harness reason; `harness_check` lists the harness reasons."""
@@ -448,16 +465,19 @@ def completeness(data: dict) -> dict[str, Any]:
             and len(r["init"]) == n_rstar == len(r["final"])
         )
         done.append(ok)
+    full = registered_full_tier()
     full_design = (
-        plan.get("tier") == "full"
-        and list(plan.get("trainer_seeds", [])) == [3101, 3102, 3103]
+        full is not None
+        and plan.get("tier") == FULL_TIER
+        and tuple(int(s) for s in plan.get("trainer_seeds", [])) == full
         and n_rstar == EVAL_PARENTS
         and budget == BUDGET
     )
+    planned = len(METHODS) * len(full or ())
     return {
         "runs_planned": len(runs),
         "runs_complete": int(sum(done)),
-        "full_pilot": bool(full_design and all(done) and len(runs) == 9 and not reasons),
+        "full_pilot": bool(full_design and all(done) and len(runs) == planned and not reasons),
         "harness_check": reasons,
         "tier": plan.get("tier"),
         "eval_parents": n_rstar,

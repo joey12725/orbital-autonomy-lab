@@ -273,6 +273,25 @@ def test_a_complete_pilot_carries_pilot_status_everywhere_and_the_caption_verbat
     assert "Results do not establish an algorithm" in svg
 
 
+def test_the_full_design_is_read_from_the_seed_registry_and_the_pilot_tiers(tmp_path, monkeypatch):
+    """d_rl holds no copy of the trainer seeds: the full design is the pilot's full tier, which
+    must name every trainer seed of the registry. A registry or a tier naming other seeds makes
+    the same complete pilot no longer the registered design."""
+    root = make_pilot(tmp_path / "p")
+    data = d_rl.load(root)
+    assert d_rl.completeness(data)["full_pilot"]
+    monkeypatch.setattr(P, "registered_trainer_seeds", lambda reg=None: (4101, 4102, 4103))
+    assert not d_rl.completeness(data)["full_pilot"]
+    assert d_rl.registered_full_tier() is None
+    monkeypatch.setattr(P, "TIERS", {**P.TIERS, "full": (4101, 4102, 4103)})
+    assert d_rl.registered_full_tier() == (4101, 4102, 4103)
+    assert not d_rl.completeness(data)["full_pilot"]  # the plan trained other seeds
+    monkeypatch.undo()
+    monkeypatch.setattr(P, "TIERS", {**P.TIERS, "full": (3101, 3102)})
+    assert d_rl.registered_full_tier() is None
+    assert not d_rl.completeness(data)["full_pilot"]
+
+
 def test_the_analysis_never_orders_the_methods(tmp_path):
     rep = d_rl.analyze(
         make_pilot(tmp_path / "p", scores={"ddqn": 0.9, "ippo": 0.1, "rippo": 0.5}),
