@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 466" width="860" height="466" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif">
+<title id="t">Simulated differences in split share from the registered run</title>
+<desc id="d">A, Best live rule minus local-only: +18.68 points, +17.21 to +20.20; A, Best live rule minus the fixed plan: +3.36 points, +3.00 to +3.74; C, Learned ranker minus age-aware rule: +1.72 points, +1.41 to +2.04; D, Double DQN minus frozen rule: −2.61 points, −3.34 to −1.92; D, IPPO minus frozen rule: −3.81 points, −4.48 to −3.16; D, Recurrent IPPO minus frozen rule: −3.26 points, −3.97 to −2.57; E, Battery 125% minus 100% (exploratory): +0.31 points, −0.78 to +1.41; E, Battery 100% minus 75% (exploratory): +13.75 points, +12.03 to +15.52</desc>
+<rect width="860" height="466" fill="#191919"/>
+<text x="20" y="30" font-size="16" font-weight="600" fill="#efefef">Simulated differences in split share, in points</text>
+<circle cx="26" cy="52" r="4.5" fill="#338ced"/>
+<text x="38" y="56" font-size="12.5" fill="#9c9c9c">decides a registered question</text>
+<circle cx="268" cy="52" r="4.5" fill="#9c9c9c"/>
+<text x="280" y="56" font-size="12.5" fill="#9c9c9c">descriptive or pilot: no verdict</text>
+<line x1="323.9" x2="323.9" y1="86" y2="364" stroke="#333333" stroke-width="1"/>
+<text x="323.9" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">−5</text>
+<line x1="393.6" x2="393.6" y1="86" y2="364" stroke="#6f6f6f" stroke-width="1"/>
+<text x="393.6" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">0</text>
+<text x="463.2" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">+5</text>
+<line x1="532.9" x2="532.9" y1="86" y2="364" stroke="#333333" stroke-width="1"/>
+<text x="532.9" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">+10</text>
+<line x1="602.5" x2="602.5" y1="86" y2="364" stroke="#333333" stroke-width="1"/>
+<text x="602.5" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">+15</text>
+<line x1="672.1" x2="672.1" y1="86" y2="364" stroke="#333333" stroke-width="1"/>
+<text x="672.1" y="382" font-size="12" text-anchor="middle" fill="#9c9c9c">+20</text>
+<line x1="463.2" x2="463.2" y1="86" y2="364" stroke="#efefef" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="463.2" y="80" font-size="12" text-anchor="middle" fill="#efefef">five-point margin (A and C)</text>
+<text x="20" y="113.5" font-size="14" font-weight="600" fill="#efefef">A</text>
+<text x="44" y="113.5" font-size="13" fill="#efefef">Best live rule minus local-only</text>
+<line x1="633.2" x2="674.9" y1="109.0" y2="109.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="633.2" x2="633.2" y1="103.0" y2="115.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="674.9" x2="674.9" y1="103.0" y2="115.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<circle cx="653.8" cy="109.0" r="3.5" fill="#338ced"/>
+<text x="840" y="113.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">+18.68 [+17.21, +20.20]</text>
+<text x="44" y="147.5" font-size="13" fill="#efefef">Best live rule minus the fixed plan</text>
+<line x1="435.4" x2="445.6" y1="143.0" y2="143.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="435.4" x2="435.4" y1="137.0" y2="149.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="445.6" x2="445.6" y1="137.0" y2="149.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<circle cx="440.3" cy="143.0" r="3.5" fill="#338ced"/>
+<text x="840" y="147.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">+3.36 [+3.00, +3.74]</text>
+<line x1="20" x2="840" y1="160.0" y2="160.0" stroke="#333333" stroke-width="1"/>
+<text x="20" y="181.5" font-size="14" font-weight="600" fill="#efefef">C</text>
+<text x="44" y="181.5" font-size="13" fill="#efefef">Learned ranker minus age-aware rule</text>
+<line x1="413.3" x2="422.0" y1="177.0" y2="177.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="413.3" x2="413.3" y1="171.0" y2="183.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<line x1="422.0" x2="422.0" y1="171.0" y2="183.0" stroke="#338ced" stroke-width="2" stroke-linecap="round"/>
+<circle cx="417.5" cy="177.0" r="3.5" fill="#338ced"/>
+<text x="840" y="181.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">+1.72 [+1.41, +2.04]</text>
+<line x1="20" x2="840" y1="194.0" y2="194.0" stroke="#333333" stroke-width="1"/>
+<text x="20" y="215.5" font-size="14" font-weight="600" fill="#efefef">D</text>
+<text x="44" y="215.5" font-size="13" fill="#efefef">Double DQN minus frozen rule</text>
+<line x1="347.1" x2="366.9" y1="211.0" y2="211.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="347.1" x2="347.1" y1="205.0" y2="217.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="366.9" x2="366.9" y1="205.0" y2="217.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<circle cx="357.2" cy="211.0" r="3.5" fill="#9c9c9c"/>
+<text x="840" y="215.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">−2.61 [−3.34, −1.92]</text>
+<text x="44" y="249.5" font-size="13" fill="#efefef">IPPO minus frozen rule</text>
+<line x1="331.2" x2="349.6" y1="245.0" y2="245.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="331.2" x2="331.2" y1="239.0" y2="251.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="349.6" x2="349.6" y1="239.0" y2="251.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<circle cx="340.5" cy="245.0" r="3.5" fill="#9c9c9c"/>
+<text x="840" y="249.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">−3.81 [−4.48, −3.16]</text>
+<text x="44" y="283.5" font-size="13" fill="#efefef">Recurrent IPPO minus frozen rule</text>
+<line x1="338.3" x2="357.7" y1="279.0" y2="279.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="338.3" x2="338.3" y1="273.0" y2="285.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="357.7" x2="357.7" y1="273.0" y2="285.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<circle cx="348.1" cy="279.0" r="3.5" fill="#9c9c9c"/>
+<text x="840" y="283.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">−3.26 [−3.97, −2.57]</text>
+<line x1="20" x2="840" y1="296.0" y2="296.0" stroke="#333333" stroke-width="1"/>
+<text x="20" y="317.5" font-size="14" font-weight="600" fill="#efefef">E</text>
+<text x="44" y="317.5" font-size="13" fill="#efefef">Battery 125% minus 100% (exploratory)</text>
+<line x1="382.7" x2="413.2" y1="313.0" y2="313.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="382.7" x2="382.7" y1="307.0" y2="319.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="413.2" x2="413.2" y1="307.0" y2="319.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<circle cx="397.9" cy="313.0" r="3.5" fill="#9c9c9c"/>
+<text x="840" y="317.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">+0.31 [−0.78, +1.41]</text>
+<text x="44" y="351.5" font-size="13" fill="#efefef">Battery 100% minus 75% (exploratory)</text>
+<line x1="561.1" x2="609.8" y1="347.0" y2="347.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="561.1" x2="561.1" y1="341.0" y2="353.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<line x1="609.8" x2="609.8" y1="341.0" y2="353.0" stroke="#9c9c9c" stroke-width="2" stroke-linecap="round"/>
+<circle cx="585.1" cy="347.0" r="3.5" fill="#9c9c9c"/>
+<text x="840" y="351.5" font-size="12.5" text-anchor="end" fill="#efefef" style="font-variant-numeric: tabular-nums">+13.75 [+12.03, +15.52]</text>
+<text x="20" y="410" font-size="12" fill="#9c9c9c">Held-out synthetic scenarios. Intervals: A 99.67% (adjusted for 15 comparisons), C 99%, D and E 95%.</text>
+<text x="20" y="428" font-size="12" fill="#9c9c9c">D: mean of three training seeds. E: exploratory, after 24 scripted cycles. Compare within a letter only: scenarios and weights differ.</text>
+<text x="20" y="446" font-size="12" fill="#9c9c9c">Frozen rule: the best live rule of A (edf_pull), fixed before the run. Age-aware rule: the same with a penalty for old messages.</text>
+</svg>

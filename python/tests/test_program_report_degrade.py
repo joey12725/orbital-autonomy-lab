@@ -12,7 +12,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from test_program_report import _b_fixture, _sections
+from test_program_report import _b_fixture, _first_line, _sections
 from test_program_report_referee import _e_full
 
 from oal.program import Fragment, f_seal
@@ -150,6 +150,31 @@ def test_a_section_that_cannot_be_drawn_degrades_alone(finished, tmp_path, monke
     monkeypatch.setenv(rp.STRICT_ENV, "1")
     with pytest.raises(TypeError):
         rp.build_report(runs)
+
+
+def test_a_section_that_cannot_be_drawn_reads_not_drawn(finished, tmp_path, monkeypatch):
+    """A section that could not be drawn has its own state word, "not drawn", in its status
+    line, in Registered outputs and in the Not run list, not "incomplete" or "not run"; its
+    verdict still says the section could not be drawn."""
+    monkeypatch.setenv(rp.STRICT_ENV, "0")
+    runs = _copy(finished, tmp_path)
+    summary = runs / "b" / "dev" / "report" / "summary.json"
+    doc = json.loads(summary.read_text())
+    doc["rows"] = None
+    summary.write_text(json.dumps(doc))
+    html, sections = rp.build_report(runs)
+    assert _first_line(_sections(html)["b"]).startswith("Not drawn: The section of experiment B")
+    assert "(not drawn)" not in _first_line(_sections(html)["b"])
+    b_out = [r for r in rp.resolve_outputs(sections, {}) if r.output.letter == "b"]
+    assert b_out and {r.state for r in b_out} == {"not_drawn"}
+    outputs = _section(html, "outputs")
+    assert (
+        "<td>not drawn</td><td class=prose>the study&#x27;s section could not be drawn" in outputs
+    )
+    not_run = _section(html, "not-run")
+    assert "Experiment B: not drawn: The section of experiment B could not be drawn" in not_run
+    assert "Experiment B: incomplete" not in not_run and "not drawn · not drawn" not in not_run
+    assert "No verdict: this section could not be drawn" in html
 
 
 def test_refusals_still_refuse_in_a_normal_build(finished, tmp_path, monkeypatch):

@@ -11,6 +11,9 @@ family, if any, could an oracle beat the tuned rule R* by enough to justify trai
   visible-cue bound, and paired-bootstrap intervals from :mod:`oal.stats`.
 - :mod:`.rollout` is the whole-episode placement oracle (one step of lookahead with R*
   finishing the episode, at every focal decision).
+- :mod:`.placement` is the development screen of deeper placement search (depth-2 lookahead
+  planned natively on salt blocks, and a local cue model replayed closed-loop), with its fixed
+  matrix, stop rule and cost projection (docs/placement-screen.md).
 - :mod:`.tables` reads the development rows of Experiments A and B and maps rule selection by
   context and the lost-receipt response choice.
 - :mod:`.judgment` reads rows of `oal-judgment`, from a pre-release build of the judgment family

@@ -1125,7 +1125,13 @@ def figure_a3_uncut(
 def sample_size_check(
     scores: Mapping[str, np.ndarray], adaptive: Sequence[str], local: str, static: str
 ) -> dict:
-    """Protocol section 2, "Held-out sample size", on development data."""
+    """Protocol section 2, "Held-out sample size", on development data. Refused (ValueError)
+    with fewer than two parents: the standard deviation of one difference is undefined."""
+    n_parents = min(len(v) for v in scores.values())
+    if n_parents < 2:
+        raise ValueError(
+            f"the development sizing needs at least two parents; this run has {n_parents}"
+        )
     alpha = 0.05 / 15
     per = {}
     for p in adaptive:
@@ -1959,7 +1965,11 @@ def main(argv: list[str] | None = None) -> int:
         if mode_of(seeds, reg) != DEVELOPMENT:
             print("a_rules tune: refusing; tuning reads split_dev parents only", file=sys.stderr)
             return 2
-        doc = tune(rows, manifest, seeds)
+        try:
+            doc = tune(rows, manifest, seeds)
+        except ValueError as e:
+            print(f"a_rules tune: {e}", file=sys.stderr)
+            return 2
         doc["rows_sha256"] = _digest(args.rows)
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(doc, indent=2) + "\n")

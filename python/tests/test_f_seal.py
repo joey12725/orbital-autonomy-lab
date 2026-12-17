@@ -621,6 +621,31 @@ def test_release_refuses_while_anything_of_this_machine_remains(
     assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
 
 
+def test_holdback_warns_of_the_login_name_as_a_word_outside_a_path(tmp_path, monkeypatch, capsys):
+    """The login name as a whole word outside a path (in prose, a JSON value) is no refusal:
+    holdback prints a warning for each releasable text file that holds it, and release still
+    writes the copy. Inside a path, inside a longer word or in a compressed file it is not
+    warned of."""
+    import gzip
+
+    _home, runs, _p = _machine(tmp_path, monkeypatch)
+    (runs / "c/eval/report.md").write_text("Run by Someone; rerun by someone-else; see someones.\n")
+    (runs / "a/eval/x.json").write_text('{"home": "~someone", "who": "someone"}')
+    (runs / "a/eval/traces").mkdir(parents=True)
+    (runs / "a/eval/traces/t.json.gz").write_bytes(gzip.compress(b"by someone"))
+    assert f_seal.main(["holdback", "--runs", str(runs)]) == 0
+    out, err = capsys.readouterr()
+    warned = [x for x in out.splitlines() if x.startswith("warning, names the login")]
+    assert warned == [
+        "warning, names the login\ta/eval/x.json: the login name as a word: someone",
+        "warning, names the login\tc/eval/report.md: the login name as a word: Someone",
+    ]
+    assert not [x for x in out.splitlines() if x.startswith("remains")]
+    assert '"login_name_warnings": 2' in err
+    assert "warning: 2 places in releasable text files name the login name" in err
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(tmp_path / "pub")]) == 0
+
+
 def test_release_records_each_altered_file_with_its_original_and_published_hash(
     tmp_path, monkeypatch
 ):
@@ -723,3 +748,15 @@ def test_the_readmes_say_what_release_replaces_and_that_stated_hashes_are_origin
         if ln.startswith("| 183 |")
     )
     assert f"`{f_seal.SCRUB_RECORD}`" in entry and "the host name" in entry
+
+
+def test_attic_development_runs_are_held_back_and_its_superseded_records_released():
+    for p in (
+        "attic/a-dev.20261217T113649Z/rows.jsonl",
+        "attic/c-dev.20261217T113649Z/analysis.json",
+        "attic/rehearsal-fc.20261217T124557Z/f/rows.jsonl",
+        "attic/a-dev.20261217T113649Z/traces/t.bin",
+    ):
+        assert f_seal.release_status(p)[0] == f_seal.HOLD, p
+    for p in ("attic/20261216T0000Z/freeze.json", "attic/x/gates.json", "attic/x/plan.json"):
+        assert f_seal.release_status(p)[0] == f_seal.RELEASE, p

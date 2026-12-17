@@ -21,6 +21,7 @@
 pub mod generate;
 pub mod layout;
 pub mod outcome;
+pub mod placement;
 
 pub use layout::{feature_names, shapes, Batch};
 pub use oal_scenario::Loaded;
@@ -992,6 +993,95 @@ impl BatchEnv {
     pub fn reseed_future(&mut self, episode: usize, salt: u64) -> Result<(), BatchError> {
         self.engine_mut(episode)?.reseed_future(salt);
         Ok(())
+    }
+
+    /// Values every candidate of one eligible row of one slot's current batch by forks and
+    /// picks one ([`placement::Planner::plan_row`]). `row` is the row's index among the slot's
+    /// own rows; `fixed` holds earlier rows of the same barrier as (row, choice) and every one
+    /// of them must come before `row`. `reuse` lets a continuation stand for another salt's
+    /// when its draws agree (exact; off only to check that). The slot is not changed.
+    /// Continuations run on this environment's pool.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_row(
+        &mut self,
+        episode: usize,
+        row: usize,
+        fixed: &[(usize, i16)],
+        rule: &str,
+        salts: &[u64],
+        eligible: &[u32],
+        depth: u8,
+        reuse: bool,
+    ) -> Result<(placement::RowPlan, placement::PlanStats), BatchError> {
+        if self.stale {
+            return Err(BatchError::State(
+                "the batch changed after restore(); call observe() before plan_row()".into(),
+            ));
+        }
+        self.check_slot(episode)?;
+        let slot = &self.slots[episode];
+        let e = slot
+            .engine
+            .as_ref()
+            .ok_or_else(|| BatchError::State(format!("episode {episode} has not been reset")))?;
+        if row >= slot.rows.len() {
+            return Err(BatchError::Invalid(format!(
+                "row {row} is out of range 0..{} of episode {episode}",
+                slot.rows.len()
+            )));
+        }
+        let pending = e.pending();
+        if depth == 0 {
+            return Err(BatchError::Invalid("planning needs depth >= 1".into()));
+        }
+        let target = &pending[slot.rows[row]];
+        if !eligible.contains(&target.key.node.0) || layout::valid_count(target) < 2 {
+            return Err(BatchError::Invalid(format!(
+                "row {row} (node {}, seq {}) is not eligible: not a listed asset or fewer than two valid actions",
+                target.key.node.0, target.key.seq
+            )));
+        }
+        let mut fix = placement::Fixed::new();
+        for &(j, c) in fixed {
+            if j >= row {
+                return Err(BatchError::Invalid(format!(
+                    "fixed row {j} does not come before row {row}"
+                )));
+            }
+            let r = &pending[slot.rows[j]];
+            let n = layout::valid_count(r);
+            if c != ABSTAIN && !(c >= 0 && (c as usize) < n) {
+                return Err(BatchError::Invalid(format!(
+                    "fixed row {j}: choice {c} is not -1 or a valid entry 0..{n}"
+                )));
+            }
+            if fix.insert((r.key.node, r.key.seq), c).is_some() {
+                return Err(BatchError::Invalid(format!(
+                    "fixed row {j} is listed twice"
+                )));
+            }
+        }
+        let eligible: BTreeSet<AssetId> = eligible.iter().map(|&a| AssetId(a)).collect();
+        let mut planner = placement::Planner::new(rule, salts, eligible)?;
+        planner.reuse = reuse;
+        let mut planner_stats = placement::PlanStats::default();
+        // The pool needs a Send closure and an engine is not Sync: plan on a copy.
+        let e = e.clone();
+        let plan = self
+            .pool
+            .install(move || {
+                planner
+                    .plan_row(&e, row, &fix, depth, true)
+                    .map(|p| (p, planner))
+            })
+            .map(|(p, pl)| {
+                planner_stats = pl.stats;
+                p
+            })
+            .map_err(|m| {
+                BatchError::State(format!("planning failed, the slot is unchanged: {m}"))
+            })?;
+        Ok((plan, planner_stats))
     }
 }
 

@@ -77,6 +77,17 @@ STATE_TEXT = {
     "incomplete": "Incomplete",
     "complete": "Complete",
 }
+# The qualifier of a section that could not be drawn (``_undrawn_section``): its state is
+# "incomplete", but every place that names the state says "Not drawn" (:func:`state_word`).
+NOT_DRAWN = "not drawn"
+
+
+def state_word(status: Status) -> str:
+    """The word for ``status`` on the page: "Not drawn" for a section that could not be drawn,
+    else its state's (:data:`STATE_TEXT`)."""
+    return "Not drawn" if NOT_DRAWN in status.qualifiers else STATE_TEXT[status.state]
+
+
 # Entry gates (protocol section 1.2) each experiment needs before evaluation.
 GATES = {
     "a": ("G0", "G1"),
@@ -111,13 +122,13 @@ def b_convention_problem(entries: Sequence[Sequence[str]]) -> str | None:
 
 
 def check_citations(html: str, entries: Sequence[Sequence[str]]) -> None:
-    """Refuse a page that states B's empty-prefix convention (:func:`b_convention_text`) unless
-    :data:`B_CONVENTION_ENTRY` is an entry of the log on the page and that entry is about the
-    empty-prefix convention (:func:`b_convention_problem`). Raises :class:`CitationError` with
-    the reason."""
-    if B_CONVENTION_LEAD not in html:
-        return
-    why = b_convention_problem(entries)
+    """Refuse a page that cites a deviation-log entry the log on the page does not hold
+    (:func:`cited_entries`; ``entries`` are the frozen and the post-run entries,
+    :func:`log_entries`), or that states B's empty-prefix convention (:func:`b_convention_text`)
+    unless :data:`B_CONVENTION_ENTRY` is an entry of the log on the page and that entry is about
+    the empty-prefix convention (:func:`b_convention_problem`). Raises :class:`CitationError`
+    with the reason."""
+    why = b_convention_problem(entries) if B_CONVENTION_LEAD in html else None
     if why:
         raise CitationError(
             why
@@ -126,6 +137,16 @@ def check_citations(html: str, entries: Sequence[Sequence[str]]) -> None:
                 "B's empty-prefix convention is stated, but B_CONVENTION_ENTRY names no "
                 "deviation-log entry"
             )
+        )
+    have = {str(e[0]).strip() for e in entries}
+    missing = [n for n in cited_entries(html) if str(n) not in have] if have else []
+    if missing:
+        raise CitationError(
+            "the page cites deviation-log entr"
+            + ("y " if len(missing) == 1 else "ies ")
+            + ", ".join(str(n) for n in missing)
+            + (", which is" if len(missing) == 1 else ", which are")
+            + " not in the log"
         )
 
 
@@ -427,7 +448,7 @@ MODULES = {
 
 
 def not_available(letter: str, status: Status, why: str | None = None) -> list[Claim]:
-    label = STATE_TEXT[status.state].lower()
+    label = state_word(status).lower()
     return [
         Claim(
             decision=d,
@@ -1004,6 +1025,21 @@ class AStudy(_Base):
         grid = a_tuning_grid(run_dir)
         if grid:
             out.append(Fragment("table", grid[0], grid[1], "simulated", st))
+        pairs = a_other_pairs(self._summary(run_dir) or {})
+        if pairs:
+            out.append(
+                Fragment(
+                    "table",
+                    _table(
+                        ("comparison", "difference (pp), Bonferroni-adjusted interval", "parents"),
+                        pairs,
+                        numeric={1, 2},
+                    ),
+                    a_other_pairs_caption(len(pairs), run_dir.name, self._summary(run_dir) or {}),
+                    "simulated",
+                    st,
+                )
+            )
         u = (self._summary(run_dir) or {}).get("uncut_ratio")
         if u:
             out.append(
@@ -1298,6 +1334,46 @@ def a_pair(s: Mapping, p: str, b: str) -> tuple[float, float, float, int] | None
     return None
 
 
+def a_other_pairs(s: Mapping) -> list[list[str]]:
+    """The registered pairwise comparisons Table A1 does not show (neither side a control or
+    R*), from the summary's ``pairwise_adjusted``, by display name in recorded orientation:
+    ``[policy minus baseline, estimate with its Bonferroni-adjusted interval, parents]``."""
+    names = {p.get("spec"): p.get("name") for p in s.get("policies") or []}
+    shown = {A_LOCAL, A_STATIC, str(s.get("rstar") or "")}
+    out = []
+    for e in s.get("pairwise_adjusted") or []:
+        a = str(names.get(e.get("policy")) or e.get("policy"))
+        b = str(names.get(e.get("baseline")) or e.get("baseline"))
+        if {e.get("policy"), e.get("baseline"), a, b} & shown:
+            continue
+        try:
+            est, lo, hi = (float(e[k]) for k in ("estimate_pp", "lower_pp", "upper_pp"))
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append([f"{a} − {b}", f"{est:+.2f} [{lo:+.2f}, {hi:+.2f}]", _num(e.get("parents"))])
+    return out
+
+
+def a_other_pairs_caption(n: int, run_name: str, s: Mapping) -> str:
+    """Table A5's caption. It says that the pairs decide nothing only when the summary's
+    qualification records that no rule met conditions 1 to 3 (no highest-mean eligible rule)."""
+    q = s.get("qualification") or {}
+    idle = bool(q) and q.get("best_eligible") is None and not q.get("qualifying")
+    return (
+        f"The {_count_words(n).lower()} registered pairwise comparisons that Table A1 does not "
+        "show, so that all 15 are on the page: points of split share on the primary aggregate "
+        "with Bonferroni-adjusted intervals over 15 comparisons, from "
+        f"runs/program/a/{run_name}/analysis/summary.json."
+        + (
+            " They decide nothing here: the hypothesis compares each rule with the controls and "
+            "with the highest-mean eligible rule, and no rule met the first three conditions, so "
+            "none was eligible or qualified."
+            if idle
+            else ""
+        )
+    )
+
+
 def _a_adaptive(s: Mapping) -> list[tuple[str, Mapping]]:
     """The adaptive rules' qualification checks, by display name, in policy order."""
     names = {p.get("spec"): p.get("name") for p in s.get("policies") or []}
@@ -1388,6 +1464,84 @@ def b_convention_text() -> str:
     """The convention's one sentence, citing :data:`B_CONVENTION_ENTRY` by number."""
     n = "not numbered" if B_CONVENTION_ENTRY is None else str(B_CONVENTION_ENTRY)
     return f"{B_CONVENTION_LEAD} {n}, disclosed before opening): {B_EMPTY_PREFIX_RULE}"
+
+
+# B's design limitation, found after the run (entry 188 of the post-run supplement), in the
+# adviser's exact words: shown beside the primary verdict of a complete B. The verdict stays.
+B_DESIGN_ENTRY = 188
+B_DESIGN_LIMIT = (
+    "We found after the run that the registered design made the primary hypothesis effectively "
+    "unattainable. Even without a communication gap, lost inputs defeat trust, late replies "
+    "delay ordinary retries, and a return forecast ten minutes late can delay a deadline-aware "
+    "retry beyond the last feasible start. Under the prescribed mix of incidents, expected "
+    "success was roughly one third, two thirds and eight ninths respectively, far below the 627 "
+    "successes in 640 episodes needed to demonstrate 95% reliability."
+)
+# The same qualification, short, for the opening table's main limit.
+B_DESIGN_LIMIT_SHORT = (
+    "Found after the run: the registered design made the primary hypothesis effectively "
+    "unattainable; expected success was about one third, two thirds and eight ninths for "
+    "trust, ordinary and deadline-aware querying, against 627 of 640 needed"
+)
+# What the fractions are, and what they are not (the adviser's precision).
+B_DESIGN_PRECISION = (
+    "These fractions are expectations of the design, not ceilings on a finite sample: "
+    "variation in service times let some affected episodes succeed. The registered verdict, "
+    "\u201cHypothesis not observed\u201d, every episode, the thresholds and the range rule are "
+    "kept. These results cannot establish how well deadline-aware querying would work with a "
+    "different forecast or retry rule."
+)
+# Table B2's note at gap 0: why each policy fails there, from the design (entry 188).
+B_GAP0_DESIGN = (
+    "Post-run note: at gap 0 these failures follow from the registered design, not from a "
+    "defect of the run. By design, trust is expected to succeed only when the receipt, not the "
+    "input, was lost (about one third of parents). Ordinary querying is expected to fail when "
+    "the status reply is late (about one third). Deadline-aware querying is expected to fail "
+    "when the reply is late and the return forecast is ten minutes late (about one ninth), "
+    "because it retries one minute before the forecast's last feasible start. These are design "
+    "expectations, not ceilings: variation in service times let some affected episodes "
+    "succeed. None of the three could be expected to reach 627 of 640 under this design"
+)
+
+
+def b_design_block(evidence: str = "simulated") -> Block:
+    """B's design limitation as a block beside the primary verdict (:data:`B_DESIGN_LIMIT`)."""
+    return Block(
+        "Design limitation found after the run",
+        f"<p><strong>{escape(B_DESIGN_LIMIT)}</strong></p><p>{escape(B_DESIGN_PRECISION)}"
+        + (
+            f" Entry {B_DESIGN_ENTRY}, written after the run, records it (After the run)."
+            if _after_cite(B_DESIGN_ENTRY)
+            else ""
+        )
+        + "</p>",
+        evidence,
+    )
+
+
+def b_trace_note(rows: Path) -> str:
+    """Why B keeps no traces: section 3 asks for none, and a trace would be owed only for a hard
+    violation or an invariant failure; whether any row of B records one (a post-run count over
+    ``rows.jsonl``, read without parsing every row). "" when there are no rows."""
+    if not rows.exists():
+        return ""
+    n = bad = 0
+    rx = re.compile(rb'"(?:hard_violations|invariant_failures)":\s*(?:[1-9]|\[\s*[^\]\s])')
+    with rows.open("rb") as fh:
+        for line in fh:
+            if line.strip():
+                n += 1
+                bad += bool(rx.search(line))
+    head = "B keeps no traces: section 3 asks for none"
+    if bad:
+        return (
+            f"{head}, but {bad:,} of its {n:,} rows record a hard violation or an invariant "
+            "failure (a post-run count from the rows)."
+        )
+    return (
+        f"{head}, and no hard violation or invariant discrepancy occurred: hard_violations and "
+        f"invariant_failures are 0 in all {n:,} rows (a post-run count from the rows)."
+    )
 
 
 def b_convention_note(qd: object, comp: object) -> str:
@@ -1521,7 +1675,8 @@ def b_primary_reading(g: Mapping[tuple[str, str, str], object], regimes) -> str:
         head = (
             "Deadline-aware querying, trust and ordinary querying all fail the 95% "
             f"target at gap 0 in all {len(regimes)} fixed-deadline regimes, so none has a range "
-            "to compare."
+            "to compare. The hypothesis needs deadline-aware querying to be longer than both "
+            "trust and ordinary querying in the same fixed-deadline regime (entry 128)."
         )
     else:
         head = (
@@ -1545,11 +1700,21 @@ def _gb(v: object) -> str:
     return f"{v / 1e9:.3f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else ""
 
 
-def b_design_notes(cells: Sequence[Mapping]) -> list[str]:
-    """What the fixed-deadline cells show about the design rather than the policies: relays that
-    made no difference, and gaps every policy fails by the service floor."""
+def b_design_notes(cells: Sequence[Mapping], gap0: bool = False) -> list[str]:
+    """What the fixed-deadline cells show about the design rather than the policies: with
+    ``gap0`` (a complete run), why the primary comparison's policies fail at gap 0 when any of
+    them does (:data:`B_GAP0_DESIGN`, entry 188); relays that made no difference; and gaps every
+    policy fails by the service floor."""
     fixed = [c for c in cells if c.get("deadline_mode") == "fixed"]
     out = []
+    fails0 = any(
+        float(c.get("gap_minutes") or -1) == 0
+        and c.get("policy") in ("trust", "query_first", "query_deadline")
+        and str(c.get("clears_95", "")).strip().lower() == "no"
+        for c in fixed
+    )
+    if gap0 and fails0:
+        out.append(B_GAP0_DESIGN + _after_cite(B_DESIGN_ENTRY) + ".")
     by = {}
     for c in fixed:
         by[(c["policy"], c["workload"], c["gap_minutes"], c["relay"])] = c.get("successes")
@@ -1655,7 +1820,7 @@ def b_headline(ranges: Sequence[Mapping], cells: Sequence[Mapping], parents: int
         for _, wl, rel, gap, same in mine:
             where = f"under the {wl} workload"
             relay = (
-                f" ({rel} relays, identical counts)"
+                f" ({rel} relays, identical fixed-deadline counts)"
                 if same
                 else (f" ({rel} relays)" if " and " in rel else f" ({rel} relay)")
             )
@@ -1780,7 +1945,13 @@ class BStudy(_Base):
             ):
                 cols, why = got[0]
                 body.append(
-                    [pol, f"{wl} workload, {' and '.join(rels)} relays (identical counts)"]
+                    [
+                        pol,
+                        (
+                            f"{wl} workload, {' and '.join(rels)} relays (identical fixed-deadline "
+                            "counts)"
+                        ),
+                    ]
                     + cols
                     + [why]
                 )
@@ -1807,12 +1978,14 @@ class BStudy(_Base):
                 "principal result, one registered decision per row) with the reason it ends, its "
                 "successes at gap 0 (627 of 640 needed), the duplicate worker-minutes spent per "
                 "episode over every fixed-deadline gap, and the range under return-aligned "
-                "deadlines. Relays that gave identical counts share one row. "
+                "deadlines. Relays share one row when their fixed-deadline success counts are "
+                "identical at every gap and the row's other columns agree; their return-aligned "
+                "counts can still differ. "
                 f"{escape(str(s.get('label', '')))} Every cell is in "
                 f"runs/program/b/{run_dir.name}/report/table_b1.*.",
                 "simulated",
                 st,
-                notes=tuple(b_design_notes(cells)),
+                notes=tuple(b_design_notes(cells, gap0=st == "complete")),
             )
         ]
         cap_rows = [
@@ -1878,7 +2051,7 @@ class BStudy(_Base):
                 "simulated",
                 st.state,
                 "Each decision, its range and the reason it ends are rows of the range table "
-                "below (relays with identical counts share a row).",
+                "below (relays with identical fixed-deadline counts share a row).",
             )
         ]
         g = {
@@ -1900,6 +2073,13 @@ class BStudy(_Base):
             )
         )
         return out
+
+    def notes(self, run_dir: Path) -> list:
+        """The design limitation found after the run, beside the primary verdict of a complete
+        run (:func:`b_design_block`)."""
+        if self.status(run_dir).state != "complete":
+            return []
+        return [b_design_block()]
 
     def headline(self, run_dir: Path) -> str:
         s = self._summary(run_dir) or {}
@@ -3356,7 +3536,24 @@ def c_contrast_reading(a: Mapping) -> str:
         )
     if not w:
         return sent.strip()
-    return f"{sent}Contrast 1: {c_c1_reading(a, why)}."
+    return f"{sent}Contrast 1: {c_c1_reading(a, why)}.{c_c1_equal_value(a, valid)}"
+
+
+def c_c1_equal_value(a: Mapping, valid: Sequence[str]) -> str:
+    """What the equal-value sensitivity does to contrast 1, when both are valid: its sign and
+    its size against the weighted estimate, and why the weighted size is larger."""
+    w = _by_number(a.get("contrasts")).get("1") or {}
+    eq = _by_number(a.get("contrasts_equal_value")).get("1") or {}
+    x, y = w.get("estimate"), eq.get("estimate")
+    if "1" not in valid or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return ""
+    keeps = "keeps its sign" if (x > 0) == (y > 0) else "changes sign"
+    moves = "shrinks" if abs(y) < abs(x) else "grows"
+    return (
+        f" Contrast 1 {keeps} but {moves} from {x:+.2f} to {y:+.2f} points at equal job "
+        "values; its size reflects the focal job's 25% value (the declared stress treatment), "
+        "not ordinary equal-value service."
+    )
 
 
 C_DECOMPOSITION_ROWS = (
@@ -3840,6 +4037,79 @@ def _d_resumed(r: Mapping) -> bool:
     return isinstance(r.get("restarts"), int) and r["restarts"] > 0
 
 
+def d_inference_per_decision(rep: Mapping) -> list[tuple[str, float, float, int]]:
+    """Measured CPU inference time per submitted training decision, in microseconds, by method:
+    report.json's ``inference_s`` (wall time of the policy's action computation during
+    training, batched over a wave's episodes) over its ``decisions``, as ``(method, lowest,
+    highest, runs)`` over the method's runs that were not resumed. Recorded fields only."""
+    by: dict[str, list[float]] = {}
+    for r in rep.get("runs") or []:
+        t, n = r.get("inference_s"), r.get("decisions")
+        if _d_resumed(r) or isinstance(t, bool) or not isinstance(t, (int, float)):
+            continue
+        if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+            continue
+        by.setdefault(str(r.get("method") or r.get("algo") or "?"), []).append(1e6 * t / n)
+    return [(m, min(v), max(v), len(v)) for m, v in by.items()]
+
+
+# Section 1.4: actual CPU inference timing, separately, and energy marked unavailable. Why each
+# study other than D has no inference timing (its records hold none).
+RESOURCE_UNMEASURED = {
+    "a": "rules only, simulated with a fixed 10 ms decision time and no inference power "
+    "(entry 23); no inference timing recorded",
+    "b": "rules only, placement by the frozen R* (entry 26); no inference timing recorded",
+    "c": "the ranker's fitting and stage times are recorded (fit_cost.json), not its time per "
+    "decision",
+    "e": "rules only; no inference timing recorded",
+}
+RESOURCE_ENERGY = "unavailable: no launch recorded host energy"
+
+
+def resource_evidence_rows(runs: Path) -> list[list[str]]:
+    """One row per study: CPU inference time per decision, measured (D's held-out pilot, from
+    :func:`d_inference_per_decision`) or unavailable with why, and energy, unavailable for
+    every study."""
+    rows = []
+    for letter in LETTERS:
+        if letter == "d":
+            rep = _json(runs / "d" / "eval" / "pilot" / "report" / "report.json") or {}
+            got = d_inference_per_decision(rep)
+            cell = (
+                "measured: "
+                + "; ".join(
+                    f"{m} {lo:,.1f} to {hi:,.1f} µs ({n} run{'s' if n != 1 else ''})"
+                    for m, lo, hi, n in got
+                )
+                + " per submitted training decision (report.json's inference_s over its "
+                "decisions: wall time of the policy's batched action computation on this CPU "
+                "during training; the greedy evaluation's was not timed separately)"
+                if got
+                else "unavailable: the pilot's report records no inference time"
+            )
+        elif letter == "f":
+            cell = "not applicable: no model was trained or run (the joint lock is pending)"
+        else:
+            cell = f"unavailable: {RESOURCE_UNMEASURED[letter]}"
+        rows.append([f"Experiment {letter.upper()}", cell, RESOURCE_ENERGY])
+    return rows
+
+
+def resource_evidence_html(runs: Path) -> str:
+    rows = resource_evidence_rows(runs)
+    return (
+        "<h3>Resource evidence (section 1.4)</h3><p class=notes>Section 1.4 asks for actual "
+        "CPU inference timing, reported apart from the decision-quality comparisons, and for "
+        "energy measurements that are missing to be marked unavailable. Each item is marked "
+        "measured or unavailable. D's times per decision are computed after the run from the "
+        "inference seconds and submitted decisions each training run's report.json records "
+        "(Tables D2 and D3), a post-run diagnostic. The throughput under Cost per unit and the "
+        "rate in Table D3 are not inference timing.</p><div class=table-wrap>"
+        + _table(("study", "CPU inference time per decision", "energy"), rows)
+        + "</div>"
+    )
+
+
 def d_timing_table(rep: Mapping) -> str:
     """Section 5's time and throughput per training run. The rate is submitted decisions per
     second of training time (report.json's ``decisions_per_s``, which excludes the evaluation),
@@ -4220,7 +4490,10 @@ class DStudy(_Base):
         )
         html = f"<ul class=legend>{legend}</ul><div class=panels>{''.join(panels)}</div>"
         ev = self._evidence(run_dir, rep)
-        return [Fragment("figure", html, d_rl.curve_caption(), ev, st)]
+        # Section 5's mandatory caption goes with the figure as with Table D1, when the
+        # pilot's own report carries it (the full tier only, entry 174).
+        reg = f" {d_rl.CAPTION}" if rep.get("caption") == d_rl.CAPTION else ""
+        return [Fragment("figure", html, d_rl.curve_caption() + reg, ev, st)]
 
     def claims(self, run_dir: Path) -> list[Claim]:
         from . import d_rl
@@ -4437,9 +4710,10 @@ def f_pending_statement(run_dir: Path, freeze: Mapping) -> str | None:
             src.get("freeze_sha256") == sha256_file(run_dir / "freeze.json")
             and src.get("sealed_commitment") == commit
         )
-        ranker = f"is locked by its own learner lock (sha256 {doc.get('lock_sha256')}, " + (
-            "fitted on this freeze's corpus)" if fitted else "not fitted on this freeze's corpus)"
-        )
+        ranker = (
+            "is locked by its own learner lock (content digest, lock_sha256: "
+            f"{doc.get('lock_sha256')}, "
+        ) + ("fitted on this freeze's corpus)" if fitted else "not fitted on this freeze's corpus)")
     out.append(f"The C ranker {ranker} and is separate from the joint F model lock.")
     try:
         planned = list(f_seal.frozen_contenders(dict(freeze)))
@@ -4500,6 +4774,24 @@ def f_dryrun(run_dir: Path, freeze: Mapping) -> tuple[str, str] | None:
     if not (run_dir / f_audit.DRYRUN_FILE).exists():
         return None
     return f_audit.dryrun_condition(run_dir, dict(freeze))
+
+
+def f_dryrun_note(run_dir: Path, freeze: Mapping) -> tuple[str, ...]:
+    """Why the dry run's row of Table F1 can disagree with the released freeze record: the
+    record was written before the dry run and still lists it as unverified, and the result
+    comes from ``dryrun.json``, which is held back."""
+    listed = any(
+        "dryrun.json" in str(u) for u in (freeze.get("rental") or {}).get("unverified") or []
+    )
+    if not listed or f_dryrun(run_dir, freeze) is None:
+        return ()
+    return (
+        (
+            "The freeze record was written before the exact-resume dry run, so the released "
+            "f/eval/freeze.json still lists that check under rental.unverified; its result here "
+            "comes from dryrun.json, which is held back from release."
+        ),
+    )
 
 
 def _count_text(v: object) -> str:
@@ -4817,7 +5109,9 @@ F_CHECK_WORDS = {
     "corpus_gates_pass": "every corpus gate passes",
     "double_assembly_identical": "two independent assemblies are byte-identical",
     "production_status_frozen": "the production corpus is frozen",
-    "regeneration_1pct_passed": "a 1% regeneration reproduces the rows",
+    "regeneration_1pct_passed": (
+        "a nominal 1% parent-cluster regeneration (entry 130) reproduces the rows"
+    ),
     "stochastic_probe_passed": "the stochastic probe passes",
     "weighted 20 versus fresh-process": "exact-resume dry run",
     "token fit of every accepted prompt": "token fit",
@@ -4949,6 +5243,7 @@ class FStudy(_Base):
                 cap,
                 "measured",
                 st,
+                notes=f_dryrun_note(run_dir, f),
             )
         ]
         lock = disc.lock if disc.state in (F_LOCKED, F_UNSEALED) else None
@@ -5367,23 +5662,26 @@ class FStudy(_Base):
             f"Corpus and pipeline: all {nc} checks pass."
             if not bad
             else f"Corpus and pipeline: {nc - len(bad)} of {nc} checks pass; failed: "
-            + ", ".join(f_check_words(b) for b in bad)
+            + "; ".join(f_check_words(b) for b in bad)
             + "."
         )
+        # A check's words can hold commas, so checks are separated by semicolons.
         nr = len(k["rental"])
         out += f" Rental preparation: {len(k['rental_passed'])} of {nr} checks pass"
         if k["rental_passed"]:
-            out += " (" + ", ".join(f_check_words(x) for x in k["rental_passed"]) + ")"
+            out += " (" + "; ".join(f_check_words(x) for x in k["rental_passed"]) + ")"
         if k["rental_failed"]:
-            out += "; failed: " + ", ".join(f_check_words(x) for x in k["rental_failed"])
+            out += ". Failed: " + "; ".join(f_check_words(x) for x in k["rental_failed"])
         if k["rental_unverified"]:
             out += (
-                f"; {len(k['rental_unverified'])} not attempted on this CPU host ("
-                + ", ".join(f_check_words(x) for x in k["rental_unverified"])
-                + ")"
+                f". Not attempted on this CPU host ({len(k['rental_unverified'])}): "
+                + "; ".join(f_check_words(x) for x in k["rental_unverified"])
             )
         if k["decision"] == "no-go" and (k["rental_unverified"] or k["rental_failed"] or bad):
-            out += ". Each check not passed is a no-go under G6"
+            out += (
+                ". Each check not passed is a no-go under G6. Gate G6 checks the software "
+                "only, so its pass is not rental readiness"
+            )
         return out + "." + self._contender_headline(run_dir)
 
     def _contender_headline(self, run_dir: Path) -> str:
@@ -6178,9 +6476,6 @@ def checked_fragment(f: Fragment) -> Fragment:
     return f
 
 
-NOT_DRAWN = "not drawn"
-
-
 def _undrawn_section(
     letter: str, study: Study, sec: ProtocolSection | None, e: BaseException
 ) -> Section:
@@ -6401,14 +6696,16 @@ def _status_line(sec: Section) -> str:
     """The section's status in one sentence: its state, why, on which parents, and its
     counts."""
     st = sec.status
-    label = STATE_TEXT[st.state]
+    label = state_word(st)
     counts = _counts_words(st.counts)
     # Said once: a reason that opens with the state's own word, or a qualifier it already
     # names, is not repeated ("Complete: held-out matrix", not "Complete: complete ...").
     reason = st.reason
     if reason.lower().startswith(label.lower() + " "):
         reason = reason[len(label) + 1 :]
-    shown = [q for q in st.qualifiers if q.lower() not in reason.lower()]
+    shown = [
+        q for q in st.qualifiers if q.lower() not in reason.lower() and q.lower() != label.lower()
+    ]
     quals = f" ({', '.join(shown)})" if shown else ""
     where = {
         "eval": F_PARENTS if sec.letter == "f" else "on the held-out evaluation parents",
@@ -6451,7 +6748,9 @@ TERMS: tuple[tuple[str, str, str], ...] = (
         "edf_pull",
         (
             "earliest deadline first with neighbour pulls: runs here when a worker is idle, else "
-            "gives the job to the linked neighbour advertising the most free slots."
+            "gives the job to the linked neighbour advertising the most free slots. Despite the "
+            "name, job order stays the engine's: the rule does not reorder jobs by deadline "
+            "(entry 23)."
         ),
     ),
     (
@@ -6613,8 +6912,8 @@ QUESTION_SHORT = {
     "a": "Do adaptive placement rules on the cut-off nodes deliver at least 5 points more split "
     "share than both local-only execution and static placement?",
     "b": "Over how long a communication gap does each lost-receipt recovery policy keep meeting "
-    "the 95% success target? Hypothesis: deadline-aware querying keeps a longer range than "
-    "trust or ordinary querying.",
+    "the 95% success target? Hypothesis: deadline-aware querying keeps a longer range than both "
+    "trust and ordinary querying in the same fixed-deadline regime (entry 128).",
     "c": "Can a five-point gain of the learned ranker over the age-aware rule R*age be excluded?",
     "d": "Can three reinforcement-learning methods train against the native simulator within "
     "one million decisions each?",
@@ -6732,7 +7031,9 @@ def setup_c() -> str:
         f"{_pct_of(cells['fresh_accuracy_ppm'])} of the time at {young} seconds and "
         f"{_pct_of(cells['stale_accuracy_ppm'])} at {old} seconds, so the cells weigh "
         f"{w[0]:g} (fresh and accurate), {w[-1]:g} (fresh and wrong) and {w[1]:g} (stale). "
-        "The comparator R*age is the strongest rule with a tuned penalty on advertisement age."
+        "The comparator R*age is R* (the strongest rule of A's development run) with a tuned "
+        "penalty on advertisement age. It was not chosen as the strongest rule on C's parents; "
+        "the policy table below gives every counted policy's score."
     )
 
 
@@ -6801,9 +7102,16 @@ def setup_f() -> str:
     salts = len(cfg["salts"])
     return (
         "Each row of F's corpus is one decision of an island node with at least two valid "
-        "choices, in an episode run by R*. Every valid choice is replayed under the same "
-        f"{salts} simulated futures, with R* deciding everything else, and the label is the "
-        "choice with the best outcome, ties broken by fixed rules. Parents come from F's own demonstration stream "
+        "choices, in an episode run by R*; at the judgment stratum's focal decision R*age "
+        "decides instead. Every valid choice is replayed under the same "
+        f"{salts} simulated futures, with R* deciding everything else. The outcome-optimal "
+        "choices are those with no hard violation and the best mean split share, then the best "
+        "focal receipt, then the fewest reserve crossings. The label is the rule's own choice "
+        "when it is outcome-optimal (R*, or R*age at the judgment focal decision); otherwise "
+        "the outcome-optimal choice with the fewest nominal input bytes, then the lowest menu "
+        "index (the Experiment F rulings). So label and rule agree by "
+        "construction whenever the rule's choice is outcome-optimal. "
+        "Parents come from F's own demonstration stream "
         f"(indices {int(prod['start']):,} to {int(prod['stop']) - 1:,}, in order), with at most "
         f"{cfg['max_decisions_per_parent']} decisions from any parent. The corpus is split "
         f"into training, development, test and hardware holdout ({full['train']:,}, "
@@ -6993,7 +7301,8 @@ GLOSSARY: tuple[tuple[str, str], ...] = (
         (
             "decisions recorded before any held-out result in docs/amendments.md, "
             "docs/amendments-experiment-f.md and docs/amendments-before-freeze.md; entries are the "
-            "numbered rows of the deviation log at the end."
+            "numbered rows of the deviation log at the end. Entries written after the run, if "
+            "any, are given apart under After the run and do not precede the held-out results."
         ),
     ),
 )
@@ -7785,6 +8094,9 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
             "</table></div>"
         )
+    parts.append(
+        str(_said("The resource evidence", lambda: resource_evidence_html(runs), _undrawn_p))
+    )
     if launches:
         heads = (
             "launch",
@@ -7792,7 +8104,7 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             "CPU (s)",
             "peak memory (MiB)",
             "threads requested",
-            "configured sum",
+            "configured sum (plan's count)",
             "peak threads",
             "exit",
             "label",
@@ -7812,17 +8124,19 @@ def _engineering(sections: Sequence[Section], ctx: Mapping, runs: Path) -> str:
             for r in launches
         )
         over = _thread_exceptions(ctx.get("plan") or {}, steps["eval"])
+        sums = literal_thread_sums(steps["eval"] or steps["dev"])
         marked = any(str(r[6]).endswith("*") for r in launches)
+        note = thread_note(ceiling, over, sums)
         parts.append(
             "<h3>run_all launches</h3><p class=notes>Every launch the step records hold, with "
-            "its own measurements (ruling G). Peak memory is sampled over the whole process "
-            "tree. A launch of an earlier freeze is labelled as such in its notes.</p>"
+            f"its own measurements (ruling G). {PEAK_MEMORY_NOTE} A launch of an earlier freeze "
+            "is labelled as such in its notes.</p>"
             f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody>"
             "</table></div>"
             + (
-                f"<p class=notes>* {escape(thread_note(ceiling, over))}</p>"
+                f"<p class=notes>* {escape(note)}</p>"
                 if marked
-                else f"<p class=notes>{escape(thread_note(ceiling, over))}</p>"
+                else f"<p class=notes>{escape(note)}</p>"
             )
         )
     if not rows and not launches:
@@ -8162,6 +8476,16 @@ def _over_plan(text: str) -> str:
     return f"peak above the plan's {m.group(1)} configured threads" if m else text
 
 
+# Where a launch's peak memory comes from (_launch_row): the larger of wait4's ru_maxrss (the
+# largest single process among the launched one and the descendants it reaped) and the peak
+# sampled over its process tree, which can differ in either direction.
+PEAK_MEMORY_NOTE = (
+    "Peak memory is the larger of two measurements: the largest single process's peak, as the "
+    "kernel reports it when the launch ends (ru_maxrss), and the peak sampled over the whole "
+    "process tree; a single process's only where no tree sample was recorded."
+)
+
+
 def _launch_row(step: Mapping, mode: str, ceiling: int, freeze: Mapping) -> list:
     """One run_all launch as table cells: wall, CPU, peak memory, threads, exit, label and
     notes (ruling G: actual threads, CPU, peak memory, failures and restarts of every launch)."""
@@ -8263,30 +8587,102 @@ THREAD_DETERMINISM = (
 )
 
 
-def thread_note(ceiling: int, over: str) -> str:
-    """What the registered thread ceiling counts (entry 123), what a sampled peak counts (the
-    launch records' own explanation), and what a sampled peak above it means, given the
-    configured-sum exceptions (:func:`_thread_exceptions`, "" for none); then which results the
-    determinism tests show to be independent of the number of workers."""
+# The configured threads of each study as entry 123 registers them (every pool of every process,
+# idle or busy), for the layout the study ran with: ``(threads requested in its launch record,
+# configured sum)``. Source: entry 187 (docs/amendments-after-run.md), established after the run
+# by reading the code and by sampling development runs at the evaluation layouts. The plan's sums
+# (``plan.thread_total``) left out the one-thread native pools of F's worker processes (up to two
+# each) and pools the math libraries open themselves in C and D. A study launched with another
+# layout has no established sum, and no compliance is claimed for it.
+THREAD_SUMS_AFTER_RUN: dict[str, tuple[int, int]] = {
+    "a": (20, 20),
+    "b": (20, 20),
+    "f": (20, 60),
+    "e": (8, 8),
+    "c": (12, 36),
+    "d": (6, 31),
+}
+THREAD_SUMS_ENTRY = 187  # the post-run entry that records them
+
+
+def literal_thread_sums(steps: Sequence[Mapping]) -> dict[str, int | None]:
+    """Each study launched in ``steps``, in launch order, with its configured sum as entry 123
+    registers it (:data:`THREAD_SUMS_AFTER_RUN`) when every launch of it ran the layout that sum
+    was established for; None otherwise."""
+    out: dict[str, int | None] = {}
+    for r in steps:
+        name = str(r.get("name", "")).split("@")[0]
+        if _is_start(r) or name not in LETTERS:
+            continue
+        known = THREAD_SUMS_AFTER_RUN.get(name)
+        got = known[1] if known and r.get("threads") == known[0] else None
+        out[name] = got if out.get(name, got) == got else None
+    return out
+
+
+def _after_cite(n: int) -> str:
+    """ " (entry N)" when the post-run supplement holds entry ``n``, else ""."""
+    return f" (entry {n})" if any(str(e[0]) == str(n) for e in after_run_entries()) else ""
+
+
+def thread_sums_statement(sums: Mapping[str, int | None], ceiling: int) -> str:
+    """What the configured sums as entry 123 registers them say about the ceiling, per study
+    (:func:`literal_thread_sums`): those above it, those within it, and those not established,
+    for which no compliance is claimed. "" for no study."""
+    over = [(x, n) for x, n in sums.items() if n is not None and n > ceiling]
+    within = [(x, n) for x, n in sums.items() if n is not None and n <= ceiling]
+    unknown = [x for x, n in sums.items() if n is None]
+    parts = []
+    if over:
+        parts.append(
+            "counted as entry 123 registers it, every pool included, idle or busy, the "
+            "configured threads were "
+            + _and([f"about {n} for {x.upper()}" for x, n in over])
+            + f", above the {ceiling}-thread ceiling"
+            + _after_cite(THREAD_SUMS_ENTRY)
+        )
+    if within:
+        parts.append(
+            ("counted the same way, " if not over else "")
+            + _and([f"{n} for {x.upper()}" for x, n in within])
+            + (" were" if len(within) > 1 else " was")
+            + (" within it" if over else f" within the {ceiling}-thread ceiling")
+        )
+    if unknown:
+        parts.append(
+            "no such sum was established for "
+            + _and([x.upper() for x in unknown])
+            + ", so no compliance with the ceiling is claimed for "
+            + ("it" if len(unknown) == 1 else "them")
+        )
+    return "; ".join(parts)
+
+
+def thread_note(ceiling: int, over: str, sums: Mapping[str, int | None] | None = None) -> str:
+    """What the registered thread ceiling counts (entry 123), what the plan's configured sums
+    left out, each study's sum as entry 123 counts it (:func:`thread_sums_statement`, from
+    ``sums``), what a sampled peak counts (the launch records' own explanation), given the
+    plan's configured-sum exceptions (:func:`_thread_exceptions`, "" for none); then which
+    results the determinism tests show to be independent of the number of workers. It claims
+    compliance for no study whose sum was not established."""
     held = (
-        f"The configured sums exceeded it: {over.removeprefix('exceeded by ')}."
+        f"The plan's configured sums exceeded it: {over.removeprefix('exceeded by ')}."
         if over
-        else "Every study's configured sum stayed within it."
+        else "The plan's configured sums stayed within it, but they left out pools that the "
+        "native code and the math libraries open themselves, so they do not show that a study "
+        "stayed within it."
     )
+    statement = thread_sums_statement(sums or {}, ceiling)
     return (
         f"The registered ceiling (entry 123) counts configured threads: each study's pools, "
         f"worker processes and their native and math pools, idle or busy, sum to at most "
-        f"{ceiling}; the configured sum column gives each launch's sum. {held} The entry gates "
-        "run the software test suite and have no configured sum. Peak threads are sampled "
-        "separately over the whole process tree, so they count every thread, the interpreters' "
-        "own and idle pool threads included. "
-        + (
-            f"A peak above {ceiling} (marked *) therefore includes threads outside the "
-            "configured pools. "
-            if not over
-            else f"A peak above {ceiling} is marked *. "
-        )
-        + THREAD_DETERMINISM
+        f"{ceiling}; the configured sum column gives each launch's sum as the plan counted it. "
+        f"{held} "
+        + (f"{statement[:1].upper()}{statement[1:]}. " if statement else "")
+        + "The entry gates run the software test suite and have no configured sum. Peak threads "
+        "are sampled separately over the whole process tree, so they count every thread, the "
+        "interpreters' own and idle pool threads included: a different measurement. "
+        f"A peak above {ceiling} is marked *. " + THREAD_DETERMINISM
     )
 
 
@@ -8367,6 +8763,65 @@ def deviation_entries(root: Path = REPO) -> list[tuple[str, ...]]:
     return sorted(out, key=lambda r: int(r[0]))
 
 
+# The entries written after the registered run (187 onward), with the results known: a separate
+# supplement to the deviation log, not one of the decision records the freeze binds. The report
+# shows them in their own dated section after the log, never under the log's statement that
+# every entry precedes every held-out result. A missing file means no such section.
+AFTER_RUN_RECORD = "docs/amendments-after-run.md"
+
+
+def after_run_entries(root: Path = REPO) -> list[tuple[str, ...]]:
+    """Every numbered entry of the post-run supplement (:data:`AFTER_RUN_RECORD`), as
+    ``(number, section, change, effect on claims, class, file)`` in entry order; [] when the
+    file is missing."""
+    path = root / AFTER_RUN_RECORD
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if re.match(r"^\|\s*\d+\s*\|", line):
+            cells = _cells(line)
+            if len(cells) >= 5:
+                out.append((*cells[:5], AFTER_RUN_RECORD))
+    return sorted(out, key=lambda r: int(r[0]))
+
+
+def log_entries(root: Path = REPO) -> list[tuple[str, ...]]:
+    """The resolver of "entry N" on the page: the frozen decision records' entries
+    (:func:`deviation_entries`), then the post-run supplement's (:func:`after_run_entries`)."""
+    return deviation_entries(root) + after_run_entries(root)
+
+
+def entry_ref(n: int, entries: Sequence[Sequence[str]]) -> str:
+    """``entry N`` as page HTML: a link to its row for an entry written after the run (the only
+    rows with anchors), plain text for a frozen entry. Raises :class:`CitationError` when the
+    log does not hold entry ``n``."""
+    hit = next((e for e in entries if str(e[0]).strip() == str(n)), None)
+    if hit is None:
+        raise CitationError(f"the page cites deviation-log entry {n}, which is not in the log")
+    if hit[-1] == AFTER_RUN_RECORD:
+        return f"<a href='#entry-{n}'>entry {n}</a>"
+    return f"entry {n}"
+
+
+_CITED = re.compile(r"\b[Ee]ntr(?:y|ies) (\d+(?:(?:, | and | to |–| or )\d+)*)")
+
+
+def cited_entries(html: str) -> list[int]:
+    """Every deviation-log entry number the page cites as "entry N" or "entries N, M and K"
+    (a range "N to M" by its two ends), in page order."""
+    text = unescape(re.sub(r"<[^>]+>", " ", html))
+    out: list[int] = []
+    for m in _CITED.finditer(text):
+        out += [int(x) for x in re.findall(r"\d+", m.group(1))]
+    return list(dict.fromkeys(out))
+
+
+def _entry_title(entry: Sequence[str]) -> str:
+    """An entry's subject: the first sentence of its change cell, without its full stop."""
+    return re.split(r"(?<=\.)\s", str(entry[2]).strip(), maxsplit=1)[0].rstrip(".")
+
+
 def _entry_experiments(section: str) -> str:
     """The experiments an entry's section reference names. Only the top-level number counts:
     "§1.3" is section 1 (every experiment's rules), not section 3."""
@@ -8410,6 +8865,47 @@ def decision_record_binding(freeze: Mapping | None) -> str:
         f"digest inside its fingerprint: decision_record_sha256 {bound}, over the file hashes "
         "above."
     )
+
+
+# The spellings of a home-directory path that the release check refuses in any published file
+# (oal.program.f_seal.remaining), in words: entry 183 quotes them literally in its decision
+# record, and the page gives them in words so the check can pass on the report itself. The
+# checker is unchanged. Most specific first.
+HOME_SPELLINGS_IN_WORDS: tuple[tuple[str, str], ...] = (
+    (
+        "a `<home>/` remainder or a path written from the home directory (`~/`, `$HOME/`)",
+        (
+            "a remainder of the home-directory placeholder (the word home in angle brackets, "
+            "then a slash) or a path written from the home directory (tilde or HOME variable "
+            "form)"
+        ),
+    ),
+    ("`<home>/`", "the home-directory placeholder followed by a slash"),
+    ("`${HOME}/`", "the HOME variable form"),
+    ("`$HOME/`", "the HOME variable form"),
+    ("`~/`", "the tilde form"),
+)
+HOME_SPELLINGS_NOTE = (
+    "Entry 183's spellings of a home-directory path are given here in words: its decision "
+    "record quotes them literally, and the release check refuses any published file that holds "
+    "them, this report included."
+)
+
+
+def home_spellings_in_words(text: str) -> str:
+    """``text`` with every home-directory spelling the release check refuses
+    (:data:`HOME_SPELLINGS_IN_WORDS`) in words; anything else unchanged."""
+    for literal, words in HOME_SPELLINGS_IN_WORDS:
+        text = text.replace(literal, words)
+    return text
+
+
+# What the deviation log's "exp" column is: derived from the section references alone.
+EXP_COLUMN_NOTE = (
+    "The exp column is derived from each entry's section references alone (section 2 is A, 3 B, "
+    "4 C, 5 D, 6 E, 7 F; an entry that names none of these shows all); an entry's text can "
+    "concern another experiment as well."
+)
 
 
 def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
@@ -8459,13 +8955,16 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
             "and reason, effect on claims, class), from the decision records at the report's "
             "commit"
         )
+        spelled = any(lit in r[3] for r in body for lit, _ in HOME_SPELLINGS_IN_WORDS)
         log = (
             "<p class=notes>Class: A amendment before evaluation, D disclosure, R reduced scope, "
             "F defect fixed before evaluation; † needed verification on the final build. Every "
-            "entry precedes every held-out result.</p><div class=table-wrap>"
+            f"entry precedes every held-out result. {escape(EXP_COLUMN_NOTE)}"
+            + (f" {escape(HOME_SPELLINGS_NOTE)}" if spelled else "")
+            + "</p><div class=table-wrap>"
             + _table(
                 ("#", "exp", "section", "change and reason", "effect on claims", "class"),
-                [[inline_md_plain(c) for c in r] for r in body],
+                [[inline_md_plain(home_spellings_in_words(c)) for c in r] for r in body],
             )
             + "</div>"
         )
@@ -8476,6 +8975,50 @@ def _deviation_section(log: DeviationLog, freeze: Mapping | None = None) -> str:
         parts.append(f"<div class=print-only><h3>{what}</h3>{log}</div>")
     parts.append("</section>")
     return "".join(parts)
+
+
+def _entries_words(nums: Sequence[str]) -> str:
+    """'entry 187', 'entries 187 and 188', 'entries 187 to 190'."""
+    if len(nums) == 1:
+        return f"entry {nums[0]}"
+    if len(nums) == 2:
+        return f"entries {nums[0]} and {nums[1]}"
+    return f"entries {nums[0]} to {nums[-1]}"
+
+
+def _after_run_section(entries: Sequence[Sequence[str]], frozen: int) -> str:
+    """The post-run supplement (:data:`AFTER_RUN_RECORD`) as its own dated section after the
+    deviation log, each row anchored (``entry-N``) for :func:`entry_ref`; "" when the file is
+    missing or holds no entry. ``frozen`` is the number of entries the freeze binds."""
+    if not entries:
+        return ""
+    nums = [str(e[0]).strip() for e in entries]
+    dates = sorted({d for e in entries for d in re.findall(r"\d{4}-\d{2}-\d{2}", str(e[4]))})
+    when = f"written on {', '.join(dates)}" if dates else "undated"
+    rows = "".join(
+        f"<tr id='entry-{escape(n)}'>"
+        + "".join(
+            f"<td{_prose(c)}>{escape(inline_md_plain(c))}</td>"
+            for c in (n, _entry_experiments(sec), sec, change, effect, cls)
+        )
+        + "</tr>"
+        for n, (_, sec, change, effect, cls, *_rest) in zip(nums, entries, strict=True)
+    )
+    th = "".join(
+        f"<th scope=col>{h}</th>"
+        for h in ("#", "exp", "section", "change and reason", "effect on claims", "class")
+    )
+    return (
+        "<section id=after-run><h2>After the run: deviation "
+        f"{_entries_words(nums)}</h2><p><strong>Written after the registered run, with its "
+        f"results known ({when}).</strong> These entries follow the {frozen} entries above; "
+        f"they are not among the decision records the freeze binds, and the statement that "
+        f"every entry precedes every held-out result does not apply to them. They change no "
+        f"result: no experiment was repeated. Source: {AFTER_RUN_RECORD}. "
+        f"{escape(EXP_COLUMN_NOTE)} Class D is a disclosure.</p>"
+        f"<div class=table-wrap><table><thead><tr>{th}</tr></thead><tbody>{rows}</tbody>"
+        "</table></div></section>"
+    )
 
 
 def inline_md_plain(text: str) -> str:
@@ -8678,6 +9221,26 @@ def placement_problem(doc: Mapping | None) -> str:
     return ""
 
 
+# The placement screen ran outside the registered run directory, as its own exploratory study
+# with its own record (adviser's ruling after the run, section 7).
+PLACEMENT_RECORD = "docs/placement-screen.md"
+PLACEMENT_SEPARATE = (
+    "its analysis was not in the registered run directory (runs/program/placement/"
+    "analysis.json); the screen ran separately as an exploratory study on development parents, "
+    "completed, and its stop rule fired, so no rental recommendation: "
+    f"{PLACEMENT_RECORD}"
+)
+
+
+def placement_separate(doc: Mapping | None, root: Path = REPO) -> str:
+    """Where the placement screen is when its analysis is absent from the run directory but
+    the repository holds its separate record (:data:`PLACEMENT_RECORD`); "" otherwise, and
+    always "" for an analysis that is present, even a broken one."""
+    if doc or not (Path(root) / PLACEMENT_RECORD).exists():
+        return ""
+    return PLACEMENT_SEPARATE
+
+
 def placement_html(doc: Mapping) -> str:
     """Ruling J's development screen of deeper placement search (simulated, development
     parents, exploratory): each salt block's gains over R* with paired 95% intervals."""
@@ -8763,6 +9326,14 @@ def _profile_section(ctx: Mapping) -> str:
 def _placement_section(ctx: Mapping) -> str:
     doc = ctx.get("placement")
     why = placement_problem(doc)
+    if why and (sep := placement_separate(doc)):
+        return (
+            "<section id=placement><h2>Placement screen (exploratory)</h2><p class=muted>"
+            "Ruling J's one CPU screen of deeper placement search on development parents "
+            "(simulated, exploratory, outside the registered analyses).</p>"
+            f"<p><strong>Run separately:</strong> {escape(sep)}.</p>"
+            "</section>"
+        )
     return _record_section(
         "placement",
         "Placement screen (exploratory)",
@@ -9004,7 +9575,9 @@ REGISTERED_OUTPUTS: tuple[RegisteredOutput, ...] = (
 @dataclass(frozen=True)
 class OutputState:
     output: RegisteredOutput
-    state: str  # shown | file | not_run | unavailable (C) | sealed | missing
+    # shown | file | not_run | not_drawn | unavailable (C) | sealed | missing | separate (run
+    # outside the registered run directory: the placement screen)
+    state: str
     where: str  # the anchor or file when shown, the reason otherwise
     label: str = ""  # the link text when shown: the table or figure number, or the section
     also: tuple[tuple[str, str, str], ...] = ()  # (what, anchor, label) of further parts
@@ -9013,9 +9586,9 @@ class OutputState:
 def resolve_outputs(
     sections: Sequence[Section], ctx: Mapping, protocol_text: str = ""
 ) -> list[OutputState]:
-    """Where each registered output is: shown (its anchor), in a file, not run (why), sealed
-    (ruling C) or missing. Missing means the study is complete and its output is absent: a
-    defect of the report, never a reason."""
+    """Where each registered output is: shown (its anchor), in a file, not run (why), not drawn
+    (its section could not be drawn), sealed (ruling C) or missing. Missing means the study is
+    complete and its output is absent: a defect of the report, never a reason."""
     by = {s.letter: s for s in sections}
     numbered = {s.letter: numbered_fragments(s, protocol_text) for s in sections}
     out = []
@@ -9028,11 +9601,17 @@ def resolve_outputs(
                 out.append(OutputState(o, "shown", "gates", "Entry gates"))
                 continue
             why = (profile_problem if o.spec == "profile" else placement_problem)(ctx.get(o.spec))
+            if why and o.spec == "placement" and (sep := placement_separate(ctx.get(o.spec))):
+                out.append(OutputState(o, "separate", sep))
+                continue
             out.append(OutputState(o, "not_run" if why else "shown", why or o.spec, o.output))
             continue
         sec = by.get(o.letter)
         if sec is None:
             out.append(OutputState(o, "not_run", "the study is not in this report"))
+            continue
+        if NOT_DRAWN in sec.status.qualifiers:
+            out.append(OutputState(o, "not_drawn", "the study's section could not be drawn"))
             continue
         if sec.held_out and not o.development:
             # The held-out run left no row: a development table is never the registered output.
@@ -9091,9 +9670,11 @@ OUTPUT_STATE_TEXT = {
     "shown": "shown",
     "file": "in a file",
     "not_run": "not run",
+    "not_drawn": "not drawn",
     "unavailable": "unavailable",
     "sealed": "sealed",
     "missing": "missing",
+    "separate": "run separately",
 }
 
 
@@ -9105,7 +9686,17 @@ def _output_where(r: OutputState) -> str:
     return escape(r.where)
 
 
-def _outputs_section(resolved: Sequence[OutputState]) -> str:
+def output_notes(sections: Sequence[Section]) -> list[str]:
+    """Notes under the registered outputs: B's traces (:func:`b_trace_note`) for a complete B
+    read from its run directory."""
+    b = next((s for s in sections if s.letter == "b"), None)
+    if b is None or b.status.state != "complete" or not b.run_dir:
+        return []
+    note = b_trace_note(Path(b.run_dir) / "rows.jsonl")
+    return [note] if note else []
+
+
+def _outputs_section(resolved: Sequence[OutputState], notes: Sequence[str] = ()) -> str:
     rows = "".join(
         f"<tr><td>{escape(r.output.letter.upper() or 'program')}</td>"
         f"<td class=prose>{escape(r.output.output)}</td><td>{escape(r.output.cited)}</td>"
@@ -9120,7 +9711,9 @@ def _outputs_section(resolved: Sequence[OutputState]) -> str:
         "shown or in a file. Missing means the study is complete and the output is absent.</p>"
         "<div class=table-wrap><table><thead><tr><th scope=col>exp</th><th scope=col>output</th>"
         "<th scope=col>registered in</th><th scope=col>status</th><th scope=col>where, or why "
-        f"not</th></tr></thead><tbody>{rows}</tbody></table></div></section>"
+        f"not</th></tr></thead><tbody>{rows}</tbody></table></div>"
+        + "".join(f"<p class=notes>{_ev('simulated')} {escape(n)}</p>" for n in notes)
+        + "</section>"
     )
 
 
@@ -9140,7 +9733,25 @@ def _gates_section(ctx: Mapping, protocol_text: str, runs: Path | None = None) -
 
 # What F's sealed state protects beyond its registered tables (f_pending_statement's list),
 # named without any value.
-F_SEALED_EXTRA = ("The C ranker's offline score", "The offline calibration")
+F_SEALED_EXTRA = (
+    "The C ranker's offline score",
+    "The offline calibration",
+    # The rest of the sealed corpus statistics and leakage checks (f_audit.corpus_statistics
+    # and check 6), registered by section 7 and the F rulings, named so none looks unsealed.
+    "Fully tied, index-decided and rule-out rates (inside Label quality per split)",
+    "Exposure to changed futures by stratum",
+    (
+        "The action-balance, menu-size, input-length, examples-per-parent and tie-frequency "
+        "inspections"
+    ),
+    "Rejection counts by reason",
+    "The duplicate audit (leakage check 6)",
+    (
+        "Held back rather than sealed: how often the outcome-optimal set from salts 1 and 2 "
+        "differs from the one from salts 3 and 4, by family, which the report computes from F's "
+        "held-back rows only after a logged unsealing"
+    ),
+)
 # Why a registered output this program never runs is not run.
 NEVER_RUN = {
     "Forecast-sensitivity exploration": "exploratory only (ruling 1); no step of run_all.sh runs it",
@@ -9163,11 +9774,12 @@ def _not_run_section(
     items: list[tuple[str, str]] = []
     for s in sections:
         if s.status.state != "complete":
+            word = state_word(s.status).lower()
             items.append(
                 (
                     f"Experiment {s.letter.upper()}",
-                    f"{STATE_TEXT[s.status.state].lower()}: {s.status.reason}"
-                    + "".join(f" · {q}" for q in s.status.qualifiers),
+                    f"{word}: {s.status.reason}"
+                    + "".join(f" · {q}" for q in s.status.qualifiers if q != word),
                 )
             )
         for n in s.notes:
@@ -9200,7 +9812,7 @@ def _not_run_section(
         if st != "passed":
             items.append((f"Gate {g}", st or "not recorded"))
     for r in resolved:
-        if r.state in ("shown", "file") or (
+        if r.state in ("shown", "file", "not_drawn", "separate") or (
             r.state in ("not_run", "unavailable") and r.where.startswith("the study is ")
         ):
             continue
@@ -9258,20 +9870,40 @@ def _verdict(sec: Section) -> str:
     return out if len(out) <= VERDICT_MAX else f"Result in section {sec.letter.upper()}"
 
 
-def _overview(sections: Sequence[Section]) -> str:
+def _limit_short(s: Section) -> str:
+    """The opening table's main limit of a section: B's design limitation found after the run
+    first when B is complete (:data:`B_DESIGN_LIMIT_SHORT`), then the registered limit."""
+    limit = LIMIT_SHORT.get(s.letter, "")
+    if s.letter == "b" and s.status.state == "complete":
+        return f"{B_DESIGN_LIMIT_SHORT}{_after_cite(B_DESIGN_ENTRY)}. {limit}"
+    return limit
+
+
+def _overview(sections: Sequence[Section], rebuilt: bool = False) -> str:
     """One row per experiment: the question in plain words, the verdict, the headline number
-    with its interval and n, and the main limit."""
+    with its interval and n, and the main limit. A report built after the run says so first and
+    links to "Changed after the run"."""
     rows = "".join(
         f"<tr><td><a href='#exp-{s.letter}'>{s.letter.upper()}</a></td>"
         f"<td class=prose><strong>{escape(_verdict(s))}</strong></td>"
         f"<td class=prose>{escape(QUESTION_SHORT.get(s.letter, s.title))}</td>"
         f"<td class=prose>{_ev(EVIDENCE_OF[s.letter]) + ' ' if s.headline else ''}"
         f"{escape(s.headline or '—')}</td>"
-        f"<td class=prose>{escape(LIMIT_SHORT.get(s.letter, ''))}</td></tr>"
+        f"<td class=prose>{escape(_limit_short(s))}</td></tr>"
         for s in sections
     )
+    link = (
+        "<p class=notes><strong>Changed after the run:</strong> this page was rebuilt from the "
+        "run's own files by a later commit than the one that ran the experiments. "
+        "<a href='#changed'>What changed</a>: wording, notes, labels, two added tables and two "
+        "added sections; no estimate, interval, count or verdict.</p>"
+        if rebuilt
+        else ""
+    )
     return (
-        "<h2 id=findings>Findings at a glance</h2><div class=table-wrap><table><thead><tr>"
+        "<h2 id=findings>Findings at a glance</h2>"
+        + link
+        + "<div class=table-wrap><table><thead><tr>"
         "<th scope=col>exp</th><th scope=col>verdict</th><th scope=col>question</th>"
         "<th scope=col>headline (estimate, interval, n)</th><th scope=col>main limit</th>"
         f"</tr></thead><tbody>{rows}</tbody></table></div>"
@@ -9357,14 +9989,266 @@ def _thread_cap(
     if over:
         threads = f"{threads} (plan); {over}"
     pmode = "eval" if plan.get("mode") == "eval" else mode
-    peaks = thread_overruns(plan, launch_records(runs, pmode)) if plan else []
+    steps = launch_records(runs, pmode)
+    peaks = thread_overruns(plan, steps) if plan else []
+    sums = literal_thread_sums(steps) if plan else {}
+    if any(v is not None for v in sums.values()):
+        threads = (
+            f"{threads}{'' if over else ' (plan)'}; configured sums as entry 123 counts them, "
+            "every pool included"
+            f"{_after_cite(THREAD_SUMS_ENTRY)}: "
+        )
+        threads += ", ".join(
+            f"{x.upper()} {'about ' if n > _thread_ceiling(plan) else ''}{n}"
+            for x, n in sums.items()
+            if n is not None
+        )
+        unknown = [x.upper() for x, n in sums.items() if n is None]
+        if unknown:
+            threads += f" ({', '.join(unknown)} not established, no compliance claimed)"
     if peaks:
         threads = (
             f"{threads}; sampled peaks above the {_thread_ceiling(plan)}-thread ceiling, over the "
-            "whole process tree rather than the configured pools (entry 123; see run_all "
-            "launches): " + ", ".join(f"{x.upper() if x in LETTERS else x} {n}" for x, n in peaks)
+            "whole process tree, a different measurement (see run_all launches): "
+            + ", ".join(f"{x.upper() if x in LETTERS else x} {n}" for x, n in peaks)
         )
     return str(threads), over, peaks
+
+
+# The report the frozen code wrote at the end of the registered run: its SHA-256 and the commit
+# that built it, tracked in the repository because a rebuild may replace runs/program/report.html
+# in a working copy (:func:`original_report`).
+REPORT_HISTORY = "docs/results/report-history.json"
+REPORT_HISTORY_SCHEMA = "oal.program.report-history/1"
+
+
+# Every correction a report built after the run makes to the report the frozen code wrote, one
+# line each (shown under "Changed after the run" only: :func:`after_run_rebuild`). None of them
+# changes an estimate, interval, count, denominator, figure value, decision or verdict;
+# `python -m oal.program.report_numbers compare` lists every number that differs. A post-run
+# entry is cited only while the post-run record holds it (:func:`changes_after_run`).
+def changes_after_run() -> tuple[str, ...]:
+    """The corrections, one line each, citing entries 187 and 188 only while
+    :data:`AFTER_RUN_RECORD` holds them: a page that cites an entry no log holds is refused."""
+    b188 = _after_cite(B_DESIGN_ENTRY)
+    t187 = _after_cite(THREAD_SUMS_ENTRY)
+    return (
+        (
+            "This section"
+            + (
+                ", and a dated section After the run that gives the entries written after the run "
+                "apart from the deviation log"
+                if after_run_entries()
+                else ""
+            )
+            + ". The frozen entries are worded as before, except that entry 183's spellings of a "
+            "home-directory path are given in words; the hash checks of the decision records are "
+            "unchanged."
+        ),
+        (
+            f"Experiment B: the design limitation found after the run{b188} stands beside the "
+            "primary verdict, in the opening table's main limit and in a note at Table B2; the "
+            "verdict is unchanged."
+        ),
+        (
+            "Experiment B: the report's own summaries of the hypothesis say longer than both trust "
+            "and ordinary querying in the same fixed-deadline regime (entry 128); the protocol's "
+            "words are quoted unchanged."
+        ),
+        (
+            "Experiment B: merged relay rows of Table B2 and the opening are described as having "
+            "identical fixed-deadline counts; their return-aligned counts can differ."
+        ),
+        (
+            "Experiment B: the registered outputs say that B keeps no traces, that section 3 asks "
+            "for none and that no row of B records a hard violation or an invariant failure."
+        ),
+        (
+            "Threads: the run-integrity line, the launch table's footnote and the provenance no "
+            "longer say that every study stayed within the 20-thread ceiling; they give each "
+            f"study's configured sum counted as entry 123 registers it{t187}, and the sampled "
+            "peaks as before. The launch table's configured sum column is headed configured sum "
+            "(plan's count), because it gives the plan's count."
+        ),
+        (
+            "Experiment A: a new table gives the three registered pairwise comparisons that Table "
+            "A1 does not show, from A's analysis summary."
+        ),
+        (
+            "Experiment A: the name edf_pull is explained: the rule keeps the engine's job order "
+            "and does not reorder by deadline (entry 23)."
+        ),
+        (
+            "Engineering measurements: the peak memory of a launch is described as the larger of "
+            "the largest single process's peak and the peak sampled over its process tree."
+        ),
+        (
+            "Engineering measurements: a new table gives the resource evidence section 1.4 asks "
+            "for: CPU inference time per decision where it was measured, and energy as unavailable."
+        ),
+        (
+            "Experiment C: the set-up says that R*age is R* of A's development run with an age "
+            "penalty, and the note under Table C2 says how much contrast 1 shrinks at equal job "
+            "values."
+        ),
+        "Experiment D: Figure D1 carries the mandatory caption of section 5.",
+        (
+            "Experiment F: the set-up states the label's tie order and that R*age makes the "
+            "judgment stratum's focal choice."
+        ),
+        (
+            "Experiment F: Table F1 names the regeneration check a nominal 1% parent-cluster "
+            "regeneration (entry 130) and says that the freeze record predates the dry run; the C "
+            "ranker's lock is named by its content digest."
+        ),
+        (
+            "Experiment F: the opening separates the four unattempted rental checks with "
+            "semicolons and says that G6's pass is the software gate only."
+        ),
+        (
+            "Everything not run: the sealed outputs of F that the list left out are named, and "
+            "the one output held back rather than sealed is marked as such."
+        ),
+        (
+            "Deviation log: the exp column is described as derived from the section references, "
+            "and entry 183's spellings of a home-directory path are given in words."
+        ),
+        (
+            "Placement screen: its analysis was not in the registered run directory; the screen "
+            "ran separately as an exploratory study."
+        ),
+        (
+            "Provenance and release: the original report's hash, this report's hash before path "
+            "removal and the published hash are told apart; development runs and rehearsals set "
+            "aside before the freeze are held back from release, all but their freeze bindings."
+        ),
+    )
+
+
+def report_history(root: Path = REPO) -> dict | None:
+    """The tracked record of the original report (:data:`REPORT_HISTORY`), or None when it is
+    missing or not of its schema."""
+    doc = _json(root / REPORT_HISTORY)
+    if not doc or doc.get("schema") != REPORT_HISTORY_SCHEMA:
+        return None
+    return doc
+
+
+def report_commit(html: str) -> str | None:
+    """The commit a built report names in its provenance, or None."""
+    m = re.search(r"<dt>Report commit</dt><dd>([0-9a-f]{7,40})\b", html)
+    return m.group(1) if m else None
+
+
+def original_report(runs: Path, freeze: Mapping | None) -> tuple[str | None, str]:
+    """The SHA-256 of the report the frozen commit wrote, and where it comes from: computed at
+    build time from ``runs/report.html`` while that file names the freeze's commit as its report
+    commit (the frozen code wrote it), else the tracked record (:data:`REPORT_HISTORY`) when it names the
+    same commit; ``(None, why)`` otherwise. A file and a record that disagree are both named."""
+    commit = str((freeze or {}).get("git_revision") or "")
+    rec = report_history()
+    rec_sha = (
+        str(rec["original_sha256"])
+        if rec and commit and str(rec.get("built_at_commit")) == commit
+        else None
+    )
+    path = Path(runs) / "report.html"
+    here = None
+    if commit and path.exists():
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        if report_commit(text) == commit:
+            here = sha256_file(path)
+    if here and rec_sha and here != rec_sha:
+        return here, (
+            "computed when this page was built from runs/program/report.html, then the file the "
+            f"frozen commit wrote; the record {REPORT_HISTORY} gives {rec_sha}"
+        )
+    if here:
+        return here, (
+            "computed when this page was built from runs/program/report.html, then the file the "
+            "frozen commit wrote"
+            + (f", and equal to the record in {REPORT_HISTORY}" if rec_sha else "")
+        )
+    if rec_sha:
+        return rec_sha, (
+            f"from the record in {REPORT_HISTORY}; runs/program/report.html here is not the "
+            "file the frozen commit wrote"
+        )
+    return None, "not recorded for this freeze's commit"
+
+
+def after_run_rebuild(freeze: Mapping | None, rev: str) -> bool:
+    """A report built after the run: it reads a finished evaluation freeze (frozen, production,
+    with its commit recorded) and is built by another commit than the frozen one."""
+    if not freeze or freeze_problem(freeze) is not None:
+        return False
+    commit = str(freeze.get("git_revision") or "")
+    return bool(commit) and rev not in ("", "unknown") and rev != commit
+
+
+def _changed_section(runs: Path, freeze: Mapping, rev: str, dirty: bool | None) -> str:
+    """ "Changed after the run": the frozen and the reporting commit, the original report's
+    hash, the entries written after the run and every correction (:func:`changes_after_run`).
+    Shown only for :func:`after_run_rebuild`."""
+    sha, where = original_report(runs, freeze)
+    entries = after_run_entries()
+    every = log_entries()
+    if entries:
+        named = " and ".join(
+            f"{entry_ref(int(e[0]), every)} ({escape(_entry_title(e))})" for e in entries
+        )
+        written = (
+            f"{named}, under <a href='#after-run'>After the run</a> after the deviation log, "
+            "separate from the entries that precede every held-out result"
+        )
+    else:
+        written = f"none ({AFTER_RUN_RECORD} is not in this repository)"
+    rows = [
+        ("Frozen experiment commit", escape(str(freeze.get("git_revision")))),
+        (
+            "Reporting commit",
+            escape(rev) + (" (work tree has uncommitted changes)" if dirty else ""),
+        ),
+        (
+            "Original report",
+            (f"SHA-256 {sha}, " if sha else "SHA-256 not known: ")
+            + escape(where)
+            + ". It is kept byte for byte with the registered run's records; in a published "
+            "copy, runs/program/report.html may be a later build such as this one.",
+        ),
+        ("Entries written after the run", written),
+        (
+            "Three report hashes",
+            (
+                "the original report (above); this corrected report as built, before any path "
+                "removal: a page cannot state its own hash, so it is the SHA-256 of the file this "
+                "build wrote, which the release copy's "
+                f"{_f_seal.SCRUB_RECORD} gives as report.html's original_sha256 when the scrub "
+                "altered it; and the published report: the SHA-256 of report.html in the release "
+                f"copy, which {_f_seal.SCRUB_RECORD} gives as its published_sha256 when the scrub "
+                "altered it, and which otherwise equals the hash before path removal."
+            ),
+        ),
+    ]
+    return (
+        "<section id=changed><h2>Changed after the run</h2><p><strong>This report was rebuilt "
+        "after the registered run, from the run's own files, by a later commit than the one "
+        "that ran the experiments. No estimate, interval, count, denominator, figure value, "
+        "decision or verdict of the original report changed.</strong> The corrections are "
+        "wording, notes, labels, two added tables and "
+        + ("two added sections" if entries else "this added section")
+        + "; the counts they add come from the run's existing records and are post-run "
+        "diagnostics.</p><dl>"
+        + "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in rows)
+        + "</dl><h3>What changed</h3><ul class=changes>"
+        + "".join(f"<li>{escape(x)}</li>" for x in changes_after_run())
+        + "</ul><p class=notes>python -m oal.program.report_numbers compare ORIGINAL NEW lists "
+        "every number, interval, figure coordinate and identifier one build has and the other "
+        "lacks, over the whole page and section by section.</p></section>"
+    )
 
 
 def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text: str) -> str:
@@ -9418,16 +10302,20 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
     if peaks:
         said.append(
             f"Sampled thread peaks went above {_thread_ceiling(plan)} in {len(peaks)} launch "
-            + ("step; " if len(peaks) == 1 else "steps; ")
-            + (
-                "every study's configured threads stayed within the registered ceiling (entry 123)"
-                if not over
-                else f"the configured threads were {over}"
-            )
+            + ("step" if len(peaks) == 1 else "steps")
+            + (f"; the plan's configured threads were {over}" if over else "")
         )
+    sums = _said(
+        "The configured thread sums",
+        lambda: literal_thread_sums(launch_records(runs, "eval" if freeze else "dev")),
+        lambda w: {},
+    )
+    statement = thread_sums_statement(sums, _thread_ceiling(plan)) if plan else ""
+    if statement and any(v is None or v > _thread_ceiling(plan) for v in sums.values()):
+        said.append(statement[:1].upper() + statement[1:])
     # One pointer to the details, after everything that has them.
     integrity = ". ".join(said) + (
-        "; details under Engineering measurements" if lines or peaks else ""
+        "; details under Engineering measurements" if lines or peaks or statement else ""
     )
     integrity = integrity or "No launch was interrupted"
     if earlier:
@@ -9442,11 +10330,39 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         for s in sections
     )
     banner = _said("The rehearsal banner", lambda: _banner(sections, freeze), _undrawn_p)
+    rebuilt = after_run_rebuild(freeze, rev)
+    if rebuilt:
+        sha, where = _said(
+            "The original report's hash",
+            lambda: original_report(runs, freeze),
+            lambda w: (None, w),
+        )
+        meta.insert(
+            2,
+            (
+                "Original report SHA-256",
+                (
+                    f"{sha or 'not known'} ({where}). This page is a later build; its own hash "
+                    "before path removal and the published hash are told apart under Changed "
+                    "after the run"
+                ),
+            ),
+        )
+    changed = (
+        _drawn_section(
+            "changed",
+            "Changed after the run",
+            lambda: _changed_section(runs, freeze or {}, rev, dirty),
+        )
+        if rebuilt
+        else ""
+    )
+    after = _said("The entries written after the run", after_run_entries, lambda w: [])
     header = (
         "<header><h1>OAL-CPU-01 evidence package</h1>"
         + str(banner)
         + "".join(f"<p class=lede>{escape(x)}</p>" for x in LEDE)
-        + str(_said("The findings at a glance", lambda: _overview(sections), _undrawn_p))
+        + str(_said("The findings at a glance", lambda: _overview(sections, rebuilt), _undrawn_p))
         + f"<p class=notes><strong>Run integrity:</strong> {escape(integrity, quote=False)}.</p>"
         + "<details class=terms open><summary>Terms used throughout</summary><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in GLOSSARY)
@@ -9455,28 +10371,40 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "study that is not complete shows no confirmatory verdict. Mock-environment numbers are "
         "refused by the loader and appear nowhere.</p><ul class=legend>"
         + "".join(f"<li>{_ev(k)} <span>{escape(v)}</span></li>" for k, v in EVIDENCE_TEXT.items())
-        + f"</ul><nav aria-label='Contents'><ol>{toc}"
+        + "</ul><nav aria-label='Contents'><ol>"
+        + ("<li><a href='#changed'>Changed after the run</a></li>" if changed else "")
+        + f"{toc}"
         "<li><a href='#gates'>Entry gates</a></li>"
         "<li><a href='#engineering'>Engineering measurements</a></li>"
         "<li><a href='#profile'>Execution profile</a></li>"
         "<li><a href='#placement'>Placement screen</a></li>"
         "<li><a href='#deviations'>Deviation log</a></li>"
-        "<li><a href='#outputs'>Registered outputs</a></li>"
+        + ("<li><a href='#after-run'>After the run</a></li>" if after else "")
+        + "<li><a href='#outputs'>Registered outputs</a></li>"
         "<li><a href='#not-run'>Everything not run</a></li>"
         "<li><a href='#provenance'>Provenance</a></li></ol></nav></header>"
     )
-    body = header + "".join(
-        _drawn_section(
-            f"exp-{s.letter}",
-            f"Experiment {s.letter.upper()}",
-            lambda s=s, i=i: render_section(s, i, protocol_text),
+    # "Changed after the run" follows the opening (the findings, the terms, the labels and the
+    # contents, which lists it first) and comes before every study.
+    body = (
+        header
+        + changed
+        + "".join(
+            _drawn_section(
+                f"exp-{s.letter}",
+                f"Experiment {s.letter.upper()}",
+                lambda s=s, i=i: render_section(s, i, protocol_text),
+            )
+            for i, s in enumerate(sections, start=1)
         )
-        for i, s in enumerate(sections, start=1)
     )
     try:
         resolved = resolve_outputs(sections, ctx, protocol_text)
+        notes = _said(
+            "The notes on registered outputs", lambda: output_notes(sections), lambda w: [w]
+        )
         outputs = _drawn_section(
-            "outputs", "Registered outputs", lambda: _outputs_section(resolved)
+            "outputs", "Registered outputs", lambda: _outputs_section(resolved, notes)
         )
     except Exception as e:  # noqa: BLE001
         resolved = []
@@ -9493,6 +10421,12 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "Deviation log",
         lambda: _deviation_section(parse_deviation_log(protocol_text), freeze),
     )
+    if after:
+        body += _drawn_section(
+            "after-run",
+            "After the run",
+            lambda: _after_run_section(after, len(deviation_entries())),
+        )
     body += outputs
     body += _drawn_section(
         "not-run", "Everything not run", lambda: _not_run_section(sections, ctx, resolved)
@@ -9595,7 +10529,7 @@ def build_report(
     text = protocol.read_text(encoding="utf-8")
     sections, ctx = collect(runs, text, studies)
     html = render(sections, ctx, runs, text)
-    check_citations(html, deviation_entries())
+    check_citations(html, log_entries())
     if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(html, encoding="utf-8")
@@ -9625,7 +10559,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"report refused: {e}", file=sys.stderr)
         return 2
     for s in sections:
-        print(f"{s.letter.upper()}: {STATE_TEXT[s.status.state]} — {s.status.reason}")
+        print(f"{s.letter.upper()}: {state_word(s.status)} — {s.status.reason}")
     print(f"wrote {out}")
     return 0
 

@@ -14,7 +14,9 @@ ruling, entries 58 to 75).
 **Status: under development.** This page describes the commands as they are built on this
 commit, including the section 8 profile (`run_profile.sh`), the holdback list (`python -m
 oal.program.f_seal holdback`) and stopping and resuming `run_all.sh`. They change without
-notice. No registered evaluation has begun, and nothing here reports a result. Some tests and
+notice. The registered evaluation ran once, on 17 December 2026, from the commit tagged
+`oal-cpu-01-freeze`; its results are in [`docs/results.md`](../../docs/results.md), and this page
+reports none. Its held-out seeds are spent: another evaluation needs a new registration. Some tests and
 some of C's early development pilots used registered seeds before the freeze; entry 185 of
 [`docs/amendments-before-freeze.md`](../../docs/amendments-before-freeze.md) records each use
 and what changed in consequence.
@@ -96,7 +98,8 @@ Environment variables, the same for every runner:
 Runner-specific extras: `run_a.sh` also has a `smoke` mode (the eval pipeline on 8 integration
 seeds, written to `runs/program/a/smoke/`), an `explore-forecast` mode (below), `--dry-run`
 (print the plan, run nothing) and `--refreeze` (replace a different frozen R*). A partial
-`--parents` run of A never freezes.
+`--parents` run of A never freezes, and needs at least two parents: with one, its tuning
+refuses after the sweep (exit 2), since the development sizing needs the spread of two.
 
 | Runner | Namespaces | Output files |
 | --- | --- | --- |
@@ -496,7 +499,9 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   in the eligible source, joined by parent seed. The production corpus is generated once.
 - `--tier full|half|quarter` (production; full is 3,584/768/768/512 train/dev/test/holdout) or
   `smoke|pilot|quarter|half|full` (development; smoke is the default). The tier is recorded in
-  `run.json` and `freeze.json`. Only `full` can pass the rental gates.
+  `run.json` and `freeze.json`, with the profile's first eligible index (`index_start`, 4,096
+  in production; absent from records written before it was added) and its index cap
+  (`index_cap`). Only `full` can pass the rental gates.
 - `--dry-run` prints the plan; `--skip-dryrun` skips the Qwen dry run; `--sample F` sets the
   regeneration sample.
 - **The exact-resume dry run** (`oal.qwen.dryrun` on `RUN/exports/qwen`) runs after the freeze.
@@ -708,8 +713,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   and answers. `python -m oal.program.f_seal holdback` prints the one list
   (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
   releasable or held back and why; with `--runs runs/program` it classifies every file of a
-  run and exits 3 for one the list does not name, and lists the releasable files that hold
-  this machine's paths and what of this machine would remain after the scrub; `python -m
+  run and exits 3 for one the list does not name (in `attic/` the superseded freeze, gate and
+  plan records and the freeze bindings are releasable, and every other file of the development
+  runs and rehearsals set aside before the freeze is held back), and lists the releasable files
+  that hold this machine's paths and what of this machine would remain after the scrub; `python -m
   oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the scrubbed copy to
   publish, with `RELEASE_SCRUB.json` mapping each altered file's original SHA-256 (the one
   the records state) to its published one (step 14 of "From a clean commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
@@ -1073,7 +1080,9 @@ freeze refuses another fingerprint while a held-out directory is bound to it, an
 evaluation freeze is refused (exit 2) whenever the runs directory records a held-out study
 started, or a decision of F, under an earlier evaluation freeze (every `steps.jsonl` and
 `f-decisions.jsonl` anywhere under `runs/program`, `attic/` or any other place it was moved
-to included). A launch that ran no command (stopped before its first attempt, or `not run`)
+to included, also under another name that starts with `steps` and holds `.jsonl`, or starts
+with `f-decisions.jsonl`; development steps files, `steps-dev*`, and `.torn` side records are
+not read). A launch that ran no command (stopped before its first attempt, or `not run`)
 starts nothing, and neither does a launch whose attempts all ended refused (exit 2) while no
 freeze binding, row or decision of F for that study exists anywhere under `runs/program`,
 `attic/` included; every other launch makes its freeze final. The entry
@@ -1168,8 +1177,28 @@ drawn with a plain note under it and a line on stderr, and a table, figure, note
 section that cannot be drawn (an unexpected record, an empty or void cell, a missing
 interval) says in its place that it could not be drawn and which error was raised (the
 message itself goes to stderr only), while every other section is drawn; a section whose
-result could not be drawn shows no verdict. `--strict` (or `OAL_REPORT_STRICT=1`, as the test
-suite and `check.sh` build it) fails on all of these instead.
+result could not be drawn shows no verdict, and its state reads **not drawn** in its status
+line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict` (or
+`OAL_REPORT_STRICT=1`, as the test suite and `check.sh` build it) fails on all of these
+instead.
+
+**The report after the run.** A report built from a finished evaluation freeze by another
+commit than the frozen one has, right after its opening (the findings table, which links to
+it, the terms, the labels and the contents) and before the first study, **Changed after the
+run**: the frozen experiment commit, the reporting commit, the original report's SHA-256 (from
+`runs/program/report.html` while the frozen commit wrote it, else from the tracked record
+`docs/results/report-history.json`), the entries written after the run and every correction,
+one line each, and the statement that no number, interval, count or verdict changed. It also
+tells the three report hashes apart: the original, the rebuilt page before path removal and
+the published page, which `RELEASE_SCRUB.json` maps when the scrub altered the file. The
+entries from 187 onward are read from `docs/amendments-after-run.md` into a dated section
+**After the run** after the deviation log (none when the file is missing), never under the
+statement that every entry precedes every held-out result; "entry N" on the page resolves
+against both, and a citation of an entry neither holds refuses the page. The placement screen,
+whose analysis was not in the registered run directory, is named as run separately with its
+own record (`docs/placement-screen.md`). `python -m oal.program.report_numbers compare OLD NEW`
+lists every number, interval, figure coordinate and identifier one build has and the other
+lacks, over the whole page and per section; `... text REPORT` prints a report as plain text.
 
 Statuses follow the protocol's not-available table literally: no rows or an absent runner is
 **not run**; held-out rows without the experiment's entry gates passed on the frozen commit are
@@ -1454,4 +1483,10 @@ failed or a gate blocks.
     login name as a path component, the host name, a `<home>/` remainder or a path written
     from the home directory (`~/`, `$HOME/`), in any of those forms or inside a compressed
     file, naming each file and path (holdback lists them as `remains after the scrub`): an
-    attestation or record naming such a path is rewritten before release.
+    attestation or record naming such a path is rewritten before release. The host name is
+    matched as a whole word anywhere, in any case, not only in a path: a file that names it,
+    in prose too, is refused, and the remedy is to reword that file. The login name is
+    refused only as a path component (after `/` or `\`, or as `~login/`), since a login can
+    also be an ordinary word; holdback prints a warning, not a refusal, for each releasable
+    text file that holds it as a whole word outside a path (`warning, names the login`), so
+    the releaser can reword it if the name should not be published.

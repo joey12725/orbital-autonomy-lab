@@ -453,6 +453,26 @@ def test_double_assembly_freeze_gates_and_sealed_baselines(corpus):
         old.write_text(keep)
 
 
+def test_run_and_freeze_records_name_the_first_eligible_index(corpus):
+    """run.json and the released freeze record carry the profile's first eligible index
+    (index_start) beside its index cap; production's is PRODUCTION_START. The field is optional
+    in the schema: records written before it was added lack it."""
+    from oal.program import f_audit
+
+    cfg, out, _ = corpus
+    prof = cfg["profiles"]["development"]
+    run = json.loads((out / "run.json").read_text())
+    assert (run["index_start"], run["index_cap"]) == (int(prof["start"]), int(prof["stop"]))
+    assert int(cfg["profiles"]["production"]["start"]) == F.PRODUCTION_START == 4096
+    if not (out / "freeze.json").exists():
+        f_audit.audit_and_freeze(out, cfg, jobs=2, sample=0.2)
+    freeze = json.loads((out / "freeze.json").read_text())
+    assert (freeze["index_start"], freeze["index_cap"]) == (run["index_start"], run["index_cap"])
+    schema = json.loads((F.PROGRAM / "f_freeze.schema.json").read_text())
+    assert schema["properties"]["index_start"]["type"] == "integer"
+    assert "index_start" not in schema["required"] and "index_cap" in schema["required"]
+
+
 def _c_learner_lock(crun: Path, fdir: Path, cfg: dict) -> dict:
     """A development learner lock fitted on the corpus's training rows exactly as C fits (its
     views from c_corpus.from_export, two tiny full-view models) and its threshold chosen on the
