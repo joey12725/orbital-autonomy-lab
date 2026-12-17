@@ -10321,7 +10321,6 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         + "".join(f"<p class=lede>{escape(x)}</p>" for x in LEDE)
         + str(_said("The findings at a glance", lambda: _overview(sections, rebuilt), _undrawn_p))
         + f"<p class=notes><strong>Run integrity:</strong> {escape(integrity, quote=False)}.</p>"
-        + changed
         + "<details class=terms open><summary>Terms used throughout</summary><dl>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in GLOSSARY)
         + "</dl></details>"
@@ -10342,13 +10341,19 @@ def render(sections: Sequence[Section], ctx: Mapping, runs: Path, protocol_text:
         "<li><a href='#not-run'>Everything not run</a></li>"
         "<li><a href='#provenance'>Provenance</a></li></ol></nav></header>"
     )
-    body = header + "".join(
-        _drawn_section(
-            f"exp-{s.letter}",
-            f"Experiment {s.letter.upper()}",
-            lambda s=s, i=i: render_section(s, i, protocol_text),
+    # "Changed after the run" follows the opening (the findings, the terms, the labels and the
+    # contents, which lists it first) and comes before every study.
+    body = (
+        header
+        + changed
+        + "".join(
+            _drawn_section(
+                f"exp-{s.letter}",
+                f"Experiment {s.letter.upper()}",
+                lambda s=s, i=i: render_section(s, i, protocol_text),
+            )
+            for i, s in enumerate(sections, start=1)
         )
-        for i, s in enumerate(sections, start=1)
     )
     try:
         resolved = resolve_outputs(sections, ctx, protocol_text)

@@ -121,6 +121,22 @@ def test_the_changed_section_names_both_commits_the_original_hash_and_every_chan
     assert "Three report hashes" in text and f_seal.SCRUB_RECORD in text
 
 
+def test_the_changed_section_follows_the_opening_and_precedes_every_study(tmp_path, monkeypatch):
+    monkeypatch.setattr(rp, "after_run_rebuild", lambda freeze, rev: True)
+    (tmp_path / "freeze.json").write_text(json.dumps(_finished_freeze()))
+    text = rp.PROTOCOL.read_text(encoding="utf-8")
+    html = rp.render([_section("a")], {"freeze": _finished_freeze()}, tmp_path, text)
+    changed = html.index("<section id=changed>")
+    assert html.index("<h3>Evidence labels</h3>") < html.index("aria-label='Contents'") < changed
+    assert changed < html.index("<section id='exp-a'")
+    assert "<li><a href='#changed'>Changed after the run</a></li>" in html
+    assert html.index("<section id=after-run>") > html.index("<section id=deviations>")
+    assert "Original report SHA-256" in html
+    monkeypatch.setattr(rp, "after_run_rebuild", lambda freeze, rev: False)
+    html = rp.render([_section("a")], {"freeze": _finished_freeze()}, tmp_path, text)
+    assert "id=changed" not in html and "Original report SHA-256" not in html
+
+
 def test_the_original_report_hash_comes_from_the_file_the_frozen_commit_wrote_or_the_record(
     tmp_path, monkeypatch
 ):

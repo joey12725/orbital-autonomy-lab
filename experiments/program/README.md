@@ -1183,7 +1183,8 @@ line, Registered outputs and Not run (not *incomplete* or *not run*). `--strict`
 instead.
 
 **The report after the run.** A report built from a finished evaluation freeze by another
-commit than the frozen one opens, right after the findings table, with **Changed after the
+commit than the frozen one has, right after its opening (the findings table, which links to
+it, the terms, the labels and the contents) and before the first study, **Changed after the
 run**: the frozen experiment commit, the reporting commit, the original report's SHA-256 (from
 `runs/program/report.html` while the frozen commit wrote it, else from the tracked record
 `docs/results/report-history.json`), the entries written after the run and every correction,
