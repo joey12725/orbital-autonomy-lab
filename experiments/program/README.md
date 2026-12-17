@@ -507,7 +507,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   decision) and prints the same JSON. `run_all.sh` admits C only on exit 0 with that record, as
   printed, saying so, and records it with its SHA-256 as a `c-admission` line of the steps file
   (`admitted` or `not admitted`), so the record shows on what C was admitted. A missing audit,
-  a bad corpus, an edited record or a defect in an export C reads blocks C.
+  a bad corpus, an edited record or a defect in an export C reads blocks C. A development run
+  skips all of this: development C draws its own demonstrations, so `run_all.sh dev` asks for
+  no admission and writes no `c-admission` line. To rehearse the admission, run
+  `python -m oal.program.f_corpus c-admission --development runs/f/dev` by hand.
 - **Regeneration.** The audit regenerates a keyed 1% parent sample on a reference path that
   shares none of the generator's fast paths (`f_audit.reference_parent`): the binaries' text
   manifests (`oal episode`, `oal-judgment manifest`), an engine of its own with one slot per
@@ -985,7 +988,7 @@ python -m oal.program.checklist --runs runs/program                  # the freez
    restart. Killed between attempts or before the first (the heartbeat says none was
    running), it adds no crashed attempt (`between_attempts`). The report lists every crashed
    launch with that cost. C's admission after F did not end done (`f_corpus c-admission`) is
-   recorded as its own `c-admission` line with its JSON. A final line cut short by a crash
+   recorded, under evaluation only, as its own `c-admission` line with its JSON. A final line cut short by a crash
    is removed before the next append, after it is kept, with the time and its byte offset,
    in an append-only side record beside the file (`steps[-dev].jsonl.torn`; likewise
    `invocations.jsonl.torn` and `batches.jsonl.torn` of `oal-mission` and
