@@ -10141,9 +10141,9 @@ def report_commit(html: str) -> str | None:
 
 
 def original_report(runs: Path, freeze: Mapping | None) -> tuple[str | None, str]:
-    """The SHA-256 of the report the frozen commit wrote, and where it comes from: computed from
-    ``runs/report.html`` while that file names the freeze's commit as its report commit (the
-    frozen code wrote it), else the tracked record (:data:`REPORT_HISTORY`) when it names the
+    """The SHA-256 of the report the frozen commit wrote, and where it comes from: computed at
+    build time from ``runs/report.html`` while that file names the freeze's commit as its report
+    commit (the frozen code wrote it), else the tracked record (:data:`REPORT_HISTORY`) when it names the
     same commit; ``(None, why)`` otherwise. A file and a record that disagree are both named."""
     commit = str((freeze or {}).get("git_revision") or "")
     rec = report_history()
@@ -10163,12 +10163,13 @@ def original_report(runs: Path, freeze: Mapping | None) -> tuple[str | None, str
             here = sha256_file(path)
     if here and rec_sha and here != rec_sha:
         return here, (
-            f"computed from runs/program/report.html, which the frozen commit wrote; the record "
-            f"{REPORT_HISTORY} gives {rec_sha}"
+            "computed when this page was built from runs/program/report.html, then the file the "
+            f"frozen commit wrote; the record {REPORT_HISTORY} gives {rec_sha}"
         )
     if here:
         return here, (
-            "computed from runs/program/report.html, which the frozen commit wrote"
+            "computed when this page was built from runs/program/report.html, then the file the "
+            "frozen commit wrote"
             + (f", and equal to the record in {REPORT_HISTORY}" if rec_sha else "")
         )
     if rec_sha:
@@ -10215,7 +10216,8 @@ def _changed_section(runs: Path, freeze: Mapping, rev: str, dirty: bool | None) 
             "Original report",
             (f"SHA-256 {sha}, " if sha else "SHA-256 not known: ")
             + escape(where)
-            + ". It is kept byte for byte with the run's records.",
+            + ". It is kept byte for byte with the registered run's records; in a published "
+            "copy, runs/program/report.html may be a later build such as this one.",
         ),
         ("Entries written after the run", written),
         (

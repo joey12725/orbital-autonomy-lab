@@ -160,7 +160,10 @@ def test_the_original_report_hash_comes_from_the_file_the_frozen_commit_wrote_or
     sha = hashlib.sha256(page.encode()).hexdigest()
     monkeypatch.setattr(rp, "report_history", lambda root=rp.REPO: None)
     got, where = rp.original_report(tmp_path, {"git_revision": COMMIT})
-    assert got == sha and where.startswith("computed from runs/program/report.html")
+    assert got == sha and where.startswith(
+        "computed when this page was built from runs/program/report.html, then the file the "
+        "frozen commit wrote"
+    )
     rec = {
         "schema": rp.REPORT_HISTORY_SCHEMA,
         "original_sha256": "c" * 64,
