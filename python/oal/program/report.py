@@ -10015,48 +10015,57 @@ def changes_after_run() -> tuple[str, ...]:
     t187 = _after_cite(THREAD_SUMS_ENTRY)
     return (
         (
-            "This section, and a dated section After the run that gives the entries written after the "
-            "run separately from the deviation log; the frozen entries and the hash checks of the "
-            "decision records are unchanged."
+            "This section"
+            + (
+                ", and a dated section After the run that gives the entries written after the run "
+                "apart from the deviation log"
+                if after_run_entries()
+                else ""
+            )
+            + ". The frozen entries are worded as before, except that entry 183's spellings of a "
+            "home-directory path are given in words; the hash checks of the decision records are "
+            "unchanged."
         ),
         (
             f"Experiment B: the design limitation found after the run{b188} stands beside the "
-            "primary verdict, in the opening table's main limit and in a note at Table B2; the verdict "
-            "is unchanged."
+            "primary verdict, in the opening table's main limit and in a note at Table B2; the "
+            "verdict is unchanged."
         ),
         (
-            "Experiment B: the report's own summaries of the hypothesis say longer than both trust and "
-            "ordinary querying in the same fixed-deadline regime (entry 128); the protocol's words are "
-            "quoted unchanged."
+            "Experiment B: the report's own summaries of the hypothesis say longer than both trust "
+            "and ordinary querying in the same fixed-deadline regime (entry 128); the protocol's "
+            "words are quoted unchanged."
         ),
         (
             "Experiment B: merged relay rows of Table B2 and the opening are described as having "
             "identical fixed-deadline counts; their return-aligned counts can differ."
         ),
         (
-            "Experiment B: the registered outputs say that B keeps no traces, that section 3 asks for "
-            "none and that no row of B records a hard violation or an invariant failure."
+            "Experiment B: the registered outputs say that B keeps no traces, that section 3 asks "
+            "for none and that no row of B records a hard violation or an invariant failure."
         ),
         (
-            "Threads: the run-integrity line, the launch table's footnote and the provenance no longer "
-            "say that every study stayed within the 20-thread ceiling; they give each study's "
-            f"configured sum counted as entry 123 registers it{t187}, and the sampled peaks as before."
+            "Threads: the run-integrity line, the launch table's footnote and the provenance no "
+            "longer say that every study stayed within the 20-thread ceiling; they give each "
+            f"study's configured sum counted as entry 123 registers it{t187}, and the sampled "
+            "peaks as before. The launch table's configured sum column is headed configured sum "
+            "(plan's count), because it gives the plan's count."
         ),
         (
-            "Experiment A: a new table gives the three registered pairwise comparisons that Table A1 "
-            "does not show, from A's analysis summary."
+            "Experiment A: a new table gives the three registered pairwise comparisons that Table "
+            "A1 does not show, from A's analysis summary."
         ),
         (
-            "Experiment A: the name edf_pull is explained: the rule keeps the engine's job order and "
-            "does not reorder by deadline (entry 23)."
+            "Experiment A: the name edf_pull is explained: the rule keeps the engine's job order "
+            "and does not reorder by deadline (entry 23)."
         ),
         (
             "Engineering measurements: the peak memory of a launch is described as the larger of "
             "the largest single process's peak and the peak sampled over its process tree."
         ),
         (
-            "Engineering measurements: a new table gives the resource evidence section 1.4 asks for: "
-            "CPU inference time per decision where it was measured, and energy as unavailable."
+            "Engineering measurements: a new table gives the resource evidence section 1.4 asks "
+            "for: CPU inference time per decision where it was measured, and energy as unavailable."
         ),
         (
             "Experiment C: the set-up says that R*age is R* of A's development run with an age "
@@ -10065,8 +10074,8 @@ def changes_after_run() -> tuple[str, ...]:
         ),
         "Experiment D: Figure D1 carries the mandatory caption of section 5.",
         (
-            "Experiment F: the set-up states the label's tie order and that R*age makes the judgment "
-            "stratum's focal choice."
+            "Experiment F: the set-up states the label's tie order and that R*age makes the "
+            "judgment stratum's focal choice."
         ),
         (
             "Experiment F: Table F1 names the regeneration check a nominal 1% parent-cluster "
@@ -10074,22 +10083,25 @@ def changes_after_run() -> tuple[str, ...]:
             "ranker's lock is named by its content digest."
         ),
         (
-            "Experiment F: the opening separates the four unattempted rental checks with semicolons "
-            "and says that G6's pass is the software gate only."
-        ),
-        "Everything not run: every sealed or held-back output of F is named.",
-        (
-            "Deviation log: the exp column is described as derived from the section references, and "
-            "entry 183's spellings of a home-directory path are given in words."
+            "Experiment F: the opening separates the four unattempted rental checks with "
+            "semicolons and says that G6's pass is the software gate only."
         ),
         (
-            "Placement screen: its analysis was not in the registered run directory; the screen ran "
-            "separately as an exploratory study."
+            "Everything not run: the sealed outputs of F that the list left out are named, and "
+            "the one output held back rather than sealed is marked as such."
+        ),
+        (
+            "Deviation log: the exp column is described as derived from the section references, "
+            "and entry 183's spellings of a home-directory path are given in words."
+        ),
+        (
+            "Placement screen: its analysis was not in the registered run directory; the screen "
+            "ran separately as an exploratory study."
         ),
         (
             "Provenance and release: the original report's hash, this report's hash before path "
-            "removal and the published hash are told apart; development runs and rehearsals set aside "
-            "before the freeze are held back from release."
+            "removal and the published hash are told apart; development runs and rehearsals set "
+            "aside before the freeze are held back from release."
         ),
     )
 
