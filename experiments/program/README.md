@@ -14,7 +14,7 @@ ruling, entries 58 to 75).
 **Status: under development.** This page describes the commands as they are built on this
 commit, including the section 8 profile (`run_profile.sh`), the holdback list (`python -m
 oal.program.f_seal holdback`) and stopping and resuming `run_all.sh`. They change without
-notice. No registered evaluation has begun, and nothing here reports a result. Two tests and
+notice. No registered evaluation has begun, and nothing here reports a result. Some tests and
 some of C's early development pilots used registered seeds before the freeze; entry 185 of
 [`docs/amendments-before-freeze.md`](../../docs/amendments-before-freeze.md) records each use
 and what changed in consequence.
