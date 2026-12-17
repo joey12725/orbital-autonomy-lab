@@ -448,6 +448,32 @@ def test_a_capped_run_is_incomplete_unevaluated_and_resumes_to_the_same_result(t
         assert whole[k] == resumed[k], k
 
 
+@needs_bin
+def test_a_run_launched_again_after_its_training_finished_counts_no_restart(tmp_path):
+    """A block launched again runs every method again. A method whose training had finished
+    (final checkpoint written) redoes none of it, so it is no restart: neither after a
+    complete run nor after a kill during its evaluation."""
+    kw = {
+        "mode": "harness",
+        "budget": 3000,
+        "eval_parents": P.evaluation_parents("harness", 4),
+        "oal_bin": OAL_BIN,
+        "log": lambda *_: None,
+    }
+    out = tmp_path / "run"
+    first = P.train_run("ddqn", 3999, out=out, **kw)
+    assert first["status"] == "complete" and first["restarts"] == 0
+    again = P.train_run("ddqn", 3999, out=out, **kw)
+    assert again["status"] == "complete" and again["restarts"] == 0
+    # Killed during the evaluation: the final evaluation and the summary were never written.
+    (out / "eval_final.jsonl").unlink()
+    (out / "summary.json").unlink()
+    after_kill = P.train_run("ddqn", 3999, out=out, **kw)
+    assert after_kill["status"] == "complete" and after_kill["restarts"] == 0
+    for k in ("transitions", "waves", "gradient_updates"):
+        assert after_kill[k] == first[k], k
+
+
 def _same_state(a, b) -> bool:
     if isinstance(a, dict):
         return a.keys() == b.keys() and all(_same_state(a[k], b[k]) for k in a)

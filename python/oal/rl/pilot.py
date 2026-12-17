@@ -510,7 +510,14 @@ def train_run(
         trainer = cls.from_checkpoint(latest, factory)
         # Missing only after a kill between the first checkpoint and its progress file.
         progress = json.loads(progress_path.read_text()) if progress_path.is_file() else {}
-        progress["restarts"] = int(progress.get("restarts", 0)) + 1
+        # A restart is training taken up again. A run whose training had finished (its final
+        # checkpoint written, or its progress saying so) redoes no training when its block is
+        # launched again: at most its evaluation.
+        trained = (out / "checkpoints" / "final.pt").is_file() or progress.get("status") in (
+            "trained",
+            "complete",
+        )
+        progress["restarts"] = int(progress.get("restarts", 0)) + (0 if trained else 1)
         kept = [r for r in read_jsonl(out / "metrics.jsonl") if r["wave"] <= trainer.wave]
         write_jsonl(out / "metrics.jsonl", kept)
         log(f"[{algo} {trainer_seed}] resumed at wave {trainer.wave}, {trainer.transitions} dec")
