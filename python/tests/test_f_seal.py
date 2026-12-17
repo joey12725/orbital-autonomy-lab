@@ -359,6 +359,13 @@ def test_the_release_list_names_every_file_of_a_full_run():
     # Files F adds: its program decision record and C's admission record are releasable.
     for p in ("f-decisions.jsonl", "f/eval/c_admission.json"):
         assert f_seal.release_status(p)[0] == f_seal.RELEASE, p
+    # Files the launcher adds: the one-writer lock and the heartbeats (launch.py).
+    from oal.program import launch
+
+    steps = Path("steps.jsonl")
+    beat = launch.heartbeat_path(steps, "0123abcd")
+    for p in (launch.lock_path(steps), beat, beat.with_suffix(".4242.tmp")):
+        assert f_seal.release_status(p.as_posix())[0] == f_seal.RELEASE, p
     assert f_seal.release_status("f/eval/unknown.json") is None
     assert f_seal.release_status("c/eval/unknown.json") is None
 

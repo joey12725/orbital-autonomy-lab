@@ -34,7 +34,12 @@
 # its decision existed is completed. A rerun under another binding is refused (exit 2)
 # for eval and starts over for dev. A directory without a complete generation (an interrupted
 # one) restarts from nothing, which gives the same bytes. A corpus with a model lock or a logged
-# unsealing is never regenerated or re-audited (exit 2).
+# unsealing is never regenerated or re-audited (exit 2). Under an evaluation freeze the decision
+# exists once runs/program/f-decisions.jsonl holds its line (written before freeze.json is
+# renamed into place): from then on a run or audit of a directory that does not hold that
+# decision is refused (exit 2: the recorded decision stands, F is incomplete or failed under
+# this freeze); moving or regenerating the corpus never buys a second decision. F's held-back
+# files are owner-only (python -m oal.program.f_seal holdback lists them).
 #
 # Exit codes: 0 done; 2 refused before anything was done; 3 a registered check failed or a stop
 # condition was reached (a result, never retried); anything else is an infrastructure failure.
@@ -110,10 +115,12 @@ elif [[ $DRYRUN == 1 ]]; then
     # dryrun.json holds the dry run's JSON object alone (`f_corpus dryrun-record`), read back
     # as the rental condition: exit 3 unless it passed, resumed in a fresh process and ran on
     # the frozen Qwen export. The verdict line goes to stderr.
+    # Its work and output are held back (f_seal.RELEASE_LIST): owner-only from their creation,
+    # before dryrun-record restricts them again.
     rm -rf "$OUT/dryrun" "$OUT/dryrun.out"
     drc=0
-    program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
-        --data "$OUT/exports/qwen" >"$OUT/dryrun.out" || drc=$?
+    (umask 077 && program_py -m oal.qwen.dryrun --work "$OUT/dryrun" --threads "$THREADS" \
+        --data "$OUT/exports/qwen" >"$OUT/dryrun.out") || drc=$?
     if [[ $drc != 0 && $drc != 3 ]]; then exit "$drc"; fi
     tail -n 1 "$OUT/dryrun.out" >&2
     program_py -m oal.program.f_corpus dryrun-record "$OUT" "$OUT/dryrun.out"
