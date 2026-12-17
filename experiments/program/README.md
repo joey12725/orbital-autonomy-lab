@@ -797,8 +797,9 @@ hundred times a cold arm, so E's warmed work is one arm on 4 parents, not six ar
 runs each episode as its own process, because `oal gaps run` accepts only B's own namespaces;
 process start-up dominates, so B uses three of the six gaps. E's six cold arms per parent and
 F's four forked salts per candidate make them the next largest, so they run on 32 and 8
-parents. A one-repetition trial on a busy development host put the whole plan at about 14
-minutes (a **development** estimate, not a profile result).
+parents. A one-repetition trial on the development host, while other work kept about 24 cores
+busy, puts the whole plan at about 19 minutes under that load (**development** estimate) and
+about 13 minutes on a quiet host (**projected**). These are sizing figures, not profile results.
 
 Each record lists, per run, episodes, submitted decisions and simulated seconds per wall second;
 process CPU time per parent and peak resident memory from `wait4`; written bytes; median and

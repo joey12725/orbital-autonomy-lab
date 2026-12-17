@@ -1918,4 +1918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Run the package module, not this __main__ copy: Refused and ChildFailed are the package
+    # module's classes, and only its main() catches them.
+    from oal.program import profile as _module  # noqa: PLW0406
+
+    sys.exit(_module.main())
