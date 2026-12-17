@@ -9,7 +9,7 @@
  "rows": [
   {
    "experiment": "A",
-   "label": "Best adaptive rule minus local-only",
+   "label": "Best live rule minus local-only",
    "estimate_points": 18.6796,
    "lower_points": 17.2072,
    "upper_points": 20.1999,
@@ -19,7 +19,7 @@
   },
   {
    "experiment": "A",
-   "label": "Best adaptive rule minus static placement",
+   "label": "Best live rule minus the fixed plan",
    "estimate_points": 3.3557,
    "lower_points": 3.0027,
    "upper_points": 3.738,
@@ -69,7 +69,7 @@
   },
   {
    "experiment": "E",
-   "label": "Battery 125% minus 100%",
+   "label": "Battery 125% minus 100% (exploratory)",
    "estimate_points": 0.3125,
    "lower_points": -0.7812,
    "upper_points": 1.4062,
@@ -79,7 +79,7 @@
   },
   {
    "experiment": "E",
-   "label": "Battery 100% minus 75%",
+   "label": "Battery 100% minus 75% (exploratory)",
    "estimate_points": 13.75,
    "lower_points": 12.0312,
    "upper_points": 15.5208,

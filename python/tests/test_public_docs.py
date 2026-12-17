@@ -58,7 +58,7 @@ def test_the_results_are_stated_alike_in_the_readme_and_the_results_page():
         spoken = "gain is 1.72 points, with a 99% interval from 1.41 to 2.04"
         assert quoted in results or (row["experiment"] == "C" and spoken in results), row["label"]
     readme = _text("README.md")
-    for quoted in ("15.32 percentage points", "another 3.36 points", "gain was 1.72 points"):
+    for quoted in ("18.68 points more", "deciding live added 3.36", "gain was 1.72 points"):
         assert quoted in readme, quoted
     for rel in ("README.md", "docs/README.md", "docs/results.md", "experiments/program/README.md"):
         assert "No registered evaluation has begun" not in _text(rel), rel

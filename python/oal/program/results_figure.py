@@ -78,7 +78,7 @@ def collect(runs: Path) -> dict:
         raise ValueError("the headline is read from a finished evaluation run only")
     rows = []
     best = a["rstar"]
-    for control, name in (("local_only", "local-only"), ("static_split", "static placement")):
+    for control, name in (("local_only", "local-only"), ("static_split", "the fixed plan")):
         pair = next(
             p for p in a["pairwise_adjusted"] if {p["policy"], p["baseline"]} == {control, best}
         )
@@ -89,7 +89,7 @@ def collect(runs: Path) -> dict:
         rows.append(
             _row(
                 "A",
-                f"Best adaptive rule minus {name}",
+                f"Best live rule minus {name}",
                 est,
                 ends[0],
                 ends[1],
@@ -128,8 +128,8 @@ def collect(runs: Path) -> dict:
             )
         )
     for key, label in (
-        ("storage_125_vs_100", "Battery 125% minus 100%"),
-        ("storage_100_vs_075", "Battery 100% minus 75%"),
+        ("storage_125_vs_100", "Battery 125% minus 100% (exploratory)"),
+        ("storage_100_vs_075", "Battery 100% minus 75% (exploratory)"),
     ):
         u = e["unconditional"][key]
         rows.append(
@@ -169,7 +169,7 @@ def draw(head: dict, theme: str) -> str:
     lo_axis, hi_axis = -6.0, 22.0
     rows = head["rows"]
     bottom = top + step * len(rows)
-    height = bottom + 84
+    height = bottom + 102
 
     def x(v: float) -> float:
         return left + (v - lo_axis) / (hi_axis - lo_axis) * (width - left - right)
@@ -274,6 +274,10 @@ def draw(head: dict, theme: str) -> str:
             (
                 "D: mean of three training seeds. E: exploratory, after 24 scripted cycles. "
                 "Compare within a letter only: scenarios and weights differ."
+            ),
+            (
+                "Frozen rule: the best live rule of A (edf_pull), fixed before the run. "
+                "Age-aware rule: the same with a penalty for old messages."
             ),
         )
     ):

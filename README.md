@@ -7,7 +7,7 @@
 > This is a working research repository made public, not a release.
 >
 > - **No stable interfaces.** Command lines, file formats, schemas and Python names change without notice.
-> - **One registered run, simulated results.** The six experiments ran once, on 17 December 2026, and the [results](docs/results.md) are in. They describe synthetic scenarios in this simulator. They were recomputed within the project and have had no outside review. Some tests and early development pilots used registered seeds before the freeze; [entry 185](docs/amendments-before-freeze.md) records each use and what changed.
+> - **One registered run, simulated results.** The six experiments ran once, on 17 December 2026, and the [results](docs/results.md) are in. They describe synthetic scenarios in this simulator. Separate programs within the project reproduced the main estimates and decisions; there has been no outside review. [Known caveats](#what-is-not-done-and-known-limitations) are listed below.
 > - **Documents may lag the code.** Where a document and the code disagree, the code and its tests are right. The [documentation index](docs/README.md) says which pages describe what is built and which describe intent.
 
 **How long can a distributed orbital data center maintain useful service without human intervention, and how much onboard intelligence does that require?**
@@ -18,23 +18,29 @@ Orbital Autonomy Lab is a research project building one headless Rust simulator 
 
 ## What the first registered run found
 
-In simulated outages with a known return time and enough capacity to send results back, sharing jobs helped. A fixed assignment made in advance delivered 15.32 percentage points more of the offered value on time than keeping every job local. The best adaptive rule gained another 3.36 points, short of the registered five-point target.
+When satellites lose contact with ground, sharing work among themselves helps a lot, and a simple plan fixed in advance gets most of that benefit. In simulated outages with a known return time and room to send results back, the best live rule delivered 18.68 points more of the offered value than satellites working alone. A fixed plan delivered 15.32 points more, so deciding live added 3.36. The protocol asked for five.
+
+Learned methods added little here. A learned ranker gained 1.72 points over the rule it was compared with, and nine untuned reinforcement-learning runs all finished below the best simple rule.
+
+- **Registered** means that the questions, seeds and pass marks were fixed in a [written protocol](docs/preregistration.md) before the run.
+- **Split share** is the share of the offered job value that the cut-off satellites finished during the outage and got to ground by the deadline. One **point** is one percentage point of it.
+- **The frozen rule** (`edf_pull`) is the best live rule of Experiment A, fixed before the run. **The age-aware rule** is the same rule with a penalty for old messages.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/results-dark.svg">
-  <img alt="Chart of eight simulated differences in split share, in points. The best adaptive placement rule gains 18.68 points over local-only and 3.36 over the fixed assignment, below the five-point target. The learned ranker gains 1.72 over its comparator. Three reinforcement-learning methods average 2.61 to 3.81 points below the frozen rule. After 24 scripted cycles, a battery of 125% differs from 100% by 0.31, and 100% from 75% by 13.75." src="docs/images/results-light.svg">
+  <img alt="Chart of eight simulated differences in split share, in points. The best live placement rule gains 18.68 points over local-only and 3.36 over the fixed plan, below the five-point margin. The learned ranker gains 1.72 over its comparator. Three reinforcement-learning methods average 2.61 to 3.81 points below the frozen rule. After 24 scripted cycles, a battery of 125% differs from 100% by 0.31, and 100% from 75% by 13.75." src="docs/images/results-light.svg">
 </picture>
 
 | Experiment | Registered outcome |
 |---|---|
-| **A** · Placement during a split | Not supported. The best adaptive rule gained 3.36 points over fixed placement; five were required |
-| **B** · Lost receipts | Hypothesis not observed. The design left the three policies compared almost no chance of reaching the target, which was recognized only after the run |
-| **C** · Learned ranker | Five-point gain excluded against the registered age-aware rule. The estimated gain was 1.72 points, and two other rules scored nearly as high as the ranker |
+| **A** · Placement during a split | Not supported. The best live rule gained 3.36 points over the fixed plan; five were required |
+| **B** · Lost receipts | Hypothesis not observed. Asking for status, with a retry deadline, was meant to keep 95% success over longer gaps than waiting or plain asking. None of the three reached 95% even with no gap; a design flaw found after the run made that nearly certain |
+| **C** · Learned ranker | A five-point gain over the age-aware rule is excluded. The estimated gain was 1.72 points, and two simple rules scored nearly as high as the ranker |
 | **D** · Reinforcement learning | All nine pilot runs finished below the frozen rule. No ranking of the methods |
-| **E** · Battery storage | Periodic operation was not demonstrated in development, so the storage comparisons were ineligible before evaluation |
-| **F** · Demonstration corpus | Corpus complete and frozen. Four rental checks were not attempted, and the GPU rental stays no-go |
+| **E** · Battery storage | No verdict. The protocol compares batteries only once a fleet repeats the same state from cycle to cycle, and the development runs never passed that check |
+| **F** · Training data | 5,632 simulated decisions were built, checked and frozen. No language model was trained: four checks for renting a GPU were not attempted, so the rental stays no-go |
 
-Mission outcomes are simulated. [docs/results.md](docs/results.md) explains each result and its limits, including the design flaw in B, earlier use of some registered seeds and a broken thread limit. [docs/results/report.html](docs/results/report.html) is the full report; open it from a clone.
+All outcomes are simulated: 1,024 random scenarios each for A and C, 640 for each case of B, 256 for D and 64 for E. The run compared decision rules in simulated outages and communication gaps of up to four hours; it does not say how long a real system could go unattended. [docs/results.md](docs/results.md) explains each result and its limits, including the design flaw in B, earlier use of some registered seeds and a broken thread limit. [docs/results/report.html](docs/results/report.html) is the full report; open it from a clone.
 
 ## Start with a decision
 
@@ -187,7 +193,7 @@ Three more commands are built and, like the rest, under development:
 
 - **One run, one simulator.** The registered run is complete, and its [results](docs/results.md) are simulated. No outside party has repeated or reviewed them. Before the freeze some registered seeds had been used, as entry 185 of [docs/amendments-before-freeze.md](docs/amendments-before-freeze.md) records: one test ran A's first held-out parent in a family outside A's matrix, another drew the parameters of B's held-out parents without running them, and early development pilots of C generated the first 4,096 parents of the demonstration stream, which F's production corpus therefore leaves out.
 - **The held-out seeds are spent, and the frozen rule files belong to one build.** A new evaluation needs a new registration with new seeds. `rstar.json` and `rstar_age.json` select R\* = `edf_pull` and R\*age = `edf_pull_age[b=0.5]`, and name the development rows and the `oal-judgment` program they were chosen with, which are those of the tag `oal-cpu-01-freeze`. Later changes to the engine or the programs make them stale, and the evaluation freeze then refuses them.
-- **Experiment C can only exclude.** Under ruling D its held-out run reads only "five-point gain excluded" or "five-point gain not excluded". It cannot support a claim that the ranker shows judgment or uses message age. Its comparator is the strongest rule of Experiment A, and in C's scenarios two other simple rules score higher than that comparator.
+- **Experiment C can only exclude.** Under a ruling made before the freeze ([ruling D](docs/amendments-before-freeze.md)), its held-out run reads only "five-point gain excluded" or "five-point gain not excluded". It cannot support a claim that the ranker shows judgment or uses message age. Its comparator, R\*age, is the best rule of Experiment A with an added penalty for old messages. In C's scenarios three simple rules score higher than that comparator, and two of them come within 0.02 points of the ranker.
 - **Experiment B could not support its hypothesis.** The registered mix of lost and late messages and forecast errors left the policies compared almost no chance of the 95% target ([entry 188](docs/amendments-after-run.md)). A fair test needs a new design.
 - **Experiment E has no verdict.** The protocol counts the storage contrasts only in periodic operation. That was not demonstrated in development, so the comparisons were ineligible before the run, and only finite-duration values are shown. This shows neither instability nor that the fleet would never settle.
 - **The RL result is a pilot.** Three seeds per method and the checked-in default hyperparameters, with no tuning.
