@@ -415,6 +415,11 @@ def test_a_families_carry_plain_names_on_the_page():
     lines = " ".join(rp.CONDITIONS_ADDED["a"])
     assert not re.search(r"\bA[123]\b", lines)
     assert "node F" in " ".join(rp.CONDITIONS_ADDED["c"])
+    # A bare "F" is either the node or the experiment: each says which.
+    for line in rp.CONDITIONS_ADDED["c"]:
+        for m in re.finditer(r"\bF\b", line):
+            before = line[max(0, m.start() - 11) : m.start()]
+            assert before.endswith(("node ", "Experiment ", "ruling ")), line
 
 
 # ------------------------------------------------------------------------- D's accounting

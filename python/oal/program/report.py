@@ -6486,7 +6486,7 @@ CONDITIONS_ADDED: dict[str, tuple[str, ...]] = {
             "The equal-value sensitivity reweights the same realised receipts; it says nothing about "
             "behaviour under changed posted values (entry 90)."
         ),
-        "All rankers are trained on the same frozen F production corpus (ruling A).",
+        "All rankers are trained on the same frozen production corpus of Experiment F (ruling A).",
     ),
     "d": (
         (
