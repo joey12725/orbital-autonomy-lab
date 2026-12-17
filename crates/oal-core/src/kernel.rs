@@ -16,6 +16,18 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// One exogenous draw as it was made: its key, the threshold it was compared with, and which
+/// side of the threshold it fell on ([`crate::Engine::log_draws`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExogenousDraw {
+    pub domain: &'static str,
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub threshold_ppm: u32,
+    pub below: bool,
+}
+
 /// Where the loop is: the instant, the round at that instant and the phase being committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cursor {
@@ -71,6 +83,10 @@ pub struct Kernel {
     /// Zero keeps the episode's own draws.
     #[serde(default)]
     pub(crate) future_salt: u64,
+    /// The exogenous draws made since logging was switched on ([`crate::Engine::log_draws`]).
+    /// Observation only: nothing reads it back. Not part of a snapshot.
+    #[serde(skip)]
+    pub(crate) draw_log: std::cell::RefCell<Option<Vec<ExogenousDraw>>>,
     /// Nodes the stable-state iteration visits next ([`Kernel::stabilize`]). Not part of a
     /// snapshot: a restored or new kernel visits every node once.
     #[serde(skip)]
@@ -178,11 +194,40 @@ impl Kernel {
     /// while every draw already made stays as it was. Only the seed changes: each draw keeps its
     /// own semantic key, so under any salt one draw cannot shift another.
     pub(crate) fn draw_seed(&self) -> u64 {
-        if self.future_salt == 0 {
+        self.draw_seed_for(self.future_salt)
+    }
+
+    /// [`Kernel::draw_seed`] under `salt`.
+    pub(crate) fn draw_seed_for(&self, salt: u64) -> u64 {
+        if salt == 0 {
             self.seed
         } else {
-            crate::rng::draw(self.seed, "future-salt", self.future_salt, 0, 0)
+            crate::rng::draw(self.seed, "future-salt", salt, 0, 0)
         }
+    }
+
+    /// Whether an exogenous draw keyed by `(domain, a, b, c)` falls below `threshold_ppm`: the
+    /// only way the future salt reaches a run. Logged when draw logging is on.
+    pub(crate) fn exogenous_below(
+        &self,
+        domain: &'static str,
+        a: u64,
+        b: u64,
+        c: u64,
+        threshold_ppm: u32,
+    ) -> bool {
+        let below = self.exogenous_ppm(domain, a, b, c) < threshold_ppm;
+        if let Some(log) = self.draw_log.borrow_mut().as_mut() {
+            log.push(ExogenousDraw {
+                domain,
+                a,
+                b,
+                c,
+                threshold_ppm,
+                below,
+            });
+        }
+        below
     }
 
     /// An exogenous draw in `0..1_000_000` made during the run, keyed by `(domain, a, b, c)`

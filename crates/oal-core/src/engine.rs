@@ -135,6 +135,7 @@ impl Engine {
             cycle: CycleCheck::default(),
             overflow,
             future_salt: 0,
+            draw_log: Default::default(),
             settle_set: crate::kernel::SettleSet::default(),
         };
         k.ledger.set_sink(None, capture);
@@ -468,6 +469,35 @@ impl Engine {
     /// The salt set by [`Engine::reseed_future`]; 0 when none is set.
     pub fn future_salt(&self) -> u64 {
         self.k.future_salt
+    }
+
+    /// Switches logging of exogenous draws on (with an empty log) or off. Logging observes and
+    /// changes nothing: records, digests and snapshots are the same either way. A clone copies
+    /// the switch and the log; a snapshot keeps neither.
+    pub fn log_draws(&mut self, on: bool) {
+        *self.k.draw_log.borrow_mut() = on.then(Vec::new);
+    }
+
+    /// The draws logged since logging was switched on or since the last call, oldest first.
+    pub fn take_draws(&mut self) -> Vec<crate::kernel::ExogenousDraw> {
+        self.k
+            .draw_log
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Whether every draw in `draws` falls on the same side of its threshold under `salt` as it
+    /// did. The future salt reaches a run only through these draws, so when `draws` are all the
+    /// exogenous draws a run made from some state, the same run under `salt` from that state,
+    /// with the same choices, takes exactly the same path and ends in the same state, salt
+    /// aside.
+    pub fn draws_agree(&self, draws: &[crate::kernel::ExogenousDraw], salt: u64) -> bool {
+        let seed = self.k.draw_seed_for(salt);
+        draws.iter().all(|d| {
+            (crate::rng::unit_ppm(seed, d.domain, d.a, d.b, d.c) < d.threshold_ppm) == d.below
+        })
     }
 
     /// Credited results, by job ID.

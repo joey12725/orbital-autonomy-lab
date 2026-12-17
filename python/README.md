@@ -84,7 +84,7 @@ private demonstration set, the rankers, thresholds and analysis over `oal-judgme
 seed registry), `freeze` (the one program freeze record and the build identity, the SHA-256 of
 `oal`, `oal-mission` and `oal-judgment`), `gates` (the entry gates), `plan` (the run plan) and
 `report` (the evidence report). Development measurements outside the protocol are in
-`oal/explore` ([headroom map](../docs/headroom-map.md)).
+`oal/explore` ([headroom map](../docs/headroom-map.md), [placement screen](../docs/placement-screen.md)).
 
 ## Training and evaluation
 
