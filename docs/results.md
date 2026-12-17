@@ -13,8 +13,8 @@
 - **The fixed plan captured most of the gain from sharing work.** With room to send results back, the best live rule gained 18.68 points over keeping every job local and 3.36 over the fixed plan. The protocol asked for five points over each.
 - **The learned ranker gained 1.72 points over its comparator,** the frozen rule with a penalty for old messages. The 99% interval, 1.41 to 2.04, rules out a gain of five points in this single-decision task. Two simple rules, with nothing learned in them, scored 0.9026 against the ranker's 0.9028.
 - **Reinforcement learning did not beat the frozen rule.** Nine untuned pilot runs of three methods finished 2.2 to 4.9 points below it.
-- **The recovery experiment had a design flaw, found after the run.** Asking for status with a retry deadline, the method it set out to support, had almost no chance of demonstrating 95% success, even with no added communication gap. With fixed deadlines and light load, sending a second copy at once passed at the tested gaps of 0, 10 and 30 minutes, at the cost of duplicate work.
-- **The storage comparisons were ruled out before the run.** They count only if the fleet's state stays within set limits at the same point of cycles 22 to 24, and development runs had failed that check. The battery differences below are descriptive only.
+- **The recovery experiment had a design flaw, found after the run.** Asking for status with a retry deadline, the method it set out to support, had almost no chance of demonstrating 95% success, even with no added communication gap. With fixed deadlines and light load, sending a second copy at once passed at gaps of 0, 10 and 30 minutes and failed from 60 minutes on, at the cost of duplicate work.
+- **The storage comparisons were ruled out before the run.** They count only if the fleet's state changes by less than set limits from one cycle to the next over cycles 22 to 24, and development runs had failed that check. The battery differences below are descriptive only.
 - **The GPU rental stays no-go.** Four preparation checks were not attempted. No language model was tested.
 
 <picture>
@@ -64,7 +64,7 @@ A satellite hands a job to a neighbour, and no receipt comes back. The job, the 
 
 An episode succeeds only if job 42 and at least 90% of all offered value arrive on time, the faulty worker is verified as recovered within an hour, and there is no hard violation, no missed review and no human action. To demonstrate 95% success, the lower confidence bound of a setting had to reach 95%, adjusted for 192 comparisons. That takes 627 successes in 640. A rule that fails with no gap has no demonstrated range.
 
-| Recovery rule | Successes with no added gap, light load, fixed deadlines | When it fails |
+| Recovery rule | Successes with no added gap, light load, fixed deadlines (the same for both relay settings) | When it fails |
 |---|---:|---|
 | Wait and trust the first transfer | 204 of 640 | the job itself was lost, about two in three |
 | Ask for status, then copy | 438 of 640 | most of the time when the reply is late, about one in three |
@@ -73,7 +73,7 @@ An episode succeeds only if job 42 and at least 90% of all offered value arrive 
 
 The raw rows show the cause. In 82 of the 640 scenarios the reply was late and the forecast ten minutes late. Deadline-aware querying failed in 75 of those, and in no other; a fast neighbour saved the remaining seven.
 
-With fixed deadlines, only copying at once passed the test: under light load, at the tested gaps of 0, 10 and 30 minutes, with either relay setting. Across the tested gaps it averaged 22.5 duplicate worker-minutes per episode. Under heavy load it failed too, even with no gap.
+With fixed deadlines, only copying at once passed the test. Under light load, with either relay setting, it passed at gaps of 0, 10 and 30 minutes and failed at 60 (122 and 120 of 640), 120 and 240. It spent 22.5 duplicate worker-minutes per episode at every gap. Under heavy load it failed too, even with no gap.
 
 **What it does not show.** It does not show how well deadline-aware querying would work with a different forecast or a more careful retry time. The flaw was already present in the development runs, and we should have caught it before the freeze. [Entry 188](amendments-after-run.md) records it. A fair test needs a new registration and new scenarios.
 
@@ -172,4 +172,4 @@ The tag `oal-cpu-01-freeze` holds the code, configurations and seeds of the run,
 
 The [full report](results/report.html) is one offline HTML file; GitHub shows only its source, so open it from a clone. It was built from the original run records by a later commit, and its section “Changed after the run” lists every change and gives the hash of the original report. Its own SHA-256 is `b69b416c19b1ae2b9fdc0c053b434c6245db0328323d0f05be65ac34a0edeb01`.
 
-The report is the only file of the run's records in this repository. [`RELEASE_SCRUB.json`](results/RELEASE_SCRUB.json) covers the full release copy of those records: it lists the files whose machine paths were replaced, the placeholders used, and each file's SHA-256 before and after. The report held no such path. The raw simulation rows can be regenerated from the tag. F's protected material stays sealed.
+The report is the only file of the run's records in this repository; `headline.json` and `report-history.json` beside it are short summaries. [`RELEASE_SCRUB.json`](results/RELEASE_SCRUB.json) covers the full release copy of those records: it lists the files whose machine paths were replaced, the placeholders used, and each file's SHA-256 before and after. The report held no such path. The raw simulation rows can be regenerated from the tag. F's protected material stays sealed.

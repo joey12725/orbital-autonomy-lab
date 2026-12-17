@@ -20,7 +20,7 @@ Orbital Autonomy Lab is a research project building one headless Rust simulator 
 
 In simulated outages where satellites knew when contact would return and had room to send results back, a simple plan fixed in advance captured most of the benefit of sharing work. It delivered 15.32 percentage points more of the job value on time than keeping every job local. The best rule that decided during the outage gained 18.68 points over local work, just 3.36 more than the plan. The target was five points over each.
 
-Learned methods added little here. A learned ranker gained 1.72 points over the rule it was compared with, and nine untuned reinforcement-learning runs all finished below the best simple rule.
+Learned methods added little here. A learned ranker gained 1.72 points over the rule it was compared with, and nine untuned reinforcement-learning runs all finished below the simple rule they were compared with.
 
 - **Registered** means that the questions, seeds and pass marks were fixed in a [written protocol](docs/preregistration.md) before the run.
 - **Split share** is the share of the offered job value that earns credit. The work must start and finish on the cut-off satellites during the outage, and ground must receive and validate the result by its deadline. Each job counts once. One **point** is one percentage point.
