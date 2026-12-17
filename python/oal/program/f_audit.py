@@ -1876,6 +1876,15 @@ def record_decision(run_dir: Path, released: dict, freeze_sha: str) -> dict:
     return line
 
 
+def holds_decision(run_dir: Path, rec: dict) -> bool:
+    """Whether `run_dir` holds the recorded decision's freeze.json (in place, or staged by a
+    publication a kill cut short)."""
+    return any(
+        p.is_file() and F._file_sha256(p) == rec.get("freeze_sha256")
+        for p in (Path(run_dir) / "freeze.json", Path(run_dir) / STAGED)
+    )
+
+
 def _stands(run_dir: Path, rec: dict, why: list[str]) -> str:
     verdict = "passed" if rec.get("passed") else "failed"
     return (
@@ -1984,7 +1993,7 @@ def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float =
     problems = audit_refusals(run_dir, cfg)
     if problems:
         rec = recorded_decision(run_dir)
-        if rec is not None:
+        if rec is not None and not holds_decision(run_dir, rec):
             raise F.Refused(_stands(run_dir, rec, problems))
         raise F.Refused("the sealed builder refuses this corpus: " + "; ".join(problems))
     decided = completed_decision(run_dir, cfg)

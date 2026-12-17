@@ -2500,6 +2500,13 @@ def test_a_recorded_decision_stands_whatever_happens_to_the_corpus_directory(
         return err
 
     assert F.main(["audit", str(d), "--jobs", "1"]) == 3  # kept: a failure stays a failure
+    # A directory that holds the decision but was locked is refused as before: its decision is
+    # intact, so the refusal does not call F incomplete.
+    (d / "model_lock.json").write_text("{}")
+    assert F.main(["audit", str(d), "--jobs", "1"]) == 2
+    err = capsys.readouterr().err
+    assert "never re-audited" in err and "incomplete or failed" not in err, err
+    (d / "model_lock.json").unlink()
     (d / "freeze.json").unlink()
     refused()
     (d / "freeze.json").write_bytes(text[: len(text) // 2])

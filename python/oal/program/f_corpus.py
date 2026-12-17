@@ -1223,10 +1223,7 @@ def run(
     # F's decision recorded for this evaluation freeze stands: a directory that does not hold
     # it (deleted, moved, new) is never generated into again.
     rec = f_audit.recorded_decision(out)
-    if rec is not None and not any(
-        p.is_file() and _file_sha256(p) == rec.get("freeze_sha256")
-        for p in (out / "freeze.json", out / f_audit.STAGED)
-    ):
+    if rec is not None and not f_audit.holds_decision(out, rec):
         raise Refused(f_audit._stands(out, rec, ["it holds no freeze.json of that decision"]))
     binding = generation_binding(cfg, profile, tier, max_parents, out)
     if prepare_generation(out, binding) == "resume":
