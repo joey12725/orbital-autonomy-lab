@@ -256,6 +256,16 @@ def test_thread_sums_claim_no_compliance_for_a_layout_entry_187_did_not_count():
 # ------------------------------------------------------------------------------ the rest
 
 
+def test_the_exp_column_note_says_what_the_column_shows_and_the_glossary_names_later_entries():
+    # Only sections 2 to 7 name an experiment; an entry naming none of them shows all.
+    assert rp._entry_experiments("§§1,7,8,11") == "F"
+    assert rp._entry_experiments("§§1,8") == "all"
+    assert "an entry that names none of these shows all" in rp.EXP_COLUMN_NOTE
+    assert "other sections count for all" not in rp.EXP_COLUMN_NOTE
+    entry = dict(rp.GLOSSARY)["ruling, amendment, entry"]
+    assert "given apart under After the run and do not precede the held-out results" in entry
+
+
 def test_entry_183s_home_spellings_are_given_in_words_and_pass_the_release_check():
     none = f_seal.Markers([], [], [], [])
     e183 = next(e for e in rp.deviation_entries() if e[0] == "183")

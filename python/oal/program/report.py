@@ -7285,7 +7285,8 @@ GLOSSARY: tuple[tuple[str, str], ...] = (
         (
             "decisions recorded before any held-out result in docs/amendments.md, "
             "docs/amendments-experiment-f.md and docs/amendments-before-freeze.md; entries are the "
-            "numbered rows of the deviation log at the end."
+            "numbered rows of the deviation log at the end. Entries written after the run, if "
+            "any, are given apart under After the run and do not precede the held-out results."
         ),
     ),
 )
@@ -8886,8 +8887,8 @@ def home_spellings_in_words(text: str) -> str:
 # What the deviation log's "exp" column is: derived from the section references alone.
 EXP_COLUMN_NOTE = (
     "The exp column is derived from each entry's section references alone (section 2 is A, 3 B, "
-    "4 C, 5 D, 6 E, 7 F; other sections count for all); an entry's text can concern another "
-    "experiment as well."
+    "4 C, 5 D, 6 E, 7 F; an entry that names none of these shows all); an entry's text can "
+    "concern another experiment as well."
 )
 
 
