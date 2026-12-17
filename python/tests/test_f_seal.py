@@ -270,3 +270,113 @@ def test_a_refused_withdrawal_names_the_keys_it_needs(tmp_path):
     plain = {"status": "withdrawn", "reason": "no GPU rental"}
     problems = f_seal.lock_problems(_lock(d, _all(c_ranker=plain)), freeze, sha, CFG)
     assert any('"irrevocable": true' in p and '"reason"' in p for p in problems), problems
+
+
+def test_a_sealed_copy_of_the_released_record_binds_every_released_field(tmp_path):
+    """The sealed builder seals the released record with the decision
+    (`f_seal.RELEASED_KEY`): `read_sealed` refuses a freeze record any field of which differs
+    from that copy, and names the field, never its value."""
+    d = tmp_path / "run"
+    d.mkdir()
+    released = {
+        "schema": f_audit.FREEZE_SCHEMA,
+        "status": "not_frozen",
+        "reasons": ["leakage checks [3] did not pass"],
+        "checks": {"leakage": {"3": {"name": "c3", "status": "fail"}}},
+        "config": {"sha256": f_seal.file_sha256(CONFIG_FILE)},
+        "model_lock": {"planned_contenders": list(PLANNED)},
+    }
+    sealed = {"baselines": {}, f_seal.RELEASED_KEY: f_seal.released_view(released)}
+    freeze = released | {"sealed": f_seal.write_sealed(d, sealed)}
+    assert f_seal.read_sealed(d, freeze)["baselines"] == {}
+    for edit, field in (
+        (lambda f: f["checks"]["leakage"]["3"].update(status="pass"), "checks.leakage.3.status"),
+        (lambda f: f.update(status="frozen"), "status"),
+        (lambda f: f.update(reasons=[]), "reasons"),
+        (lambda f: f.update(tier="full"), "tier"),
+        (lambda f: f.pop("config"), "config"),
+    ):
+        doc = json.loads(json.dumps(freeze))
+        edit(doc)
+        with pytest.raises(f_seal.SealError, match=rf"\['{field}'\]"):
+            f_seal.read_sealed(d, doc)
+        assert f_seal.released_differences(sealed[f_seal.RELEASED_KEY], doc) == [field]
+    # The model lock is never bound to an edited record.
+    doc = json.loads(json.dumps(freeze))
+    doc["status"] = "frozen"
+    (d / "freeze.json").write_text(json.dumps(doc))
+    with pytest.raises(f_seal.SealError, match=r"differs from the decision sealed with it"):
+        f_seal.write_lock(d, _all(), cfg=CFG)
+    assert not (d / f_seal.LOCK_FILE).exists()
+    (d / "freeze.json").write_text(json.dumps(freeze))
+    assert f_seal.write_lock(d, _all(), cfg=CFG).exists()
+
+
+FULL_RUN = Path(__file__).resolve().parent / "data" / "program_full_run_files.txt"
+
+
+def test_the_release_list_names_every_file_of_a_full_run():
+    """One list (`f_seal.RELEASE_LIST`) says of every path under runs/program whether a
+    releaser may publish it or must hold it back while the joint lock is pending, and why.
+    Every file of a full development run and of an evaluation rehearsal (all six studies, the
+    model lock, the unsealing and the answers) is in it, and what the review of the release
+    surfaces names is held back."""
+    paths = [
+        line for line in FULL_RUN.read_text().splitlines() if line and not line.startswith("#")
+    ]
+    assert len(paths) > 500
+    unlisted = [p for p in paths if f_seal.release_status(p) is None]
+    assert unlisted == []
+    held = {
+        "f/eval/exports/qwen/train.jsonl",
+        "f/eval/exports/qwen/dev.jsonl",
+        "f/eval/exports/train/rows.jsonl",
+        "f/eval/dryrun/predictions-a.jsonl",
+        "f/eval/dryrun.json",
+        "f/eval/parents.json",
+        "f/eval/rows.jsonl",
+        "f/eval/ledger.jsonl",
+        "f/eval/tensors.npz",
+        "f/eval/run_sealed.json",
+        "f/eval/assembly-a/qwen/test.jsonl",
+        "f/eval/sealed/nonce",
+        "f/eval/sealed/sealed.json",
+        "f/eval/model_lock.json",
+        "f/eval/answers/c_ranker.jsonl",
+        "c/eval/analysis.json",
+        "c/eval/learner_lock.json",
+        "c/eval/models/ranker_full_sN.pt",
+        "d/eval/pilot/runs/ippo-N/checkpoints/latest.pt",
+        "d/eval/pilot/runs/ippo-N/train.log",
+        "contenders.json",
+    }
+    for p in held:
+        assert p in paths, p
+        status, why, _ = f_seal.release_status(p)
+        assert status == f_seal.HOLD and why, p
+    for p in ("report.html", "c/eval/report.md", "f/eval/freeze.json", "steps.jsonl"):
+        assert f_seal.release_status(p)[0] == f_seal.RELEASE, p
+    # Files F adds: its program decision record and C's admission record are releasable.
+    for p in ("f-decisions.jsonl", "f/eval/c_admission.json"):
+        assert f_seal.release_status(p)[0] == f_seal.RELEASE, p
+    assert f_seal.release_status("f/eval/unknown.json") is None
+    assert f_seal.release_status("c/eval/unknown.json") is None
+
+
+def test_the_holdback_command_prints_the_list_and_flags_an_unlisted_file(tmp_path, capsys):
+    assert f_seal.main(["holdback"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == len(f_seal.RELEASE_LIST)
+    assert all(line.split("\t")[0] in (f_seal.RELEASE, f_seal.HOLD) for line in out)
+    runs = tmp_path / "program"
+    for rel in ("report.html", "f/eval/exports/qwen/dev.jsonl", "c/eval/analysis.json"):
+        (runs / rel).parent.mkdir(parents=True, exist_ok=True)
+        (runs / rel).write_text("{}")
+    assert f_seal.main(["holdback", "--runs", str(runs)]) == 0
+    out = capsys.readouterr().out
+    assert f"{f_seal.HOLD}\tf/eval/exports/qwen/dev.jsonl" in out
+    assert f"{f_seal.RELEASE}\treport.html" in out
+    (runs / "f" / "eval" / "stray.txt").write_text("")
+    assert f_seal.main(["holdback", "--runs", str(runs)]) == 3
+    assert "not listed\tf/eval/stray.txt" in capsys.readouterr().out
+    assert f_seal.main(["holdback", "--runs", str(tmp_path / "missing")]) == 2

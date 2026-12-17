@@ -24,7 +24,9 @@ oal.f.freeze/3) releases the SHA-256 of each manifest under `exports.<split>` an
 dataset, split and file hashes under `exports.qwen`.
 
 `open_split(run_dir, split)` is the only way a fitting process should read a split. Before it
-returns a row it verifies: the split is train or dev; the freeze record is the current schema,
+returns a row it verifies: the split is train or dev; the freeze record is the decision its
+builder made (the sealed commitment verifies, every released field equals the copy sealed with
+it, and under an evaluation freeze the program's decision record holds it); it is the current schema,
 the production profile, the full tier and status frozen with every one of the ten leakage
 checks passing, every integrity check passing, quotas met, every stratum available, a clean
 tree and a sealed commitment; the build binding (the program freeze record held these
@@ -166,9 +168,13 @@ class Export:
         return list(self.manifest["example_ids"])
 
 
-def freeze_problems(doc: Any, *, production: bool = True) -> list[str]:
-    """Why a released freeze record is not a corpus a fitting process may read. Empty when it
-    is. Messages name the failing property; values are never part of a released record."""
+def freeze_problems(doc: Any, run_dir: Path, *, production: bool = True) -> list[str]:
+    """Why the released freeze record `doc` of the corpus in `run_dir` is not a corpus a
+    fitting process may read. Empty when it is. Every field read here is first bound to the
+    decision (`f_audit.decision_problems`: the sealed commitment, every released field against
+    the copy sealed with it, and the program's decision record under an evaluation freeze), so
+    an edited pass bit, status, quota or tier is refused. Messages name the failing property;
+    values are never part of a released record."""
     from oal.program import f_audit
 
     if not isinstance(doc, dict):
@@ -176,6 +182,8 @@ def freeze_problems(doc: Any, *, production: bool = True) -> list[str]:
     out = []
     if doc.get("schema") != f_audit.FREEZE_SCHEMA:
         out.append(f"schema {doc.get('schema')!r}, not {f_audit.FREEZE_SCHEMA} (older is refused)")
+    else:
+        out += [f"decision: {p}" for p in f_audit.decision_problems(Path(run_dir), doc)]
     if production:
         if doc.get("profile") != "production":
             out.append(f"profile {doc.get('profile')!r}, not production (a development corpus)")
@@ -248,7 +256,7 @@ def open_split(
         doc = json.loads((run_dir / "freeze.json").read_text())
     except (OSError, json.JSONDecodeError):
         doc = None
-    problems = freeze_problems(doc, production=production)
+    problems = freeze_problems(doc, run_dir, production=production)
     if problems:
         raise ExportError("refused: " + "; ".join(problems))
     build = build if build is not None else current_build()

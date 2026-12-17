@@ -13,7 +13,14 @@ rulings A to C of docs/amendments-before-freeze.md. Reads a corpus run directory
   detailed leakage, regeneration and check 8 archives (`oal.program.f_check8`, ruling B);
 - `freeze.json`: the released record, schema `oal.f.freeze/3`
   (`experiments/program/f_freeze.schema.json`): pass or fail, provenance, fixed quotas,
-  integrity status and commitments, nothing else.
+  integrity status and commitments, nothing else; a copy of it is sealed with the decision;
+- under an evaluation freeze, one line of the program's decision record
+  `runs/program/f-decisions.jsonl` (`record_decision`, before freeze.json is renamed into
+  place): the decision exists for the program freeze from that line on;
+- `c_admission.json` (`f_corpus c-admission`): whether the corpus admits Experiment C.
+
+Every file the release list holds back (`f_seal.RELEASE_LIST`) is owner-only before the
+decision is published (`hold_back`).
 
 A production freeze needs all ten checks to pass (check 8 included: missing or vacuous
 evidence fails), every integrity check, no stop condition, a clean tree, every stratum, full
@@ -25,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import time
 from collections import Counter, defaultdict
@@ -1700,19 +1708,26 @@ DISCLOSURE = (
     "label statistic behind them is in sealed/sealed.json, committed with a private nonce, "
     "until the model lock and a logged unsealing (python -m oal.program.f_seal, f_score)."
 )
-# Raw rows, answer labels and the assemblies that hold them: owner-only after the freeze.
-RESTRICTED = (
-    "rows.jsonl",
-    "ledger.jsonl",
-    "tensors.npz",
-    "run_sealed.json",
-    "assembly-a",
-    "assembly-b",
-    "assembly-verify",
-    "audit",
-    "exports/train",
-    "exports/dev",
-)
+
+
+def hold_back(run_dir: Path) -> list[str]:
+    """Owner-only access (`f_seal.restrict`) for every entry of F's run directory that the
+    release list holds back while the joint lock is pending (`f_seal.RELEASE_LIST`: raw rows,
+    ledger, tensors, the sealed generation detail, assemblies, audit logs, every export, the
+    sealed train/dev memberships, the dry run's work and result, the sealed files, the model
+    lock and answers). Their readers (C through `f_export.open_split`, the dry run, the report,
+    a resumed audit) run as the owner. Returns the names restricted."""
+    from oal.program import f_seal
+
+    run_dir = Path(run_dir)
+    held = []
+    for p in sorted(run_dir.iterdir()) if run_dir.is_dir() else []:
+        probe = f"f/{run_dir.name}/{p.name}" + ("/-" if p.is_dir() else "")
+        got = f_seal.release_status(probe)
+        if got is not None and got[0] == f_seal.HOLD:
+            f_seal.restrict(p)
+            held.append(p.name)
+    return held
 
 
 def _now() -> str:
@@ -1778,19 +1793,171 @@ def decision_passed(released: dict) -> bool:
     )
 
 
+# ----------------------------------------------------------------------------
+# The program's record of F's decision (outside the corpus directory)
+# ----------------------------------------------------------------------------
+
+# Beside the evaluation program freeze record (runs/program/f-decisions.jsonl): one line per
+# audit decision of F made under an evaluation freeze, appended once. Development runs keep
+# none and stay repeatable.
+DECISIONS = "f-decisions.jsonl"
+DECISION_SCHEMA = "oal.f.decision/1"
+STAGED = ".freeze.json.tmp"
+
+
+def decision_log(run_dir: Path) -> Path | None:
+    """The program decision record of F's run directory: beside the program freeze record the
+    directory is bound to, for an evaluation freeze only (None otherwise)."""
+    from oal.program import freeze as programfreeze
+
+    bound = programfreeze.binding(run_dir) or {}
+    if bound.get("mode") != "eval" or not bound.get("freeze") or not bound.get("fingerprint"):
+        return None
+    return Path(bound["freeze"]).parent / DECISIONS
+
+
+def recorded_decision(run_dir: Path) -> dict | None:
+    """The decision recorded for the program freeze `run_dir` is bound to (the first complete
+    line with its fingerprint; a line cut by a kill while it was appended is no decision), or
+    None."""
+    from oal.program import freeze as programfreeze
+
+    log = decision_log(run_dir)
+    if log is None or not log.exists():
+        return None
+    fingerprint = (programfreeze.binding(run_dir) or {}).get("fingerprint")
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue  # a fragment a kill left: kept for audit, never a decision
+        if (
+            isinstance(rec, dict)
+            and rec.get("schema") == DECISION_SCHEMA
+            and rec.get("program_freeze_fingerprint") == fingerprint
+        ):
+            return rec
+    return None
+
+
+def _decision_line(run_dir: Path, released: dict, freeze_sha: str) -> dict:
+    from oal.program import freeze as programfreeze
+
+    checks = released.get("checks") or {}
+    return {
+        "schema": DECISION_SCHEMA,
+        "program_freeze_fingerprint": (programfreeze.binding(run_dir) or {}).get("fingerprint"),
+        "corpus": Path(run_dir).name,
+        "commitment": (released.get("sealed") or {}).get("commitment"),
+        "freeze_sha256": freeze_sha,
+        "passed": decision_passed(released),
+        "status": released.get("status"),
+        "leakage": {k: (v or {}).get("status") for k, v in (checks.get("leakage") or {}).items()},
+        "integrity": checks.get("integrity"),
+        "quotas_met": (released.get("quotas_met") or {}).get("all"),
+        "recorded_utc": _now(),
+    }
+
+
+def record_decision(run_dir: Path, released: dict, freeze_sha: str) -> dict:
+    """Append F's decision to the program decision record, under an exclusive lock, as one
+    whole line flushed to disk. From this line on the decision exists for the program freeze,
+    whatever later happens to the corpus directory. A decision already recorded for this freeze
+    (a concurrent audit) is refused and nothing is appended."""
+    import fcntl
+
+    log = decision_log(run_dir)
+    line = _decision_line(run_dir, released, freeze_sha)
+    with open(log, "ab+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        if recorded_decision(run_dir) is not None:
+            raise F.Refused(f"{log} already records F's decision for this program freeze")
+        f.seek(0, 2)
+        lead = b""
+        if f.tell():
+            f.seek(-1, 2)
+            lead = b"" if f.read(1) == b"\n" else b"\n"  # keep a cut fragment on its own line
+        f.write(lead + (json.dumps(line, sort_keys=True) + "\n").encode())
+        f.flush()
+        os.fsync(f.fileno())
+    return line
+
+
+def holds_decision(run_dir: Path, rec: dict) -> bool:
+    """Whether `run_dir` holds the recorded decision's freeze.json (in place, or staged by a
+    publication a kill cut short)."""
+    return any(
+        p.is_file() and F._file_sha256(p) == rec.get("freeze_sha256")
+        for p in (Path(run_dir) / "freeze.json", Path(run_dir) / STAGED)
+    )
+
+
+def _stands(run_dir: Path, rec: dict, why: list[str]) -> str:
+    verdict = "passed" if rec.get("passed") else "failed"
+    return (
+        f"F's audit decision for this program freeze is recorded in {decision_log(run_dir)} "
+        f"(commitment {str(rec.get('commitment'))[:16]}, freeze.json sha256 "
+        f"{str(rec.get('freeze_sha256'))[:16]}, {verdict}): that decision stands and no audit of "
+        f"this work decides again. {run_dir} does not hold it (" + "; ".join(why) + "), so F is "
+        "incomplete or failed under this freeze"
+    )
+
+
+def decision_problems(run_dir: Path, doc: dict) -> list[str]:
+    """Why the released record `doc` of `run_dir` is not the decision its builder made (names,
+    never values). Empty when it is: the sealed contents verify against its commitment, every
+    released field equals the copy sealed with the decision (check statuses, status, reasons,
+    quotas, rental bits, tier, input hashes: `f_seal.released_differences`) and, under an
+    evaluation freeze, the program decision record holds this very record (its commitment and
+    its SHA-256)."""
+    from oal.program import f_seal
+
+    run_dir = Path(run_dir)
+    out = []
+    try:
+        sealed = f_seal.read_sealed(run_dir, doc)
+        if f_seal.RELEASED_KEY not in sealed:
+            out.append("the sealed decision binds no released record (an older builder)")
+    except (f_seal.SealError, ValueError) as e:
+        out.append(f"it does not verify against its commitment ({e})")
+    if decision_log(run_dir) is not None:
+        rec = recorded_decision(run_dir)
+        path = run_dir / "freeze.json"
+        sha = F._file_sha256(path) if path.is_file() else None
+        if rec is None:
+            out.append(f"no decision is recorded for it in the program ({DECISIONS})")
+        elif rec.get("freeze_sha256") != sha or rec.get("commitment") != (
+            doc.get("sealed") or {}
+        ).get("commitment"):
+            out.append(f"it is not the decision the program recorded ({DECISIONS})")
+    return out
+
+
 def completed_decision(run_dir: Path, cfg: dict) -> dict | None:
     """The released record of the audit decision already completed in `run_dir` (pass or fail),
-    verified against its sealed commitment, or None when no decision exists (no freeze.json: the
-    audit never finished writing one, which `finalize` does last and atomically). A decision
-    that exists is never recomputed or replaced: one that cannot be read, does not verify
-    against its commitment or was made on other rows, another configuration or another program
-    freeze is refused (exit 2), never re-adjudicated."""
-    from oal.program import f_seal
+    verified, or None when no decision exists. A decision exists once the program decision
+    record holds it (an evaluation freeze) or, in development, once freeze.json exists. A
+    decision that exists is never recomputed or replaced: one this directory does not hold
+    (freeze.json missing, cut, tampered, another rows file, another configuration or program
+    freeze, released fields that differ from the sealed copy) is refused (exit 2) and stands.
+    A kill after the program recorded the decision and before its freeze.json was renamed into
+    place leaves the staged record: it is put in place when it is the recorded one."""
     from oal.program import freeze as programfreeze
 
     run_dir = Path(run_dir)
     path = run_dir / "freeze.json"
+    rec = recorded_decision(run_dir)
+    staged = run_dir / STAGED
+    if (
+        rec is not None
+        and not path.exists()
+        and staged.is_file()
+        and F._file_sha256(staged) == rec.get("freeze_sha256")
+    ):
+        os.replace(staged, path)
     if not path.exists():
+        if rec is not None:
+            raise F.Refused(_stands(run_dir, rec, ["no freeze.json"]))
         return None
     try:
         doc = json.loads(path.read_text())
@@ -1800,36 +1967,45 @@ def completed_decision(run_dir: Path, cfg: dict) -> dict | None:
     if not isinstance(doc, dict) or doc.get("schema") != FREEZE_SCHEMA:
         problems.append(f"freeze.json is not one {FREEZE_SCHEMA} record")
     else:
-        try:
-            f_seal.read_sealed(run_dir, doc)
-        except f_seal.SealError as e:
-            problems.append(f"it does not verify against its commitment ({e})")
+        problems += decision_problems(run_dir, doc)
         if (doc.get("config") or {}).get("sha256") != F.config_sha256(cfg):
             problems.append("it was made with another configuration")
-        if (doc.get("inputs") or {}).get("rows_sha256") != F._file_sha256(run_dir / "rows.jsonl"):
+        rows = run_dir / "rows.jsonl"
+        if not rows.is_file() or (doc.get("inputs") or {}).get("rows_sha256") != F._file_sha256(
+            rows
+        ):
             problems.append("it was made on other rows")
         bound = (programfreeze.binding(run_dir) or {}).get("fingerprint")
         if (doc.get("program_freeze") or {}).get("fingerprint") != bound:
             problems.append("it was made under another program freeze")
     if problems:
+        if rec is not None:
+            raise F.Refused(_stands(run_dir, rec, problems))
         raise F.Refused(
             f"{path} holds a completed audit decision that is never recomputed or replaced, "
-            "but " + "; ".join(problems) + ": move the corpus away"
+            "but " + "; ".join(problems) + ": F's audit in this directory is incomplete or failed"
         )
     return doc
 
 
 def audit_and_freeze(run_dir: Path, cfg: dict, *, jobs: int = 8, sample: float = 0.01) -> bool:
     """The sealed builder on a complete, bound generation (refused otherwise: exit 2). Once a
-    decision is complete (`completed_decision`), a later call verifies it against its
-    commitment and returns its pass bits: it never adjudicates again, writes no new nonce,
-    commitment or freeze.json, so a failure stays a failure and a pass a pass. An audit
-    interrupted before its decision existed is completed."""
+    decision exists (`completed_decision`), a later call verifies it and returns its pass bits:
+    it never adjudicates again, writes no new nonce, commitment or freeze.json, so a failure
+    stays a failure and a pass a pass. Under an evaluation freeze the program's decision record
+    (`recorded_decision`) makes this hold whatever happened to the corpus directory (deleted,
+    moved, regenerated, cut or edited): such a directory is refused and the recorded decision
+    stands. An audit interrupted before its decision existed is completed."""
+    run_dir = Path(run_dir)
     problems = audit_refusals(run_dir, cfg)
     if problems:
+        rec = recorded_decision(run_dir)
+        if rec is not None and not holds_decision(run_dir, rec):
+            raise F.Refused(_stands(run_dir, rec, problems))
         raise F.Refused("the sealed builder refuses this corpus: " + "; ".join(problems))
     decided = completed_decision(run_dir, cfg)
     if decided is not None:
+        hold_back(run_dir)
         kept = {"decision": "kept: completed earlier and verified against its commitment"}
         print(json.dumps(kept | console_summary(decided), indent=2))
         return decision_passed(decided)
@@ -2029,7 +2205,6 @@ def finalize(
         },
         "reasons_detail": list(run_sealed.get("stop") or []),
     }
-    sealed = f_seal.write_sealed(run_dir, f_check8.to_jsonable(sealed_doc))
 
     families = {
         str(Path(f["file"]).resolve().relative_to(F.REPO)): _sha_file(F._repo_path(f["file"]))
@@ -2143,7 +2318,6 @@ def finalize(
             "outcome_audit_sha256": outcome_audit,
         },
         "exports": exports,
-        "sealed": sealed,
         "checks": {
             "leakage": {str(c["id"]): {"name": c["name"], "status": c["status"]} for c in checks},
             "integrity": integrity,
@@ -2164,12 +2338,37 @@ def finalize(
             "audit_jobs": jobs,
         },
     }
-    # The decision exists once this file does: written whole (renamed into place), last.
-    text = json.dumps(released, indent=2, sort_keys=True) + "\n"
-    F._atomic_write(run_dir / "freeze.json", lambda f: f.write(text.encode()))
-    f_seal.restrict(*(run_dir / p for p in RESTRICTED if (run_dir / p).exists()))
+    # Every released field is sealed with the decision (f_seal.read_sealed compares them), so
+    # an edited pass bit, status, reason, quota, rental bit, tier or input hash is refused.
+    sealed_doc[f_seal.RELEASED_KEY] = f_seal.released_view(released)
+    released["sealed"] = f_seal.write_sealed(run_dir, f_check8.to_jsonable(sealed_doc))
+    publish_decision(run_dir, released)
     print(json.dumps(console_summary(released), indent=2))
     return released
+
+
+def publish_decision(run_dir: Path, released: dict) -> None:
+    """Make the decision exist, in an order a kill between any two writes leaves either no
+    decision (the next audit completes one) or exactly one (the next audit keeps it):
+
+    1. freeze.json staged whole under a temporary name and flushed (no decision yet);
+    2. every held-back file owner-only (`hold_back`), before anything is published;
+    3. under an evaluation freeze, the decision appended to the program's record
+       (`record_decision`): from here the decision exists for the program freeze;
+    4. the staged record renamed into place (a kill before it leaves the staged file, which
+       `completed_decision` puts in place when it is the recorded one). In development, the
+       decision exists from this step."""
+    run_dir = Path(run_dir)
+    text = (json.dumps(released, indent=2, sort_keys=True) + "\n").encode()
+    staged = run_dir / STAGED
+    with open(staged, "wb") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    hold_back(run_dir)
+    if decision_log(run_dir) is not None:
+        record_decision(run_dir, released, hashlib.sha256(text).hexdigest())
+    os.replace(staged, run_dir / "freeze.json")
 
 
 def console_summary(released: dict) -> dict:
@@ -2329,7 +2528,7 @@ def c_admission(
     if not (run_dir / "freeze.json").exists():
         return ["no audit decision (freeze.json): F's audit is missing"], {}
     freeze = _read_json(run_dir / "freeze.json")
-    problems = f_export.freeze_problems(freeze, production=production)
+    problems = f_export.freeze_problems(freeze, run_dir, production=production)
     verified = verify_problems(run_dir, cfg)
     problems += [f"verification: {p}" for p in verified if not rental_only(p)]
     if not problems:
@@ -2348,6 +2547,42 @@ def c_admission(
     if dryrun != "pass" or rental["rental_only_verification_problems"]:
         rental["decision"] = "no-go"
     return problems, rental
+
+
+ADMISSION_FILE = "c_admission.json"
+ADMISSION_SCHEMA = "oal.f.c_admission/1"
+
+
+def record_admission(run_dir: Path, problems: list[str], rental: dict, *, production: bool) -> dict:
+    """Write `RUN/c_admission.json` whole (renamed into place): whether F's corpus admits
+    Experiment C, why not (properties only, never a value), the rental state, and the freeze
+    record and program freeze it was decided on. The launcher and the report read it."""
+    from oal.program import freeze as programfreeze
+
+    run_dir = Path(run_dir)
+    path = run_dir / "freeze.json"
+    freeze = _read_json(path)
+    rec = recorded_decision(run_dir) if run_dir.is_dir() else None
+    doc = {
+        "schema": ADMISSION_SCHEMA,
+        "c_admitted": not problems,
+        "problems": list(problems),
+        "rental": rental,
+        "production": bool(production),
+        "freeze_sha256": F._file_sha256(path) if path.is_file() else None,
+        "sealed_commitment": (freeze.get("sealed") or {}).get("commitment"),
+        "status": freeze.get("status"),
+        "audit_passed": decision_passed(freeze) if freeze else None,
+        "program_freeze_fingerprint": (programfreeze.binding(run_dir) or {}).get("fingerprint"),
+        "recorded_decision": None
+        if rec is None
+        else {k: rec.get(k) for k in ("commitment", "freeze_sha256", "passed", "status")},
+        "checked_utc": _now(),
+    }
+    run_dir.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(doc, indent=2, sort_keys=True) + "\n"
+    F._atomic_write(run_dir / ADMISSION_FILE, lambda f: f.write(text.encode()))
+    return doc
 
 
 def verify_problems(run_dir: Path, cfg: dict) -> list[str]:
@@ -2394,16 +2629,16 @@ def verify_problems(run_dir: Path, cfg: dict) -> list[str]:
                 }).items():  # fmt: skip
             if not (bundle / name).exists() or _sha_file(bundle / name) != digest:
                 problems.append(f"exports/qwen/{name}")
-        try:
-            sealed = f_seal.read_sealed(run_dir, freeze)
-            base = sealed.get("baselines")
+        # The commitment, every released field against its sealed copy, the program's record.
+        decided = decision_problems(run_dir, freeze)
+        problems += [f"decision: {p}" for p in decided]
+        if not decided:
+            base = f_seal.read_sealed(run_dir, freeze).get("baselines")
             if base is not None:
                 fresh = json.loads(json.dumps(f_score.baseline_table(run_dir)))
                 if F._canon(fresh) != F._canon(base):
                     problems.append("sealed baseline table")
-        except f_seal.SealError:
-            problems.append("sealed commitment")
-        f_seal.restrict(run_dir / "assembly-verify")
+        hold_back(run_dir)
     return problems
 
 
