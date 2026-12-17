@@ -846,8 +846,9 @@ resumes on rerun after its fingerprint is checked; a pilot-mode run trains to 1,
 decisions and refuses any other budget. A resumed run continues exactly as an uninterrupted
 one: the trainer's random draws come only from its seeded NumPy generator, which each
 checkpoint saves, and its networks are initialized from a private Torch stream; the global
-Torch generator is saved and restored but never drawn from, so its saved state, seeded afresh
-by each process, is the one checkpoint value a resume changes. The pilot is uncapped by default (ruling G: no
+Torch generator is saved and restored but never drawn from. Each process seeds it afresh, so it
+is the one checkpoint value in which a resumed run differs from an uninterrupted one, as any two
+runs do. The pilot is uncapped by default (ruling G: no
 trainer deadline); only a contingency passes a positive `--cap-min`, and no block starts past
 it. A retry with the same cap (the launcher's, after a crash) keeps the first launch's deadline
 from `plan.json` instead of counting the cap again. A run still training at such a cap is checkpointed,
