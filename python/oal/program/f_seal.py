@@ -29,7 +29,10 @@ freeze.json whose released fields differ from the sealed copy, naming the fields
 [--runs RUNS/program]`): every path under runs/program, releasable or held back with the reason,
 while the joint lock is pending. The held-back files F writes are owner-only (mode 0600,
 directories 0700: `restrict`, applied by `f_audit.hold_back` before the decision is published);
-other studies' held-back files are listed for the releaser, their writers unchanged.
+C writes its own owner-only when fitted on F's corpus. With `--runs` it also lists the releasable
+files that hold the runs root or the home directory; `python -m oal.program.f_seal release --runs
+RUNS/program --out NEW_DIR` copies the releasable files, those paths replaced by fixed
+placeholders, and refuses when a held-back file would be copied (`scrubbed_copy`).
 
 **Model lock** (`oal.f.model_lock/1`, written by `python -m oal.program.f_seal lock RUN
 CONTENDERS.json --c-run C_RUN`): before any sealed value is shown, every planned contender has
@@ -335,6 +338,102 @@ def release_listing(runs: Path) -> tuple[list[tuple[str, str, str]], list[str]]:
         else:
             rows.append((rel, got[0], got[1]))
     return rows, unlisted
+
+
+# This machine's paths in releasable files (run manifests, freeze records, trace headers):
+# replaced, in the scrubbed copy a releaser publishes, by fixed placeholders.
+RUNS_PLACEHOLDER = "<runs-root>"
+HOME_PLACEHOLDER = "<home>"
+
+
+class ReleaseRefused(SealError):
+    """The scrubbed release copy is refused before anything is written."""
+
+
+def path_markers(runs: Path) -> list[tuple[bytes, bytes]]:
+    """(path, placeholder) pairs no released file may hold, most specific first: the runs
+    root (the directory holding ``runs/program``) and the home directory, each as given and
+    resolved."""
+    runs = Path(runs)
+    pairs = [(str(r), RUNS_PLACEHOLDER) for r in (runs.absolute().parent, runs.resolve().parent)]
+    pairs += [(str(h), HOME_PLACEHOLDER) for h in (Path.home(), Path.home().resolve())]
+    out: list[tuple[bytes, bytes]] = []
+    for text, ph in sorted(pairs, key=lambda x: -len(x[0])):
+        if len(text) > 1 and text.encode() not in [t for t, _ in out]:
+            out.append((text.encode(), ph.encode()))
+    return out
+
+
+def releasable_with_paths(runs: Path) -> list[tuple[str, list[str]]]:
+    """Every releasable file under ``runs`` that holds the runs root or the home directory,
+    with the placeholders that would replace them."""
+    markers = path_markers(runs)
+    rows, _ = release_listing(runs)
+    out = []
+    for rel, status, _why in rows:
+        if status != RELEASE:
+            continue
+        data = (Path(runs) / rel).read_bytes()
+        hit = list(dict.fromkeys(ph.decode() for t, ph in markers if t in data))
+        if hit:
+            out.append((rel, hit))
+    return out
+
+
+def scrubbed_copy(runs: Path, out: Path) -> dict:
+    """Copy every releasable file under ``runs`` (runs/program) to the new directory ``out``,
+    at the same relative path, with the runs root and the home directory replaced by
+    :data:`RUNS_PLACEHOLDER` and :data:`HOME_PLACEHOLDER`. Refused (:class:`ReleaseRefused`,
+    nothing written) when ``out`` exists and is not empty or lies inside ``runs``, when a file is
+    not in the list, when a releasable path is a link to a held-back or outside file (a
+    held-back file would be copied), and when a file that is not text holds such a path."""
+    runs, out = Path(runs), Path(out)
+    if not runs.is_dir():
+        raise ReleaseRefused(f"{runs} is not a directory")
+    real = runs.resolve()
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ReleaseRefused(f"{out} exists and is not an empty directory: give a new one")
+    if out.resolve() == real or real in out.resolve().parents:
+        raise ReleaseRefused(f"{out} lies inside {runs}")
+    rows, unlisted = release_listing(runs)
+    if unlisted:
+        raise ReleaseRefused(
+            f"{len(unlisted)} files the list does not name (e.g. {unlisted[0]}): classify them "
+            "first (holdback --runs)"
+        )
+    markers = path_markers(runs)
+    plan: list[tuple[str, bytes]] = []
+    for rel, status, _why in rows:
+        if status != RELEASE:
+            continue
+        p = runs / rel
+        target = p.resolve()
+        if p.is_symlink() or target != real / rel:
+            inside = real in target.parents
+            st = release_status(target.relative_to(real).as_posix()) if inside else None
+            if st is None or st[0] != RELEASE:
+                raise ReleaseRefused(
+                    f"{rel} links to {'a held-back' if inside else 'an outside'} file "
+                    f"({target}): a held-back file would be copied"
+                )
+        data = p.read_bytes()
+        if any(t in data for t, _ in markers):
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise ReleaseRefused(
+                    f"{rel} is not text and holds this machine's path: it cannot be scrubbed"
+                ) from None
+            for t, ph in markers:
+                data = data.replace(t, ph)
+        plan.append((rel, data))
+    scrubbed = 0
+    for rel, data in plan:
+        dest = out / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        scrubbed += data != (runs / rel).read_bytes()
+    return {"out": str(out), "files": len(plan), "scrubbed": scrubbed}
 
 
 # ----------------------------------------------------------------------------
@@ -715,9 +814,25 @@ def main(argv: list[str] | None = None) -> int:
         help="runs/program: print status and path of every file under it; exit 3 when a file "
         "is not in the list",
     )
+    rel = sub.add_parser(
+        "release",
+        help="copy every releasable file of a run directory into a new directory, with the "
+        "runs root and the home directory replaced by fixed placeholders; refused (exit 2, "
+        "nothing written) when a held-back file would be copied",
+    )
+    rel.add_argument("--runs", type=Path, required=True, help="runs/program")
+    rel.add_argument("--out", type=Path, required=True, help="a new (or empty) directory")
     args = ap.parse_args(argv)
     if args.cmd == "holdback":
         return _holdback_main(args.runs)
+    if args.cmd == "release":
+        try:
+            done = scrubbed_copy(args.runs, args.out)
+        except (ReleaseRefused, OSError) as e:
+            print(f"f_seal release: refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps(done))
+        return 0
     try:
         if args.cmd == "lock":
             doc = json.loads(args.contenders.read_text())
@@ -748,11 +863,28 @@ def _holdback_main(runs: Path | None) -> int:
         print(f"{status}\t{rel}")
     for rel in unlisted:
         print(f"not listed\t{rel}")
+    # Releasable files that hold this machine's paths: publish the scrubbed copy (release).
+    paths = releasable_with_paths(runs)
+    for rel, hit in paths:
+        print(f"releasable, holds a path\t{rel}\t{','.join(hit)}")
     held = sum(1 for r in rows if r[1] == HOLD)
     print(
-        json.dumps({"files": len(rows) + len(unlisted), "held_back": held, "not_listed": unlisted}),
+        json.dumps(
+            {
+                "files": len(rows) + len(unlisted),
+                "held_back": held,
+                "not_listed": unlisted,
+                "releasable_with_paths": len(paths),
+            }
+        ),
         file=sys.stderr,
     )
+    if paths:
+        print(
+            f"{len(paths)} releasable files hold the runs root or the home directory: publish "
+            f"the copy `python -m oal.program.f_seal release --runs {runs} --out NEW_DIR` writes",
+            file=sys.stderr,
+        )
     return 3 if unlisted else 0
 
 

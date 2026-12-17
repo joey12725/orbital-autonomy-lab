@@ -137,7 +137,7 @@ Three of the commands need a note:
 Three more commands are built and, like the rest, under development; none has produced a committed result:
 
 - `experiments/program/run_profile.sh [--dry-run]` runs the engineering profile of section 8 on the first 64 parents of the `integration` namespace at 1, 6, 12 and 24 workers and writes `runs/program/profile/profile.json`. Any other namespace is refused. A mismatch of event digests across worker counts, repetitions or capture settings ends it with exit 3.
-- `python -m oal.program.f_seal holdback [--runs runs/program]` prints the one list of what may leave the machine and what is held back, and with `--runs` classifies every file of a run, exiting 3 for a file the list does not name.
+- `python -m oal.program.f_seal holdback [--runs runs/program]` prints the one list of what may leave the machine and what is held back, and with `--runs` classifies every file of a run, exiting 3 for a file the list does not name, and lists the releasable files that hold the runs root or the home directory. `python -m oal.program.f_seal release --runs runs/program --out NEW_DIR` writes the copy to publish: every releasable file with those paths replaced by fixed placeholders, refused when a held-back file would be copied.
 - **Stop and resume.** Ctrl-C, SIGTERM or SIGHUP stops `run_all.sh`: the running study's process tree is ended, its launch is recorded as interrupted without spending a retry, and nothing else starts. Rerunning the same command resumes from the first study not yet done or blocked.
 
 ## How results are kept honest

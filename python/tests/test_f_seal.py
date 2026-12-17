@@ -408,3 +408,56 @@ def test_the_holdback_command_prints_the_list_and_flags_an_unlisted_file(tmp_pat
     assert f_seal.main(["holdback", "--runs", str(runs)]) == 3
     assert "not listed\tf/eval/stray.txt" in capsys.readouterr().out
     assert f_seal.main(["holdback", "--runs", str(tmp_path / "missing")]) == 2
+
+
+def test_releasable_files_with_this_machines_paths_are_listed_and_published_scrubbed(
+    tmp_path, capsys, monkeypatch
+):
+    """A rehearsal found 383 of 658 releasable files holding the home directory (freeze
+    records, steps, timings, trace headers). holdback --runs lists them; release writes every
+    releasable file, and only those, into a new directory with the runs root and the home
+    directory replaced by fixed placeholders, and refuses, writing nothing, when a held-back
+    file would be copied."""
+    home = tmp_path / "home" / "someone"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    runs = tmp_path / "srv" / "runs" / "program"
+    files = {
+        "freeze.json": json.dumps({"oal_bin": f"{home}/oal/target/release/oal"}),
+        "steps.jsonl": json.dumps({"out": f"{runs}/a/eval"}) + "\n",
+        "a/eval/traces/failure/manifest.toml": f'scenario = "{home}/oal/x.toml"\n',
+        "report.html": "<p>no path</p>",
+        "f/eval/rows.jsonl": json.dumps({"p": str(home)}) + "\n",  # held back
+    }
+    for rel, text in files.items():
+        (runs / rel).parent.mkdir(parents=True, exist_ok=True)
+        (runs / rel).write_text(text)
+    assert f_seal.main(["holdback", "--runs", str(runs)]) == 0
+    out = capsys.readouterr()
+    flagged = [x.split("\t")[1] for x in out.out.splitlines() if x.startswith("releasable, holds")]
+    assert flagged == ["a/eval/traces/failure/manifest.toml", "freeze.json", "steps.jsonl"]
+    assert '"releasable_with_paths": 3' in out.err
+    new = tmp_path / "publish"
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 0
+    got = {p.relative_to(new).as_posix() for p in new.rglob("*") if p.is_file()}
+    assert got == set(files) - {"f/eval/rows.jsonl"}
+    for rel in got:
+        text = (new / rel).read_text()
+        assert str(home) not in text and str(runs.parent) not in text, rel
+    assert json.loads((new / "freeze.json").read_text())["oal_bin"] == (
+        "<home>/oal/target/release/oal"
+    )
+    assert json.loads((new / "steps.jsonl").read_text())["out"] == "<runs-root>/program/a/eval"
+    assert (new / "report.html").read_text() == files["report.html"]
+    # Refused, nothing written: a directory that is not new, a releasable path linking to a
+    # held-back file, a file the list does not name.
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(new)]) == 2
+    (runs / "a/eval/rows.jsonl").symlink_to(runs / "f/eval/rows.jsonl")
+    again = tmp_path / "publish2"
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(again)]) == 2
+    assert "a held-back file would be copied" in capsys.readouterr().err
+    assert not again.exists()
+    (runs / "a/eval/rows.jsonl").unlink()
+    (runs / "f/eval/stray.txt").write_text("")
+    assert f_seal.main(["release", "--runs", str(runs), "--out", str(again)]) == 2
+    assert not again.exists()

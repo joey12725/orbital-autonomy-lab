@@ -690,8 +690,10 @@ regeneration, the sealed builder, rental conditions), `f_check8.py` (check 8), `
   and answers. `python -m oal.program.f_seal holdback` prints the one list
   (`f_seal.RELEASE_LIST`) that says of every path under `runs/program` whether it is
   releasable or held back and why; with `--runs runs/program` it classifies every file of a
-  run and exits 3 for one the list does not name. `python -m oal.program.f_seal verify RUN`
-  checks the commitment.
+  run and exits 3 for one the list does not name, and lists the releasable files that hold
+  the runs root or the home directory; `python -m oal.program.f_seal release --runs
+  runs/program --out NEW_DIR` writes the scrubbed copy to publish (step 14 of "From a clean
+  commit to the report"). `python -m oal.program.f_seal verify RUN` checks the commitment.
 - **Exports** (`python/oal/program/f_export.py`, schema `oal.f.export/1`) are what Experiment C
   and the rental fit on. `RUN/exports/train/` and `RUN/exports/dev/` each hold:
   - `rows.jsonl`: the split's corpus rows in corpus order;
@@ -1354,5 +1356,12 @@ failed or a gate blocks.
     Before anything leaves the machine, `py oal.program.f_seal holdback --runs
     ../runs/program` classifies every file as releasable or held back (exit 3 names a file the
     list does not cover; every record the report, the profile and the placement screen write is
-    listed, and a test checks the files of a full run against the list): only releasable files are published, each first scrubbed of this
-    machine's absolute paths (C's `manifest.json` can hold one).
+    listed, and a test checks the files of a full run against the list) and lists, as
+    `releasable, holds a path`, every releasable file that holds the runs root or the home
+    directory: most of them do (the freeze, gates, plan, steps and timings records, every run
+    manifest and binding, the trace headers). Only releasable files are published, and only
+    as the scrubbed copy `py oal.program.f_seal release --runs ../runs/program --out
+    NEW_DIR` writes: every releasable file, at the same path, with the runs root replaced by
+    `<runs-root>` and the home directory by `<home>`; it refuses (exit 2, nothing written) a
+    directory that is not new, a file the list does not name and a releasable path that links
+    to a held-back file.
